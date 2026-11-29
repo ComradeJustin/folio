@@ -53,9 +53,23 @@ pub struct Asking {
     pub choices: Vec<Choice>,
 }
 
+/// The keys that have to do with the panel, as they are said (`Space a a`),
+/// for the panel to say them. Any may be nothing, where the vault has taken
+/// the key away.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Keys {
+    /// Gives the panel the keys.
+    pub talk: String,
+    /// Puts the panel out of sight, and brings it back.
+    pub hide: String,
+    /// Ends the session.
+    pub end: String,
+}
+
 pub struct Talk {
     /// What the agent is called.
     pub agent: String,
+    pub keys: Keys,
     pub entries: Vec<Entry>,
     /// What it means to do, a step at a time, each with how far it has got.
     pub plan: Vec<(String, String)>,
@@ -78,6 +92,7 @@ impl Talk {
     pub(crate) fn new(agent: String, link: Agent) -> Talk {
         Talk {
             agent,
+            keys: Keys::default(),
             entries: Vec::new(),
             plan: Vec::new(),
             input: String::new(),
@@ -178,13 +193,19 @@ impl Talk {
                 };
             }
             Event::Exited(said) => {
+                // One that goes before it could be talked to never started.
+                let started = self.status != Status::Starting;
                 self.status = Status::Stopped;
                 self.drop_question();
                 self.link = None;
-                let last = said.lines().rev().find(|line| !line.trim().is_empty());
-                self.entries.push(Entry::Note(match last {
-                    Some(last) => format!("The agent has gone. The last it said was: {last}"),
-                    None => "The agent has gone.".to_owned(),
+                let gone = match started {
+                    true => "The agent has gone.",
+                    false => "The agent stopped before it was ready to be talked to.",
+                };
+                let words = crate::agent::last_words(&said);
+                self.entries.push(Entry::Note(match words.is_empty() {
+                    true => gone.to_owned(),
+                    false => format!("{gone} It said:\n{}", words.join("\n")),
                 }));
             }
             asks @ (Event::Read { .. } | Event::Write { .. }) => return Some(asks),

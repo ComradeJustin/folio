@@ -149,7 +149,7 @@ pub fn system_clipboard(root: &Path, note: &str) -> Option<Box<dyn Clipboard>> {
 impl App {
     fn create_screen(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Screen> {
         let attributes = Window::default_attributes()
-            .with_title(title(&self.workspace.tab().path))
+            .with_title(title(&self.workspace))
             .with_inner_size(LogicalSize::new(1040.0, 760.0))
             .with_active(!self.options.no_focus);
         let window = Arc::new(event_loop.create_window(attributes)?);
@@ -197,13 +197,15 @@ impl App {
         // when a picture is ready to be shown.
         let wake = waker(&self.proxy);
         let renderer = Renderer::new(Some(self.workspace.session().root()), move || wake());
-        let ui = Ui::new(
+        let mut ui = Ui::new(
             &mut self.fonts,
             renderer,
             config.width,
             config.height,
             window.scale_factor() as f32,
         );
+        // A window's frames follow one another, so its view can glide.
+        ui.set_animated(true);
         Ok(Screen {
             ui,
             painter,
@@ -224,7 +226,21 @@ impl App {
         if act(&mut self.workspace) == Flow::Quit {
             return event_loop.exit();
         }
+        if self.workspace.take_vault_changed() {
+            self.enter_vault();
+        }
         self.refresh();
+    }
+
+    /// Another vault is being shown: what the window kept for the last one
+    /// is let go, and pictures are made from the files of this one.
+    fn enter_vault(&mut self) {
+        let wake = waker(&self.proxy);
+        let renderer = Renderer::new(Some(self.workspace.session().root()), move || wake());
+        if let Some(screen) = &mut self.screen {
+            screen.ui.new_vault(renderer);
+        }
+        (self.pressed, self.clicked, self.hovered) = (None, None, None);
     }
 
     fn refresh(&mut self) {
@@ -242,7 +258,7 @@ impl App {
                 Overlay::Picker(_) | Overlay::Input(_)
             );
         screen.window.set_ime_allowed(typing);
-        screen.window.set_title(&title(&self.workspace.tab().path));
+        screen.window.set_title(&title(&self.workspace));
         screen.window.request_redraw();
     }
 
@@ -292,6 +308,10 @@ impl App {
             &ui.scene(),
         )?;
         gpu.queue.present(frame);
+        // A view on its way somewhere wants the next frame too.
+        if ui.is_gliding() {
+            window.request_redraw();
+        }
         Ok(())
     }
 }
@@ -518,10 +538,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.hovered = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -(y * 3.0).round() as isize,
-                    MouseScrollDelta::PixelDelta(position) => -(position.y / 24.0).round() as isize,
+                // In lines of text: three to a notch of a wheel, and as
+                // far as it says for something finer.
+                let exactly = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -(y * 3.0),
+                    MouseScrollDelta::PixelDelta(position) => -(position.y as f32 / 24.0),
                 };
+                let lines = exactly.round() as isize;
                 let Some(screen) = &mut self.screen else {
                     return;
                 };
@@ -540,7 +563,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     screen
                         .ui
-                        .scroll_lines(&mut self.fonts, &mut self.workspace.view(), lines);
+                        .scroll_by(&mut self.fonts, &mut self.workspace.view(), exactly);
                 }
                 screen.window.request_redraw();
             }
@@ -549,8 +572,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-fn title(path: &str) -> String {
-    format!("{path} - folio")
+/// What the window is called: the note, and the vault it is in.
+fn title(workspace: &Workspace) -> String {
+    let vault = folio_app::vaults::name(workspace.session().root());
+    format!("{} - {vault} - folio", workspace.tab().path)
 }
 
 /// Turn a key event into editor key presses.

@@ -5,10 +5,13 @@ standard input and output, and does a few fixed things when told to.
     edit       asks leave, then reads, rewrites and reads again the note
                `note.md` through the client, and tries to write outside
     slow       thinks until it is told to stop
+    spawn      starts another program, which outlives the answer, and says
+               which it is
 """
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 
@@ -91,6 +94,10 @@ def turn(ident, params):
             say(session, "Wrote it" if "result" in wrote else "Could not write it")
             say(session, "; first line: " + first["result"]["content"].strip())
             say(session, "; outside: " + ("refused" if "error" in beyond else "written"))
+    elif text == "spawn":
+        idle = [sys.executable, "-c", "import time; time.sleep(120)"]
+        other = subprocess.Popen(idle, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        say(session, "started %d" % other.pid)
     elif text == "slow":
         thought = {"type": "text", "text": "Thinking slowly"}
         update(session, {"sessionUpdate": "agent_thought_chunk", "content": thought})

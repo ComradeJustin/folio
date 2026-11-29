@@ -78,6 +78,8 @@ pub struct Settings {
     /// Code whose output is only shown run again when its note is opened,
     /// so that there is something to show.
     pub run_on_open: bool,
+    /// The view glides to where it is going, rather than jumping there.
+    pub smooth_scroll: bool,
     /// The folders shown closed in the side panel.
     pub folded: Vec<String>,
     /// The colours of the window: `dark`, `light`, or the name of a theme
@@ -116,6 +118,7 @@ impl Default for Settings {
             checking: true,
             keep_output: true,
             run_on_open: false,
+            smooth_scroll: true,
             folded: Vec::new(),
             theme: "dark".to_owned(),
             commands: Vec::new(),
@@ -134,10 +137,20 @@ impl Settings {
 
     /// The vault's settings, or the defaults where it has none.
     pub fn load(root: &Path) -> Self {
-        std::fs::read_to_string(Self::file(root))
+        let mut settings: Settings = std::fs::read_to_string(Self::file(root))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // An agent's command saved under a name that has since been retired
+        // is brought up to date, in the file too.
+        let mut renewed = false;
+        for spec in &mut settings.agents {
+            renewed |= spec.renew();
+        }
+        if renewed {
+            let _ = settings.save(root);
+        }
+        settings
     }
 
     pub fn save(&self, root: &Path) -> io::Result<()> {
@@ -176,6 +189,19 @@ mod tests {
         .unwrap();
         let loaded = Settings::load(dir.path());
         assert_eq!((loaded.numbers, loaded.spelling), (Numbers::Off, true));
+
+        // An agent saved under a name its program no longer goes by is
+        // brought up to date, in the file as well as in what is loaded.
+        std::fs::write(
+            Settings::file(dir.path()),
+            r#"{"agents": [{"name": "Claude Code", "command": "npx",
+                "args": ["-y", "@zed-industries/claude-code-acp"]}]}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(dir.path());
+        assert_eq!(loaded.agents, crate::agent::Spec::known()[..1]);
+        let saved = std::fs::read_to_string(Settings::file(dir.path())).unwrap();
+        assert!(!saved.contains("zed-industries"), "{saved}");
 
         std::fs::write(Settings::file(dir.path()), "not json").unwrap();
         assert_eq!(Settings::load(dir.path()), Settings::default());

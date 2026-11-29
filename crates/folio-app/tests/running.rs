@@ -53,7 +53,7 @@ fn missing(text: &str) -> bool {
 #[test]
 fn a_block_is_run_and_what_it_prints_goes_under_it() {
     let (_dir, mut ws) = workspace("# Lab\n\n```python\nprint(6 * 7)\n```\n\nAfter.\n");
-    let text = run(&mut ws, "4G<Space>r");
+    let text = run(&mut ws, "4G<Space>rr");
     if missing(&text) {
         return;
     }
@@ -76,7 +76,7 @@ fn a_block_is_run_and_what_it_prints_goes_under_it() {
     // Running it again replaces what was there, from anywhere in the block
     // or its output; and it is one step to undo.
     ws.feed("f6r7");
-    let text = run(&mut ws, "3j<Space>r");
+    let text = run(&mut ws, "3j<Space>rr");
     assert_eq!(
         text,
         "# Lab\n\n```python\nprint(7 * 7)\n```\n```output\n49\n```\n\nAfter.\n"
@@ -86,11 +86,11 @@ fn a_block_is_run_and_what_it_prints_goes_under_it() {
 
     // A block that prints nothing loses its old output.
     ws.feed("4Gccpass<Esc>");
-    let text = run(&mut ws, "<Space>r");
+    let text = run(&mut ws, "<Space>rr");
     assert_eq!(text, "# Lab\n\n```python\npass\n```\n\nAfter.\n");
 
     // Where there is no code, nothing happens.
-    ws.feed("G<Space>r");
+    ws.feed("G<Space>rr");
     assert!(!ws.is_running());
     assert_eq!(
         ws.tab().editor.message(),
@@ -102,16 +102,16 @@ fn a_block_is_run_and_what_it_prints_goes_under_it() {
 fn blocks_of_python_share_what_they_define() {
     let note = "```python\nimport math\nradius = 2\n```\n\ntext\n\n```python\nround(math.pi * radius ** 2, 2)\n```\n";
     let (_dir, mut ws) = workspace(note);
-    if missing(&run(&mut ws, "gg<Space>r")) {
+    if missing(&run(&mut ws, "gg<Space>rr")) {
         return;
     }
     // The value of a block's last line is shown, as at a prompt.
-    let text = run(&mut ws, "G<Space>r");
+    let text = run(&mut ws, "G<Space>rr");
     assert!(text.ends_with("```\n```output\n12.57\n```\n"), "{text}");
 
     // An error is output too, and the session lives on past it.
     ws.feed("Go<CR>```python<CR>1 / 0<CR>```<Esc>");
-    let text = run(&mut ws, "k<Space>r");
+    let text = run(&mut ws, "k<Space>rr");
     assert!(
         text.contains("ZeroDivisionError: division by zero"),
         "{text}"
@@ -127,8 +127,8 @@ fn blocks_of_python_share_what_they_define() {
             .is_some_and(|message| message.contains("did not finish cleanly"))
     );
     ws.feed("ggjjoradius += 1<Esc>");
-    assert!(run(&mut ws, "<Space>r").contains("radius = 2\nradius += 1\n```"));
-    let text = run(&mut ws, "10G<Space>r");
+    assert!(run(&mut ws, "<Space>rr").contains("radius = 2\nradius += 1\n```"));
+    let text = run(&mut ws, "10G<Space>rr");
     assert!(text.contains("```output\n28.27\n```"), "{text}");
 }
 
@@ -136,7 +136,7 @@ fn blocks_of_python_share_what_they_define() {
 fn a_whole_note_is_run_from_the_top() {
     let note = "```python\ntotal = 1\n```\n```python\ntotal += 41\nprint(total)\n```\n\n```text\nnot code\n```\n```python\nprint(total * 2)\n```\n";
     let (_dir, mut ws) = workspace(note);
-    let text = run(&mut ws, "<Space>R");
+    let text = run(&mut ws, "<Space>ra");
     if missing(&text) {
         return;
     }
@@ -149,7 +149,7 @@ fn a_whole_note_is_run_from_the_top() {
 fn figures_are_saved_in_the_vault_and_shown_under_the_block() {
     let note = "```python\nimport matplotlib.pyplot as plt\nplt.plot([1, 4, 9])\nplt.show()\n```\n";
     let (dir, mut ws) = workspace(note);
-    let text = run(&mut ws, "<Space>r");
+    let text = run(&mut ws, "<Space>rr");
     if missing(&text) {
         return;
     }
@@ -170,7 +170,7 @@ fn figures_are_saved_in_the_vault_and_shown_under_the_block() {
     );
 
     // Run again, the same figure is the same file and the same link.
-    assert_eq!(run(&mut ws, "<Space>r"), text);
+    assert_eq!(run(&mut ws, "<Space>rr"), text);
     assert_eq!(dir.path().join("assets").read_dir().unwrap().count(), 1);
 }
 
@@ -178,13 +178,13 @@ fn figures_are_saved_in_the_vault_and_shown_under_the_block() {
 fn running_code_can_be_stopped() {
     let note = "```python\nimport time\nprint('started', flush=True)\ntime.sleep(600)\n```\n";
     let (_dir, mut ws) = workspace(note);
-    ws.feed("<Space>r");
+    ws.feed("<Space>rr");
     if !ws.is_running() {
         return;
     }
     assert_eq!(ws.view().running, Some("python"));
     // A second run has to wait for the first.
-    ws.feed("<Space>r");
+    ws.feed("<Space>rr");
     assert!(
         ws.tab()
             .editor
@@ -194,7 +194,7 @@ fn running_code_can_be_stopped() {
 
     std::thread::sleep(Duration::from_millis(1500));
     let started = Instant::now();
-    let text = run(&mut ws, "<Space>k");
+    let text = run(&mut ws, "<Space>rs");
     if missing(&text) {
         return;
     }
@@ -205,7 +205,7 @@ fn running_code_can_be_stopped() {
     // The next run starts a new session.
     ws.feed("ggjdGoprint('again')<Esc>");
     ws.feed("o```<Esc>");
-    let text = run(&mut ws, "k<Space>r");
+    let text = run(&mut ws, "k<Space>rr");
     assert!(text.contains("```output\nagain\n```"), "{text}");
 }
 
@@ -213,13 +213,13 @@ fn running_code_can_be_stopped() {
 fn other_languages_run_a_block_at_a_time() {
     let note = "```js\nconsole.log([1, 2, 3].map(n => n * 2).join(' '))\n```\n\n```cobol\nDISPLAY 'HI'.\n```\n";
     let (_dir, mut ws) = workspace(note);
-    let text = run(&mut ws, "<Space>r");
+    let text = run(&mut ws, "<Space>rr");
     if !missing(&text) {
         assert!(text.starts_with("```js\nconsole.log([1, 2, 3].map(n => n * 2).join(' '))\n```\n```output\n2 4 6\n```\n"), "{text}");
     }
     // A language nothing is known to run says so, and nothing is written.
     let before = ws.tab().editor.text();
-    ws.feed("G<Space>r");
+    ws.feed("G<Space>rr");
     assert_eq!(ws.tab().editor.message(), Some("Nothing here runs cobol"));
     assert_eq!(ws.tab().editor.text(), before);
 }

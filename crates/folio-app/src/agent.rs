@@ -50,15 +50,38 @@ impl Spec {
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         };
         vec![
-            spec(
-                "Claude Code",
-                "npx",
-                &["-y", "@zed-industries/claude-code-acp"],
-            ),
+            spec("Claude Code", "npx", &["-y", CLAUDE_ADAPTER]),
             spec("Gemini", "gemini", &["--experimental-acp"]),
         ]
     }
+
+    /// Bring up to date a command that settings saved a while ago may still
+    /// have: the program that lets Claude Code speak the protocol has had
+    /// other names, and under those it is no longer kept up, and in time
+    /// stops working. Returns whether anything was changed.
+    pub fn renew(&mut self) -> bool {
+        let mut changed = false;
+        for arg in &mut self.args {
+            for old in RETIRED_ADAPTERS {
+                // With or without a version asked for (`name@1.2`).
+                let rest = arg.strip_prefix(old);
+                if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('@')) {
+                    *arg = CLAUDE_ADAPTER.to_owned();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
 }
+
+/// The program, fetched by `npx`, that lets Claude Code speak the protocol;
+/// and the names it had before, which are no longer kept up.
+const CLAUDE_ADAPTER: &str = "@agentclientprotocol/claude-agent-acp";
+const RETIRED_ADAPTERS: &[&str] = &[
+    "@zed-industries/claude-code-acp",
+    "@zed-industries/claude-agent-acp",
+];
 
 /// One of the answers an agent offers when it asks leave to do something.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +164,8 @@ struct Link {
     session: Mutex<Option<String>>,
     /// What the agent calls itself, once it has said.
     name: Mutex<Option<String>>,
+    /// The ways it said it can be signed in to, each as it describes it.
+    sign_in: Mutex<Vec<String>>,
     next: AtomicU64,
     asked: Mutex<HashMap<u64, Asked>>,
     events: Mutex<Sender<Event>>,
@@ -183,13 +208,7 @@ impl Link {
             return;
         };
         let error = message.get("error").filter(|error| !error.is_null());
-        let why = error.map(|error| {
-            let said = error["message"].as_str().unwrap_or("it did not say why");
-            match error["data"].as_str() {
-                Some(more) => format!("{said}: {more}"),
-                None => said.to_owned(),
-            }
-        });
+        let why = error.map(why);
         let result = &message["result"];
         match (asked, why) {
             (Asked::Hello { .. }, Some(why)) => {
@@ -205,11 +224,34 @@ impl Link {
                 let info = &result["agentInfo"];
                 let name = info["title"].as_str().or(info["name"].as_str());
                 *self.name.lock().unwrap() = name.map(str::to_owned);
+                let ways = result["authMethods"].as_array().into_iter().flatten();
+                *self.sign_in.lock().unwrap() = ways
+                    .filter_map(|way| {
+                        let name = way["name"].as_str().filter(|name| !name.is_empty())?;
+                        Some(match way["description"].as_str() {
+                            Some(more) if !more.is_empty() => format!("{name} ({more})"),
+                            _ => name.to_owned(),
+                        })
+                    })
+                    .collect();
                 self.request("session/new", session, Asked::Session);
             }
-            (Asked::Session, Some(why)) => self.emit(Event::Failed(format!(
-                "The agent would not open a session: {why}. If it needs signing in, run it once in a terminal and sign in there."
-            ))),
+            (Asked::Session, Some(why)) => {
+                // folio keeps no account of its own with anyone: an agent
+                // is signed in to with its own program, on this machine.
+                let ways = self.sign_in.lock().unwrap().join("; ");
+                let how = match ways.is_empty() {
+                    true => "If it needs signing in, run its own program once in a terminal \
+                             and sign in there (for Claude Code: `claude`, then `/login`)"
+                        .to_owned(),
+                    false => {
+                        format!("It is signed in to with its own program, in a terminal: {ways}")
+                    }
+                };
+                self.emit(Event::Failed(format!(
+                    "The agent would not open a session: {why}. {how}. Then start it again."
+                )))
+            }
             (Asked::Session, None) => match result["sessionId"].as_str() {
                 Some(id) => {
                     *self.session.lock().unwrap() = Some(id.to_owned());
@@ -294,6 +336,75 @@ impl Link {
     }
 }
 
+/// What an agent says went wrong, as far as it says: its message, and
+/// whatever more it gives, which is where the reason usually is.
+fn why(error: &Value) -> String {
+    let said = error["message"].as_str().unwrap_or("it did not say why");
+    let data = &error["data"];
+    let more = match data {
+        Value::String(more) => Some(more.clone()),
+        Value::Object(_) => ["details", "message", "error", "reason"]
+            .iter()
+            .find_map(|key| data[*key].as_str().map(str::to_owned))
+            .or_else(|| Some(data.to_string())),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    };
+    match more.filter(|more| !more.trim().is_empty() && more != said) {
+        Some(more) => {
+            let more: String = more.chars().take(600).collect();
+            format!("{said}: {}", more.trim())
+        }
+        None => said.to_owned(),
+    }
+}
+
+/// Of what an agent wrote for its log before it went, the lines that say
+/// why: those that speak of something wrong, or failing those the last few.
+/// What only says where a longer log is kept is left out.
+pub(crate) fn last_words(said: &str) -> Vec<String> {
+    let lines: Vec<&str> = said
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.contains("A complete log of this run"))
+        .collect();
+    let wrong = |line: &&str| {
+        let lower = line.to_lowercase();
+        [
+            "error",
+            "err!",
+            "not found",
+            "denied",
+            "cannot",
+            "failed",
+            "unauthor",
+            "access",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+    };
+    let mut telling: Vec<&str> = lines.iter().copied().filter(wrong).collect();
+    if telling.is_empty() {
+        telling = lines[lines.len().saturating_sub(2)..].to_vec();
+    }
+    // npm says the same thing on several lines, each under the same few
+    // words: those words once are enough.
+    let plain = |line: &str| {
+        let line = line
+            .trim_start_matches("npm error")
+            .trim_start_matches("npm ERR!");
+        line.trim().to_owned()
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for line in telling.into_iter().map(plain) {
+        if !line.is_empty() && !kept.contains(&line) {
+            kept.push(line);
+        }
+    }
+    kept.truncate(4);
+    kept
+}
+
 /// What a block of content has to show, as text.
 fn shown(content: &Value) -> String {
     match content["type"].as_str() {
@@ -360,6 +471,7 @@ impl Agent {
             stdin: Mutex::new(None),
             session: Mutex::new(None),
             name: Mutex::new(None),
+            sign_in: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
             asked: Mutex::new(HashMap::new()),
             events: Mutex::new(events),
@@ -382,13 +494,17 @@ impl Agent {
         };
         let mut started = Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         for ending in names {
-            started = crate::run::quiet(&format!("{}{ending}", spec.command))
+            let mut command = crate::run::quiet(&format!("{}{ending}", spec.command));
+            command
                 .args(&spec.args)
                 .current_dir(folder)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
+                .stderr(Stdio::piped());
+            // With a group of its own, so that all of it can be ended.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            started = command.spawn();
             let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
             if !started.as_ref().is_err_and(missing) {
                 break;
@@ -501,14 +617,39 @@ impl Agent {
         self.respond(request, json!({ "outcome": outcome }));
     }
 
-    /// End it.
+    /// End it, and everything it started.
     pub fn stop(&self) {
-        *self.link.stdin.lock().unwrap() = None;
+        // All of it first, while what started the rest is still there to
+        // be found by: told that nobody is listening, it may go by itself,
+        // and leave the rest with nothing to find them from.
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.kill();
+            end_all(&mut child);
             let _ = child.wait();
         }
+        *self.link.stdin.lock().unwrap() = None;
     }
+}
+
+/// End a program and whatever it started. An agent is seldom one program:
+/// the command that starts it starts a shell, which starts the agent, which
+/// starts the servers of the tools it was given; and ending only the first
+/// leaves the rest running, with the vault still in their hands.
+fn end_all(child: &mut Child) {
+    let id = child.id().to_string();
+    let quietly = |program: &str, args: &[&str]| {
+        let mut command = crate::run::quiet(program);
+        command.args(args).stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = command.status();
+    };
+    if cfg!(windows) {
+        // The program, and the tree of what it started.
+        quietly("taskkill", &["/PID", &id, "/T", "/F"]);
+    } else {
+        // The group it was started as the first of.
+        quietly("kill", &["-TERM", "--", &format!("-{id}")]);
+    }
+    let _ = child.kill();
 }
 
 impl Drop for Agent {
@@ -594,5 +735,71 @@ mod tests {
                 .iter()
                 .all(|spec| !spec.command.is_empty() && !spec.name.is_empty())
         );
+    }
+
+    #[test]
+    fn a_command_saved_under_an_old_name_is_brought_up_to_date() {
+        let spec = |args: &[&str]| Spec {
+            name: "Claude Code".to_owned(),
+            command: "npx".to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        };
+        for old in [
+            "@zed-industries/claude-code-acp",
+            "@zed-industries/claude-agent-acp",
+            "@zed-industries/claude-code-acp@0.16.2",
+        ] {
+            let mut saved = spec(&["-y", old]);
+            assert!(saved.renew(), "{old}");
+            assert_eq!(saved.args, ["-y", CLAUDE_ADAPTER]);
+        }
+        // What is current, or someone's own, is left alone.
+        let mut current = Spec::known().remove(0);
+        assert!(!current.renew());
+        let mut own = spec(&["-y", "@zed-industries/claude-code-acp-fork"]);
+        assert!(!own.renew());
+        assert_eq!(own.args[1], "@zed-industries/claude-code-acp-fork");
+    }
+
+    #[test]
+    fn what_went_wrong_is_said_as_the_agent_said_it() {
+        let said = |error: Value| why(&error);
+        assert_eq!(
+            said(json!({ "message": "Internal error" })),
+            "Internal error"
+        );
+        assert_eq!(
+            said(json!({ "message": "Internal error", "data": "no such model" })),
+            "Internal error: no such model"
+        );
+        assert_eq!(
+            said(
+                json!({ "message": "Internal error", "data": { "details": "you do not have access" } })
+            ),
+            "Internal error: you do not have access"
+        );
+        assert_eq!(
+            said(json!({ "message": "Bad", "data": { "code": 7 } })),
+            "Bad: {\"code\":7}"
+        );
+        assert_eq!(said(json!({ "code": 1 })), "it did not say why");
+
+        // Of a log, the lines that say why, without npm's own words and
+        // without where the rest of the log is.
+        let log = "npm warn deprecated something\n\
+                   npm error code E404\n\
+                   npm error 404 Not Found - GET https://registry.npmjs.org/nothing\n\
+                   npm error 404\n\
+                   npm error A complete log of this run can be found in: C:\\logs\\x.log\n";
+        assert_eq!(
+            last_words(log),
+            [
+                "code E404",
+                "404 Not Found - GET https://registry.npmjs.org/nothing",
+                "404"
+            ]
+        );
+        assert_eq!(last_words("starting\nloading\nbye\n"), ["loading", "bye"]);
+        assert!(last_words("\n\n").is_empty());
     }
 }

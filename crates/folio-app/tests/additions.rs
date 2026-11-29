@@ -84,7 +84,7 @@ fn labels_are_put_on_and_taken_off_with_the_picker() {
     assert!(ws.view().labels.is_empty());
 
     // Every label in the vault is offered, most used first.
-    ws.feed("<Space>t");
+    ws.feed("<Space>nl");
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Labels));
     assert_eq!(
         rows(&ws),
@@ -118,7 +118,7 @@ fn labels_are_put_on_and_taken_off_with_the_picker() {
     assert!(on_disk.starts_with("---\ntags: [work, side-project]\n---\n"));
 
     // Taking both off again removes the front matter that was added for them.
-    ws.feed("<Space>t<CR><CR><Esc>");
+    ws.feed("<Space>nl<CR><CR><Esc>");
     assert!(ws.view().labels.is_empty());
     assert!(ws.tab().editor.text().starts_with("# Index\n"));
 
@@ -136,7 +136,7 @@ fn labels_written_by_hand_count_too() {
 
     // An inline label is part of the text; the picker says so rather than
     // rewriting the sentence it is in.
-    ws.feed("<Space>turgent<CR><Esc>");
+    ws.feed("<Space>nlurgent<CR><Esc>");
     assert_eq!(
         ws.tab().editor.message(),
         Some("#urgent is written in the text; remove it there")

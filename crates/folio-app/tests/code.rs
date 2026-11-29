@@ -110,7 +110,7 @@ fn what_a_block_prints_can_be_shown_without_being_kept() {
     }
     let note = "# Lab\n\n```python nosave\nprint(6 * 7)\n```\n\nAfter.\n";
     let (_dir, mut ws) = workspace(note);
-    let text = run(&mut ws, "4G<Space>r");
+    let text = run(&mut ws, "4G<Space>rr");
     assert_eq!(text, note, "the note holds only what was typed into it");
     let output = |text: &str, after: usize| Output {
         after,
@@ -124,19 +124,19 @@ fn what_a_block_prints_can_be_shown_without_being_kept() {
     ws.feed("ggOA line above<Esc>");
     assert_eq!(shown(&mut ws), [output("42", 5)]);
     ws.feed("5Gf6r7");
-    run(&mut ws, "<Space>r");
+    run(&mut ws, "<Space>rr");
     assert_eq!(shown(&mut ws), [output("49", 5)]);
 
     // The block can be told to keep it: then it is written in the note, and
     // the block says so.
-    ws.feed("<Space>K");
+    ws.feed("<Space>rk");
     assert_eq!(
         ws.tab().editor.text(),
         "A line above\n# Lab\n\n```python save\nprint(7 * 7)\n```\n```output\n49\n```\n\nAfter.\n"
     );
     assert!(shown(&mut ws).is_empty());
     // And told again not to: it is taken out of the note, and still shown.
-    ws.feed("<Space>K");
+    ws.feed("<Space>rk");
     assert_eq!(
         ws.tab().editor.text(),
         "A line above\n# Lab\n\n```python nosave\nprint(7 * 7)\n```\n\nAfter.\n"
@@ -163,7 +163,7 @@ fn keeping_output_is_a_setting_that_a_block_can_go_against() {
 
     // With keeping off, what was written before goes, and what is printed
     // is shown; but a block that says `save` has its output written.
-    let text = run(&mut ws, "gg<Space>R");
+    let text = run(&mut ws, "gg<Space>ra");
     assert_eq!(
         text,
         "```python\nprint('one')\n```\n\n```python save\nprint('two')\n```\n```output\ntwo\n```\n"
@@ -188,7 +188,7 @@ fn pictures_that_are_only_shown_stay_out_of_the_notes() {
     let note =
         "```python nosave\nimport matplotlib.pyplot as plt\nplt.plot([1, 4, 9])\nplt.show()\n```\n";
     let (dir, mut ws) = workspace(note);
-    let text = run(&mut ws, "<Space>r");
+    let text = run(&mut ws, "<Space>rr");
     assert_eq!(text, note);
     let outputs = shown(&mut ws);
     if outputs
@@ -211,7 +211,7 @@ fn pictures_that_are_only_shown_stay_out_of_the_notes() {
     assert!(!dir.path().join("assets").exists());
 
     // Kept after all, it is copied to where kept pictures go.
-    ws.feed("<Space>K");
+    ws.feed("<Space>rk");
     let text = ws.tab().editor.text();
     assert!(text.contains("```python save\n"), "{text}");
     assert!(text.contains("\n![output](../assets/run-"), "{text}");
@@ -296,7 +296,7 @@ fn mistakes_in_code_are_found_as_it_is_written() {
     assert_eq!(ws.tab().editor.line_col().0, 9);
 
     // They can be listed, to go to one.
-    ws.feed("<Space>!");
+    ws.feed("<Space>rp");
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("no list of problems")
     };

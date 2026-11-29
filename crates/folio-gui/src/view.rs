@@ -3,7 +3,12 @@
 //! where the cursor, selection and search matches fall, the tab bar, status
 //! line and side panel, and the menu or picker on top.
 
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use folio_app::{
     Command, Completion, InputBox, Menu, Numbers, Output, Overlay, Panel, Picker, Speller, View,
@@ -377,6 +382,24 @@ pub struct Ui {
     height: f32,
     /// First document line on screen, for the tab being shown.
     top_line: usize,
+    /// How much of that line is above the top of the text, in pixels: the
+    /// view is not held to whole lines, which with a picture in the note
+    /// would be a long way to move at once. And the note it is so for.
+    lift: f32,
+    lift_of: String,
+    /// How far the wheel has still to move the view, in pixels down.
+    wheel: f32,
+    /// The cursor and text for which the wheel left the cursor out of
+    /// sight, there being no line wholly in view to put it on: the view
+    /// stays where the wheel put it until one of them changes.
+    adrift: Option<(usize, u64)>,
+    /// Whether frames follow one another, so that the view can glide to
+    /// where it is going: a window's do, a frame drawn once has no next.
+    animated: bool,
+    /// Whether the view has further to go, and so wants another frame.
+    gliding: bool,
+    /// When the last frame was laid out.
+    last_frame: Option<Instant>,
     body: Buffer,
     body_key: Option<BodyKey>,
     /// How each line in `body` is displayed, in the same order.
@@ -496,6 +519,13 @@ impl Ui {
             width: width as f32,
             height: height as f32,
             top_line: 0,
+            lift: 0.0,
+            lift_of: String::new(),
+            wheel: 0.0,
+            adrift: None,
+            animated: false,
+            gliding: false,
+            last_frame: None,
             body: Buffer::new(fonts, Metrics::new(15.0, 23.0)),
             body_key: None,
             lines: Vec::new(),
@@ -568,7 +598,60 @@ impl Ui {
 
     /// Ask for the view to move at the next layout.
     pub fn scroll(&mut self, scroll: Scroll) {
-        self.pending_scroll = Some(scroll);
+        match scroll {
+            // By so many lines of text, as the wheel does it; and as with
+            // the wheel, what is asked for twice before a frame is drawn
+            // is gone twice as far.
+            Scroll::Lines(delta) => self.wheel += delta as f32 * self.line_px(),
+            _ => self.pending_scroll = Some(scroll),
+        }
+    }
+
+    /// Say whether frames follow one another, as a window's do: the view
+    /// can then glide to where it is going, a part of the way each frame.
+    pub fn set_animated(&mut self, animated: bool) {
+        self.animated = animated;
+    }
+
+    /// Whether the view has further to go, and so wants another frame laid
+    /// out and drawn.
+    pub fn is_gliding(&self) -> bool {
+        self.gliding
+    }
+
+    /// Another vault is to be shown: what was kept for the last one is let
+    /// go, and pictures are made by a renderer that looks for files in
+    /// this one.
+    pub fn new_vault(&mut self, renderer: Renderer) {
+        self.renderer = renderer;
+        self.body_key = None;
+        self.block_at_top = None;
+        self.counted = None;
+        self.last_preview = None;
+        self.room = None;
+        self.preview_pages.clear();
+        self.preview_path.clear();
+        self.preview_followed = None;
+        self.lift_of.clear();
+        (self.top_line, self.lift, self.wheel, self.adrift) = (0, 0.0, 0.0, None);
+        (self.side_scroll, self.agent_scroll, self.preview_scroll) = (0.0, 0.0, 0.0);
+    }
+
+    /// Where down the window the first line laid out starts: at the top of
+    /// the text, or above it by as much of the line as is scrolled past.
+    fn text_top(&self) -> f32 {
+        (self.body_top - self.lift).round()
+    }
+
+    /// How long it has been since the last frame, in seconds. A frame after
+    /// a pause is the first of whatever it starts, not a long one.
+    fn frame_time(&mut self) -> f32 {
+        let now = Instant::now();
+        let since = self.last_frame.replace(now);
+        match since.map(|last| now.duration_since(last).as_secs_f32()) {
+            Some(since) if since < 0.1 => since.max(1.0 / 240.0),
+            _ => 1.0 / 60.0,
+        }
     }
 
     fn font_px(&self) -> f32 {
@@ -719,7 +802,7 @@ impl Ui {
         };
         [
             self.side_width,
-            self.body_top,
+            self.tab_bar_height,
             right,
             self.body_top + self.body_height,
         ]
@@ -866,49 +949,103 @@ impl Ui {
 
         let editor = &mut *view.editor;
         let last_line = editor.rope().len_lines() - 1;
+        // Another note, or this one somewhere else, starts at the top of a
+        // line and stays where it is put.
+        if self.lift_of != view.path || self.top_line != *view.scroll_top {
+            self.lift_of = view.path.to_owned();
+            (self.lift, self.wheel, self.adrift) = (0.0, 0.0, None);
+        }
         self.top_line = (*view.scroll_top).min(last_line);
         let cursor_line = editor.line_col().0;
+        let glides = self.animated && view.smooth;
+        let moment = self.frame_time();
+        let shown = Shown {
+            rows,
+            path: view.path,
+            rendered: view.rendered,
+            outputs: (view.outputs, view.outputs_version),
+        };
 
-        match self.pending_scroll.take() {
-            Some(Scroll::Center) => self.top_line = cursor_line.saturating_sub(rows / 2),
-            Some(Scroll::Top) => self.top_line = cursor_line,
-            Some(Scroll::Bottom) => self.top_line = (cursor_line + 1).saturating_sub(rows),
-            Some(Scroll::Lines(delta)) => {
-                self.top_line = self.top_line.saturating_add_signed(delta).min(last_line);
-                editor.keep_cursor_in_lines(self.top_line, self.top_line + rows - 1);
-            }
-            None => {}
+        let put = match self.pending_scroll.take() {
+            Some(Scroll::Center) => Some(cursor_line.saturating_sub(rows / 2)),
+            Some(Scroll::Top) => Some(cursor_line),
+            Some(Scroll::Bottom) => Some((cursor_line + 1).saturating_sub(rows)),
+            // (By so many lines is the wheel's way, and was added to what
+            // the wheel has asked for.)
+            Some(Scroll::Lines(_)) | None => None,
+        };
+        if let Some(top) = put {
+            self.top_line = top.min(last_line);
+            (self.lift, self.wheel, self.adrift) = (0.0, 0.0, None);
         }
 
-        // Scroll by whole document lines until the cursor is visible.
+        // What the wheel asked for: all of it at once, or a part of it in
+        // each frame. The cursor is taken along.
+        if self.wheel.abs() >= 0.5 {
+            let step = match glides {
+                true => ease(self.wheel, moment),
+                false => self.wheel,
+            };
+            let moved = self.shift(fonts, editor, shown, step);
+            self.wheel -= step;
+            // At either end of the note there is no further to go.
+            if (moved - step).abs() > 0.5 {
+                self.wheel = 0.0;
+            }
+            self.take_cursor_along(fonts, editor, shown);
+        } else {
+            self.wheel = 0.0;
+        }
+
+        // Then just far enough for the cursor to be in view, and no
+        // further: to the pixel, not to the line, since a line with a
+        // picture in it can be most of the window tall.
         let (cursor_line, cursor_col) = editor.line_col();
         let cursor_byte = byte_offset(editor.rope(), cursor_line, cursor_col);
-        if cursor_line < self.top_line {
-            self.top_line = cursor_line;
-        }
-        if cursor_line >= self.top_line + rows {
-            self.top_line = cursor_line + 1 - rows;
-        }
-        let mut caret = None;
-        let shown = (view.outputs, view.outputs_version);
-        for _ in 0..=rows {
-            self.build_body(fonts, editor, rows, view.path, view.rendered, shown);
-            caret = self
-                .row_of(cursor_line)
-                .and_then(|row| self.caret(row, cursor_byte));
-            let fits = caret.is_some_and(|c| c.top + c.height <= self.body_height + 0.5);
-            if fits || self.top_line >= cursor_line {
-                break;
+        let mut following = false;
+        if self.adrift != Some((editor.cursor(), editor.revision())) {
+            self.adrift = None;
+            let mut straight = !glides;
+            for _ in 0..rows + 4 {
+                match self.out_of_view(fonts, editor, shown, cursor_line, cursor_byte) {
+                    // Not among the lines laid out: straight to where it is.
+                    None => {
+                        self.top_line = match cursor_line < self.top_line {
+                            true => cursor_line,
+                            false => (cursor_line + 1)
+                                .saturating_sub(rows)
+                                .max(self.top_line + 1)
+                                .min(cursor_line),
+                        };
+                        self.lift = 0.0;
+                        straight = true;
+                    }
+                    Some(far) if far.abs() < 0.5 => break,
+                    Some(far) if straight => {
+                        if self.shift(fonts, editor, shown, far).abs() < 0.5 {
+                            break;
+                        }
+                    }
+                    Some(far) => {
+                        let step = ease(far, moment);
+                        self.shift(fonts, editor, shown, step);
+                        following = (far - step).abs() >= 0.5;
+                        break;
+                    }
+                }
             }
-            // Taller or wrapped lines above pushed the cursor off the bottom.
-            self.top_line += 1;
         }
+        self.gliding = glides && (following || self.wheel.abs() >= 0.5);
+        self.build(fonts, editor, shown);
+        let caret = self
+            .row_of(cursor_line)
+            .and_then(|row| self.caret(row, cursor_byte));
         *view.scroll_top = self.top_line;
         editor.set_view(self.top_line, rows);
 
         self.quads.clear();
         self.images.clear();
-        let (left, top) = (self.body_left, self.body_top);
+        let (left, top) = (self.body_left, self.text_top());
         let visual = matches!(editor.mode(), Mode::Visual | Mode::VisualLine);
 
         // A faint band on the cursor's line.
@@ -992,7 +1129,7 @@ impl Ui {
             editor,
             view.path,
             view.problem,
-            view.connected,
+            (view.connected, view.agent.is_some_and(|talk| talk.focused)),
             pad,
             status_height,
         );
@@ -1009,6 +1146,167 @@ impl Ui {
             Overlay::Menu(menu) => self.layout_menu(fonts, menu, pad, status_height),
             Overlay::Picker(picker) => self.layout_picker(fonts, picker, pad),
             Overlay::Input(input) => self.layout_input(fonts, input, pad),
+        }
+    }
+
+    /// Lay the note's text out from the line the view starts at.
+    fn build(&mut self, fonts: &mut FontSystem, editor: &Editor, shown: Shown<'_>) {
+        let Shown {
+            rows,
+            path,
+            rendered,
+            outputs,
+        } = shown;
+        self.build_body(fonts, editor, rows, path, rendered, outputs);
+    }
+
+    /// Where each row of the body starts, down from the first.
+    fn row_tops(&self) -> Vec<f32> {
+        let mut tops: Vec<f32> = Vec::new();
+        for run in self.body.layout_runs() {
+            if run.line_i >= tops.len() {
+                tops.resize(run.line_i + 1, run.line_top);
+            }
+        }
+        tops
+    }
+
+    /// Move the view by so many pixels: down the note if more than nothing,
+    /// up it if less, and no further than the note goes. Returns how far it
+    /// moved.
+    fn shift(&mut self, fonts: &mut FontSystem, editor: &Editor, shown: Shown<'_>, by: f32) -> f32 {
+        let last = editor.rope().len_lines() - 1;
+        self.lift += by;
+        // What could not be moved, there being no more note.
+        let mut short = 0.0;
+        for _ in 0..last + 8 {
+            if self.lift < 0.0 {
+                if self.top_line == 0 {
+                    short = self.lift;
+                    self.lift = 0.0;
+                    break;
+                }
+                // Lay out from a screenful further up, to know how tall
+                // the lines above are.
+                let was = self.top_line;
+                self.top_line = was.saturating_sub(shown.rows.max(1));
+                self.build(fonts, editor, shown);
+                let tops = self.row_tops();
+                match self.row_of(was).and_then(|row| tops.get(row)) {
+                    Some(down) => self.lift += down,
+                    None => {
+                        self.lift = 0.0;
+                        break;
+                    }
+                }
+                continue;
+            }
+            self.build(fonts, editor, shown);
+            // The lines that are wholly above the top of the view now are
+            // passed.
+            let tops = self.row_tops();
+            let (mut passed, mut height) = (0, 0.0);
+            while self.top_line + passed < last {
+                let next = self.row_of(self.top_line + passed + 1);
+                let Some(next) = next.and_then(|row| tops.get(row)) else {
+                    break;
+                };
+                if *next > self.lift + 0.01 {
+                    break;
+                }
+                (passed, height) = (passed + 1, *next);
+            }
+            if passed > 0 {
+                self.top_line += passed;
+                self.lift -= height;
+                continue;
+            }
+            // The last line is not scrolled past.
+            if self.top_line >= last && self.lift > 0.0 {
+                short = self.lift;
+                self.lift = 0.0;
+            }
+            break;
+        }
+        self.lift = self.lift.max(0.0).round();
+        by - short
+    }
+
+    /// How far the view has to move, in pixels down the note, for the
+    /// cursor to be in it: nothing if it is. If the cursor is in a piece
+    /// whose picture is under it, far enough for the picture too, where
+    /// there is room for both. Nothing can be said (`None`) if the cursor's
+    /// line is not among those laid out, or near them.
+    fn out_of_view(
+        &mut self,
+        fonts: &mut FontSystem,
+        editor: &Editor,
+        shown: Shown<'_>,
+        cursor_line: usize,
+        cursor_byte: usize,
+    ) -> Option<f32> {
+        if cursor_line < self.top_line {
+            // Above: lay out from the cursor's line, to see how far up
+            // from here it is.
+            let was = self.top_line;
+            if was - cursor_line > shown.rows {
+                return None;
+            }
+            self.top_line = cursor_line;
+            self.build(fonts, editor, shown);
+            let caret = self.caret(0, cursor_byte).map(|caret| caret.top);
+            let tops = self.row_tops();
+            let here = self.row_of(was).and_then(|row| tops.get(row)).copied();
+            self.top_line = was;
+            return Some(caret? - (here? + self.lift));
+        }
+        self.build(fonts, editor, shown);
+        let caret = self
+            .row_of(cursor_line)
+            .and_then(|row| self.caret(row, cursor_byte))?;
+        if caret.top < self.lift {
+            return Some(caret.top - self.lift);
+        }
+        let mut foot = caret.top + caret.height;
+        if let Some(room) = &self.room {
+            let rows = self.body.layout_runs().filter(|run| run.line_i == room.row);
+            let under = rows.map(|run| run.line_top + run.line_height);
+            foot = under.fold(foot, f32::max);
+        }
+        // (Never so far that the cursor's own row goes off the top.)
+        let over = foot - (self.lift + self.body_height);
+        Some(over.min(caret.top - self.lift).max(0.0))
+    }
+
+    /// After the wheel has moved the view: keep the cursor on a line that
+    /// is wholly in it. Where there is no such line (one row is taller
+    /// than the window), the cursor is left, and the view with it.
+    fn take_cursor_along(&mut self, fonts: &mut FontSystem, editor: &mut Editor, shown: Shown<'_>) {
+        self.build(fonts, editor, shown);
+        let (top, foot) = (self.lift - 0.5, self.lift + self.body_height + 0.5);
+        // Each line of the note laid out, from the top of its first row to
+        // the foot of its last.
+        let mut spans: Vec<(usize, f32, f32)> = Vec::new();
+        for run in self.body.layout_runs() {
+            let Some(line) = self.line_of(run.line_i) else {
+                continue;
+            };
+            let end = run.line_top + run.line_height;
+            match spans.last_mut() {
+                Some((last, _, foot)) if *last == line => *foot = end,
+                _ => spans.push((line, run.line_top, end)),
+            }
+        }
+        let mut inside = spans
+            .iter()
+            .filter(|(_, from, to)| *from >= top && *to <= foot)
+            .map(|(line, ..)| *line);
+        match (inside.next(), inside.next_back()) {
+            (Some(first), last) => {
+                editor.keep_cursor_in_lines(first, last.unwrap_or(first));
+                self.adrift = None;
+            }
+            (None, _) => self.adrift = Some((editor.cursor(), editor.revision())),
         }
     }
 
@@ -1110,7 +1408,7 @@ impl Ui {
         let (font_px, line_px) = (self.font_px(), self.line_px());
         let (ascent, descent) = self.text_edges(fonts);
         let (shown_lines, under_cursor) = if typst_note {
-            let last = (first + rows + 1).min(total);
+            let last = (first + rows + 2).min(total);
             (
                 (first..last)
                     .map(|line| typst_line(&line_text(line)))
@@ -1125,7 +1423,7 @@ impl Ui {
                 let picture = self.picture_of(typeset)?;
                 Some((picture.width as f32 / cell).ceil().max(1.0) as usize)
             };
-            let mut last = (first + rows + 1).min(total);
+            let mut last = (first + rows + 2).min(total);
             loop {
                 let shown = markdown::render(&markdown::Request {
                     line: &line_text,
@@ -1144,7 +1442,7 @@ impl Ui {
                     .iter()
                     .filter(|line| line.kind == LineKind::Collapsed)
                     .count();
-                let wanted = (first + rows + 1 + folded).min(total);
+                let wanted = (first + rows + 2 + folded).min(total);
                 if wanted <= last {
                     break (shown.lines, shown.under_cursor);
                 }
@@ -1528,7 +1826,7 @@ impl Ui {
     /// beside a quotation, rules, label chips and checkboxes; and the
     /// pictures of typeset pieces, where room was left for them.
     fn decorate(&mut self) {
-        let (left, top) = (self.body_left, self.body_top);
+        let (left, top) = (self.body_left, self.text_top());
         let scale = self.scale;
         let margin = (10.0 * scale).round();
         let clip = self.body_clip();
@@ -1718,6 +2016,7 @@ impl Ui {
     /// and not part of the note. `at` is where the room's row is.
     fn fill_room(&mut self, at: Option<(f32, f32)>) {
         let clip = self.body_clip();
+        let text_top = self.text_top();
         let (Some(room), Some((row_top, row_height))) = (self.room.as_mut(), at) else {
             return;
         };
@@ -1745,7 +2044,7 @@ impl Ui {
             0.0
         };
         let x = (self.body_left + across).round();
-        let y = (self.body_top + row_top + (row_height - h) / 2.0).round();
+        let y = (text_top + row_top + (row_height - h) / 2.0).round();
         self.quads.push(Quad {
             x: x - border,
             y: y - border,
@@ -1800,7 +2099,7 @@ impl Ui {
                 words
             })
             .collect();
-        let (left, top, scale) = (self.body_left, self.body_top, self.scale);
+        let (left, top, scale) = (self.body_left, self.text_top(), self.scale);
         let dot = (2.0 * scale).round();
         let thick = (1.5 * scale).round().max(1.0);
         for run in self.body.layout_runs() {
@@ -1882,7 +2181,7 @@ impl Ui {
         if marks.is_empty() {
             return;
         }
-        let (left, top, scale) = (self.body_left, self.body_top, self.scale);
+        let (left, top, scale) = (self.body_left, self.text_top(), self.scale);
         let thick = (1.5 * scale).round().max(1.0);
         let least = ADVANCE_EM * self.font_px() * 0.5;
         for run in self.body.layout_runs() {
@@ -1910,7 +2209,7 @@ impl Ui {
     /// A bar in the margin beside the lines that another writer has lately
     /// changed.
     fn mark_others(&mut self, others: &[(usize, usize)]) {
-        let (left, top, scale) = (self.body_left, self.body_top, self.scale);
+        let (left, top, scale) = (self.body_left, self.text_top(), self.scale);
         let x = (left - 16.0 * scale).round();
         for run in self.body.layout_runs() {
             let Some(line) = self.line_of(run.line_i) else {
@@ -1986,11 +2285,11 @@ impl Ui {
 
         // Under the line being typed on, or over it where there is no room.
         let clip = self.body_clip();
-        let below = self.body_top + caret.top + caret.height + 2.0 * scale;
+        let below = self.text_top() + caret.top + caret.height + 2.0 * scale;
         let y = if below + height <= self.body_top + self.body_height {
             below
         } else {
-            self.body_top + caret.top - height - 2.0 * scale
+            self.text_top() + caret.top - height - 2.0 * scale
         }
         .round();
         let x = (self.body_left + caret.x - inner)
@@ -2304,7 +2603,7 @@ impl Ui {
             }
             let band = |w: f32| Quad {
                 x: self.body_left,
-                y: self.body_top + run.line_top,
+                y: self.text_top() + run.line_top,
                 w,
                 h: run.line_height,
                 color,
@@ -2691,7 +2990,7 @@ impl Ui {
         editor: &Editor,
         path: &str,
         problem: Option<&str>,
-        connected: bool,
+        (connected, talking): (bool, bool),
         pad: f32,
         height: f32,
     ) {
@@ -2714,12 +3013,14 @@ impl Ui {
         });
 
         // Left: the prompt being typed, or a message, or mode and path.
-        let (label, label_color) = match (editor.keymap(), editor.mode()) {
-            (Keymap::Plain, _) => ("", theme.mode_insert),
-            (_, Mode::Normal) => (" NORMAL ", theme.mode_normal),
-            (_, Mode::Insert) => (" INSERT ", theme.mode_insert),
-            (_, Mode::Visual) => (" VISUAL ", theme.mode_visual),
-            (_, Mode::VisualLine) => (" V-LINE ", theme.mode_visual),
+        let (label, label_color) = match (talking, editor.keymap(), editor.mode()) {
+            // The keys are an agent's: the note is not what is typed in.
+            (true, ..) => (" AGENT ", theme.accent),
+            (_, Keymap::Plain, _) => ("", theme.mode_insert),
+            (_, _, Mode::Normal) => (" NORMAL ", theme.mode_normal),
+            (_, _, Mode::Insert) => (" INSERT ", theme.mode_insert),
+            (_, _, Mode::Visual) => (" VISUAL ", theme.mode_visual),
+            (_, _, Mode::VisualLine) => (" V-LINE ", theme.mode_visual),
         };
         let mut left = String::new();
         let mut spans = Vec::new();
@@ -2929,6 +3230,39 @@ impl Ui {
             clip,
         };
         self.agent_text.push((buffer, placed(above, whole)));
+        // At the far end of that line, what puts the panel out of sight and
+        // what ends the session: each to be clicked.
+        let cell = ADVANCE_EM * font_px;
+        let mut right = left + width - inner;
+        for (word, command) in [("End", Command::StopAgent), ("Hide", Command::HideAgent)] {
+            let wide = word.len() as f32 * cell;
+            let rect = [
+                right - wide - cell * 0.75,
+                above - 3.0 * scale,
+                right + cell * 0.75,
+                above + line_px + 3.0 * scale,
+            ];
+            let over = self.pointed(&rect);
+            if over {
+                self.quads.push(Quad {
+                    x: rect[0],
+                    y: rect[1],
+                    w: rect[2] - rect[0],
+                    h: rect[3] - rect[1],
+                    color: self.theme.panel_selected,
+                });
+            }
+            let spans = [(0..word.len(), if over { ink } else { dim })];
+            let (buffer, _) = lay(fonts, vec![styled_line(word.to_owned(), &attrs, &spans)]);
+            let at = Placed {
+                x: right - wide,
+                y: above,
+                clip: whole,
+            };
+            self.agent_text.push((buffer, at));
+            self.chrome_targets.push((rect, Target::Command(command)));
+            right -= wide + cell * 2.0;
+        }
         above += tall + (inner * 0.5).round();
 
         // Under that: what it means to do, a step at a time.
@@ -2949,12 +3283,24 @@ impl Ui {
         }
 
         // Along the bottom: what is being typed to it.
+        // (With nothing typed, what the keys do here, and how to be rid
+        // of the panel.)
+        let mut away = match talk.keys.talk.as_str() {
+            "" => "Click here to say something.".to_owned(),
+            keys => format!("Click here, or press {keys}, to say something."),
+        };
+        if !talk.keys.hide.is_empty() {
+            away.push_str(&format!(" {} hides this;", talk.keys.hide));
+        }
+        if !talk.keys.end.is_empty() {
+            away.push_str(&format!(" {} ends the session.", talk.keys.end));
+        }
         let (typed, typed_ink) = match (talk.input.is_empty(), talk.focused) {
             (true, true) => (
-                "Say something. Enter sends it; Esc goes back to the note.",
+                "Say something. Enter sends it; Esc goes back to the note; Ctrl-W hides this.",
                 dim,
             ),
-            (true, false) => ("Click here, or press Space A, to say something.", dim),
+            (true, false) => (away.as_str(), dim),
             (false, _) => (talk.input.as_str(), ink),
         };
         let line = format!("> {typed}");
@@ -3125,7 +3471,10 @@ impl Ui {
         let font_px = self.small_px();
         let row = (self.small_line_px() + 4.0 * self.scale).round();
         let inner = (14.0 * self.scale).round();
-        let column_width = 40.0 * ADVANCE_EM * font_px;
+        // As wide as the longest of what is listed, within reason.
+        let longest = menu.entries.iter().map(|entry| entry.label.chars().count());
+        let across = (longest.max().unwrap_or(0) + 8).clamp(30, 60) as f32;
+        let column_width = across * ADVANCE_EM * font_px;
         let columns = (((self.width - 2.0 * inner) / column_width).floor() as usize).clamp(1, 4);
         let rows = menu.entries.len().div_ceil(columns);
 
@@ -3153,7 +3502,10 @@ impl Ui {
         let clip = [0.0, top, self.width, top + height];
 
         let mut title = Buffer::new(fonts, metrics);
-        let heading = "Quick actions".to_owned();
+        let heading = match menu.at_root() {
+            true => menu.title.clone(),
+            false => format!("{}     Backspace goes back", menu.title),
+        };
         let spans = [(0..heading.len(), self.theme.dim)];
         set_lines(
             &mut title,
@@ -3528,7 +3880,7 @@ impl Ui {
             TextBlock {
                 buffer: &self.body,
                 x: self.body_left,
-                y: self.body_top,
+                y: self.text_top(),
                 clip: self.body_clip(),
                 color: self.theme.text,
             },
@@ -3585,14 +3937,14 @@ impl Ui {
         // the width of the window move.
         let beside = [
             self.side_width,
-            self.body_top,
+            self.tab_bar_height,
             self.body_left,
             self.body_top + self.body_height,
         ];
         base.extend(self.gutter.iter().map(|(buffer, left_of, down)| TextBlock {
             buffer,
             x: self.body_left - left_of,
-            y: self.body_top + down,
+            y: self.text_top() + down,
             clip: beside,
             color: self.theme.dim,
         }));
@@ -3652,7 +4004,7 @@ impl Ui {
         if y < self.body_top || y > self.body_top + self.body_height || self.over_preview(x) {
             return None;
         }
-        let cursor = self.body.hit(x - self.body_left, y - self.body_top)?;
+        let cursor = self.body.hit(x - self.body_left, y - self.text_top())?;
         // A click on a row that is not a line of the note (the room under a
         // piece, what code printed) is a click on the line it is under.
         let row = self.line_row(cursor.line)?;
@@ -3688,7 +4040,7 @@ impl Ui {
     pub fn hit_text(&self, x: f32, y: f32, rope: &Rope) -> Option<usize> {
         let x = x.clamp(self.body_left, self.body_left + self.text_width);
         let y = y.clamp(self.body_top + 1.0, self.body_top + self.body_height - 1.0);
-        if let Some(cursor) = self.body.hit(x - self.body_left, y - self.body_top) {
+        if let Some(cursor) = self.body.hit(x - self.body_left, y - self.text_top()) {
             let row = self.line_row(cursor.line)?;
             let line = self.line_of(row)?.min(rope.len_lines() - 1);
             let shown = self.lines.get(row)?;
@@ -3713,30 +4065,54 @@ impl Ui {
         Some(line_end(rope, last))
     }
 
-    /// Scroll by whole lines, taking the cursor along if it would leave the
-    /// screen.
-    pub fn scroll_lines(&mut self, fonts: &mut FontSystem, view: &mut View<'_>, delta: isize) {
-        let editor = &mut *view.editor;
-        let last = editor.rope().len_lines() - 1;
-        let target = (*view.scroll_top).saturating_add_signed(delta).min(last);
-        if target == *view.scroll_top {
-            return;
+    /// Scroll by so many lines of text, as the wheel does, taking the
+    /// cursor along if it would leave the screen. Where the view glides it
+    /// gets there over the frames that follow; otherwise it is there now.
+    #[cfg(test)]
+    fn scroll_lines(&mut self, fonts: &mut FontSystem, view: &mut View<'_>, delta: isize) {
+        self.scroll_by(fonts, view, delta as f32);
+    }
+
+    /// Scroll by so many lines of text, or any part of one (which is what a
+    /// touchpad asks for), taking the cursor along if it would leave the
+    /// screen. Where the view glides it gets there over the frames that
+    /// follow; otherwise it is there now.
+    pub fn scroll_by(&mut self, fonts: &mut FontSystem, view: &mut View<'_>, lines: f32) {
+        self.wheel += lines * self.line_px();
+        if self.animated && view.smooth {
+            // Not so far ahead that it goes on long after the wheel stops.
+            let most = 3.0 * self.body_height.max(self.line_px());
+            self.wheel = self.wheel.clamp(-most, most);
+            self.gliding = true;
+        } else {
+            self.layout(fonts, view);
         }
-        self.top_line = target;
-        *view.scroll_top = target;
-        let rows = (self.body_height / self.line_px()).floor().max(1.0) as usize;
-        let shown = (view.outputs, view.outputs_version);
-        self.build_body(fonts, editor, rows, view.path, view.rendered, shown);
-        // The last document line that is entirely on screen.
-        let last_visible = self
-            .body
-            .layout_runs()
-            .filter(|run| run.line_top + run.line_height <= self.body_height + 0.5)
-            .map(|run| run.line_i)
-            .max()
-            .unwrap_or(0);
-        let last_line = (0..=last_visible).rev().find_map(|row| self.line_of(row));
-        editor.keep_cursor_in_lines(self.top_line, last_line.unwrap_or(self.top_line));
+    }
+}
+
+/// What the note's text is laid out from, besides the text itself: handed
+/// about by what moves the view.
+#[derive(Clone, Copy)]
+struct Shown<'a> {
+    /// How many lines of text fit down the window.
+    rows: usize,
+    path: &'a str,
+    rendered: bool,
+    outputs: (&'a [Output], u64),
+}
+
+/// How long the view takes to cover most of the way to where it is going,
+/// in seconds.
+const GLIDE: f32 = 0.055;
+
+/// How far to go in this frame towards somewhere `left` pixels off: a part
+/// of what is left that grows with how long the frame took, in whole pixels
+/// so that text stays sharp, and never less than one, so that it arrives.
+fn ease(left: f32, moment: f32) -> f32 {
+    let step = (left * (1.0 - (-moment / GLIDE).exp())).round();
+    match step.abs() < 1.0 {
+        true => left.signum() * left.abs().min(1.0),
+        false => step,
     }
 }
 
@@ -4049,6 +4425,7 @@ mod tests {
             font: "",
             font_size: 15.0,
             connected: true,
+            smooth: true,
         }
     }
 
@@ -4066,7 +4443,7 @@ mod tests {
             .expect("cursor is on screen");
         (
             ui.body_left + caret.x + 1.0,
-            ui.body_top + caret.top + caret.height / 2.0,
+            ui.text_top() + caret.top + caret.height / 2.0,
         )
     }
 
@@ -4141,34 +4518,134 @@ mod tests {
         ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
         assert_eq!((top, editor.line_col().0), (0, 0));
 
+        // The wheel moves the view by so much text, not by so many lines of
+        // the note: a line that wraps is several rows to go past.
         ui.scroll_lines(&mut fonts, &mut view(&mut editor, &mut top, true), 12);
+        let after = top;
+        assert!((4..12).contains(&after), "top is {after}");
         ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
-        assert_eq!(top, 12);
-        assert_eq!(
-            editor.line_col().0,
-            12,
+        assert_eq!(top, after, "and stays there");
+        assert!(
+            (after..after + 3).contains(&editor.line_col().0),
             "the cursor moved down to stay visible"
         );
+        let (_, y) = cursor_point(&ui, &editor);
+        assert!(y > ui.body_top && y < ui.body_top + ui.body_height);
 
         // Scrolling back up past the cursor pulls it up with the view, and
         // the layout that follows does not undo the scroll.
         editor.feed("8j");
         ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
-        let back_to_top = -(top as isize);
-        ui.scroll_lines(
-            &mut fonts,
-            &mut view(&mut editor, &mut top, true),
-            back_to_top,
-        );
+        ui.scroll_lines(&mut fonts, &mut view(&mut editor, &mut top, true), -40);
         ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
-        assert_eq!(top, 0);
+        assert_eq!((top, ui.lift), (0, 0.0));
         assert!(editor.line_col().0 < 20, "the cursor came up with the view");
 
         // Scrolling never goes past either end.
         ui.scroll_lines(&mut fonts, &mut view(&mut editor, &mut top, true), -5);
         assert_eq!(top, 0);
         ui.scroll_lines(&mut fonts, &mut view(&mut editor, &mut top, true), 1000);
-        assert_eq!(top, 59);
+        assert_eq!((top, ui.lift), (59, 0.0));
+    }
+
+    #[test]
+    fn the_view_moves_only_as_far_as_the_cursor_needs() {
+        let mut fonts = fonts();
+        let mut editor = editor();
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 520, 400, 1.0);
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+
+        // Going down a line at a time, the cursor's row comes to rest at
+        // the foot of the window: the view has moved by what was needed,
+        // which is seldom a whole number of the lines above.
+        let mut partly = false;
+        for _ in 0..30 {
+            editor.feed("j");
+            ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+            let (line, col) = editor.line_col();
+            let byte = byte_offset(editor.rope(), line, col);
+            let caret = ui.caret(ui.row_of(line).unwrap(), byte).unwrap();
+            let foot = caret.top + caret.height - ui.lift;
+            assert!(foot <= ui.body_height + 0.5, "line {line}: {foot}");
+            if top > 0 {
+                assert!(
+                    foot > ui.body_height - ui.line_px(),
+                    "line {line}: the view went further than it had to"
+                );
+            }
+            partly |= ui.lift > 0.0;
+        }
+        assert!(top > 0 && partly, "a line was left partly in view");
+
+        // And back up: the cursor's row at the top, no higher.
+        for _ in 0..30 {
+            editor.feed("k");
+            ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+            let (line, col) = editor.line_col();
+            let byte = byte_offset(editor.rope(), line, col);
+            let caret = ui.caret(ui.row_of(line).unwrap(), byte).unwrap();
+            assert!(caret.top >= ui.lift - 0.5, "line {line}");
+        }
+        assert_eq!((top, ui.lift), (0, 0.0));
+    }
+
+    #[test]
+    fn a_window_glides_to_where_the_view_is_going() {
+        let mut fonts = fonts();
+        let mut editor = editor();
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 520, 400, 1.0);
+        ui.set_animated(true);
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert!(!ui.is_gliding());
+
+        // Where the view is, in pixels, as far as these lines can say.
+        let frames = |ui: &mut Ui, fonts: &mut FontSystem, editor: &mut Editor, top: &mut usize| {
+            let mut places = Vec::new();
+            for _ in 0..4000 {
+                ui.layout(fonts, &mut view(editor, top, true));
+                places.push((*top, ui.lift));
+                if !ui.is_gliding() {
+                    break;
+                }
+            }
+            places
+        };
+
+        // The wheel: there over several frames, each no further back than
+        // the one before, and the cursor kept in view.
+        ui.scroll_lines(&mut fonts, &mut view(&mut editor, &mut top, true), 9);
+        assert!(ui.is_gliding() && top == 0, "nothing has moved yet");
+        let places = frames(&mut ui, &mut fonts, &mut editor, &mut top);
+        assert!(places.len() > 3, "it took {} frames", places.len());
+        assert!(places.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(!ui.is_gliding() && top > 2);
+        let (_, y) = cursor_point(&ui, &editor);
+        assert!(y > ui.body_top && y < ui.body_top + ui.body_height);
+        let rested = (top, ui.lift);
+
+        // A cursor that goes a little way out of view is followed the same
+        // way; one that goes far is gone to at once.
+        editor.feed("12j");
+        let places = frames(&mut ui, &mut fonts, &mut editor, &mut top);
+        assert!(places.len() > 3 && places[0] > rested);
+        let (_, y) = cursor_point(&ui, &editor);
+        assert!(y > ui.body_top && y < ui.body_top + ui.body_height);
+        editor.feed("G");
+        let places = frames(&mut ui, &mut fonts, &mut editor, &mut top);
+        assert_eq!(places.len(), 1, "gone to at once");
+        editor.feed("gg");
+        let places = frames(&mut ui, &mut fonts, &mut editor, &mut top);
+        assert_eq!(places, [(0, 0.0)]);
+
+        // Where the settings say not to, it is there in one frame.
+        editor.feed("G");
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let mut jumps = view(&mut editor, &mut top, true);
+        jumps.smooth = false;
+        ui.scroll_lines(&mut fonts, &mut jumps, -6);
+        assert!(!ui.is_gliding());
     }
 
     #[test]

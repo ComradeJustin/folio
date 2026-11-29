@@ -25,7 +25,7 @@ use crate::{
     assist::{self, Suggestion, Typing},
     attach,
     check::{Checker, Names, Problem},
-    commands::{Bound, COMMANDS, Command, Menu},
+    commands::{self, Bound, COMMANDS, Command, Menu, Pressed},
     extend::{self, Custom},
     folders,
     picker::{Action, Item, Picker, PickerKind, When},
@@ -35,18 +35,20 @@ use crate::{
     spell::{self, Speller},
     talk::{Status, Talk},
     theme::{self, Colours},
+    vaults::{self, Registry},
 };
 
 /// Most search results a picker asks for.
 const SEARCH_LIMIT: u32 = 200;
 
 /// Where quick captures go.
-const INBOX: &str = "inbox.md";
+pub(crate) const INBOX: &str = "inbox.md";
 
 /// How old the side panel's view of the vault may get before it is fetched
 /// again.
 const PANEL_REFRESH: Duration = Duration::from_secs(2);
 
+#[derive(Clone)]
 pub struct Options {
     /// Name recorded in note history for edits made here.
     pub actor: String,
@@ -61,7 +63,7 @@ pub struct Options {
 /// Makes a clipboard handle for a note; `None` if the system has none to
 /// offer. It is told the vault and the note's path in it, so that a picture
 /// on the clipboard can be saved there and pasted as a link to it.
-pub type ClipboardFactory = Box<dyn Fn(&Path, &str) -> Option<Box<dyn Clipboard>>>;
+pub type ClipboardFactory = Arc<dyn Fn(&Path, &str) -> Option<Box<dyn Clipboard>>>;
 
 /// Whether to keep running after an input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +103,11 @@ enum Purpose {
     /// Say where a folder moves to.
     RenameFolder {
         path: String,
+    },
+    /// Say which folder to open as a vault: one that is there, or a new
+    /// one to be made.
+    Vault {
+        new: bool,
     },
 }
 
@@ -314,6 +321,8 @@ pub struct View<'a> {
     pub font: &'a str,
     pub font_size: f32,
     pub connected: bool,
+    /// Whether the view glides to where it is going, rather than jumping.
+    pub smooth: bool,
 }
 
 /// Search results on their way back from the daemon, tagged with the search
@@ -373,6 +382,10 @@ pub struct Workspace {
     colours: Colours,
     /// The vault's own commands that have finished, and what they printed.
     customs: (Sender<Finished>, Receiver<Finished>),
+    /// The list of the vaults there are, if this window keeps one.
+    registry: Option<Registry>,
+    /// Whether another vault has been gone to since the frontend last asked.
+    vault_changed: bool,
 }
 
 /// One of the vault's own commands, run: the note it was run on, what is to
@@ -421,6 +434,8 @@ impl Workspace {
             talk: None,
             colours: Colours::default(),
             customs: channel(),
+            registry: None,
+            vault_changed: false,
         };
         // What was switched on and off the last time this vault was open.
         workspace.settings = Settings::load(workspace.session.root());
@@ -542,6 +557,7 @@ impl Workspace {
             font: &self.settings.font,
             font_size: self.settings.font_size as f32,
             connected,
+            smooth: self.settings.smooth_scroll,
         }
     }
 
@@ -1386,7 +1402,9 @@ impl Workspace {
             Some(language) => assist::typing_code(&written, language),
             None => {
                 let in_math = written.contains('\\') && spell::block_before(&lines, line).in_math();
-                assist::typing(&written, in_math)
+                // A label in the note's header is written without its `#`.
+                assist::typing_tag(&lines, line, &written)
+                    .or_else(|| assist::typing(&written, in_math))
             }
         };
         let Some((at, typing)) = found else {
@@ -1411,6 +1429,10 @@ impl Workspace {
             Typing::Label(typed) => {
                 self.read_known();
                 assist::labels(&typed, &self.known.labels)
+            }
+            Typing::Tag { typed, already } => {
+                self.read_known();
+                assist::tags(&typed, &self.known.labels, &already)
             }
             Typing::Typst(typed) => assist::typst(&typed),
             Typing::Code { owner, typed } => {
@@ -1658,9 +1680,41 @@ impl Workspace {
     /// Have the keys go to the agent's panel, or back to the note: as a
     /// click on one or the other does.
     pub fn focus_agent(&mut self, focused: bool) {
+        let mut taken = false;
         if let Some(talk) = self.talk.as_mut().filter(|talk| talk.focused != focused) {
             talk.focused = focused && !talk.hidden;
             talk.version += 1;
+            taken = talk.focused;
+        }
+        if taken {
+            self.leave_typing();
+        }
+    }
+
+    /// Leave off typing in the note, or selecting in it, when the keys go
+    /// somewhere else: coming back to the note is then coming back to
+    /// Normal mode, whatever it was left in.
+    fn leave_typing(&mut self) {
+        self.completion = None;
+        let editor = &self.tab().editor;
+        if editor.keymap() == Keymap::Modal && editor.mode() != Mode::Normal {
+            let request = self.tab_mut().editor.key(KeyPress::plain(Key::Esc));
+            self.after_editor(request);
+        }
+    }
+
+    /// The keys of the Space menu that have to do with the agent's panel,
+    /// as they are said, for the panel to say them.
+    fn agent_keys(&self) -> crate::talk::Keys {
+        let menu = self.menu();
+        let said = |command: Command| {
+            let keys = menu.key_of(Bound::Command(command));
+            keys.map_or(String::new(), commands::spoken)
+        };
+        crate::talk::Keys {
+            talk: said(Command::Agent),
+            hide: said(Command::HideAgent),
+            end: said(Command::StopAgent),
         }
     }
 
@@ -1710,10 +1764,12 @@ impl Workspace {
     /// Bring up the conversation with the agent, starting the agent if it
     /// is not running.
     fn open_agent(&mut self) {
-        self.completion = None;
+        self.leave_typing();
+        let keys = self.agent_keys();
         if let Some(talk) = self.talk.as_mut() {
             talk.hidden = false;
             talk.focused = true;
+            talk.keys = keys.clone();
             talk.version += 1;
             if talk.link.is_some() {
                 return;
@@ -1748,7 +1804,11 @@ impl Workspace {
                 talk.agent = spec.name;
                 talk.note("Started again.");
             }
-            None => self.talk = Some(Talk::new(spec.name, link)),
+            None => {
+                let mut talk = Talk::new(spec.name, link);
+                talk.keys = keys;
+                self.talk = Some(talk);
+            }
         }
     }
 
@@ -1931,6 +1991,21 @@ impl Workspace {
         self.pump();
         self.overlay = Overlay::None;
         let root = self.session.root().to_path_buf();
+        // A folder is a vault to open, once it has been said that it is
+        // meant: a folder that is not one yet has folio's own put in it.
+        if file.is_dir() {
+            let name = vaults::name(file);
+            let ask = vec![
+                Item::new(
+                    format!("Open {name} as a vault"),
+                    file.display().to_string(),
+                    Action::OpenVault(file.to_path_buf()),
+                ),
+                Item::new("Stay here", "", Action::Run(Command::ClearHighlight)),
+            ];
+            self.overlay = Overlay::Picker(Picker::new(PickerKind::Confirm, ask));
+            return;
+        }
         if attach::is_image(file) {
             match attach::import_file(&root, file) {
                 Ok(target) => {
@@ -2060,10 +2135,134 @@ impl Workspace {
     }
 
     pub fn shutdown(self) {
+        // Where this vault was left is where it is taken up again.
+        self.remember_vault();
         for tab in &self.tabs {
             tab.watcher.abort();
         }
         self.session.shutdown();
+    }
+
+    // ---- the vaults there are -----------------------------------------------
+
+    /// Keep a list of the vaults that are opened, here and from now on:
+    /// this one goes on it. A window keeps the user's own list; nothing
+    /// keeps one unless it is told to.
+    pub fn set_registry(&mut self, registry: Option<Registry>) {
+        self.registry = registry;
+        self.remember_vault();
+    }
+
+    /// Note, in the list of vaults, that this one is open and at which note.
+    fn remember_vault(&self) {
+        if let Some(registry) = &self.registry {
+            registry.remember(self.session.root(), Some(&self.tab().path));
+        }
+    }
+
+    /// Whether another vault has been gone to since this was last asked:
+    /// what a frontend keeps for a vault has then to be made again.
+    pub fn take_vault_changed(&mut self) -> bool {
+        std::mem::take(&mut self.vault_changed)
+    }
+
+    /// Leave this vault for another, as choosing it in the list does. A
+    /// folder that is not yet a vault becomes one: folio's own folder is
+    /// put in it, and what is in it already is left as it is.
+    pub fn open_vault(&mut self, root: &Path) {
+        self.pump();
+        self.overlay = Overlay::None;
+        self.switch_vault(root);
+    }
+
+    fn switch_vault(&mut self, root: &Path) {
+        if vaults::same(root, self.session.root()) {
+            return self.message(format!("{} is the vault that is open", vaults::name(root)));
+        }
+        let opened = (|| -> anyhow::Result<Workspace> {
+            let root = vaults::prepare(root)?;
+            let session = Session::connect(&root, &self.options.actor)?;
+            let known = self
+                .registry
+                .as_ref()
+                .and_then(|registry| registry.find(&root));
+            let left_at = known.and_then(|known| known.note);
+            let note = vaults::first_note(&session, left_at.as_deref());
+            Workspace::open(session, &note, self.options.clone())
+        })();
+        let mut next = match opened {
+            Ok(next) => next,
+            Err(e) => {
+                return self.message(format!("Could not open {}: {e:#}", root.display()));
+            }
+        };
+        // This one is left as it is, to be come back to; the other is now
+        // the latest.
+        self.remember_vault();
+        next.fonts = std::mem::take(&mut self.fonts);
+        next.registry = self.registry.take();
+        next.remember_vault();
+        next.vault_changed = true;
+        let name = vaults::name(next.session.root());
+        let left = std::mem::replace(self, next);
+        left.shutdown();
+        self.message(format!("This is the vault {name}"));
+    }
+
+    /// Open the folder whose path was typed: one that is there, or a new
+    /// one to be made.
+    fn open_typed_vault(&mut self, typed: &str, new: bool) {
+        let Some(root) = vaults::typed(typed) else {
+            return self.message("A vault needs a folder");
+        };
+        if !new && !root.is_dir() {
+            return self.message(format!(
+                "There is no folder {}; a new vault makes one",
+                root.display()
+            ));
+        }
+        self.switch_vault(&root);
+    }
+
+    /// The vaults there are, the one that is open first; and the ways to
+    /// have another.
+    fn vault_items(&self) -> Vec<Item> {
+        let here = self.session.root();
+        let known = self.registry.as_ref().map_or(Vec::new(), Registry::list);
+        let mut items = vec![
+            Item::new(
+                vaults::name(here),
+                format!("open now   {}", vaults::shown(here)),
+                Action::OpenVault(here.to_path_buf()),
+            )
+            .checked(true),
+        ];
+        for vault in known
+            .iter()
+            .filter(|vault| !vaults::same(&vault.path, here))
+        {
+            let place = vaults::shown(&vault.path);
+            let detail = match vault.exists() {
+                true => place,
+                false => format!("not there now   {place}"),
+            };
+            items.push(
+                Item::new(vault.name(), detail, Action::OpenVault(vault.path.clone()))
+                    .checked(false)
+                    .button("forget", Action::ForgetVault(vault.path.clone())),
+            );
+        }
+        items.push(Item::new(
+            "Open a folder as a vault\u{2026}",
+            "any folder of notes: they are left as they are",
+            Action::AskVault { new: false },
+        ));
+        items.push(Item::new(
+            "New vault\u{2026}",
+            "a new folder to keep notes in",
+            Action::AskVault { new: true },
+        ));
+        items
     }
 
     // ---- after the editor has handled a key -------------------------------
@@ -2202,9 +2401,38 @@ impl Workspace {
                     talk.hidden = !talk.hidden;
                     talk.focused = !talk.hidden;
                     talk.version += 1;
+                    let hidden = talk.hidden;
+                    match hidden {
+                        // It goes on with what it is doing, out of sight.
+                        true => {
+                            let keys = self.agent_keys();
+                            self.message(format!(
+                                "The agent's panel is hidden; {} shows it, {} ends the session",
+                                keys.hide, keys.end
+                            ));
+                        }
+                        false => self.leave_typing(),
+                    }
                 }
-                None => self.message("No agent has been started; Space A starts one"),
+                None => {
+                    let keys = self.agent_keys();
+                    self.message(format!(
+                        "No agent has been started; {} starts one",
+                        keys.talk
+                    ));
+                }
             },
+            Command::ChooseAgent => self.open_picker(PickerKind::Agents),
+            Command::Vaults => self.open_picker(PickerKind::Vaults),
+            Command::ToggleSmoothScroll => {
+                self.settings.smooth_scroll = !self.settings.smooth_scroll;
+                self.save_settings();
+                self.message(if self.settings.smooth_scroll {
+                    "The view glides to where it is going"
+                } else {
+                    "The view jumps to where it is going"
+                });
+            }
             Command::StopAgent => match self.talk.take() {
                 Some(talk) => {
                     if let Some(link) = &talk.link {
@@ -2694,20 +2922,33 @@ impl Workspace {
     // ---- the Space menu --------------------------------------------------
 
     fn menu_key(&mut self, press: KeyPress) -> Flow {
-        let Overlay::Menu(menu) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+        let Overlay::Menu(mut menu) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return Flow::Continue;
         };
-        // Any key closes the menu; one of its own also runs something.
+        // Any key closes the menu; one of its own also runs something, or
+        // goes into a group of them, from which Backspace comes back out.
         match press.key {
-            Key::Char(digit @ '1'..='9') if !press.ctrl => {
+            Key::Char(digit @ '1'..='9') if !press.ctrl && menu.at_root() => {
                 self.goto_tab(digit as usize - '0' as usize)
             }
-            Key::Char(key) if !press.ctrl => match menu.bound(key) {
-                Some(Bound::Command(command)) => return self.run(command),
-                Some(Bound::Custom(index)) => self.run_custom(index),
-                None => {}
-            },
+            Key::Char(key) if !press.ctrl => return self.menu_pressed(menu, key),
+            Key::Backspace if !menu.at_root() => {
+                menu.back();
+                self.overlay = Overlay::Menu(menu);
+            }
             _ => {}
+        }
+        Flow::Continue
+    }
+
+    /// Do what a key of the menu does: something, or going into a group, or
+    /// nothing but putting the menu away.
+    fn menu_pressed(&mut self, mut menu: Menu, key: char) -> Flow {
+        match menu.press(key) {
+            Some(Pressed::Opened) => self.overlay = Overlay::Menu(menu),
+            Some(Pressed::Does(Bound::Command(command))) => return self.run(command),
+            Some(Pressed::Does(Bound::Custom(index))) => self.run_custom(index),
+            None => {}
         }
         Flow::Continue
     }
@@ -2737,6 +2978,14 @@ impl Workspace {
                         self.rename_folder(&path, &input.text);
                         self.back_to_page();
                     }
+                    Purpose::Vault { new } => self.open_typed_vault(&input.text, new),
+                }
+            }
+            // A folder's path is carried on as far as the folders there are
+            // allow.
+            (Key::Tab, _) if matches!(input.purpose, Purpose::Vault { .. }) => {
+                if let Some(more) = vaults::complete(&input.text) {
+                    input.text = more;
                 }
             }
             (Key::Backspace, _) | (Key::Char('h'), true) => {
@@ -2783,6 +3032,7 @@ impl Workspace {
                     .collect()
             }
             PickerKind::Problems => self.problem_items(),
+            PickerKind::Vaults => self.vault_items(),
             PickerKind::Trash => match self.trash_items() {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
@@ -2799,7 +3049,7 @@ impl Workspace {
                 // with the key it has in the Space menu.
                 let (menu, custom) = (self.menu(), self.custom_commands());
                 let key = |does: Bound| match menu.key_of(does) {
-                    Some(key) => format!("Space {key}"),
+                    Some(keys) => commands::spoken(keys),
                     None => String::new(),
                 };
                 let built_in = COMMANDS.iter().map(|info| {
@@ -2986,6 +3236,9 @@ impl Workspace {
         match (press.key, press.ctrl) {
             (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.overlay = Overlay::None,
             (Key::Enter, _) => return self.accept_picker(),
+            (Key::Delete, _) if picker.kind == PickerKind::Vaults => {
+                return self.press_button("forget");
+            }
             (Key::Delete, _) => return self.press_button("delete"),
             (Key::Char('r'), true) => return self.press_button("rename"),
             (Key::Char('t'), true) => return self.press_button("move"),
@@ -3122,7 +3375,7 @@ impl Workspace {
     /// An entry of the quick-action menu was clicked.
     pub fn menu_click(&mut self, index: usize) -> Flow {
         self.pump();
-        let Overlay::Menu(menu) = &self.overlay else {
+        let Overlay::Menu(menu) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return Flow::Continue;
         };
         let mut key = menu
@@ -3130,18 +3383,11 @@ impl Workspace {
             .get(index)
             .map_or("", |entry| entry.key.as_str())
             .chars();
-        let does = match (key.next(), key.next()) {
-            (Some(key), None) => menu.bound(key),
-            _ => None,
-        };
-        self.overlay = Overlay::None;
-        let flow = match does {
-            Some(Bound::Command(command)) => self.run(command),
-            Some(Bound::Custom(index)) => {
-                self.run_custom(index);
-                Flow::Continue
-            }
-            None => Flow::Continue,
+        // (An entry that is not one key, such as the digits for tabs, is
+        // not something to click.)
+        let flow = match (key.next(), key.next()) {
+            (Some(key), None) => self.menu_pressed(menu, key),
+            _ => Flow::Continue,
         };
         self.refresh_panel();
         flow
@@ -3242,6 +3488,33 @@ impl Workspace {
                 }
             }
             Action::OpenPicker(kind) => self.open_picker(kind),
+            Action::OpenVault(root) => self.switch_vault(&root),
+            Action::ForgetVault(root) => {
+                if let Some(registry) = &self.registry {
+                    registry.forget(&root);
+                }
+                self.open_picker(PickerKind::Vaults);
+                self.message(format!(
+                    "{} is off the list; the folder is as it was",
+                    vaults::name(&root)
+                ));
+            }
+            Action::AskVault { new } => {
+                // Starting from the user's own folder, which is where most
+                // folders of notes are.
+                let stroke = std::path::MAIN_SEPARATOR;
+                let from = vaults::home()
+                    .map_or(String::new(), |home| format!("{}{stroke}", home.display()));
+                let title = match new {
+                    true => "A folder for the new vault (Tab carries the path on)",
+                    false => "The folder to open as a vault (Tab carries the path on)",
+                };
+                self.overlay = Overlay::Input(InputBox {
+                    title: title.to_owned(),
+                    text: from,
+                    purpose: Purpose::Vault { new },
+                });
+            }
             Action::NewNote { preset } => {
                 // In the folder it was asked for in, if it was asked for
                 // in one.
@@ -3674,6 +3947,11 @@ impl Workspace {
             ),
             switch("Side panel", settings.panel, Command::TogglePanel),
             switch("Typst preview", settings.preview, Command::TogglePreview),
+            switch(
+                "The view glides when it moves",
+                settings.smooth_scroll,
+                Command::ToggleSmoothScroll,
+            ),
             Item::new(
                 "Theme",
                 settings.theme.clone(),
@@ -3915,7 +4193,7 @@ fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
         lines => format!("{lines} lines"),
     };
     tab.editor.set_message(format!(
-        "{who} changed {changed} here; Space u puts it back"
+        "{who} changed {changed} here; Space a u puts it back"
     ));
     tab.others.push(Foreign {
         who,

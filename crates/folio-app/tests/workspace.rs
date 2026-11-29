@@ -164,7 +164,7 @@ fn space_opens_a_menu_of_quick_actions() {
     // Digits go to tabs.
     ws.feed(":e journal<CR><Space>1");
     assert_eq!(ws.active(), 0);
-    ws.feed("<Space>n");
+    ws.feed("<Space>wn");
     assert_eq!(ws.active(), 1);
 
     // The palette lists every command and runs the chosen one.

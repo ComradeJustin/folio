@@ -294,7 +294,7 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     );
 
     // A note is put in another folder by choosing the folder.
-    ws.feed("<Space>M");
+    ws.feed("<Space>nm");
     assert_eq!(kind(&ws), Some(PickerKind::Folders));
     assert_eq!(rows(&ws)[0], "The top of the vault");
     assert!(rows(&ws).contains(&"projects/client/2026/".to_owned()));
@@ -374,7 +374,7 @@ fn folders_in_the_side_panel_open_and_close_and_stay_so() {
 fn a_new_note_starts_from_a_preset_with_its_labels() {
     let dir = vault(NOTES);
     let mut ws = open(&dir, "index.md");
-    ws.feed("<Space>+");
+    ws.feed("<Space>nn");
     assert_eq!(kind(&ws), Some(PickerKind::Presets));
     assert_eq!(
         rows(&ws),
@@ -404,7 +404,7 @@ fn a_new_note_starts_from_a_preset_with_its_labels() {
 
     // A note made any other way starts from the usual preset, which can be
     // another one.
-    ws.feed("<Esc><Space>+<Down><Down>");
+    ws.feed("<Esc><Space>nn<Down><Down>");
     ws.picker_click(2, Some(1));
     assert_eq!(ws.settings().preset, "project");
     ws.feed("<Esc><C-p>Garden<CR>");
@@ -433,7 +433,7 @@ fn a_vault_can_change_its_presets_and_add_its_own() {
         ),
     ]);
     let mut ws = open(&dir, "index.md");
-    ws.feed("<Space>+");
+    ws.feed("<Space>nn");
     assert_eq!(rows(&ws)[0], "recipe", "the vault's own come first");
     ws.feed("<CR>Soup<CR>");
     assert_eq!(
@@ -442,11 +442,11 @@ fn a_vault_can_change_its_presets_and_add_its_own() {
     );
 
     // Editing one that comes with the program makes it the vault's own.
-    ws.feed("<Esc><Space>+meeting<C-e>");
+    ws.feed("<Esc><Space>nnmeeting<C-e>");
     assert_eq!(ws.tab().path, "templates/meeting.md");
     assert!(ws.tab().editor.text().contains("tags: [meeting]"));
     ws.feed(":%s/meeting/standup/<CR>:w<CR>");
-    ws.feed("<Space>+meeting<CR>Monday<CR>");
+    ws.feed("<Space>nnmeeting<CR>Monday<CR>");
     assert!(
         ws.tab()
             .editor

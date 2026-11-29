@@ -129,20 +129,20 @@ fn spell_check_can_be_switched_off_and_stays_off() {
     let dir = vault(&[("note.md", "A frist line.\n")]);
     let mut ws = open(&dir, "note.md");
     with_dictionary(&mut ws);
-    ws.feed("<Space>z");
+    ws.feed("<Space>ts");
     assert!(ws.view().spelling.is_none());
     ws.feed("]s");
     assert_eq!(
         ws.tab().editor.message(),
         Some("Spell check is off; Space z turns it on")
     );
-    ws.feed("<Space>#");
+    ws.feed("<Space>tn");
     assert_eq!(ws.view().numbers, Numbers::Relative);
     ws.shutdown();
 
     let mut ws = open(&dir, "note.md");
     assert!(!ws.settings().spelling && ws.settings().numbers == Numbers::Relative);
-    ws.feed("<Space>z");
+    ws.feed("<Space>ts");
     with_dictionary(&mut ws);
     ws.shutdown();
 }
@@ -189,9 +189,9 @@ fn commands_are_suggested_in_math_and_tab_takes_one() {
     assert!(offered(&mut ws).is_empty());
 
     // Switched off, nothing is suggested.
-    ws.feed("<Space>aa");
+    ws.feed("<Space>taa");
     assert!(offered(&mut ws).is_empty());
-    ws.feed("<Esc><Space>aa");
+    ws.feed("<Esc><Space>taa");
     assert!(!offered(&mut ws).is_empty());
     ws.shutdown();
 }

@@ -40,6 +40,8 @@ pub enum PickerKind {
     Agents,
     /// The colours there are for the window.
     Themes,
+    /// The vaults there are, to go to another or to make one.
+    Vaults,
 }
 
 /// What choosing an item does.
@@ -130,6 +132,14 @@ pub(crate) enum Action {
     SetTheme(String),
     /// Run one of the vault's own commands, by where it is among them.
     Custom(usize),
+    /// Leave this vault for another: the folder it is in.
+    OpenVault(std::path::PathBuf),
+    /// Take a vault off the list of those there are.
+    ForgetVault(std::path::PathBuf),
+    /// Ask for the folder of a vault to open, or of a new one to make.
+    AskVault {
+        new: bool,
+    },
 }
 
 /// When a row is listed.
@@ -248,6 +258,7 @@ impl Picker {
             PickerKind::Trash => "Deleted notes",
             PickerKind::Agents => "Agent",
             PickerKind::Themes => "Theme",
+            PickerKind::Vaults => "Vaults",
         }
     }
 
@@ -267,6 +278,9 @@ impl Picker {
             }
             PickerKind::Presets => "Enter names the new note    Ctrl-E edits the preset",
             PickerKind::Trash => "Enter brings the note back to where it was",
+            PickerKind::Vaults => {
+                "Enter opens   Delete takes one off this list, and leaves its folder alone"
+            }
             PickerKind::Settings => "Enter changes    Left and Right make text smaller and larger",
             _ => "",
         }

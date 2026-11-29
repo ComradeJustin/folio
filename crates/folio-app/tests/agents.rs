@@ -142,8 +142,8 @@ fn an_agent_is_talked_to_in_the_window() {
     let mut ws = open(&dir, "note.md");
     assert!(ws.agent().is_none() && ws.view().agent.is_none());
 
-    // Space A starts it, and the keys go to it.
-    ws.feed("<Space>A");
+    // Space a a starts it, and the keys go to it.
+    ws.feed("<Space>aa");
     assert_eq!(status(&ws), Some(Status::Starting));
     assert!(ws.agent().unwrap().focused);
     // What is typed before it is ready is said once it is.
@@ -240,10 +240,10 @@ fn an_agent_is_talked_to_in_the_window() {
     ws.feed("u");
     assert!(ws.tab().editor.text().contains("Added by the agent."));
 
-    // Esc gave the keys back to the note; Space A takes them to the agent
+    // Esc gave the keys back to the note; Space a a takes them to the agent
     // again, without starting another.
     assert!(!ws.agent().unwrap().focused);
-    ws.feed("<Space>A");
+    ws.feed("<Space>aa");
     assert!(ws.agent().unwrap().focused);
 
     // Saying no is an answer too.
@@ -293,7 +293,7 @@ fn an_agent_that_is_not_there_says_so() {
     let dir = vault(&[("note.md", "# Note\n")]);
     with_agent(&dir, "no-such-agent-program", &[]);
     let mut ws = open(&dir, "note.md");
-    ws.feed("<Space>A");
+    ws.feed("<Space>aa");
     wait(&mut ws, "it is known to be missing", |ws| {
         status(ws) == Some(Status::Stopped)
     });
@@ -332,14 +332,14 @@ fn what_another_writer_changes_is_shown_and_can_be_put_back() {
     // It is said who did what, and the line is marked.
     assert_eq!(
         ws.tab().editor.message(),
-        Some("ana changed a line here; Space u puts it back")
+        Some("ana changed a line here; Space a u puts it back")
     );
     assert_eq!(ws.view().others, [(3, 3)]);
 
-    // One's own undo is for one's own changes; Space u is for theirs.
+    // One's own undo is for one's own changes; Space a u is for theirs.
     ws.feed("u");
     assert!(ws.tab().editor.text().contains("2nd line"));
-    ws.feed("<Space>u");
+    ws.feed("<Space>au");
     assert_eq!(
         ws.tab().editor.text(),
         "# Note\n\nfirst line\nsecond line\nthird line\n"
@@ -365,7 +365,7 @@ fn what_another_writer_changes_is_shown_and_can_be_put_back() {
         ws.view().others.is_empty(),
         "it is no longer as they left it"
     );
-    ws.feed("<Space>u");
+    ws.feed("<Space>au");
     assert!(ws.tab().editor.text().ends_with("fourth line!\n"));
     assert_eq!(
         ws.tab().editor.message(),
@@ -373,5 +373,56 @@ fn what_another_writer_changes_is_shown_and_can_be_put_back() {
     );
     other.close(theirs);
     other.shutdown();
+    ws.shutdown();
+}
+
+/// Whether a program is still running, by its number.
+fn running(id: u32) -> bool {
+    let (program, args) = match cfg!(windows) {
+        true => (
+            "tasklist",
+            vec!["/NH".to_owned(), "/FI".to_owned(), format!("PID eq {id}")],
+        ),
+        false => ("kill", vec!["-0".to_owned(), id.to_string()]),
+    };
+    let Ok(ran) = std::process::Command::new(program).args(args).output() else {
+        return false;
+    };
+    match cfg!(windows) {
+        true => String::from_utf8_lossy(&ran.stdout).contains(&format!(" {id} ")),
+        false => ran.status.success(),
+    }
+}
+
+#[test]
+fn ending_an_agent_ends_what_it_started() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, python, &[agent]);
+    let mut ws = open(&dir, "note.md");
+
+    // An agent starts other programs: the servers of its tools, at least.
+    ws.feed("<Space>aaspawn<CR>");
+    wait(&mut ws, "it has started another program", |ws| {
+        status(ws) == Some(Status::Ready) && said(ws).starts_with("started ")
+    });
+    let other: u32 = said(&ws)["started ".len()..].trim().parse().unwrap();
+    assert!(running(other), "the other program is running");
+
+    // When its session is ended, so are they: nothing is left behind to
+    // go on holding the vault.
+    ws.run_command(Command::StopAgent);
+    assert!(ws.agent().is_none());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while running(other) {
+        assert!(
+            Instant::now() < deadline,
+            "what the agent started outlived it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     ws.shutdown();
 }

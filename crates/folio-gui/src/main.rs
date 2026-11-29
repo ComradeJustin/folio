@@ -1,7 +1,9 @@
 //! `folio-gui`: the window.
 //!
-//! `folio-gui notes/today.md` opens a note for editing. If no daemon is
-//! running for the note's vault, the window runs one while it is open.
+//! `folio-gui` by itself opens the vault that was open last, at the note
+//! it was left at; `folio-gui notes/` opens a folder as a vault, and
+//! `folio-gui notes/today.md` a note in the vault it is in. If no daemon is
+//! running for the vault, the window runs one while it is open.
 //!
 //! `--screenshot out.png` draws a single frame off-screen instead of opening a
 //! window, optionally after typing `--keys`. By default it works on a copy of
@@ -22,8 +24,11 @@ use std::{
 
 use anyhow::Context;
 use clap::Parser;
-use folio_app::{Options, Overlay, Session, View, Workspace, locate};
-use folio_core::NoteDoc;
+use folio_app::{
+    Command, Options, Overlay, Session, View, Workspace, locate,
+    vaults::{self, Registry},
+};
+use folio_core::{NoteDoc, Vault};
 use folio_editor::{Editor, Keymap};
 use folio_typst::Renderer;
 use glyphon::FontSystem;
@@ -31,7 +36,8 @@ use glyphon::FontSystem;
 #[derive(Parser)]
 #[command(name = "folio-gui", version, about = "The folio editor window")]
 struct Args {
-    /// The note to open. Defaults to inbox.md in the current vault.
+    /// The note to open, or a folder to open as a vault. With neither, the
+    /// vault this is started in, or the one that was open last.
     note: Option<PathBuf>,
 
     /// Vault directory. Defaults to the nearest vault enclosing the note.
@@ -97,17 +103,29 @@ fn main() -> anyhow::Result<()> {
         return screenshot(&args, keymap, file);
     }
 
-    let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
+    let registry = Registry::user();
+    let place = place(&args, registry.as_ref())?;
     let event_loop = app::event_loop()?;
     let options = Options {
         actor: args.actor.clone(),
         keymap,
         waker: app::waker(&event_loop.create_proxy()),
-        clipboard: Some(Box::new(app::system_clipboard)),
+        clipboard: Some(Arc::new(app::system_clipboard)),
     };
     let fonts = load_fonts();
-    let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
+    let session = Session::connect(&place.vault, &args.actor)?;
+    let note = place.note.unwrap_or_else(|| {
+        // The note it was left at, the last time it was open.
+        let known = registry.as_ref().and_then(|list| list.find(&place.vault));
+        vaults::first_note(&session, known.and_then(|known| known.note).as_deref())
+    });
+    let mut workspace = Workspace::open(session, &note, options)?;
     workspace.set_fonts(font_names(&fonts));
+    workspace.set_registry(registry);
+    if place.first_time {
+        // Nowhere has been said to hold notes yet: ask.
+        workspace.run_command(Command::Vaults);
+    }
     let window = app::Options {
         keys: args.keys,
         exit_after: args.exit_after_ms.map(Duration::from_millis),
@@ -115,6 +133,54 @@ fn main() -> anyhow::Result<()> {
         no_focus: args.no_focus,
     };
     app::run(event_loop, workspace, fonts, window)
+}
+
+/// Where to open: the vault, the note in it if one was asked for, and
+/// whether this is the first time, with nowhere yet said to hold notes.
+struct Place {
+    vault: PathBuf,
+    note: Option<String>,
+    first_time: bool,
+}
+
+/// Work out what to open from what was asked for.
+fn place(args: &Args, registry: Option<&Registry>) -> anyhow::Result<Place> {
+    let vault = |vault: PathBuf| Place {
+        vault,
+        note: None,
+        first_time: false,
+    };
+    match (&args.note, &args.vault) {
+        // A folder is a vault to open, and is made one if it is not.
+        (Some(folder), None) if folder.is_dir() => Ok(vault(vaults::prepare(folder)?)),
+        (None, Some(folder)) => Ok(vault(vaults::prepare(folder)?)),
+        // Nothing was said. The vault this was started in, if it was
+        // started in one; or the one that was open last; or, the first
+        // time, somewhere to begin, and the list of vaults to choose from.
+        (None, None) => {
+            let here = std::env::current_dir().ok();
+            if let Some(root) = here.and_then(|here| Vault::find_root(&here)) {
+                return Ok(vault(root));
+            }
+            if let Some(known) = registry.and_then(Registry::latest) {
+                return Ok(vault(known.path));
+            }
+            let starter = registry
+                .context("there is nowhere to keep notes: say which folder with --vault")?
+                .starter();
+            Ok(Place {
+                first_time: true,
+                ..vault(vaults::prepare(&starter)?)
+            })
+        }
+        _ => {
+            let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
+            Ok(Place {
+                note: Some(path),
+                ..vault(root)
+            })
+        }
+    }
 }
 
 /// Warnings and errors go to stderr. The graphics stack reports every quirk
@@ -183,6 +249,11 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         };
         let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
         workspace.set_fonts(font_names(&fonts));
+        // (A frame drawn once keeps a list of vaults only where it has been
+        // told where to keep one, and never touches the user's own.)
+        if std::env::var_os("FOLIO_CONFIG_DIR").is_some() {
+            workspace.set_registry(Registry::user());
+        }
         workspace.feed(&args.keys);
         // Let a search that the keys started, what the side panel asked the
         // vault for, or code that was set running, come back.
@@ -275,6 +346,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             font: "",
             font_size: 15.0,
             connected: true,
+            smooth: false,
         };
         ui.layout_complete(&mut fonts, &mut view);
         gfx::render_to_png(

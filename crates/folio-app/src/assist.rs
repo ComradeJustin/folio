@@ -45,6 +45,10 @@ pub enum Typing {
     Link(String),
     /// A `#label`.
     Label(String),
+    /// A label in the note's header, where they are written without the
+    /// `#`: what has been typed of it, and the labels the header has
+    /// already.
+    Tag { typed: String, already: Vec<String> },
     /// What a code block holds, after its backticks.
     Language(String),
     /// A name in a block of code: the names joined by full stops that it
@@ -508,6 +512,108 @@ pub fn typing(before: &str, in_math: bool) -> Option<(usize, Typing)> {
     None
 }
 
+/// A label being typed in a note's header: on the `tags:` line of its front
+/// matter, or in the list under one. `lines` are the note's lines, `line`
+/// the one being typed on, and `before` that line up to the cursor. Gives
+/// the column the label starts at. The header need not be closed yet: it is
+/// being written.
+pub fn typing_tag(lines: &[&str], line: usize, before: &str) -> Option<(usize, Typing)> {
+    let fence = |text: &str| text.trim_end() == "---";
+    if line == 0 || !lines.first().is_some_and(|first| fence(first)) {
+        return None;
+    }
+    if lines.iter().take(line).skip(1).any(|above| fence(above)) {
+        return None;
+    }
+    // Where on a line its labels start: after the key, if it has it.
+    let keyed = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        let keys = ["tags:", "tag:", "labels:"];
+        keys.iter()
+            .find(|key| lower.starts_with(**key))
+            .map(|key| key.len())
+    };
+    let item = |text: &str| text.trim_start().starts_with('-');
+    // The line the labels start on, and where on this line they do.
+    let (first, from) = match keyed(before) {
+        Some(from) => (line, from),
+        // One of a list: every line back to the key is one too, and the
+        // key's own line has nothing else on it.
+        None if item(before) => {
+            let mut above = line;
+            let key = loop {
+                above = above.checked_sub(1)?;
+                let text = lines.get(above)?;
+                match keyed(text) {
+                    Some(from) if text[from..].trim().is_empty() => break above,
+                    Some(_) => return None,
+                    None if item(text) => {}
+                    None => return None,
+                }
+            };
+            (key, before.find('-')? + 1)
+        }
+        None => return None,
+    };
+    let value = &before[from..];
+    // A list in brackets that has been closed has no more to come.
+    if value.contains(']') {
+        return None;
+    }
+    let between = |c: char| matches!(c, ',' | '[' | ']' | '"' | '\'' | '#') || c.is_whitespace();
+    let last = value.char_indices().rev().find(|(_, c)| between(*c));
+    let start = from + last.map_or(0, |(at, c)| at + c.len_utf8());
+    let typed = &before[start..];
+    // What the header has already: on the lines of the list so far, and on
+    // the whole of this one, but for what is being typed.
+    let written = lines.iter().take(line + 1).skip(first);
+    let mut already: Vec<String> = Vec::new();
+    for text in written {
+        let labels = match keyed(text) {
+            Some(from) => &text[from..],
+            None => text.trim_start().trim_start_matches('-'),
+        };
+        already.extend(
+            labels
+                .split(between)
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    if let Some(at) = already
+        .iter()
+        .rposition(|label| label.starts_with(typed) && !typed.is_empty())
+    {
+        already.remove(at);
+    }
+    Some((
+        before[..start].chars().count(),
+        Typing::Tag {
+            typed: typed.to_owned(),
+            already,
+        },
+    ))
+}
+
+/// Labels for a note's header: those in use that it does not have yet,
+/// written as the header writes them, without a `#`.
+pub fn tags(typed: &str, known: &[String], already: &[String]) -> Vec<Suggestion> {
+    let has = |label: &String| already.iter().any(|has| has.eq_ignore_ascii_case(label));
+    let free: Vec<&String> = known.iter().filter(|label| !has(label)).collect();
+    matching(free.iter().copied(), |label| label.as_str(), typed)
+        .into_iter()
+        .filter(|label| !label.eq_ignore_ascii_case(typed))
+        .map(|label| {
+            // One with a space in it is one label only inside quotes.
+            let insert = match label.contains([' ', ',']) {
+                true => format!("\"{label}\""),
+                false => label.clone(),
+            };
+            Suggestion::new(label, "label", &insert, 0)
+        })
+        .collect()
+}
+
 /// The most suggestions offered at once.
 pub const MOST: usize = 8;
 
@@ -863,6 +969,68 @@ mod tests {
         );
         assert_eq!(typing("``", false), None);
         assert_eq!(typing("plain words", false), None);
+    }
+
+    #[test]
+    fn a_label_in_the_header_is_recognised_without_its_hash() {
+        let tag = |typed: &str, already: &[&str]| Typing::Tag {
+            typed: typed.to_owned(),
+            already: already.iter().map(|label| (*label).to_owned()).collect(),
+        };
+        let at = |text: &str, line: usize, before: &str| {
+            let lines: Vec<&str> = text.lines().collect();
+            typing_tag(&lines, line, before)
+        };
+        // On the line of the key, in brackets or without.
+        let note = "---\ntags: [work, pro\n---\ntext\n";
+        assert_eq!(
+            at(note, 1, "tags: [work, pro"),
+            Some((13, tag("pro", &["work"])))
+        );
+        assert_eq!(at(note, 1, "tags: [wo"), Some((7, tag("wo", &["pro"]))));
+        assert_eq!(
+            at("---\ntags: \n---\n", 1, "tags: "),
+            Some((6, tag("", &[]))),
+            "with nothing typed yet, what there is can be offered"
+        );
+        assert_eq!(
+            at("---\nTags: a, b\n", 1, "Tags: a, b"),
+            Some((9, tag("b", &["a"])))
+        );
+        // The header need not be closed yet.
+        assert_eq!(
+            at("---\nlabels: id", 1, "labels: id"),
+            Some((8, tag("id", &[])))
+        );
+        // In a list under the key.
+        let list = "---\ntitle: T\ntags:\n  - work\n  - re\n---\n";
+        assert_eq!(at(list, 4, "  - re"), Some((4, tag("re", &["work"]))));
+        assert_eq!(at(list, 3, "  - wo"), Some((4, tag("wo", &[]))));
+
+        // Not once the brackets are closed, nor on another key's line or
+        // list, nor outside the header, nor in a note without one.
+        assert_eq!(at("---\ntags: [a] b\n---\n", 1, "tags: [a] b"), None);
+        assert_eq!(at(list, 1, "title: T"), None);
+        assert_eq!(at("---\nauthors:\n  - me\n---\n", 2, "  - me"), None);
+        assert_eq!(at("---\ntags: [a]\n---\ntags: b\n", 3, "tags: b"), None);
+        assert_eq!(at("tags: a\n", 0, "tags: a"), None);
+        assert_eq!(at("text\ntags: a\n", 1, "tags: a"), None);
+
+        // Those in use that the header does not have, as it writes them.
+        let known = ["work", "reading", "two words", "Project"].map(str::to_owned);
+        let offered = |typed: &str, already: &[&str]| -> Vec<String> {
+            let already: Vec<String> = already.iter().map(|label| (*label).to_owned()).collect();
+            let found = tags(typed, &known, &already);
+            found.into_iter().map(|found| found.insert).collect()
+        };
+        assert_eq!(
+            offered("", &["work"]),
+            ["reading", "\"two words\"", "Project"]
+        );
+        assert_eq!(offered("pro", &[]), ["Project"]);
+        assert_eq!(offered("w", &[]), ["work", "\"two words\""]);
+        assert!(offered("work", &[]).is_empty(), "typed out in full already");
+        assert!(offered("zz", &[]).is_empty());
     }
 
     #[test]

@@ -55,12 +55,17 @@ written for one platform, but until they are built on Linux that is untested.
 
 ```sh
 cargo build
-folio init ~/notes             # turn a directory into a vault
-folio-gui ~/notes/today.md     # open (or create) a note in the window
+folio-gui                      # the vault that was open last, where it was left
+folio-gui ~/notes              # a folder, as a vault
+folio-gui ~/notes/today.md     # open (or create) a note in the vault it is in
 ```
 
-The window runs the vault's daemon itself if none is running, so that is all
-you need. While it is open, change the same note from anywhere else and the
+Started by itself, the window opens the vault that was open last, at the
+note it was left at; the first time, it asks where your notes are (see
+Vaults, below). The window runs the vault's daemon itself if none is
+running, so that is all you need. `folio init ~/notes` makes a folder a
+vault from the command line. While the window is open, change the same note
+from anywhere else and the
 change appears in the window, merged:
 
 ```sh
@@ -80,39 +85,45 @@ and `mcp`, which serves the vault to an agent (see Agents, below).
 
 ## Using the window
 
-**Press Space** (in Normal mode) for a menu of quick actions, each one key
-away: find a note, search all notes, labels, today's note, and so on.
-`Space p` lists every command with the other keys that reach it.
+**Press Space** (in Normal mode) for a menu of quick actions. What is done
+often is one key away: find a note, search all notes, today's note. The rest
+is in groups, a second key away, with the keys of a kind together: `a` for
+an agent, `n` for notes, `r` for running code, `t` for what can be switched
+on and off, `w` for the window and its tabs. Pressing a group's key shows
+what is in it (Backspace goes back), so nothing has to be remembered, and no
+key needs Shift. `Space p` lists every command with all the keys that reach
+it.
 
 | | |
 |---|---|
 | Find or create a note | `Space f` or Ctrl-P, type a few letters, Enter |
-| New note from a preset | `Space +`: choose what it starts from, then name it |
+| New note from a preset | `Space n n`: choose what it starts from, then name it |
 | All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-T) or delete (Delete); Right goes into a folder, Left back out; typing finds a note anywhere |
-| Move this note | `Space M`: choose the folder it goes in |
+| Move this note | `Space n m`: choose the folder it goes in |
+| Another vault | `Space v`: the vaults there are; open another, or make one |
 | Settings | `Space ,`: everything that can be switched, the font and its size |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
-| Talk to an agent | `Space A`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it |
-| Undo another writer | `Space u` puts back what an agent, or anyone else, last changed in this note |
+| Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
+| Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
 | Go to a heading | `Space h` |
-| Labels on this note | `Space t`; Enter puts one on or takes it off, typing a new name makes it |
+| Labels on this note | `Space n l`; Enter puts one on or takes it off, typing a new name makes it |
 | Today's note | `Space d` opens `daily/YYYY-MM-DD.md` for today, making it if need be |
 | Capture a thought | `Space c`, type, Enter: added to `inbox.md` without leaving where you are |
 | Tick a checkbox | `Space x`, or click it; on a line with no box it adds one |
 | Side panel | `Space e`: buttons for new note, notes and settings; the outline, labels, what links here and every note. All of it can be clicked |
-| Rendered or source | `Space m` |
-| Typst preview | `Space v` shows or hides the pages beside a `.typ` note |
-| Run code | `Space r` runs the code block the cursor is in, `Space R` every block in the note, `Space k` stops it |
-| Keep output, or not | `Space K`: whether what this block prints is written into the note or only shown |
-| Problems in code | `Space !` lists them; `]d` `[d` go to the next and the one before |
-| Line numbers | `Space #` goes round: on, relative to the cursor, off |
-| Spell check | `Space z` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
-| Suggestions | `Space a` on or off. While typing: Tab takes one, Down/Up (Ctrl-N/Ctrl-P) choose, Esc waves them away |
+| Rendered or source | `Space t m` |
+| Typst preview | `Space t v` shows or hides the pages beside a `.typ` note |
+| Run code | `Space r r` runs the code block the cursor is in, `Space r a` every block in the note, `Space r s` stops it |
+| Keep output, or not | `Space r k`: whether what this block prints is written into the note or only shown |
+| Problems in code | `Space r p` lists them; `]d` `[d` go to the next and the one before |
+| Line numbers | `Space t n` goes round: on, relative to the cursor, off |
+| Spell check | `Space t s` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
+| Suggestions | `Space t a` on or off. While typing: Tab takes one, Down/Up (Ctrl-N/Ctrl-P) choose, Esc waves them away |
 | How to write it | `Space ?`: formatting and math, searchable; Enter puts the thing in |
 | Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
 | Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
 | Backlinks | `Space b` |
-| Tabs | `gt` `gT`, `3gt`, Ctrl-Tab, `Space 1`-`9`; `:q` closes one |
+| Tabs | `gt` `gT`, `3gt`, Ctrl-Tab, `Space 1`-`9`, `Space w n` and `Space w p`; `:q` or `Space q` closes one |
 
 In a picker: type to filter, Up/Down (or Ctrl-N/Ctrl-P, Tab) to choose, Enter
 to accept, Esc to leave.
@@ -126,7 +137,7 @@ case or folder) or as ordinary Markdown `[label](relative/path.md)`.
 links show only their text, tasks have boxes to tick, code and quotations are
 set apart, and the markup characters are out of sight. The line the cursor is
 on (or the lines of a selection) is shown exactly as written, so what you edit
-is always the real text. Nothing about the file changes; `Space m` shows the
+is always the real text. Nothing about the file changes; `Space t m` shows the
 whole note as source.
 
 **Labels** are kept in the note's front matter, where other tools read them
@@ -183,7 +194,7 @@ Files it includes or imports are found in the vault, relative to the note.
 Packages (`@preview/...`) work if the Typst command line has already fetched
 them on this machine.
 
-**Code runs where it stands.** With the cursor in a code block, `Space r`
+**Code runs where it stands.** With the cursor in a code block, `Space r r`
 runs it. What it prints is written into the note, in a block marked `output`
 right under the code, and pictures it makes are saved in the vault and linked
 under that:
@@ -213,7 +224,7 @@ too. Code runs in the note's folder, and only when you ask.
 **Output does not have to be written down.** A block opened with
 ` ```python nosave ` has what it prints, and the pictures it makes, shown
 under it and not put in the note: the file holds only what was typed into
-it, and the output is made again by running the block. `Space K` in a block
+it, and the output is made again by running the block. `Space r k` in a block
 changes which it is, says so on the block's first line, and takes what it
 last printed out of the note or puts it in. The settings say what blocks do
 that do not say for themselves ("What code prints": kept in the note, or
@@ -231,7 +242,7 @@ colour of a warning. The blocks of a note are read together, as they run:
 one may use what another defines. JavaScript that will not parse is marked
 too, and so are a block of code or of math that is never closed, and math
 that cannot be typeset. With the cursor on something marked, the status
-line says what is wrong; `]d` and `[d` go from one to the next, and `Space !`
+line says what is wrong; `]d` and `[d` go from one to the next, and `Space r p`
 lists them all. Nothing is run to find any of this out. It can be switched
 off in the settings.
 
@@ -279,7 +290,7 @@ preview are each remembered for the vault, in `.folio/settings.json`. That file 
 run a language with: `"run": {"python": "python3.12"}`.
 
 **New notes start from a preset**: a note to copy, with the labels and
-headings its kind of note always begins with. `Space +` lists them. Those
+headings its kind of note always begins with. `Space n n` lists them. Those
 that come with folio are `note` (a title and an empty `tags:` to fill),
 `meeting`, `project`, `reading`, `lab`, `daily` and `plain`, each already
 labelled as what it is. One of them is the usual one, which a note made any
@@ -289,14 +300,20 @@ which. A vault changes them and adds its own by keeping notes in a
 on the list opens one there. `{{title}}`, `{{date}}` and `{{time}}` in a
 preset are filled in. A new note opens ready to type in.
 
-**Agents work in the vault with you.** `Space A` opens a panel beside the
+**Agents work in the vault with you.** `Space a a` opens a panel beside the
 note and starts an agent in it: Claude Code to begin with, or whichever the
-settings name. What you type there is said to the agent, along with which
-note is on screen; what it says, what it means to do, and each thing it does
-are shown as they happen. When it asks leave to do something, the answers
-it offers are listed: `y` allows, `n` refuses, a digit or a click picks one.
-Ctrl-C stops it mid-answer, Esc gives the keys back to the note, and
-`Space A` takes them to the agent again.
+settings name (`Space a c` chooses). What you type there is said to the
+agent, along with which note is on screen; what it says, what it means to
+do, and each thing it does are shown as they happen. When it asks leave to
+do something, the answers it offers are listed: `y` allows, `n` refuses, a
+digit or a click picks one. Ctrl-C stops it mid-answer.
+
+While the panel has the keys the status line says AGENT. Esc gives them back
+to the note, in Normal mode whatever the note was left in, and `Space a a`
+takes them to the agent again. `Space a h` (or Ctrl-W in the panel, or
+"Hide" at its top) puts the panel out of sight while the agent goes on with
+what it is doing; `Space a e` (or "End") ends the session, and with it every
+program the agent started.
 
 folio speaks the Agent Client Protocol to the agent, so any agent that
 speaks it can be used. Which there are is in the vault's settings, each with
@@ -305,10 +322,19 @@ the command that starts it:
 ```json
 "agent": "Claude Code",
 "agents": [
-  { "name": "Claude Code", "command": "npx", "args": ["-y", "@zed-industries/claude-code-acp"] },
+  { "name": "Claude Code", "command": "npx", "args": ["-y", "@agentclientprotocol/claude-agent-acp"] },
   { "name": "Gemini", "command": "gemini", "args": ["--experimental-acp"] }
 ]
 ```
+
+folio keeps no account with anyone. An agent is its own program, signed in
+to as that program is: Claude Code uses whatever `claude` on this machine is
+signed in to (`claude`, then `/login`, in a terminal), and the panel says so
+when an agent will not open a session for want of it. The program that lets
+Claude Code speak the protocol has been renamed more than once; settings
+saved under an older name are brought up to date when they are read. When
+an agent stops, or cannot be started, the panel says what it said for
+itself.
 
 The agent is handed the vault's own tools, and what it writes goes through
 the vault's daemon like anyone else's writing. So it appears in the window
@@ -333,7 +359,7 @@ without losing what was typed.
 **What others change is marked, and can be put back.** When an agent, or
 another window, or another program changes the note on screen, the status
 line says who changed how much, and the lines have a bar in the margin for
-a few minutes. `Space u` puts back the last such change, if it is still as
+a few minutes. `Space a u` puts back the last such change, if it is still as
 they left it; that is then a change of your own, which `u` undoes. Your own
 `u` never undoes anyone else's writing.
 
@@ -384,11 +410,41 @@ C family, shell, SQL, Lua, Ruby, and JSON, TOML and YAML.
   commands in the same way, and the programs they run beside it, is a
   plugin: something to copy from one vault to another.
 - *Keys.* Which key of the Space menu does what can be changed, for folio's
-  own commands and the vault's: `"keys": { "x": "find-note", "W": "Sort lines" }`.
-  A command's name for this is as it is called with dashes: `find-note`,
-  `daily-note`, `toggle-checkbox`.
+  own commands and the vault's: `"keys": { "x": "find-note", "rt": "Sort lines" }`.
+  A key is one character, on the menu itself, or the key of a group and
+  then one character, in that group. A command's name for this is as it is
+  called with dashes: `find-note`, `daily-note`, `toggle-checkbox`.
 - And, as before: the command each language runs with, the presets new
   notes start from, and the agents there are.
+
+**A vault is a folder of notes, and there can be several.** `Space v` lists
+the vaults that have been opened on this machine, the one that is open
+first. Enter goes to another: the window leaves this vault as it is and
+shows that one, at the note it was left at. "Open a folder as a vault" asks
+for a folder's path (Tab carries what is typed on as far as the folders
+there allow, and `~` is your own folder): any folder of Markdown notes will
+do, and its notes are left exactly as they are, with a `.folio` folder put
+beside them. "New vault" makes the folder too. A folder dropped on the
+window is offered the same way. Delete takes a vault off the list and
+leaves its folder alone. The list is kept with your other settings for
+programs (`%APPDATA%\folio` on Windows, `~/.config/folio` on Linux), which
+is how folio, started by itself, knows where to go; the very first time,
+with nowhere yet to go, it starts in a folder of its own there and shows
+the list.
+
+**Labels in a note's header are offered as they are typed.** On the `tags:`
+line of a note's front matter, or in the list under it, a label is written
+without its `#`; the labels the vault has that the note has not are listed
+as soon as there is somewhere to put one, and narrow as you type.
+
+**The view glides.** When the cursor goes out of sight the view follows it
+by just as much as it needs, to the pixel: a line with a picture in it can
+be most of the window tall, and going by whole lines made the view jump by
+that much. It gets there over a few frames rather than at once, and so does
+the wheel, which moves by so much text and not by so many lines of the
+note. A jump far away (`G`, a search, a link) is gone to at once. The
+settings, or `Space t g`, switch the gliding off; the view then moves the
+same distances in one step.
 
 **Notes are kept in folders**, and `Space g` is the page for looking after
 both. It shows one folder at a time: the folders in it, each with how many
@@ -400,7 +456,7 @@ vault by its path. From there:
   New folder" makes a folder in it, which can be several deep at once
   (`projects/2026/q3`).
 - A note is renamed where it is or moved by giving it another path
-  (Ctrl-R), or put in a folder chosen from a list (Ctrl-T; `Space M` does
+  (Ctrl-R), or put in a folder chosen from a list (Ctrl-T; `Space n m` does
   the same for the note being shown).
 - A folder is renamed or moved the same way, and takes with it every note
   in it, the folders in it, and anything else that is there.
@@ -638,7 +694,14 @@ A terminal frontend would replace only `folio-gui`.
   like code is left alone but what looks like a string inside a comment is
   a comment. Languages not listed are shown in one colour.
 - Math in a heading is set at the size of body text.
-- A typeset block scrolls as one line: it is on screen whole or not at all.
+- The view starts where a line starts or part-way down one, but the cursor
+  is on a line or it is not: with the wheel, the cursor is put on a line
+  that is wholly in view, and a row taller than the window (a very tall
+  picture) leaves it where it was.
+- One vault at a time in a window. Going to another closes this one's
+  tabs, ends its agent's session, and stops any code it was running.
+- A folder is opened as a vault by typing its path or dropping it on the
+  window: there is no dialog for choosing one.
 
 **Typst**
 
@@ -661,11 +724,15 @@ A terminal frontend would replace only `folio-gui`.
 
 - The agent panel has been run against a stand-in agent that speaks the
   protocol, not yet against Claude Code or Gemini themselves.
+- The programs an agent started are ended with it when its session is
+  ended, the window is closed, or another vault is gone to. If folio itself
+  is killed, they are left running.
 - An agent has no terminal through folio, and is shown no pictures. What it
   says is shown as it wrote it, Markdown and all, not rendered.
 - A conversation lasts as long as the window: it is not kept, and cannot be
   taken up again. One agent at a time.
-- An agent that needs signing in has to be signed in once in a terminal.
+- An agent that needs signing in has to be signed in once in a terminal,
+  with its own program: folio cannot do it from the panel.
 - What another writer changed can be put back only while the note was open
   here when they changed it, and only until it is changed again.
 - Starting Claude Code this way fetches its adapter with `npx`, which needs
