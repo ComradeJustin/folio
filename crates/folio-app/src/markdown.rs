@@ -12,6 +12,12 @@
 //!
 //! This is deliberately line by line, not a full Markdown parser: one source
 //! line is one display line, which is what keeps cursor movement simple.
+//!
+//! Some of a note is not shown as text at all but typeset into a picture:
+//! math (`$...$` within a line, `$$...$$` on its own) and blocks of Typst.
+//! This module finds those and leaves room for their pictures; making the
+//! pictures is the frontend's business, so it is asked how wide each one is
+//! and whether it has it yet. Until it does, the piece is shown as written.
 
 use std::ops::Range;
 
@@ -74,6 +80,33 @@ pub struct Span {
     pub style: Style,
 }
 
+/// Something in a note that is shown typeset rather than as text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Typeset {
+    /// Math in a line of text: `$...$`.
+    Math(String),
+    /// Math standing on its own: `$$...$$`.
+    Display(String),
+    /// Typst markup: a code block marked `typst`.
+    Typst(String),
+}
+
+/// A typeset piece found in a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Embed {
+    pub piece: Typeset,
+    /// The source characters it is written in, delimiters included. For a
+    /// piece written over several lines, those of the first.
+    pub source: Range<usize>,
+    /// The displayed bytes kept clear for its picture; `None` when it is
+    /// shown as written instead.
+    pub shown: Option<Range<usize>>,
+}
+
+/// Asked of a frontend: how many characters wide the picture of a piece is,
+/// or `None` if there is no picture of it to show (yet, or at all).
+pub type Pictures<'a> = &'a dyn Fn(&Typeset) -> Option<usize>;
+
 /// What a line is as a whole, for the things drawn around its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
@@ -94,6 +127,18 @@ pub enum LineKind {
     FrontFence,
     FrontLabels,
     FrontOther,
+    /// The `$$` that opens or closes a block of math.
+    MathFence,
+    /// Math standing on its own, shown as written.
+    Math,
+    /// A line that the picture of a whole block stands on. The block's other
+    /// lines, this many of them, are [`LineKind::Collapsed`].
+    Picture {
+        collapsed: u16,
+    },
+    /// A line of a block whose picture is on the block's first line; it
+    /// shows nothing.
+    Collapsed,
 }
 
 /// One line, ready to display.
@@ -111,9 +156,25 @@ pub struct Line {
     pub labels: Vec<(Range<usize>, u8)>,
     /// Displayed bytes where a task's checkbox goes.
     pub checkbox: Option<Range<usize>>,
+    /// The typeset pieces in the line, in order.
+    pub embeds: Vec<Embed>,
 }
 
 impl Line {
+    /// A line with nothing on it but room for something.
+    fn blank(kind: LineKind, embeds: Vec<Embed>) -> Line {
+        Line {
+            text: " ".to_owned(),
+            spans: Vec::new(),
+            kind,
+            map: Some(vec![0]),
+            code: Vec::new(),
+            labels: Vec::new(),
+            checkbox: None,
+            embeds,
+        }
+    }
+
     /// The source character a displayed character stands for.
     pub fn source_column(&self, display_column: usize) -> usize {
         match &self.map {
@@ -145,7 +206,50 @@ impl Line {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Block {
     pub in_fence: bool,
+    /// Whether the code block being read is Typst to typeset.
+    typst: bool,
+    /// Inside a `$$` block.
+    math: bool,
     front: Front,
+    /// How many lines have been read.
+    seen: u32,
+    /// The line on which the block being read opened.
+    opened: u32,
+}
+
+impl Block {
+    /// Read a line that opens or closes a code block.
+    fn fence(&mut self, source: &str) {
+        self.in_fence = !self.in_fence;
+        self.typst = self.in_fence && fence_language(source) == "typst";
+        if self.in_fence {
+            self.opened = self.seen - 1;
+        }
+    }
+
+    /// Read a line that may open or close a block of math. Says whether it
+    /// did.
+    fn math_fence(&mut self, source: &str) -> bool {
+        if source.trim() != "$$" {
+            return false;
+        }
+        self.math = !self.math;
+        if self.math {
+            self.opened = self.seen - 1;
+        }
+        true
+    }
+}
+
+/// What a code block is said to hold, on the line that opens it.
+fn fence_language(source: &str) -> &str {
+    let info = source
+        .trim_start()
+        .trim_start_matches(['`', '~'])
+        .trim_start();
+    info.split(|c: char| c.is_whitespace() || c == ',')
+        .next()
+        .unwrap_or("")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -160,19 +264,21 @@ enum Front {
 }
 
 /// Builds one display line: the text, its styles and its map to the source.
-struct Out {
+struct Out<'a> {
     text: String,
     spans: Vec<Span>,
     map: Vec<u32>,
     hid_something: bool,
     code: Vec<Range<usize>>,
     labels: Vec<(Range<usize>, u8)>,
+    embeds: Vec<Embed>,
     /// Whether markup is left out (the rendered view) or shown dimmed (the
     /// source view).
     hide: bool,
+    pictures: Pictures<'a>,
 }
 
-impl Out {
+impl Out<'_> {
     fn push(&mut self, c: char, source: usize, style: Style) {
         let start = self.text.len();
         self.text.push(c);
@@ -216,16 +322,107 @@ impl Out {
             code: self.code,
             labels: self.labels,
             checkbox,
+            embeds: self.embeds,
         }
     }
+
+    /// Math written from `start` to `end` (delimiters of `fence` characters
+    /// each included): its picture if there is one to show, and otherwise
+    /// the math as written.
+    fn math(
+        &mut self,
+        src: &[char],
+        base: usize,
+        start: usize,
+        end: usize,
+        fence: usize,
+        style: Style,
+    ) {
+        let body: String = src[start + fence..end - fence].iter().collect();
+        let piece = match fence {
+            1 => Typeset::Math(body),
+            _ => Typeset::Display(body.trim().to_owned()),
+        };
+        let source = base + start..base + end;
+        let columns = if self.hide {
+            (self.pictures)(&piece)
+        } else {
+            None
+        };
+        let shown = match columns {
+            Some(columns) => {
+                // Spaces that no line is broken at, as wide as the picture.
+                let from = self.text.len();
+                self.insert(&"\u{a0}".repeat(columns.max(1)), base + start, style);
+                Some(from..self.text.len())
+            }
+            None => {
+                for (offset, &c) in src[start..end].iter().enumerate() {
+                    let inside = (fence..end - start - fence).contains(&offset);
+                    let tone = if inside { Tone::Code } else { Tone::Dim };
+                    self.push(c, base + start + offset, Style::tone(tone));
+                }
+                None
+            }
+        };
+        self.embeds.push(Embed {
+            piece,
+            source,
+            shown,
+        });
+    }
+}
+
+/// Where math opened at `start` with `fence` dollar signs ends: the index
+/// just past its closing ones.
+///
+/// A single dollar opens math only if what follows is not a space, and
+/// closes it only if what precedes is not a space and what follows is not a
+/// digit, so that "$5 and $10" stays what it is.
+fn math_end(src: &[char], start: usize, fence: usize) -> Option<usize> {
+    let first = *src.get(start + fence)?;
+    if fence == 1 && (first.is_whitespace() || first == '$') {
+        return None;
+    }
+    let mut j = start + fence;
+    while j < src.len() {
+        match src[j] {
+            '\\' => j += 1,
+            '$' if fence == 2 => {
+                if src.get(j + 1) == Some(&'$') && j > start + fence {
+                    return Some(j + 2);
+                }
+            }
+            '$' => {
+                let closes = !src[j - 1].is_whitespace()
+                    && src.get(j + 1).is_none_or(|next| !next.is_ascii_digit());
+                return closes.then_some(j + 1);
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Turn one source line into a display line, moving `block` on past it.
 ///
 /// With `hide` set, markup is left out; without it, every character of the
-/// source is shown and only styled. `first_line` says whether this is the
-/// first line of the note, where front matter can begin.
+/// source is shown and only styled. Nothing is typeset: math is shown as
+/// written.
 pub fn render_line(source: &str, block: &mut Block, hide: bool) -> Line {
+    render_line_with(source, block, hide, &|_| None)
+}
+
+/// As [`render_line`], with pictures for the math in the line where
+/// `pictures` has them.
+pub fn render_line_with(
+    source: &str,
+    block: &mut Block,
+    hide: bool,
+    pictures: Pictures<'_>,
+) -> Line {
+    block.seen += 1;
     let chars: Vec<char> = source.chars().collect();
     let mut out = Out {
         text: String::new(),
@@ -234,7 +431,9 @@ pub fn render_line(source: &str, block: &mut Block, hide: bool) -> Line {
         hid_something: false,
         code: Vec::new(),
         labels: Vec::new(),
+        embeds: Vec::new(),
         hide,
+        pictures,
     };
     let dim = Style::tone(Tone::Dim);
     let plain = Style::tone(Tone::Text);
@@ -277,8 +476,19 @@ pub fn render_line(source: &str, block: &mut Block, hide: bool) -> Line {
         Front::Past => {}
     }
 
+    // A block of math: `$$` on a line of its own, down to the next one.
+    let in_math = block.math;
+    if !block.in_fence && block.math_fence(source) {
+        whole(&mut out, dim);
+        return out.finish(LineKind::MathFence, None);
+    }
+    if in_math {
+        whole(&mut out, Style::tone(Tone::Code));
+        return out.finish(LineKind::Math, None);
+    }
+
     if is_fence(source) {
-        block.in_fence = !block.in_fence;
+        block.fence(source);
         // Of an opening fence, the rendered view keeps only the language.
         let ticks = chars
             .iter()
@@ -300,6 +510,20 @@ pub fn render_line(source: &str, block: &mut Block, hide: bool) -> Line {
     if rest.is_empty() {
         whole(&mut out, plain);
         return out.finish(LineKind::Text, None);
+    }
+
+    // Math standing on its own, all on one line: `$$ ... $$`.
+    let end = chars.len() - chars.iter().rev().take_while(|c| c.is_whitespace()).count();
+    if rest.starts_with(&['$', '$']) && math_end(&chars, indent, 2) == Some(end) {
+        out.math(&chars, 0, indent, end, 2, plain);
+        return match out.embeds[0].shown {
+            // The picture has the line to itself.
+            Some(_) => Line::blank(LineKind::Picture { collapsed: 0 }, {
+                out.embeds[0].shown = Some(0..1);
+                out.embeds
+            }),
+            None => out.finish(LineKind::Math, None),
+        };
     }
 
     // A rule: three or more of the same of `-`, `*`, `_`, and nothing else.
@@ -404,6 +628,7 @@ pub fn render_line(source: &str, block: &mut Block, hide: bool) -> Line {
 
 /// Move `block` past a line without rendering it.
 pub fn skip_line(source: &str, block: &mut Block) {
+    block.seen += 1;
     let trimmed_end = source.trim_end();
     match block.front {
         Front::Start if trimmed_end == "---" => block.front = Front::Inside,
@@ -425,8 +650,175 @@ pub fn skip_line(source: &str, block: &mut Block) {
         }
         Front::Past => {}
     }
-    if block.front == Front::Past && is_fence(source) {
-        block.in_fence = !block.in_fence;
+    let in_math = block.math;
+    if !block.in_fence && block.math_fence(source) || in_math {
+        return;
+    }
+    if is_fence(source) {
+        block.fence(source);
+    }
+}
+
+/// What to show of a note, and how.
+pub struct Request<'a> {
+    /// The text of a line, without its line break.
+    pub line: &'a dyn Fn(usize) -> String,
+    /// How many lines the note has.
+    pub total: usize,
+    /// The lines to show.
+    pub lines: Range<usize>,
+    /// Where the first of them is in the note's blocks: what [`skip_line`]
+    /// over every line before it, from the note's first, leaves.
+    pub block: Block,
+    /// Whether markup is hidden and math typeset, or everything is shown as
+    /// written.
+    pub rendered: bool,
+    /// The first and last of the lines being edited, which are always shown
+    /// as written.
+    pub editing: (usize, usize),
+    /// The cursor's line, and its column in characters.
+    pub cursor: (usize, usize),
+    pub pictures: Pictures<'a>,
+}
+
+/// Lines ready to display.
+pub struct Rendered {
+    pub lines: Vec<Line>,
+    /// The typeset piece that the cursor is in, if it is in one, and the
+    /// first and last lines that piece is written on. Its picture is worth
+    /// showing nearby, since the piece itself is shown as written while it
+    /// is edited.
+    pub under_cursor: Option<(Typeset, usize, usize)>,
+}
+
+/// A block is not looked for the end of beyond this many lines.
+const LONGEST_BLOCK: usize = 400;
+
+/// Turn a stretch of a note into display lines.
+///
+/// This is [`render_line`] for each line, and on top of that the things
+/// that span lines: a block of math or of Typst is one picture, standing on
+/// the block's first line with the rest collapsed, unless it is being edited.
+pub fn render(request: &Request<'_>) -> Rendered {
+    let Request {
+        line,
+        total,
+        rendered,
+        editing,
+        cursor,
+        pictures,
+        ..
+    } = *request;
+    let mut block = request.block;
+    let last = request.lines.end.min(total);
+    let mut lines = Vec::with_capacity(last.saturating_sub(request.lines.start));
+    let mut under_cursor = None;
+    let mut at = request.lines.start;
+
+    while at < last {
+        let source = line(at);
+        // A block that one picture can stand for: the line it opened on,
+        // whether it is math, and whether this is that line.
+        let outside =
+            !block.in_fence && !matches!(block.front, Front::Inside | Front::InsideLabels);
+        let opening = if block.math {
+            Some((block.opened as usize, true, false))
+        } else if block.in_fence && block.typst {
+            Some((block.opened as usize, false, false))
+        } else if outside && source.trim() == "$$" {
+            Some((at, true, true))
+        } else if outside && is_fence(&source) && fence_language(&source) == "typst" {
+            Some((at, false, true))
+        } else {
+            None
+        };
+        let whole = opening.and_then(|(start, math, opens_here)| {
+            let from = if opens_here { at + 1 } else { at };
+            let closes = |text: String| {
+                if math {
+                    text.trim() == "$$"
+                } else {
+                    is_fence(&text)
+                }
+            };
+            let end = (from..total.min(from + LONGEST_BLOCK))
+                .find(|&candidate| closes(line(candidate)))?;
+            Some((start, end, math))
+        });
+
+        let Some((start, end, math)) = whole else {
+            let hide = rendered && !(editing.0..=editing.1).contains(&at);
+            let shown = render_line_with(&source, &mut block, hide, pictures);
+            if at == cursor.0
+                && let Some(embed) = shown
+                    .embeds
+                    .iter()
+                    .find(|embed| (embed.source.start..=embed.source.end).contains(&cursor.1))
+            {
+                under_cursor = Some((embed.piece.clone(), at, at));
+            }
+            lines.push(shown);
+            at += 1;
+            continue;
+        };
+
+        let body = (start + 1..end).map(line).collect::<Vec<_>>().join("\n");
+        let piece = if math {
+            Typeset::Display(body.trim().to_owned())
+        } else {
+            Typeset::Typst(body)
+        };
+        let edited = editing.0 <= end && editing.1 >= start;
+        if (start..=end).contains(&cursor.0) {
+            under_cursor = Some((piece.clone(), start, end));
+        }
+        let empty = match &piece {
+            Typeset::Math(body) | Typeset::Display(body) | Typeset::Typst(body) => {
+                body.trim().is_empty()
+            }
+        };
+        let pictured = rendered && !edited && !empty && pictures(&piece).is_some();
+        let stop = (end + 1).min(last);
+        for index in at..stop {
+            let text = if index == at {
+                source.clone()
+            } else {
+                line(index)
+            };
+            if !pictured {
+                // All of a block being edited is shown as written, not only
+                // the line the cursor is on.
+                lines.push(render_line_with(
+                    &text,
+                    &mut block,
+                    rendered && !edited,
+                    pictures,
+                ));
+                continue;
+            }
+            skip_line(&text, &mut block);
+            lines.push(if index == start {
+                let source = 0..text.chars().count();
+                let embed = Embed {
+                    piece: piece.clone(),
+                    source,
+                    shown: Some(0..1),
+                };
+                Line::blank(
+                    LineKind::Picture {
+                        collapsed: (end - start).min(u16::MAX as usize) as u16,
+                    },
+                    vec![embed],
+                )
+            } else {
+                Line::blank(LineKind::Collapsed, Vec::new())
+            });
+        }
+        at = stop;
+    }
+    Rendered {
+        lines,
+        under_cursor,
     }
 }
 
@@ -512,6 +904,19 @@ fn inline(src: &[char], base: usize, style: Style, out: &mut Out) {
                 out.markup(&src[i..i + 1], base + i);
                 out.push(src[i + 1], base + i + 1, style);
                 i += 2;
+            }
+            '$' => {
+                let fence = if next == Some('$') { 2 } else { 1 };
+                match math_end(src, i, fence) {
+                    Some(end) => {
+                        out.math(src, base, i, end, fence, style);
+                        i = end;
+                    }
+                    None => {
+                        out.push(c, base + i, style);
+                        i += 1;
+                    }
+                }
             }
             '`' => match (i + 1..src.len()).find(|&j| src[j] == '`') {
                 Some(end) if end > i + 1 => {
@@ -660,14 +1065,43 @@ mod tests {
     use super::*;
 
     fn rendered(source: &str) -> Line {
-        render_line(
-            source,
-            &mut Block {
-                front: Front::Past,
-                in_fence: false,
-            },
-            true,
-        )
+        render_line(source, &mut past_front(), true)
+    }
+
+    /// A note's blocks as they are once any front matter is behind.
+    fn past_front() -> Block {
+        Block {
+            front: Front::Past,
+            ..Block::default()
+        }
+    }
+
+    /// Every piece has a picture, as wide in characters as its source is
+    /// long.
+    fn with_pictures(piece: &Typeset) -> Option<usize> {
+        match piece {
+            Typeset::Math(body) | Typeset::Display(body) | Typeset::Typst(body) => {
+                Some(body.chars().count())
+            }
+        }
+    }
+
+    fn note(
+        lines: &[&str],
+        rendered: bool,
+        cursor: (usize, usize),
+        pictures: Pictures<'_>,
+    ) -> Rendered {
+        render(&Request {
+            line: &|index| lines[index].to_owned(),
+            total: lines.len(),
+            lines: 0..lines.len(),
+            block: Block::default(),
+            rendered,
+            editing: (cursor.0, cursor.0),
+            cursor,
+            pictures,
+        })
     }
 
     fn shown(source: &str) -> String {
@@ -810,10 +1244,7 @@ mod tests {
 
     #[test]
     fn the_source_view_hides_nothing() {
-        let mut block = Block {
-            front: Front::Past,
-            in_fence: false,
-        };
+        let mut block = past_front();
         for source in [
             "## A *fine* title",
             "- [x] done **well**",
@@ -882,5 +1313,253 @@ mod tests {
         let mut block = Block::default();
         render_line("text", &mut block, true);
         assert_eq!(render_line("---", &mut block, true).kind, LineKind::Rule);
+    }
+
+    #[test]
+    fn math_in_a_line_makes_room_for_its_picture() {
+        let line = render_line_with(
+            "so $x^2$ and $\\frac{a}{b}$.",
+            &mut past_front(),
+            true,
+            &with_pictures,
+        );
+        // Three and eleven unbreakable spaces, where the pictures go.
+        assert_eq!(
+            line.text,
+            format!("so {} and {}.", "\u{a0}".repeat(3), "\u{a0}".repeat(11))
+        );
+        let pieces: Vec<&Typeset> = line.embeds.iter().map(|embed| &embed.piece).collect();
+        assert_eq!(
+            pieces,
+            [
+                &Typeset::Math("x^2".into()),
+                &Typeset::Math("\\frac{a}{b}".into())
+            ]
+        );
+        assert_eq!(line.embeds[0].source, 3..8);
+        assert_eq!(
+            line.embeds[0].shown,
+            Some(3..9),
+            "three characters of two bytes each"
+        );
+        // A click on the picture lands on the dollar sign that opens it.
+        assert_eq!(line.source_column(4), 3);
+        assert_eq!(
+            line.source_column(6),
+            8,
+            "and just past it, just past the math"
+        );
+
+        // With no picture to show, the math is shown as written.
+        let line = rendered("so $x^2$ here");
+        assert_eq!(line.text, "so $x^2$ here");
+        assert_eq!(line.embeds[0].shown, None);
+        assert_eq!(styled(&line, |s| s.tone == Tone::Code), ["x^2"]);
+        assert_eq!(styled(&line, |s| s.tone == Tone::Dim), ["$", "$"]);
+
+        // So it is on the line being edited, whatever pictures there are.
+        let line = render_line_with("so $x^2$ here", &mut past_front(), false, &with_pictures);
+        assert_eq!(
+            (line.text.as_str(), line.embeds[0].shown.clone()),
+            ("so $x^2$ here", None)
+        );
+    }
+
+    #[test]
+    fn dollars_that_are_money_are_not_math() {
+        for source in [
+            "it costs $5 and then $10 more",
+            "pay $5 or $ 6",
+            "a lone $ sign",
+            "escaped \\$x\\$ signs",
+            "in code `$x$` it is code",
+            "$ spaced out $",
+            "empty $$ pair",
+        ] {
+            let line = render_line_with(source, &mut past_front(), true, &with_pictures);
+            assert!(
+                line.embeds.is_empty(),
+                "{source:?} is not math, but gave {:?}",
+                line.embeds
+            );
+        }
+        // Math may hold an escaped dollar, and stand next to punctuation.
+        let line = render_line_with(
+            "($a\\$b$), then $c$.",
+            &mut past_front(),
+            true,
+            &with_pictures,
+        );
+        let pieces: Vec<&Typeset> = line.embeds.iter().map(|embed| &embed.piece).collect();
+        assert_eq!(
+            pieces,
+            [&Typeset::Math("a\\$b".into()), &Typeset::Math("c".into())]
+        );
+    }
+
+    #[test]
+    fn math_on_its_own_takes_the_whole_line() {
+        let line = render_line_with("  $$ E = mc^2 $$", &mut past_front(), true, &with_pictures);
+        assert_eq!(
+            (line.text.as_str(), line.kind),
+            (" ", LineKind::Picture { collapsed: 0 })
+        );
+        assert_eq!(line.embeds[0].piece, Typeset::Display("E = mc^2".into()));
+        assert_eq!(line.embeds[0].shown, Some(0..1));
+
+        let written = rendered("$$ E = mc^2 $$");
+        assert_eq!(
+            (written.text.as_str(), written.kind),
+            ("$$ E = mc^2 $$", LineKind::Math)
+        );
+
+        // In the middle of a sentence it is math like any other.
+        let line = render_line_with("as $$x$$ shows", &mut past_front(), true, &with_pictures);
+        assert_eq!(
+            (line.kind, &line.embeds[0].piece),
+            (LineKind::Text, &Typeset::Display("x".into()))
+        );
+    }
+
+    #[test]
+    fn a_block_of_math_becomes_one_picture() {
+        let lines = ["before", "$$", "a &= b \\\\", "c &= d", "$$", "after $x$"];
+        let shown = note(&lines, true, (0, 0), &with_pictures);
+        let kinds: Vec<LineKind> = shown.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::Text,
+                LineKind::Picture { collapsed: 3 },
+                LineKind::Collapsed,
+                LineKind::Collapsed,
+                LineKind::Collapsed,
+                LineKind::Text,
+            ]
+        );
+        assert_eq!(
+            shown.lines[1].embeds[0].piece,
+            Typeset::Display("a &= b \\\\\nc &= d".into())
+        );
+        assert_eq!(shown.under_cursor, None);
+        assert!(
+            shown.lines[5].embeds[0].shown.is_some(),
+            "what follows is read as usual"
+        );
+
+        // With the cursor anywhere in it, all of it is shown as written, and
+        // it is the piece to show a picture of nearby.
+        let shown = note(&lines, true, (3, 0), &with_pictures);
+        let kinds: Vec<LineKind> = shown.lines[1..5].iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::MathFence,
+                LineKind::Math,
+                LineKind::Math,
+                LineKind::MathFence
+            ]
+        );
+        assert_eq!(shown.lines[2].text, "a &= b \\\\");
+        assert_eq!(
+            shown.under_cursor,
+            Some((Typeset::Display("a &= b \\\\\nc &= d".into()), 1, 4))
+        );
+
+        // Until there is a picture, it is shown as written too.
+        let shown = note(&lines, true, (0, 0), &|_| None);
+        assert_eq!(shown.lines[1].kind, LineKind::MathFence);
+
+        // A view that starts inside the block collapses what it sees of it.
+        let mut block = Block::default();
+        lines[..3]
+            .iter()
+            .for_each(|source| skip_line(source, &mut block));
+        let partial = render(&Request {
+            line: &|index| lines[index].to_owned(),
+            total: lines.len(),
+            lines: 3..6,
+            block,
+            rendered: true,
+            editing: (0, 0),
+            cursor: (0, 0),
+            pictures: &with_pictures,
+        });
+        let kinds: Vec<LineKind> = partial.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            [LineKind::Collapsed, LineKind::Collapsed, LineKind::Text]
+        );
+
+        // One that never closes is not a block.
+        let open = note(&["$$", "x"], true, (1, 0), &with_pictures);
+        assert_eq!(open.lines[0].kind, LineKind::MathFence);
+        assert_eq!(open.under_cursor, None);
+    }
+
+    #[test]
+    fn a_typst_block_is_typeset_and_other_code_is_not() {
+        let lines = [
+            "```typst",
+            "#table(columns: 2)[a][b]",
+            "```",
+            "```rust",
+            "let x = \"$y$\";",
+            "```",
+            "end",
+        ];
+        let shown = note(&lines, true, (6, 0), &with_pictures);
+        let kinds: Vec<LineKind> = shown.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::Picture { collapsed: 2 },
+                LineKind::Collapsed,
+                LineKind::Collapsed,
+                LineKind::Fence,
+                LineKind::Code,
+                LineKind::Fence,
+                LineKind::Text,
+            ]
+        );
+        assert_eq!(
+            shown.lines[0].embeds[0].piece,
+            Typeset::Typst("#table(columns: 2)[a][b]".into())
+        );
+        assert!(shown.lines[4].embeds.is_empty(), "dollars in code are code");
+
+        // Being edited, it is the code block it is written as.
+        let shown = note(&lines, true, (1, 3), &with_pictures);
+        assert_eq!(shown.lines[0].text, "```typst");
+        assert_eq!(shown.lines[1].kind, LineKind::Code);
+        assert_eq!(
+            shown.under_cursor.map(|(_, first, last)| (first, last)),
+            Some((0, 2))
+        );
+
+        // With rendering off nothing is typeset, but the piece under the
+        // cursor is still known.
+        let shown = note(&["a $x$ b"], false, (0, 3), &with_pictures);
+        assert_eq!(shown.lines[0].text, "a $x$ b");
+        assert_eq!(shown.under_cursor, Some((Typeset::Math("x".into()), 0, 0)));
+        assert_eq!(
+            note(&["a $x$ b"], false, (0, 0), &with_pictures).under_cursor,
+            None
+        );
+    }
+
+    #[test]
+    fn skipping_lines_tracks_blocks_as_rendering_does() {
+        let lines = [
+            "$$", "x", "$$", "```typst", "= Hi", "```", "text", "```", "$$", "```",
+        ];
+        for upto in 0..=lines.len() {
+            let (mut skipped, mut read) = (Block::default(), Block::default());
+            for source in &lines[..upto] {
+                skip_line(source, &mut skipped);
+                render_line(source, &mut read, true);
+            }
+            assert_eq!(skipped, read, "after {upto} lines");
+        }
     }
 }

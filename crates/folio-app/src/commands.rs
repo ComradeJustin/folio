@@ -13,6 +13,7 @@ pub enum Command {
     ToggleCheckbox,
     TogglePanel,
     ToggleRendered,
+    TogglePreview,
     FollowLink,
     Back,
     Forward,
@@ -70,6 +71,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Rendered Markdown on or off",
         "",
     ),
+    info(Command::TogglePreview, 'v', "Typst preview on or off", ""),
     info(
         Command::FollowLink,
         'l',

@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use folio_app::{Flow, Overlay, Workspace};
 use folio_editor::{Clipboard, Key, KeyPress, parse_keys};
+use folio_typst::Renderer;
 use glyphon::FontSystem;
 use winit::{
     application::ApplicationHandler,
@@ -162,8 +163,13 @@ impl App {
         surface.configure(&gpu.device, &config);
 
         let painter = Painter::new(&gpu, format);
+        // Typesetting happens on a thread of its own, which wakes the window
+        // when a picture is ready to be shown.
+        let wake = waker(&self.proxy);
+        let renderer = Renderer::new(Some(self.workspace.session().root()), move || wake());
         let ui = Ui::new(
             &mut self.fonts,
+            renderer,
             config.width,
             config.height,
             window.scale_factor() as f32,
@@ -386,9 +392,15 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(screen) = &mut self.screen
                     && matches!(self.workspace.overlay(), Overlay::None)
                 {
-                    screen
-                        .ui
-                        .scroll_lines(&mut self.fonts, &mut self.workspace.view(), lines);
+                    // Over the preview of a Typst note, the wheel moves the
+                    // pages; anywhere else, the note.
+                    if screen.ui.over_preview(self.mouse.0) {
+                        screen.ui.scroll_preview(lines);
+                    } else {
+                        screen
+                            .ui
+                            .scroll_lines(&mut self.fonts, &mut self.workspace.view(), lines);
+                    }
                     screen.window.request_redraw();
                 }
             }

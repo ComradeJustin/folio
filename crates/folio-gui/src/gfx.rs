@@ -1,8 +1,8 @@
-//! Drawing a [`Scene`] with the GPU: one small pipeline for rectangles, and
-//! glyphon for text. The same code draws to a window surface and to an
-//! off-screen texture (used for screenshots).
+//! Drawing a [`Scene`] with the GPU: one small pipeline for rectangles, one
+//! for pictures, and glyphon for text. The same code draws to a window
+//! surface and to an off-screen texture (used for screenshots).
 
-use std::{ops::Range, path::Path};
+use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
 use anyhow::{Context, anyhow};
 use glyphon::{
@@ -10,7 +10,13 @@ use glyphon::{
     Viewport,
 };
 
+use folio_typst::Picture;
+
 use crate::scene::{Rgba, Scene};
+
+/// A picture's texture is let go once this many frames have been drawn
+/// without it.
+const KEEP_FRAMES: u64 = 30;
 
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -73,6 +79,46 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ImageVertex {
+    position: [f32; 2],
+    /// Where in the picture, from 0 to 1 each way.
+    at: [f32; 2],
+}
+
+const IMAGE_SHADER: &str = r#"
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) at: vec2<f32>,
+};
+
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var picture_sampler: sampler;
+
+@vertex
+fn vs_main(@location(0) position: vec2<f32>, @location(1) at: vec2<f32>) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = vec4<f32>(position, 0.0, 1.0);
+    out.at = at;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(picture, picture_sampler, in.at);
+}
+"#;
+
+/// A picture as the graphics card holds it.
+struct Held {
+    /// Kept so that the address it is known by is not given to another.
+    _picture: Arc<Picture>,
+    bind_group: wgpu::BindGroup,
+    /// The frame it was last drawn in.
+    used: u64,
+}
+
 /// Draws scenes into targets of one texture format.
 pub struct Painter {
     format: wgpu::TextureFormat,
@@ -81,6 +127,16 @@ pub struct Painter {
     /// How many vertices `quad_buffer` holds.
     quad_capacity: usize,
     vertices: Vec<Vertex>,
+    image_pipeline: wgpu::RenderPipeline,
+    image_layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    image_buffer: wgpu::Buffer,
+    image_capacity: usize,
+    image_vertices: Vec<ImageVertex>,
+    /// Pictures already sent to the graphics card, by where they are in
+    /// memory.
+    held: HashMap<usize, Held>,
+    frame: u64,
     swash: SwashCache,
     atlas: TextAtlas,
     viewport: Viewport,
@@ -130,6 +186,76 @@ impl Painter {
         let quad_capacity = 6 * 512;
         let quad_buffer = Self::quad_buffer(device, quad_capacity);
 
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("image shader"),
+            source: wgpu::ShaderSource::Wgsl(IMAGE_SHADER.into()),
+        });
+        let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("image"),
+                bind_group_layouts: &[Some(&image_layout)],
+                immediate_size: 0,
+            });
+        let image_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<ImageVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
+        };
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("image pipeline"),
+            layout: Some(&image_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(image_vertex_layout)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            cache: None,
+            multiview_mask: None,
+        });
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let image_capacity = 6 * 64;
+        let image_buffer = Self::image_buffer(device, image_capacity);
+
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
         let atlas = TextAtlas::new(device, &gpu.queue, &cache, format);
@@ -140,6 +266,14 @@ impl Painter {
             quad_buffer,
             quad_capacity,
             vertices: Vec::new(),
+            image_pipeline,
+            image_layout,
+            image_sampler,
+            image_buffer,
+            image_capacity,
+            image_vertices: Vec::new(),
+            held: HashMap::new(),
+            frame: 0,
             swash: SwashCache::new(),
             atlas,
             viewport,
@@ -154,6 +288,87 @@ impl Painter {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    fn image_buffer(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("images"),
+            size: (vertices * size_of::<ImageVertex>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Send a picture to the graphics card, unless it is there already.
+    fn hold(&mut self, gpu: &Gpu, picture: &Arc<Picture>) -> usize {
+        let key = Arc::as_ptr(picture) as usize;
+        if let Some(held) = self.held.get_mut(&key) {
+            held.used = self.frame;
+            return key;
+        }
+        let extent = wgpu::Extent3d {
+            width: picture.width.max(1),
+            height: picture.height.max(1),
+            depth_or_array_layers: 1,
+        };
+        // Pictures hold sRGB colours. Where the target encodes sRGB itself,
+        // the texture must decode them, so that the two cancel out.
+        let format = if self.format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("picture"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        if picture.rgba.len() == (extent.width * extent.height * 4) as usize {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &picture.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(extent.width * 4),
+                    rows_per_image: Some(extent.height),
+                },
+                extent,
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("picture"),
+            layout: &self.image_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                },
+            ],
+        });
+        self.held.insert(
+            key,
+            Held {
+                _picture: picture.clone(),
+                bind_group,
+                used: self.frame,
+            },
+        );
+        key
     }
 
     /// A colour as the render target expects it: linear if the target does
@@ -213,6 +428,50 @@ impl Painter {
         }
         gpu.queue
             .write_buffer(&self.quad_buffer, 0, bytemuck::cast_slice(&self.vertices));
+
+        // Pictures: two triangles each, cut down to the part that shows.
+        self.frame += 1;
+        self.image_vertices.clear();
+        let mut image_draws: Vec<Vec<(usize, Range<u32>)>> = Vec::with_capacity(scene.layers.len());
+        for layer in &scene.layers {
+            let mut draws = Vec::with_capacity(layer.images.len());
+            for image in layer.images {
+                let (pw, ph) = (image.picture.width as f32, image.picture.height as f32);
+                let left = image.x.max(image.clip[0]);
+                let top = image.y.max(image.clip[1]);
+                let right = (image.x + pw).min(image.clip[2]);
+                let bottom = (image.y + ph).min(image.clip[3]);
+                if right <= left || bottom <= top || pw < 1.0 || ph < 1.0 {
+                    continue;
+                }
+                let key = self.hold(gpu, &image.picture);
+                let start = self.image_vertices.len() as u32;
+                for (x, y) in [
+                    (left, top),
+                    (right, top),
+                    (left, bottom),
+                    (left, bottom),
+                    (right, top),
+                    (right, bottom),
+                ] {
+                    self.image_vertices.push(ImageVertex {
+                        position: [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0],
+                        at: [(x - image.x) / pw, (y - image.y) / ph],
+                    });
+                }
+                draws.push((key, start..self.image_vertices.len() as u32));
+            }
+            image_draws.push(draws);
+        }
+        if self.image_vertices.len() > self.image_capacity {
+            self.image_capacity = self.image_vertices.len().next_power_of_two();
+            self.image_buffer = Self::image_buffer(&gpu.device, self.image_capacity);
+        }
+        gpu.queue.write_buffer(
+            &self.image_buffer,
+            0,
+            bytemuck::cast_slice(&self.image_vertices),
+        );
 
         // Text, one batch per layer.
         self.viewport
@@ -284,12 +543,23 @@ impl Painter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            // Bottom layer first: its rectangles, then its text.
-            for (range, renderer) in quad_ranges.into_iter().zip(&self.text) {
+            // Bottom layer first: its rectangles, its pictures, its text.
+            let layers = quad_ranges.into_iter().zip(image_draws).zip(&self.text);
+            for ((range, images), renderer) in layers {
                 if !range.is_empty() {
                     pass.set_pipeline(&self.quad_pipeline);
                     pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
                     pass.draw(range, 0..1);
+                }
+                if !images.is_empty() {
+                    pass.set_pipeline(&self.image_pipeline);
+                    pass.set_vertex_buffer(0, self.image_buffer.slice(..));
+                    for (key, vertices) in images {
+                        if let Some(held) = self.held.get(&key) {
+                            pass.set_bind_group(0, &held.bind_group, &[]);
+                            pass.draw(vertices, 0..1);
+                        }
+                    }
                 }
                 renderer
                     .render(&self.atlas, &self.viewport, &mut pass)
@@ -298,6 +568,8 @@ impl Painter {
         }
         gpu.queue.submit(Some(encoder.finish()));
         self.atlas.trim();
+        let frame = self.frame;
+        self.held.retain(|_, held| frame - held.used < KEEP_FRAMES);
         Ok(())
     }
 }

@@ -25,6 +25,7 @@ use clap::Parser;
 use folio_app::{Options, Overlay, Session, View, Workspace, locate};
 use folio_core::NoteDoc;
 use folio_editor::{Editor, Keymap};
+use folio_typst::Renderer;
 use glyphon::FontSystem;
 
 #[derive(Parser)]
@@ -152,12 +153,13 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let gpu = runtime.block_on(gfx::Gpu::new(instance, None))?;
     let mut fonts = load_fonts();
-    let mut ui = view::Ui::new(&mut fonts, width, height, args.scale);
     let mut painter = gfx::Painter::new(&gpu, gfx::OFFSCREEN_FORMAT);
 
     if args.live {
         // The real thing, minus the window.
         let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
+        let renderer = Renderer::new(Some(&root), || {});
+        let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
         let options = Options {
             actor: args.actor.clone(),
             keymap,
@@ -181,7 +183,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         if let Some(scroll) = workspace.take_scroll() {
             ui.scroll(scroll);
         }
-        ui.layout(&mut fonts, &mut workspace.view());
+        ui.layout_complete(&mut fonts, &mut workspace.view());
         let drawn = gfx::render_to_png(
             &gpu,
             &mut painter,
@@ -209,6 +211,12 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             keymap,
         );
         editor.feed(&args.keys);
+        // Files a Typst note refers to are looked for beside it.
+        let folder = args.note.as_deref().and_then(Path::parent);
+        let renderer = Renderer::new(folder.filter(|folder| folder.is_dir()), || {});
+        let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
+        let typst_math = folio_core::structure::front_matter_value(&editor.text(), "math")
+            .is_some_and(|value| value.eq_ignore_ascii_case("typst"));
         let labels = editor.labels();
         let outline = folio_core::structure::headings(&editor.text(), path.ends_with(".typ"));
         let mut scroll_top = 0;
@@ -223,9 +231,11 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             overlay: &NO_OVERLAY,
             panel: None,
             rendered: true,
+            typst_math,
+            preview: true,
             connected: true,
         };
-        ui.layout(&mut fonts, &mut view);
+        ui.layout_complete(&mut fonts, &mut view);
         gfx::render_to_png(
             &gpu,
             &mut painter,

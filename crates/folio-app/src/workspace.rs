@@ -10,7 +10,7 @@ use std::{
 use folio_core::{
     Backlink, DocId, NotePath, NoteSummary, SearchHit,
     links::{Resolver, default_path},
-    structure::{Heading, headings},
+    structure::{Heading, front_matter_value, headings},
 };
 use folio_editor::{
     Clipboard, Editor, Key, KeyPress, Keymap, LabelChange, Request, Scroll, parse_keys,
@@ -89,6 +89,7 @@ pub struct Tab {
     /// they were read from.
     labels: Vec<String>,
     outline: Vec<Heading>,
+    typst_math: bool,
     derived_at: Option<u64>,
 }
 
@@ -136,6 +137,11 @@ pub struct View<'a> {
     /// Whether Markdown is shown rendered, with its markup hidden, or as
     /// source.
     pub rendered: bool,
+    /// Whether math in this note is written as Typst (its front matter says
+    /// `math: typst`) rather than as LaTeX.
+    pub typst_math: bool,
+    /// Whether a Typst note is shown with its typeset pages beside it.
+    pub preview: bool,
     pub connected: bool,
 }
 
@@ -157,6 +163,7 @@ pub struct Workspace {
     overlay: Overlay,
     panel: Option<Panel>,
     rendered: bool,
+    preview: bool,
     back: Vec<Location>,
     forward: Vec<Location>,
     /// A change of view the editor asked for, until the frontend takes it.
@@ -177,6 +184,7 @@ impl Workspace {
             overlay: Overlay::None,
             panel: None,
             rendered: true,
+            preview: true,
             back: Vec::new(),
             forward: Vec::new(),
             scroll: None,
@@ -239,6 +247,8 @@ impl Workspace {
             overlay: &self.overlay,
             panel: self.panel.as_ref(),
             rendered: self.rendered,
+            typst_math: tab.typst_math,
+            preview: self.preview,
             connected,
         }
     }
@@ -251,6 +261,8 @@ impl Workspace {
             let text = tab.editor.text();
             tab.labels = tab.editor.labels();
             tab.outline = headings(&text, tab.path.ends_with(".typ"));
+            tab.typst_math = front_matter_value(&text, "math")
+                .is_some_and(|value| value.eq_ignore_ascii_case("typst"));
             tab.derived_at = Some(revision);
         }
     }
@@ -478,6 +490,15 @@ impl Workspace {
                 };
                 self.message(now);
             }
+            Command::TogglePreview => {
+                self.preview = !self.preview;
+                let now = if self.preview {
+                    "Typst preview on"
+                } else {
+                    "Typst preview off"
+                };
+                self.message(now);
+            }
             Command::DailyNote => self.daily_note(),
             Command::Capture => {
                 self.overlay = Overlay::Input(InputBox {
@@ -525,6 +546,7 @@ impl Workspace {
             told_removed: false,
             labels: Vec::new(),
             outline: Vec::new(),
+            typst_math: false,
             derived_at: None,
         }
     }

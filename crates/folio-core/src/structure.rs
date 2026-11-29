@@ -277,12 +277,35 @@ pub fn front_matter_line_count(text: &str) -> usize {
     front_matter(text).map_or(0, |front| front.closing + 1)
 }
 
+/// What a note's front matter says for a key, such as `typst` where it has
+/// `math: typst`. Only values written on the key's own line are read.
+pub fn front_matter_value(text: &str, key: &str) -> Option<String> {
+    let front = front_matter(text)?;
+    front.lines[1..front.closing].iter().find_map(|line| {
+        let value = line.strip_prefix(key)?.strip_prefix(':')?;
+        Some(value.trim().trim_matches(['"', '\'']).to_owned())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn labels(text: &str) -> Vec<String> {
         labels_in_text(text)
+    }
+
+    #[test]
+    fn front_matter_values_are_read_by_key() {
+        let text = "---\ntags: [a]\nmath: typst\ntitle: \"A note\"\n---\nmath: latex\n";
+        assert_eq!(front_matter_value(text, "math").as_deref(), Some("typst"));
+        assert_eq!(front_matter_value(text, "title").as_deref(), Some("A note"));
+        assert_eq!(front_matter_value(text, "mat"), None);
+        assert_eq!(
+            front_matter_value("math: typst\n", "math"),
+            None,
+            "only in front matter"
+        );
     }
 
     fn apply(text: &str, wanted: &[&str]) -> String {

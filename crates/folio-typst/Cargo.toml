@@ -1,0 +1,18 @@
+[package]
+name = "folio-typst"
+description = "Typst inside folio: compiling math, snippets and documents to pictures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tylax.workspace = true
+typst.workspace = true
+typst-ide.workspace = true
+typst-kit.workspace = true
+typst-layout.workspace = true
+typst-render.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+tempfile.workspace = true

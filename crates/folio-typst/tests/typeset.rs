@@ -1,0 +1,310 @@
+//! Typesetting for real: these compile with the embedded compiler and look at
+//! the pixels that come out.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use folio_typst::{Engine, Look, MathSyntax, Outcome, Picture, Piece, Renderer, latex};
+
+const INK: [u8; 3] = [212, 212, 206];
+
+fn look() -> Look {
+    Look::new(INK, 11.0, 2.0)
+}
+
+/// One engine for every test: making one reads the machine's fonts.
+fn engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| Engine::new(None))
+}
+
+fn math(source: &str, syntax: MathSyntax, display: bool) -> Result<Picture, String> {
+    engine().picture(
+        &Piece::Math {
+            source: source.to_owned(),
+            syntax,
+            display,
+        },
+        &look(),
+    )
+}
+
+/// How many pixels have anything drawn on them.
+fn inked(picture: &Picture) -> usize {
+    picture
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[3] > 0)
+        .count()
+}
+
+#[test]
+fn math_in_a_line_comes_with_its_baseline() {
+    let x = math("x", MathSyntax::Latex, false).unwrap();
+    assert!(inked(&x) > 20, "something was drawn");
+    assert_eq!(x.rgba.len(), (x.width * x.height * 4) as usize);
+
+    // Drawn in the colour asked for, on nothing.
+    let solid = x
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .max_by_key(|pixel| pixel[3])
+        .unwrap();
+    assert!(solid[3] > 128, "some pixel is mostly covered");
+    for (got, wanted) in solid[..3].iter().zip(INK) {
+        assert!(got.abs_diff(wanted) <= 2, "ink is {:?}", &solid[..3]);
+    }
+    assert_eq!(x.rgba[3], 0, "the corner is clear");
+
+    // An x sits on the baseline: the baseline is near the bottom. A y hangs
+    // below it, and a fraction straddles it.
+    let baseline = |picture: &Picture| picture.baseline.expect("math in a line has a baseline");
+    assert!(
+        baseline(&x) > x.height as f32 * 0.6,
+        "x: baseline {} of {}",
+        baseline(&x),
+        x.height
+    );
+    let y = math("y", MathSyntax::Latex, false).unwrap();
+    assert!(
+        y.height as f32 - baseline(&y) > x.height as f32 - baseline(&x) + 2.0,
+        "y has a descender"
+    );
+    let fraction = math(r"\frac{a}{b}", MathSyntax::Latex, false).unwrap();
+    assert!(fraction.height > x.height + 8, "a fraction is tall");
+    let below = fraction.height as f32 - baseline(&fraction);
+    assert!(
+        below > 6.0 && baseline(&fraction) > 6.0,
+        "and is on both sides of the baseline"
+    );
+}
+
+#[test]
+fn display_math_is_larger_and_has_no_baseline() {
+    let inline = math(r"\sum_{i=1}^{n} i", MathSyntax::Latex, false).unwrap();
+    let display = math(r"\sum_{i=1}^{n} i", MathSyntax::Latex, true).unwrap();
+    assert!(display.height > inline.height, "limits go above and below");
+    assert_eq!(display.baseline, None);
+}
+
+#[test]
+fn math_can_be_written_as_typst() {
+    let typst = math("integral_0^1 x^2 dif x = 1/3", MathSyntax::Typst, true).unwrap();
+    assert!(inked(&typst) > 200);
+    // The same thing from LaTeX comes out the same size.
+    let latex = math(r"\int_0^1 x^2 \, dx = \frac{1}{3}", MathSyntax::Latex, true).unwrap();
+    assert!((typst.width as i64 - latex.width as i64).abs() < typst.width as i64 / 4);
+}
+
+#[test]
+fn math_that_cannot_be_typeset_says_why() {
+    let error = math("undefinedthing(", MathSyntax::Typst, false).unwrap_err();
+    assert!(!error.is_empty());
+    assert!(
+        math("   ", MathSyntax::Latex, false).is_err(),
+        "nothing is not math"
+    );
+}
+
+#[test]
+fn common_latex_converts() {
+    for (latex, wanted) in [
+        (r"\alpha + \beta", "alpha"),
+        (r"\frac{a+b}{c}", "frac"),
+        (r"\sqrt{x}", "sqrt"),
+        (r"\mathbb{R}", "RR"),
+        (r"x \leq y", "<="),
+        (
+            r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}",
+            "a, b ; c, d",
+        ),
+        (
+            r"\begin{cases} x & x \geq 0 \\ -x & \text{otherwise} \end{cases}",
+            "cases(",
+        ),
+        (
+            "\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}",
+            "\\",
+        ),
+        // An environment that is a whole display of its own is not wrapped
+        // in a second one.
+        (r"\begin{align} x &= 1 \\ y &= 2 \end{align}", "x & = 1"),
+    ] {
+        let typst = latex::to_typst(latex).unwrap();
+        assert!(
+            typst.contains(wanted),
+            "{latex} became {typst:?}, without {wanted:?}"
+        );
+        assert!(!typst.contains('$'), "{latex} became {typst:?}");
+        // And what it becomes is something Typst accepts.
+        math(latex, MathSyntax::Latex, true)
+            .unwrap_or_else(|e| panic!("{latex} became {typst:?}: {e}"));
+    }
+}
+
+#[test]
+fn markup_is_set_to_the_width_given() {
+    let piece = |width_pt| Piece::Markup {
+        source: "A *bold* claim and a table:\n#table(columns: 2, [a], [b], [c], [d])".to_owned(),
+        width_pt,
+        folder: String::new(),
+    };
+    let narrow = engine().picture(&piece(100), &look()).unwrap();
+    let wide = engine().picture(&piece(300), &look()).unwrap();
+    // At two pixels to the point.
+    assert_eq!((narrow.width, wide.width), (200, 600));
+    assert!(narrow.height > wide.height, "narrower means more lines");
+}
+
+#[test]
+fn a_document_is_compiled_again_as_it_changes() {
+    let mut document = engine().document("notes/paper.typ").unwrap();
+    assert!(document.page_sizes().is_empty());
+
+    let problems = document.update("= Title\n\nSome text.\n".to_owned());
+    assert!(problems.is_empty(), "{problems:?}");
+    let sizes = document.page_sizes();
+    assert_eq!(sizes.len(), 1);
+    assert!((sizes[0].0 - 595.28).abs() < 0.1, "an A4 page, {sizes:?}");
+    let first = document.page_stamp(0).unwrap();
+    let page = document.page(0, 1.0).unwrap();
+    assert_eq!((page.width, page.height), (595, 842));
+    assert_eq!(&page.rgba[..4], &[255, 255, 255, 255], "on white paper");
+
+    // An error is reported with its place, and the pages stay.
+    let problems = document.update("= Title\n\nSome #nothing text.\n".to_owned());
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].at, Some((2, 6)));
+    assert!(
+        problems[0].message.contains("unknown variable"),
+        "{problems:?}"
+    );
+    assert_eq!(document.page_stamp(0), Some(first));
+
+    // A change shows up as a different page, and more text as more pages.
+    document.update("= Another title\n\nSome text.\n#pagebreak()\nMore.\n".to_owned());
+    assert_ne!(document.page_stamp(0), Some(first));
+    assert_eq!(document.page_sizes().len(), 2);
+
+    // The text under the cursor can be found on the pages.
+    let text = "= Another title\n\nSome text.\n#pagebreak()\nMore.\n";
+    let top = document.locate(text.find("Another").unwrap() + 2).unwrap();
+    let lower = document.locate(text.find("Some").unwrap() + 2).unwrap();
+    let next = document.locate(text.find("More").unwrap() + 2).unwrap();
+    assert_eq!((top.page, lower.page, next.page), (0, 0, 1));
+    assert!(lower.y_pt > top.y_pt);
+}
+
+#[test]
+fn files_come_from_the_vault_and_nowhere_else() {
+    let vault = tempfile::tempdir().unwrap();
+    std::fs::create_dir(vault.path().join("notes")).unwrap();
+    std::fs::write(vault.path().join("notes/part.typ"), "Included text.").unwrap();
+    let engine = Engine::new(Some(vault.path()));
+
+    let mut document = engine.document("notes/main.typ").unwrap();
+    assert!(
+        document
+            .update("#include \"part.typ\"".to_owned())
+            .is_empty()
+    );
+    assert_eq!(document.page_sizes().len(), 1);
+
+    let problems = document.update("#include \"../../outside.typ\"".to_owned());
+    assert!(
+        problems.iter().any(|problem| !problem.warning),
+        "{problems:?}"
+    );
+    let problems = document.update("#import \"@preview/surely-not-installed:9.9.9\": *".to_owned());
+    assert!(problems[0].message.contains("package"), "{problems:?}");
+}
+
+#[test]
+fn the_renderer_works_in_the_background_and_remembers() {
+    let (woken, wakes) = std::sync::mpsc::channel();
+    let renderer = Renderer::new(None, move || {
+        let _ = woken.send(());
+    });
+    let piece = Piece::Math {
+        source: "E = mc^2".to_owned(),
+        syntax: MathSyntax::Latex,
+        display: false,
+    };
+
+    assert!(
+        renderer.piece(&piece, &look()).is_none(),
+        "not ready the first time it is asked for"
+    );
+    assert!(renderer.wait_idle(Duration::from_secs(120)));
+    wakes
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the frontend was woken");
+    assert!(renderer.generation() > 0);
+    let Some(Outcome::Picture(first)) = renderer.piece(&piece, &look()) else {
+        panic!("no picture")
+    };
+    let Some(Outcome::Picture(again)) = renderer.piece(&piece, &look()) else {
+        panic!("no picture")
+    };
+    assert!(std::sync::Arc::ptr_eq(&first, &again), "made once");
+
+    // A failure is remembered too, rather than tried over and over.
+    let broken = Piece::Math {
+        source: "#nothing".to_owned(),
+        syntax: MathSyntax::Typst,
+        display: false,
+    };
+    assert!(renderer.piece(&broken, &look()).is_none());
+    assert!(renderer.wait_idle(Duration::from_secs(60)));
+    assert!(matches!(
+        renderer.piece(&broken, &look()),
+        Some(Outcome::Failed(_))
+    ));
+
+    // A document: compiled when its text is new, its pages drawn when asked.
+    assert!(renderer.preview("a.typ").is_none());
+    let text = "Hello.\n#pagebreak()\nGoodbye.";
+    renderer.show("a.typ", 1, Some(text.find("Goodbye").unwrap() + 1), || {
+        text.to_owned()
+    });
+    renderer.show("a.typ", 1, Some(text.find("Goodbye").unwrap() + 1), || {
+        panic!("the text is not asked for twice")
+    });
+    assert!(renderer.wait_idle(Duration::from_secs(60)));
+    let preview = renderer.preview("a.typ").expect("compiled");
+    assert_eq!(
+        (preview.revision, preview.pages.len(), preview.is_stale()),
+        (1, 2, false)
+    );
+    assert_eq!(preview.cursor.map(|place| place.page), Some(1));
+
+    assert!(renderer.page("a.typ", 0, 1.0).is_none());
+    assert!(renderer.wait_idle(Duration::from_secs(60)));
+    assert_eq!(
+        renderer.page("a.typ", 0, 1.0).map(|page| page.width),
+        Some(595)
+    );
+
+    // Moving the cursor alone finds it again without the text being sent.
+    renderer.show("a.typ", 1, Some(2), || panic!("the text has not changed"));
+    assert!(renderer.wait_idle(Duration::from_secs(60)));
+    assert_eq!(
+        renderer
+            .preview("a.typ")
+            .unwrap()
+            .cursor
+            .map(|place| place.page),
+        Some(0)
+    );
+
+    // Broken text keeps the old pages and says what is wrong.
+    renderer.show("a.typ", 2, None, || "Hello #nothing".to_owned());
+    assert!(renderer.wait_idle(Duration::from_secs(60)));
+    let preview = renderer.preview("a.typ").unwrap();
+    assert!(preview.is_stale());
+    assert_eq!((preview.revision, preview.pages.len()), (2, 2));
+}

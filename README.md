@@ -8,7 +8,7 @@ other programs, later other devices), with agents as first-class participants.
 
 ## Status
 
-Four milestones are done:
+Five milestones are done:
 
 1. **The vault layer**: engine, daemon and command-line client. Several
    writers can change the same note at once without losing anything.
@@ -20,9 +20,17 @@ Four milestones are done:
 4. **A notebook, not just an editor**: Markdown shown rendered while you
    write, labels on notes, a side panel, lists and checkboxes that look after
    themselves, today's note and quick capture.
+5. **Typst**: math in notes typeset in place (written as LaTeX or as Typst),
+   blocks of Typst in a note, and `.typ` notes with their pages beside them,
+   all by the Typst compiler built in.
 
-Built and tested on Windows only. Everything type-checks for Linux
-(`cargo check --target x86_64-unknown-linux-gnu`) but has not been run there.
+Built and tested on Windows only, and not yet run on Linux. The vault, the
+daemon, the editor, the application layer and the command line type-check for
+Linux from here (`cargo check --target x86_64-unknown-linux-gnu`). The window
+and the typesetting crate no longer can be checked that way: the Typst
+compiler depends on a crate with assembly in it (`psm`), which needs a C
+compiler for Linux that a Windows machine does not have. Nothing in them is
+written for one platform, but until they are built on Linux that is untested.
 
 ## Try it
 
@@ -66,6 +74,7 @@ away: find a note, search all notes, labels, today's note, and so on.
 | Tick a checkbox | `Space x`, or click it; on a line with no box it adds one |
 | Side panel | `Space e`: outline, labels, what links here, every note. Click to go there |
 | Rendered or source | `Space m` |
+| Typst preview | `Space v` shows or hides the pages beside a `.typ` note |
 | Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
 | Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
 | Backlinks | `Space b` |
@@ -102,6 +111,43 @@ same colour.
 a fresh checkbox if it was a task and the next number if it was numbered;
 Enter on an empty item ends the list. Tab and Shift-Tab indent and outdent an
 item, `o` and `O` open new items, and numbered lists renumber as they change.
+
+**Math is typeset where you wrote it.** `$...$` within a line, and `$$...$$`
+on a line or around several, are shown as mathematics, set on the baseline of
+the text around them:
+
+```markdown
+The area under $e^{-x^2}$ is $\sqrt{\pi}$.
+
+$$
+\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+$$
+```
+
+Math is read as LaTeX, as it is in Markdown everywhere else, so notes stay
+readable by other tools. A note whose front matter says `math: typst` has its
+math read as Typst instead (`$sum_(i=1)^n i$`). While the cursor is in a piece
+of math you see it as written, with its typeset form floating beside it and
+following what you type; if it cannot be typeset, the reason is there instead.
+A dollar sign followed by a space, or closed before a digit, is money, not
+math.
+
+**A block of Typst** in a note is typeset in place too, to the width of the
+text. That gives a note tables, figures and anything else Typst can draw:
+
+````markdown
+```typst
+#table(columns: 3, [*n*], [*n²*], [*n³*], [2], [4], [8])
+```
+````
+
+**A `.typ` note is a document.** Its source is on the left and its pages on
+the right, typeset again as you type. The pages follow the cursor, with a mark
+beside the line you are on; the mouse wheel scrolls them. An error is reported
+under the pages with its line, and the last good pages stay up meanwhile.
+Files it includes or imports are found in the vault, relative to the note.
+Packages (`@preview/...`) work if the Typst command line has already fetched
+them on this machine.
 
 **New notes start from a template** if the vault has one: `templates/note.md`,
 and `templates/daily.md` for daily notes, with `{{title}}`, `{{date}}` and
@@ -190,6 +236,12 @@ side panel; wheel to scroll.
   cursor, selections, search matches and clicks all land on the real text.
   That logic knows nothing about pixels, so a terminal frontend can use it
   unchanged.
+- **Typesetting happens off to one side.** The Typst compiler runs on a
+  thread of its own. The window asks for the picture of each piece it wants
+  to show, draws the ones that are ready, and is woken when more are; until
+  then a piece is shown as written. Pictures are remembered by what they are
+  of, so scrolling and retyping cost nothing twice, and a document is
+  compiled incrementally, only its newest text.
 
 ### Crates
 
@@ -199,6 +251,7 @@ side panel; wheel to scroll.
 | `folio-ipc` | Wire protocol (length-prefixed MessagePack), local-socket transport, async client with live replicas. |
 | `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher. |
 | `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
+| `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
 | `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, and how each line of Markdown is shown. Also tested by keystrokes, against a real daemon. |
 | `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
 | `folio-cli` | The `folio` binary: runs the daemon and acts as a client. |
@@ -240,6 +293,23 @@ A terminal frontend would replace only `folio-gui`.
 - A list item or quotation that wraps continues at the left edge rather than
   under its own text.
 - Code blocks are not syntax-highlighted.
+- Math in a heading is set at the size of body text.
+- A typeset block scrolls as one line: it is on screen whole or not at all.
+
+**Typst**
+
+- LaTeX math is converted to Typst before it is typeset. Common LaTeX works
+  (fractions, sums, matrices, cases, aligned equations, the usual symbols);
+  rarer commands and packages may not, and an unknown command is reported as
+  an unknown variable.
+- Packages are not downloaded. A package the Typst command line has already
+  fetched is found; any other is an error.
+- The preview cannot be clicked to go to the source, has no zoom, and there
+  is no export to PDF from inside folio (`typst compile note.typ` on the file
+  does that).
+- The preview is half the window and only appears when there is room for it.
+- Typst source is not syntax-highlighted beyond its headings.
+- The first build takes a long while: the compiler is a large dependency.
 - One bundled monospace face (JetBrains Mono, with bold and italic); no
   proportional font for prose. Characters it lacks fall back to system fonts.
 - One dark theme.
@@ -264,10 +334,10 @@ A terminal frontend would replace only `folio-gui`.
    picker, Space menu.
 4. **Done** - rendered Markdown, labels, side panel, smart lists, daily notes
    and capture.
-5. **Typst.** Inline math and block previews rendered by the embedded Typst
-   compiler, drawn in place the way rendered Markdown is now; LaTeX math
-   converted to Typst; `.typ` notes as full documents. Splits come with this,
-   for source beside preview.
+5. **Done** - Typst: math and Typst blocks typeset in place, LaTeX math
+   converted, `.typ` notes with a live preview beside them. Still owed:
+   fetching packages, PDF export, click-to-source in the preview, and splits
+   for two notes side by side.
 6. **Code blocks.** Run through Jupyter kernels, or a plain command where no
    kernel exists; static output inline, interactive output in a webview.
    This starts with a spike that is still open: embedding a webview inside the
@@ -297,7 +367,14 @@ folio-gui --screenshot out.png --live --keys "<Space>" vault/some-note.md
 
 The first works on a copy of the note in memory. `--live` opens the real vault
 session, so tabs, pickers and the menu can be drawn, and the keys are really
-typed into the vault: use a scratch vault.
+typed into the vault: use a scratch vault. Either way the frame waits for its
+math and pages to be typeset.
+
+To see what a piece of math or Typst comes out as, without the window:
+
+```sh
+cargo run -p folio-typst --example typeset -- out.png latex 'E = mc^2'
+```
 
 If a build dies with no error message, the machine ran out of memory compiling
 dependencies in parallel; add `-j 3`.
