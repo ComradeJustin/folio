@@ -88,11 +88,15 @@ and `mcp`, which serves the vault to an agent (see Agents, below).
 **Press Space** (in Normal mode) for a menu of quick actions. What is done
 often is one key away: find a note, search all notes, today's note. The rest
 is in groups, a second key away, with the keys of a kind together: `a` for
-an agent, `n` for notes, `r` for running code, `t` for what can be switched
-on and off, `w` for the window and its tabs. Pressing a group's key shows
-what is in it (Backspace goes back), so nothing has to be remembered, and no
-key needs Shift. `Space p` lists every command with all the keys that reach
-it.
+an agent, `n` for the note, `r` for running code, `t` for what can be
+switched on and off, `w` for the window and its tabs. Pressing a group's key
+shows what is in it (Backspace goes back), so nothing has to be remembered,
+and no key needs Shift. `Space p` lists every command with all the keys that
+reach it.
+
+folio says little. A menu lists names, a list has at most a line of keys
+under it, a switch is marked or it is not, and what a key does is found in
+the menu rather than said beside everything it could be pressed on.
 
 | | |
 |---|---|
@@ -306,7 +310,18 @@ settings name (`Space a c` chooses). What you type there is said to the
 agent, along with which note is on screen; what it says, what it means to
 do, and each thing it does are shown as they happen. When it asks leave to
 do something, the answers it offers are listed: `y` allows, `n` refuses, a
-digit or a click picks one. Ctrl-C stops it mid-answer.
+digit or a click picks one. Ctrl-C stops it mid-answer. What the agent
+says is Markdown, and is shown as Markdown is in a note: headings, emphasis,
+lists, quotations, and code in the colours of its language.
+
+The top of the panel says which agent it is and which model is answering.
+`Space a m` lists the agent's models and `Space a o` whatever else it lets
+be chosen about a session (how hard it thinks, how freely it acts); both are
+whatever the agent offers, by the names it gives them. `Space a c` chooses
+another of the agents the settings list, which ends this conversation and
+starts one with that. The name and the model at the top of the panel can be
+clicked for the same lists. What is chosen for an agent is kept, and chosen
+again the next time it is started.
 
 While the panel has the keys the status line says AGENT. Esc gives them back
 to the note, in Normal mode whatever the note was left in, and `Space a a`
@@ -727,8 +742,11 @@ A terminal frontend would replace only `folio-gui`.
 - The programs an agent started are ended with it when its session is
   ended, the window is closed, or another vault is gone to. If folio itself
   is killed, they are left running.
-- An agent has no terminal through folio, and is shown no pictures. What it
-  says is shown as it wrote it, Markdown and all, not rendered.
+- An agent has no terminal through folio, and is shown no pictures. Of
+  the Markdown it writes, tables and math are shown as written.
+- An agent's models and options are those it says it has, in the way the
+  protocol has for saying so (or the way it had before); one that says
+  nothing has nothing to choose.
 - A conversation lasts as long as the window: it is not kept, and cannot be
   taken up again. One agent at a time.
 - An agent that needs signing in has to be signed in once in a terminal,

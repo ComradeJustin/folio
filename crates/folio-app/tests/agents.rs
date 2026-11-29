@@ -306,7 +306,7 @@ fn an_agent_that_is_not_there_says_so() {
     ws.feed("hello<CR>");
     let last = ws.agent().unwrap().entries.last().cloned();
     assert!(
-        matches!(&last, Some(Entry::Note(note)) if note.contains("no agent")),
+        matches!(&last, Some(Entry::Note(note)) if note.contains("No agent")),
         "{last:?}"
     );
     ws.shutdown();
@@ -330,10 +330,7 @@ fn what_another_writer_changes_is_shown_and_can_be_put_back() {
         ws.tab().editor.text().contains("2nd line")
     });
     // It is said who did what, and the line is marked.
-    assert_eq!(
-        ws.tab().editor.message(),
-        Some("ana changed a line here; Space a u puts it back")
-    );
+    assert_eq!(ws.tab().editor.message(), Some("ana changed a line"));
     assert_eq!(ws.view().others, [(3, 3)]);
 
     // One's own undo is for one's own changes; Space a u is for theirs.
@@ -369,7 +366,7 @@ fn what_another_writer_changes_is_shown_and_can_be_put_back() {
     assert!(ws.tab().editor.text().ends_with("fourth line!\n"));
     assert_eq!(
         ws.tab().editor.message(),
-        Some("Nobody else has changed this note lately")
+        Some("Nothing of anyone else's to undo")
     );
     other.close(theirs);
     other.shutdown();
@@ -424,5 +421,185 @@ fn ending_an_agent_ends_what_it_started() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    ws.shutdown();
+}
+
+/// The rows of the list that is up: what each is, what is said of it, and
+/// whether it is marked.
+fn rows(ws: &Workspace) -> Vec<(String, String, Option<bool>)> {
+    let folio_app::Overlay::Picker(picker) = ws.overlay() else {
+        return Vec::new();
+    };
+    let row = |item: &folio_app::Item| (item.label.clone(), item.detail.clone(), item.checked);
+    picker.items.iter().map(row).collect()
+}
+
+fn heading(ws: &Workspace) -> String {
+    match ws.overlay() {
+        folio_app::Overlay::Picker(picker) => picker.heading(),
+        _ => String::new(),
+    }
+}
+
+/// What the agent's setting of a kind is called now.
+fn chosen(ws: &Workspace, kind: &str) -> Option<String> {
+    let setting = ws.agent()?.setting(kind)?;
+    Some(setting.value_name().to_owned())
+}
+
+fn message(ws: &Workspace) -> String {
+    ws.tab().editor.message().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn an_agents_model_is_chosen_and_stays_chosen() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, python, &[agent]);
+    let mut ws = open(&dir, "note.md");
+
+    // There is nothing to choose before there is an agent.
+    ws.feed("<Space>am");
+    assert_eq!(message(&ws), "No agent running");
+    ws.feed("<Space>aa");
+    wait(&mut ws, "it is ready", |ws| {
+        status(ws) == Some(Status::Ready)
+    });
+    assert_eq!(chosen(&ws, "model").as_deref(), Some("Small"));
+
+    // Space a m lists its models, the one in use marked.
+    ws.feed("<Esc><Space>am");
+    assert_eq!(heading(&ws), "Model");
+    let listed = rows(&ws);
+    assert_eq!(
+        listed,
+        [
+            ("Small".to_owned(), "Small it is".to_owned(), Some(true)),
+            ("Big".to_owned(), "Big it is".to_owned(), Some(false)),
+        ]
+    );
+    ws.feed("big<CR>");
+    assert_eq!(message(&ws), "Model: Big");
+    wait(&mut ws, "it has the model", |ws| {
+        chosen(ws, "model").as_deref() == Some("Big")
+    });
+
+    // Space a o lists everything the agent lets be chosen, each with what
+    // it is; choosing one lists what it can be.
+    ws.feed("<Space>ao");
+    let listed: Vec<(String, String)> = rows(&ws)
+        .into_iter()
+        .map(|(name, value, _)| (name, value))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Model".to_owned(), "Big".to_owned()),
+            ("Effort".to_owned(), "Low".to_owned())
+        ]
+    );
+    ws.feed("effort<CR>");
+    assert_eq!(heading(&ws), "Effort");
+    ws.feed("high<CR>");
+    wait(&mut ws, "it has the effort", |ws| {
+        chosen(ws, "thought_level").as_deref() == Some("High")
+    });
+    // The agent was told, not only the window.
+    ws.feed("<Space>aawhich<CR>");
+    wait(&mut ws, "it says which", |ws| !said(ws).is_empty());
+    assert_eq!(said(&ws), "model big, effort high");
+    ws.shutdown();
+
+    // Started another day, what was chosen is chosen again, before
+    // anything is said to it.
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aawhich<CR>");
+    wait(&mut ws, "it says which", |ws| !said(ws).is_empty());
+    assert_eq!(said(&ws), "model big, effort high");
+    assert_eq!(chosen(&ws, "model").as_deref(), Some("Big"));
+    ws.shutdown();
+}
+
+#[test]
+fn models_said_the_older_way_are_chosen_the_same() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, python, &[agent, "older"]);
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aa");
+    wait(&mut ws, "it is ready", |ws| {
+        status(ws) == Some(Status::Ready)
+    });
+    assert_eq!(chosen(&ws, "model").as_deref(), Some("Small"));
+    ws.feed("<Esc><Space>ambig<CR>");
+    wait(&mut ws, "it has the model", |ws| {
+        chosen(ws, "model").as_deref() == Some("Big")
+    });
+    ws.feed("<Space>aawhich<CR>");
+    wait(&mut ws, "it says which", |ws| !said(ws).is_empty());
+    assert!(said(&ws).starts_with("model big"), "{}", said(&ws));
+    // It says nothing else can be chosen, and nothing else is listed.
+    ws.feed("<Esc><Space>ao");
+    assert_eq!(rows(&ws).len(), 1);
+    ws.feed("<Esc>");
+    ws.shutdown();
+}
+
+#[test]
+fn another_agent_is_another_conversation() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    let settings = serde_json::json!({
+        "agent": "One",
+        "agents": [
+            { "name": "One", "command": python, "args": [agent] },
+            { "name": "Other", "command": python, "args": [agent, "older"] },
+        ],
+    });
+    fs::write(
+        dir.path().join(".folio/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aahello<CR>");
+    wait(&mut ws, "it answers", |ws| !said(ws).is_empty());
+    assert_eq!(ws.agent().unwrap().spec, "One");
+
+    // Space a c lists the agents there are; choosing another ends this
+    // conversation and starts one with that.
+    ws.feed("<Esc><Space>ac");
+    let listed: Vec<(String, Option<bool>)> = rows(&ws)
+        .into_iter()
+        .map(|(name, _, marked)| (name, marked))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("One".to_owned(), Some(true)),
+            ("Other".to_owned(), Some(false))
+        ]
+    );
+    ws.feed("other<CR>");
+    let talk = ws.agent().expect("a panel");
+    assert_eq!((talk.spec.as_str(), talk.entries.len()), ("Other", 0));
+    assert!(talk.focused && ws.settings().agent == "Other");
+    wait(&mut ws, "the other is ready", |ws| {
+        status(ws) == Some(Status::Ready)
+    });
+    // Choosing the one that is being talked to changes nothing.
+    ws.feed("again<CR>");
+    wait(&mut ws, "it answers", |ws| !said(ws).is_empty());
+    ws.feed("<Esc><Space>acother<CR>");
+    assert!(!said(&ws).is_empty(), "the conversation is as it was");
     ws.shutdown();
 }

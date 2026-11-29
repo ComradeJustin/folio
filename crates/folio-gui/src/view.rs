@@ -267,6 +267,27 @@ fn colour(written: &str) -> Option<Rgba> {
     }
 }
 
+/// What has been said in a conversation with an agent, laid out.
+struct Said {
+    /// What it was laid out from: how much had been said, and the room.
+    key: (u64, u32, u32),
+    buffer: Buffer,
+    tall: f32,
+    /// What is drawn behind each line.
+    marks: Vec<Mark>,
+    placed: Placed,
+}
+
+/// What is drawn behind a line of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    /// A line of a block of code.
+    Code,
+    /// A rule across.
+    Rule,
+}
+
 /// What a click landed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -473,6 +494,9 @@ pub struct Ui {
     agent_width: f32,
     agent_scroll: f32,
     agent_text: Vec<(Buffer, Placed)>,
+    /// What has been said, laid out: kept from one frame to the next, and
+    /// made again only when the conversation or the room for it changes.
+    agent_said: Option<Said>,
     /// The last picture shown of a piece being edited, and which piece (the
     /// note, its first line, and where in the line it starts): shown until
     /// the picture of what it has become is made.
@@ -565,6 +589,7 @@ impl Ui {
             agent_width: 0.0,
             agent_scroll: 0.0,
             agent_text: Vec::new(),
+            agent_said: None,
             last_preview: None,
             float_quads: Vec::new(),
             float_images: Vec::new(),
@@ -635,6 +660,7 @@ impl Ui {
         self.lift_of.clear();
         (self.top_line, self.lift, self.wheel, self.adrift) = (0, 0.0, 0.0, None);
         (self.side_scroll, self.agent_scroll, self.preview_scroll) = (0.0, 0.0, 0.0);
+        self.agent_said = None;
     }
 
     /// Where down the window the first line laid out starts: at the top of
@@ -1580,7 +1606,7 @@ impl Ui {
             };
             let more = (printed.len() > kept).then(|| {
                 let more = printed.len() - kept;
-                format!("\u{2026} {more} more lines: keep the output in the note to see them all")
+                format!("\u{2026} {more} more lines")
             });
             let ink = to_color(self.theme.tone(Tone::Quote));
             let mut under_block = Vec::new();
@@ -2861,13 +2887,6 @@ impl Ui {
         }
         rows.push(SideRow::Gap);
         rows.push(SideRow::Header("LINKED FROM", linking.len()));
-        if linking.is_empty() {
-            rows.push(item(
-                "nothing links here yet".to_owned(),
-                self.theme.dim,
-                None,
-            ));
-        }
         for from in linking {
             let text = format!("\u{2190} {}", from.stem());
             rows.push(item(
@@ -3182,7 +3201,7 @@ impl Ui {
             self.theme.accent,
             self.theme.warning,
         );
-        let (good, bad) = (self.theme.code, self.theme.error);
+        let good = self.theme.code;
         let text_left = left + inner;
         let text_width = (width - 2.0 * inner).max(line_px);
         let whole = [left + border, top, left + width, top + height];
@@ -3219,10 +3238,38 @@ impl Ui {
             Status::Working => ("working\u{2026}", accent),
             Status::Stopped => ("not running", warning),
         };
-        let header = format!("{}   {state}", talk.agent);
-        let named = talk.agent.len();
-        let spans = [(0..named, ink), (named..header.len(), state_ink)];
+        let model = talk.setting("model").map_or("", |model| model.value_name());
+        let mut header = talk.agent.clone();
+        let named = header.len();
+        if !model.is_empty() {
+            header.push_str(&format!("  {model}"));
+        }
+        let modelled = header.len();
+        header.push_str(&format!("   {state}"));
+        let spans = [
+            (0..named, ink),
+            (named..modelled, dim),
+            (modelled..header.len(), state_ink),
+        ];
         let (buffer, tall) = lay(fonts, vec![styled_line(header, &bold, &spans)]);
+        // The name and the model are each a way to choose another.
+        let cell = ADVANCE_EM * font_px;
+        let from = (top + inner * 0.8).round();
+        let choose = |start: usize, end: usize, command: Command| {
+            let rect = [
+                text_left + start as f32 * cell,
+                from - 3.0 * scale,
+                text_left + end as f32 * cell,
+                from + line_px + 3.0 * scale,
+            ];
+            (rect, Target::Command(command))
+        };
+        let mut choices = vec![choose(0, talk.agent.chars().count(), Command::ChooseAgent)];
+        if !model.is_empty() {
+            let start = talk.agent.chars().count() + 2;
+            let end = start + model.chars().count();
+            choices.push(choose(start, end, Command::ChooseModel));
+        }
         let mut above = (top + inner * 0.8).round();
         let placed = |y: f32, clip: [f32; 4]| Placed {
             x: text_left,
@@ -3230,9 +3277,9 @@ impl Ui {
             clip,
         };
         self.agent_text.push((buffer, placed(above, whole)));
+        self.chrome_targets.extend(choices);
         // At the far end of that line, what puts the panel out of sight and
         // what ends the session: each to be clicked.
-        let cell = ADVANCE_EM * font_px;
         let mut right = left + width - inner;
         for (word, command) in [("End", Command::StopAgent), ("Hide", Command::HideAgent)] {
             let wide = word.len() as f32 * cell;
@@ -3283,23 +3330,13 @@ impl Ui {
         }
 
         // Along the bottom: what is being typed to it.
-        // (With nothing typed, what the keys do here, and how to be rid
-        // of the panel.)
-        let mut away = match talk.keys.talk.as_str() {
-            "" => "Click here to say something.".to_owned(),
-            keys => format!("Click here, or press {keys}, to say something."),
+        // (With nothing typed: the one key that matters here.)
+        let away = match talk.keys.talk.as_str() {
+            "" => "Click to talk".to_owned(),
+            keys => format!("{keys} to talk"),
         };
-        if !talk.keys.hide.is_empty() {
-            away.push_str(&format!(" {} hides this;", talk.keys.hide));
-        }
-        if !talk.keys.end.is_empty() {
-            away.push_str(&format!(" {} ends the session.", talk.keys.end));
-        }
         let (typed, typed_ink) = match (talk.input.is_empty(), talk.focused) {
-            (true, true) => (
-                "Say something. Enter sends it; Esc goes back to the note; Ctrl-W hides this.",
-                dim,
-            ),
+            (true, true) => ("Enter to send", dim),
             (true, false) => (away.as_str(), dim),
             (false, _) => (talk.input.as_str(), ink),
         };
@@ -3348,7 +3385,7 @@ impl Ui {
                 let spans = [(0..numbered, accent), (numbered..text.len(), ink)];
                 lines.push(styled_line(text, &attrs, &spans));
             }
-            let hint = "y allows, n refuses, Esc leaves it".to_owned();
+            let hint = "y allow   n refuse   Esc skip".to_owned();
             let spans = [(0..hint.len(), dim)];
             lines.push(styled_line(hint, &attrs, &spans));
             let (buffer, tall) = lay(fonts, lines);
@@ -3393,12 +3430,88 @@ impl Ui {
             below = y - inner;
         }
 
-        // Between: what was said and done, the latest at the bottom.
+        // Between: what was said and done, the latest at the bottom. Laid
+        // out when it changes, not for every frame.
+        let key = (talk.version, text_width as u32, (scale * 100.0) as u32);
+        if !(self.agent_said.as_ref()).is_some_and(|said| said.key == key) {
+            let (lines, marks) = self.said_lines(talk);
+            let mut buffer = Buffer::new(fonts, metrics);
+            let wrap = Wrap::WordOrGlyph;
+            set_lines(&mut buffer, fonts, metrics, Some(text_width), wrap, lines);
+            let tall: f32 = buffer.layout_runs().map(|run| run.line_height).sum();
+            self.agent_said = Some(Said {
+                key,
+                buffer,
+                tall,
+                marks,
+                placed: placed(0.0, whole),
+            });
+        }
+        let Some(said) = self.agent_said.as_mut() else {
+            return;
+        };
+        let room = (below - above).max(line_px);
+        // Scrolled back by no more than there is to scroll back through.
+        self.agent_scroll = (self.agent_scroll)
+            .clamp(0.0, (said.tall - room).max(0.0))
+            .round();
+        let y = match said.tall <= room {
+            true => above,
+            false => below - said.tall + self.agent_scroll,
+        }
+        .round();
+        let clip = [left + border, above, left + width, below];
+        said.placed = placed(y, clip);
+        // Behind code, a panel of its own; and a rule where one is drawn.
+        let (code, rule) = (self.theme.panel, self.theme.panel_border);
+        for run in said.buffer.layout_runs() {
+            let (from, to) = (y + run.line_top, y + run.line_top + run.line_height);
+            let mark = said.marks.get(run.line_i).copied().unwrap_or(Mark::None);
+            if mark == Mark::None || to <= above || from >= below {
+                continue;
+            }
+            let (from, to) = (from.max(above), to.min(below));
+            match mark {
+                Mark::Code => self.quads.push(Quad {
+                    x: text_left - inner * 0.5,
+                    y: from,
+                    w: text_width + inner,
+                    h: to - from,
+                    color: code,
+                }),
+                Mark::Rule => self.quads.push(Quad {
+                    x: text_left,
+                    y: ((from + to) / 2.0).round(),
+                    w: text_width,
+                    h: border,
+                    color: rule,
+                }),
+                Mark::None => {}
+            }
+        }
+    }
+
+    /// The lines of a conversation, ready to lay out, each with what is
+    /// drawn behind it. What the agent said is Markdown, and is shown as
+    /// Markdown is in a note: headings, emphasis, lists, quotations, code in
+    /// its colours. What was said to it, and what it thought, are as
+    /// written.
+    fn said_lines(&self, talk: &Talk) -> (Vec<BufferLine>, Vec<Mark>) {
+        let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
+        let (ink, dim, accent, warning) = (
+            self.theme.text,
+            self.theme.dim,
+            self.theme.accent,
+            self.theme.warning,
+        );
+        let (good, bad) = (self.theme.code, self.theme.error);
         let mut lines: Vec<BufferLine> = Vec::new();
+        let mut marks: Vec<Mark> = Vec::new();
         let said = talk.entries.len().saturating_sub(200);
         for entry in &talk.entries[said..] {
             if !lines.is_empty() {
                 lines.push(styled_line(String::new(), &attrs, &[]));
+                marks.push(Mark::None);
             }
             let mut plain = |text: &str, color: Rgba, lead: &str| {
                 for (index, line) in text.trim_end().split('\n').enumerate() {
@@ -3406,13 +3519,55 @@ impl Ui {
                     let text = format!("{lead}{}", line.trim_end_matches('\r'));
                     let spans = [(0..lead.len(), accent), (lead.len()..text.len(), color)];
                     lines.push(styled_line(text, &attrs, &spans));
+                    marks.push(Mark::None);
                 }
             };
             match entry {
                 Entry::You(text) => plain(text, ink, "\u{203a} "),
-                Entry::Agent(text) => plain(text, ink, ""),
                 Entry::Thought(text) => plain(text, dim, ""),
                 Entry::Note(text) => plain(text, warning, ""),
+                Entry::Agent(text) => {
+                    let mut block = Block::default();
+                    for source in text.trim_end().split('\n') {
+                        let source = source.trim_end_matches('\r');
+                        let shown = markdown::render_line(source, &mut block, true);
+                        // The lines that open and close a block of code
+                        // are its edges, not something to read.
+                        let fence = shown.kind == LineKind::Fence;
+                        let mark = match shown.kind {
+                            LineKind::Fence | LineKind::Code => Mark::Code,
+                            LineKind::Rule => Mark::Rule,
+                            _ => Mark::None,
+                        };
+                        let heading = matches!(shown.kind, LineKind::Heading(_));
+                        let base = match heading {
+                            true => attrs.clone().weight(Weight::BOLD),
+                            false => attrs.clone(),
+                        };
+                        let mut styles = AttrsList::new(&base.clone().color(to_color(ink)));
+                        for span in shown.spans.iter().filter(|_| !fence) {
+                            let mut style = base
+                                .clone()
+                                .color(to_color(self.theme.tone(span.style.tone)));
+                            if span.style.bold {
+                                style = style.weight(Weight::BOLD);
+                            }
+                            if span.style.italic {
+                                style = style.style(Style::Italic);
+                            }
+                            if span.range.end <= shown.text.len() {
+                                styles.add_span(span.range.clone(), &style);
+                            }
+                        }
+                        let text = match fence || shown.kind == LineKind::Rule {
+                            true => " ".to_owned(),
+                            false => shown.text,
+                        };
+                        let (ending, shaping) = (LineEnding::Lf, Shaping::Advanced);
+                        lines.push(BufferLine::new(text, ending, styles, shaping));
+                        marks.push(mark);
+                    }
+                }
                 Entry::Tool {
                     title,
                     status,
@@ -3439,30 +3594,11 @@ impl Ui {
                     }
                     let spans = [(0..mark.len(), color), (mark.len()..text.len(), dim)];
                     lines.push(styled_line(text, &attrs, &spans));
+                    marks.push(Mark::None);
                 }
             }
         }
-        if lines.is_empty() {
-            let text = match talk.status {
-                Status::Starting => "Starting the agent\u{2026}",
-                _ => "Nothing has been said yet.",
-            };
-            lines.push(styled_line(
-                text.to_owned(),
-                &attrs,
-                &[(0..text.len(), dim)],
-            ));
-        }
-        let (buffer, tall) = lay(fonts, lines);
-        let room = (below - above).max(line_px);
-        // Scrolled back by no more than there is to scroll back through.
-        self.agent_scroll = self.agent_scroll.clamp(0.0, (tall - room).max(0.0)).round();
-        let y = match tall <= room {
-            true => above,
-            false => below - tall + self.agent_scroll,
-        };
-        let clip = [left + border, above, left + width, below];
-        self.agent_text.push((buffer, placed(y.round(), clip)));
+        (lines, marks)
     }
 
     /// The Space menu: a strip above the status line listing each quick
@@ -3477,8 +3613,11 @@ impl Ui {
         let column_width = across * ADVANCE_EM * font_px;
         let columns = (((self.width - 2.0 * inner) / column_width).floor() as usize).clamp(1, 4);
         let rows = menu.entries.len().div_ceil(columns);
+        // A group says what it is, over what is in it; the menu itself
+        // has no need to.
+        let head = usize::from(!menu.title.is_empty());
 
-        let height = inner * 2.0 + row * (rows + 1) as f32;
+        let height = inner * 2.0 + row * (rows + head) as f32;
         let top = self.height - status_height - height;
         let border = self.scale.round().max(1.0);
         self.overlay_frame = Some([0.0, top, self.width, top + height]);
@@ -3502,10 +3641,7 @@ impl Ui {
         let clip = [0.0, top, self.width, top + height];
 
         let mut title = Buffer::new(fonts, metrics);
-        let heading = match menu.at_root() {
-            true => menu.title.clone(),
-            false => format!("{}     Backspace goes back", menu.title),
-        };
+        let heading = menu.title.clone();
         let spans = [(0..heading.len(), self.theme.dim)];
         set_lines(
             &mut title,
@@ -3540,7 +3676,7 @@ impl Ui {
                     (0..entry.key.len(), self.theme.accent),
                 ];
                 lines.push(styled_line(text, &attrs, &spans));
-                let y = top + inner + row * (at + 1) as f32;
+                let y = top + inner + row * (at + head) as f32;
                 let rect = [x - 4.0 * self.scale, y, x + column_width - font_px, y + row];
                 if self.pointed(&rect) {
                     self.overlay_quads.push(Quad {
@@ -3565,7 +3701,7 @@ impl Ui {
                 buffer,
                 Placed {
                     x,
-                    y: top + inner + row,
+                    y: top + inner + row * head as f32,
                     clip: column_clip,
                 },
             ));
@@ -3949,6 +4085,15 @@ impl Ui {
             color: self.theme.dim,
         }));
         base.extend(placed(&self.agent_text));
+        if let Some(said) = self.agent_said.as_ref().filter(|_| self.agent_width > 0.0) {
+            base.push(TextBlock {
+                buffer: &said.buffer,
+                x: said.placed.x,
+                y: said.placed.y,
+                clip: said.placed.clip,
+                color: self.theme.text,
+            });
+        }
         if let Some(Room {
             message: Some((buffer, placed)),
             ..

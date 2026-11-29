@@ -387,10 +387,7 @@ fn a_new_note_starts_from_a_preset_with_its_labels() {
     let Overlay::Input(input) = ws.overlay() else {
         panic!("not asked for a name")
     };
-    assert_eq!(
-        input.title,
-        "Name the new note (it starts from \"meeting\")"
-    );
+    assert_eq!(input.title, "New note (meeting)");
     ws.feed("work/Weekly sync<CR>");
     assert_eq!(ws.tab().path, "work/Weekly sync.md");
     let text = ws.tab().editor.text();
@@ -476,13 +473,14 @@ fn settings_are_changed_from_one_page() {
             .unwrap_or_else(|| panic!("no {name}"));
         (item.detail.clone(), item.checked)
     };
-    assert_eq!(state(&ws, "Spell check"), ("on".to_owned(), Some(true)));
+    // (Whether a thing is on is said by its mark, and nothing else.)
+    assert_eq!(state(&ws, "Spell check"), (String::new(), Some(true)));
     assert_eq!(state(&ws, "Text size").0, "15");
-    assert_eq!(state(&ws, "Font").0, "the one that comes with folio");
+    assert_eq!(state(&ws, "Font").0, "built in");
 
     // Choosing a switch flips it, and the page stays up to change more.
     ws.feed("<Down><CR>");
-    assert_eq!(state(&ws, "Spell check"), ("off".to_owned(), Some(false)));
+    assert_eq!(state(&ws, "Spell check"), (String::new(), Some(false)));
     assert!(!ws.settings().spelling);
 
     // Text size goes up and down with the arrows, or its buttons.
@@ -497,10 +495,7 @@ fn settings_are_changed_from_one_page() {
     // The font is chosen from those there are, and the page comes back.
     ws.feed("<C-u>font<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Fonts));
-    assert_eq!(
-        rows(&ws),
-        ["The one that comes with folio", "Cascadia Mono", "Consolas"]
-    );
+    assert_eq!(rows(&ws), ["Built in", "Cascadia Mono", "Consolas"]);
     ws.feed("cons<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Settings));
     assert_eq!(ws.view().font, "Consolas");

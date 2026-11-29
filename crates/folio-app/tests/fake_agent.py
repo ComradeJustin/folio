@@ -7,6 +7,8 @@ standard input and output, and does a few fixed things when told to.
     slow       thinks until it is told to stop
     spawn      starts another program, which outlives the answer, and says
                which it is
+    which      says which model and effort are chosen
+    markdown   answers in Markdown
 """
 import json
 import os
@@ -14,6 +16,29 @@ import queue
 import subprocess
 import sys
 import threading
+
+# What can be chosen about a session, and what is. Given `older`, it is said
+# the way the protocol had it before: the models apart, and nothing else.
+OLDER = "older" in sys.argv[1:]
+MODELS = [("small", "Small"), ("big", "Big")]
+EFFORTS = [("low", "Low"), ("high", "High")]
+chosen = {"model": "small", "effort": "low"}
+
+
+def options():
+    def option(ident, name, category, values):
+        offered = [{"value": value, "name": named, "description": named + " it is"} for value, named in values]
+        return {
+            "id": ident,
+            "name": name,
+            "category": category,
+            "type": "select",
+            "currentValue": chosen[ident],
+            "options": offered,
+        }
+
+    return [option("model", "Model", "model", MODELS), option("effort", "Effort", "thought_level", EFFORTS)]
+
 
 out_lock = threading.Lock()
 answers = {}
@@ -103,6 +128,11 @@ def turn(ident, params):
         update(session, {"sessionUpdate": "agent_thought_chunk", "content": thought})
         reason = "cancelled" if stop.wait(30) else "end_turn"
         stop.clear()
+    elif text == "which":
+        say(session, "model %s, effort %s" % (chosen["model"], chosen["effort"]))
+    elif text == "markdown":
+        say(session, "## What I found\n\nSome **bold** words, some `code`, and a list:\n\n")
+        say(session, "- one\n- two\n\n```python\nprint(\"hello\")  # said\n```\n\n---\nThe end.\n")
     else:
         say(session, "You said: " + text)
         say(session, " (about " + ", ".join(links) + ")")
@@ -121,7 +151,27 @@ for line in sys.stdin:
         servers = [server["name"] for server in message["params"]["mcpServers"]]
         sys.stderr.write("tools from: %s\n" % ", ".join(servers))
         sys.stderr.flush()
-        send({"jsonrpc": "2.0", "id": message["id"], "result": {"sessionId": "session-1"}})
+        opened = {"sessionId": "session-1"}
+        if OLDER:
+            opened["models"] = {
+                "currentModelId": chosen["model"],
+                "availableModels": [{"modelId": value, "name": name} for value, name in MODELS],
+            }
+        else:
+            opened["configOptions"] = options()
+        send({"jsonrpc": "2.0", "id": message["id"], "result": opened})
+    elif method == "session/set_config_option" and not OLDER:
+        params = message["params"]
+        known = dict(MODELS if params["configId"] == "model" else EFFORTS)
+        if params["configId"] in chosen and params["value"] in known:
+            chosen[params["configId"]] = params["value"]
+            send({"jsonrpc": "2.0", "id": message["id"], "result": {"configOptions": options()}})
+        else:
+            error = {"code": -32602, "message": "Invalid params", "data": "no such choice"}
+            send({"jsonrpc": "2.0", "id": message["id"], "error": error})
+    elif method == "session/set_model" and OLDER:
+        chosen["model"] = message["params"]["modelId"]
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
     elif method == "session/prompt":
         threading.Thread(target=turn, args=(message["id"], message["params"]), daemon=True).start()
     elif method == "session/cancel":

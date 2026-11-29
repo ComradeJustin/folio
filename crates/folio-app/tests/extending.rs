@@ -172,7 +172,7 @@ fn a_vault_has_commands_of_its_own() {
     assert!(
         listed
             .iter()
-            .any(|(name, keys)| name == "Find or create a note" && keys == "Space f, Ctrl-P")
+            .any(|(name, keys)| name == "Find note" && keys == "Space f, Ctrl-P")
     );
 
     // It is told where it is; what it prints can go at the end of the note,
@@ -249,13 +249,9 @@ fn keys_do_what_the_vault_says() {
         .iter()
         .map(|entry| (entry.key.as_str(), entry.label.as_str()))
         .collect();
-    assert!(shown.contains(&("x", "Find or create a note")));
-    assert!(shown.contains(&("T", "Deleted notes: bring one back")));
-    assert!(
-        !shown
-            .iter()
-            .any(|(_, label)| *label == "Tick or untick a checkbox")
-    );
+    assert!(shown.contains(&("x", "Find note")));
+    assert!(shown.contains(&("T", "Note: trash")));
+    assert!(!shown.iter().any(|(_, label)| *label == "Tick checkbox"));
     assert!(
         !shown.iter().any(|(key, _)| *key == "y"),
         "what means nothing is left out"

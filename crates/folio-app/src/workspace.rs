@@ -386,6 +386,9 @@ pub struct Workspace {
     registry: Option<Registry>,
     /// Whether another vault has been gone to since the frontend last asked.
     vault_changed: bool,
+    /// Whether the list of agents was come to from the settings, to go
+    /// back to them.
+    agents_from_settings: bool,
 }
 
 /// One of the vault's own commands, run: the note it was run on, what is to
@@ -436,6 +439,7 @@ impl Workspace {
             customs: channel(),
             registry: None,
             vault_changed: false,
+            agents_from_settings: false,
         };
         // What was switched on and off the last time this vault was open.
         workspace.settings = Settings::load(workspace.session.root());
@@ -803,7 +807,7 @@ impl Workspace {
     /// opened.
     fn start_run(&mut self, index: usize, anchor: Anchor, queue: VecDeque<Anchor>, opening: bool) {
         if self.tabs[index].running.is_some() {
-            return self.message("Code is still running here; Space k stops it");
+            return self.message("Code is still running");
         }
         let tab = &self.tabs[index];
         let text = tab.editor.text();
@@ -821,7 +825,7 @@ impl Workspace {
         };
         let Some(runner) = run::runner_for(&block.language, &self.settings.run) else {
             return self.message(match block.language.as_str() {
-                "" => "This block does not say what language it is".to_owned(),
+                "" => "No language on this block".to_owned(),
                 language => format!("Nothing here runs {language}"),
             });
         };
@@ -1057,8 +1061,8 @@ impl Workspace {
         tab.shown_version += 1;
         self.after_editor(None);
         self.message(match keep {
-            true => "What this block prints is kept in the note",
-            false => "What this block prints is shown, and not kept in the note",
+            true => "This block's output is kept",
+            false => "This block's output is only shown",
         });
     }
 
@@ -1089,7 +1093,7 @@ impl Workspace {
         self.message(if self.settings.spelling {
             "The dictionary is still being read"
         } else {
-            "Spell check is off; Space z turns it on"
+            "Spell check is off"
         });
     }
 
@@ -1286,7 +1290,7 @@ impl Workspace {
     /// `]d` and `[d`: the next thing found wrong, or the one before.
     fn go_to_problem(&mut self, forward: bool) {
         if !self.settings.checking {
-            return self.message("Code is not being checked; the settings turn that on");
+            return self.message("Code checking is off");
         }
         let tab = self.tab();
         let here = tab.editor.line_col();
@@ -1731,13 +1735,62 @@ impl Workspace {
         }
     }
 
+    /// List the values one of the agent's settings can have (its models,
+    /// say), the one it has marked and selected.
+    fn choose_agent_value(&mut self, id: &str) {
+        let settings = self.talk.iter().flat_map(|talk| &talk.settings);
+        let Some(setting) = settings.into_iter().find(|setting| setting.id == id) else {
+            return;
+        };
+        let item = |offer: &crate::agent::Offer| {
+            let action = Action::SetAgentValue {
+                id: id.to_owned(),
+                value: offer.value.clone(),
+            };
+            Item::new(offer.name.clone(), offer.about.clone(), action)
+                .checked(offer.value == setting.current)
+        };
+        let mut picker = Picker::new(
+            PickerKind::AgentValues,
+            setting.values.iter().map(item).collect(),
+        );
+        picker.named = Some(setting.name.clone());
+        let current = |offer: &crate::agent::Offer| offer.value == setting.current;
+        picker.selected = setting.values.iter().position(current).unwrap_or(0);
+        self.overlay = Overlay::Picker(picker);
+    }
+
+    /// Have one of the agent's settings be a value, now and whenever this
+    /// agent is started again.
+    fn set_agent_value(&mut self, id: String, value: String) {
+        let Some(talk) = self.talk.as_ref() else {
+            return self.message("No agent running");
+        };
+        if !(talk.link.as_ref()).is_some_and(|link| link.set(&id, &value)) {
+            return self.message("No agent running");
+        }
+        let setting = talk.settings.iter().find(|setting| setting.id == id);
+        let said = setting.map(|setting| {
+            let offer = setting.values.iter().find(|offer| offer.value == value);
+            let named = offer.map_or(value.as_str(), |offer| offer.name.as_str());
+            format!("{}: {named}", setting.name)
+        });
+        let agent = talk.spec.clone();
+        let chosen = self.settings.agent_choices.entry(agent).or_default();
+        chosen.insert(id, value);
+        self.save_settings();
+        if let Some(said) = said {
+            self.message(said);
+        }
+    }
+
     /// Put back what another writer last changed in the note being shown,
     /// if it is still as they left it. It is put back as a change of one's
     /// own, which `u` undoes like any other.
     fn undo_others(&mut self) {
         let tab = &mut self.tabs[self.active];
         let Some(change) = tab.others.pop() else {
-            return self.message("Nobody else has changed this note lately");
+            return self.message("Nothing of anyone else's to undo");
         };
         let editor = &mut tab.editor;
         let length = editor.rope().len_chars();
@@ -1752,9 +1805,7 @@ impl Workspace {
             .filter(|(start, end)| start <= end && *end <= length);
         let unchanged = place.filter(|(start, end)| editor.rope().slice(*start..*end) == change.is);
         let Some((start, end)) = unchanged else {
-            return self.message(format!(
-                "What {who} wrote has been changed since, and is left as it is"
-            ));
+            return self.message(format!("{who}'s change has been edited since"));
         };
         editor.replace_range(start, end, &change.was);
         self.after_editor(None);
@@ -1778,9 +1829,7 @@ impl Workspace {
         let wanted = &self.settings.agent;
         let mut known = self.settings.agents.iter();
         let Some(spec) = known.find(|spec| spec.name == *wanted).cloned() else {
-            return self.message(format!(
-                "There is no agent called {wanted}: the settings say which there are"
-            ));
+            return self.message(format!("No agent called {wanted}"));
         };
         // The agent is given the vault's own tools, so that what it writes
         // goes through the vault like anyone else's writing, under its name.
@@ -1801,7 +1850,9 @@ impl Workspace {
             Some(talk) => {
                 talk.link = Some(link);
                 talk.status = Status::Starting;
+                talk.spec = spec.name.clone();
                 talk.agent = spec.name;
+                talk.settings.clear();
                 talk.note("Started again.");
             }
             None => {
@@ -1888,6 +1939,20 @@ impl Workspace {
         };
         let mut asked = Vec::new();
         for event in events {
+            // What was chosen for this agent before is chosen again, ahead
+            // of anything that is said to it.
+            if matches!(event, Asked::Ready(_)) {
+                let chosen = self.settings.agent_choices.get(&talk.spec);
+                for (id, value) in chosen.into_iter().flatten() {
+                    let can = |setting: &crate::agent::Setting| {
+                        let offered = setting.values.iter().any(|offer| offer.value == *value);
+                        setting.id == *id && setting.current != *value && offered
+                    };
+                    if let (true, Some(link)) = (talk.settings.iter().any(can), &talk.link) {
+                        link.set(id, value);
+                    }
+                }
+            }
             asked.extend(talk.take(event));
         }
         // What it asks of the vault, the vault answers.
@@ -2177,7 +2242,7 @@ impl Workspace {
 
     fn switch_vault(&mut self, root: &Path) {
         if vaults::same(root, self.session.root()) {
-            return self.message(format!("{} is the vault that is open", vaults::name(root)));
+            return self.message(format!("{} is already open", vaults::name(root)));
         }
         let opened = (|| -> anyhow::Result<Workspace> {
             let root = vaults::prepare(root)?;
@@ -2206,7 +2271,7 @@ impl Workspace {
         let name = vaults::name(next.session.root());
         let left = std::mem::replace(self, next);
         left.shutdown();
-        self.message(format!("This is the vault {name}"));
+        self.message(format!("Vault: {name}"));
     }
 
     /// Open the folder whose path was typed: one that is there, or a new
@@ -2216,10 +2281,7 @@ impl Workspace {
             return self.message("A vault needs a folder");
         };
         if !new && !root.is_dir() {
-            return self.message(format!(
-                "There is no folder {}; a new vault makes one",
-                root.display()
-            ));
+            return self.message(format!("No folder {}", root.display()));
         }
         self.switch_vault(&root);
     }
@@ -2232,7 +2294,7 @@ impl Workspace {
         let mut items = vec![
             Item::new(
                 vaults::name(here),
-                format!("open now   {}", vaults::shown(here)),
+                vaults::shown(here),
                 Action::OpenVault(here.to_path_buf()),
             )
             .checked(true),
@@ -2244,7 +2306,7 @@ impl Workspace {
             let place = vaults::shown(&vault.path);
             let detail = match vault.exists() {
                 true => place,
-                false => format!("not there now   {place}"),
+                false => format!("missing   {place}"),
             };
             items.push(
                 Item::new(vault.name(), detail, Action::OpenVault(vault.path.clone()))
@@ -2253,13 +2315,13 @@ impl Workspace {
             );
         }
         items.push(Item::new(
-            "Open a folder as a vault\u{2026}",
-            "any folder of notes: they are left as they are",
+            "Open folder\u{2026}",
+            "",
             Action::AskVault { new: false },
         ));
         items.push(Item::new(
             "New vault\u{2026}",
-            "a new folder to keep notes in",
+            "",
             Action::AskVault { new: true },
         ));
         items
@@ -2406,31 +2468,49 @@ impl Workspace {
                         // It goes on with what it is doing, out of sight.
                         true => {
                             let keys = self.agent_keys();
-                            self.message(format!(
-                                "The agent's panel is hidden; {} shows it, {} ends the session",
-                                keys.hide, keys.end
-                            ));
+                            self.message(format!("Agent hidden ({} shows it)", keys.hide));
                         }
                         false => self.leave_typing(),
                     }
                 }
                 None => {
                     let keys = self.agent_keys();
-                    self.message(format!(
-                        "No agent has been started; {} starts one",
-                        keys.talk
-                    ));
+                    self.message(format!("No agent running ({} starts one)", keys.talk));
                 }
             },
-            Command::ChooseAgent => self.open_picker(PickerKind::Agents),
+            Command::ChooseAgent => {
+                self.agents_from_settings = false;
+                self.open_picker(PickerKind::Agents);
+            }
+            Command::ChooseModel => {
+                let model = (self.talk.as_ref()).and_then(|talk| talk.setting("model"));
+                match (model.map(|model| model.id.clone()), &self.talk) {
+                    (Some(id), _) => self.choose_agent_value(&id),
+                    (None, Some(talk)) if talk.status == Status::Starting => {
+                        self.message("The agent is still starting")
+                    }
+                    (None, Some(_)) => self.message("This agent offers no models"),
+                    (None, None) => self.message("No agent running"),
+                }
+            }
+            Command::AgentOptions => match &self.talk {
+                Some(talk) if !talk.settings.is_empty() => {
+                    self.open_picker(PickerKind::AgentSettings)
+                }
+                Some(talk) if talk.status == Status::Starting => {
+                    self.message("The agent is still starting")
+                }
+                Some(_) => self.message("This agent offers nothing to choose"),
+                None => self.message("No agent running"),
+            },
             Command::Vaults => self.open_picker(PickerKind::Vaults),
             Command::ToggleSmoothScroll => {
                 self.settings.smooth_scroll = !self.settings.smooth_scroll;
                 self.save_settings();
                 self.message(if self.settings.smooth_scroll {
-                    "The view glides to where it is going"
+                    "Smooth scrolling on"
                 } else {
-                    "The view jumps to where it is going"
+                    "Smooth scrolling off"
                 });
             }
             Command::StopAgent => match self.talk.take() {
@@ -2440,7 +2520,7 @@ impl Workspace {
                     }
                     self.message(format!("Ended the session with {}", talk.agent));
                 }
-                None => self.message("No agent has been started"),
+                None => self.message("No agent running"),
             },
             Command::MoveNote => {
                 self.from_page = false;
@@ -2452,9 +2532,9 @@ impl Workspace {
                 // What has changed meanwhile is looked over afresh.
                 self.tabs.iter_mut().for_each(|tab| tab.asked = None);
                 self.message(if self.settings.checking {
-                    "Code is checked as it is written"
+                    "Code checking on"
                 } else {
-                    "Code is not checked"
+                    "Code checking off"
                 });
             }
             Command::ToggleAutocorrect => {
@@ -2464,27 +2544,27 @@ impl Workspace {
                     self.read_dictionary();
                 }
                 self.message(if self.settings.autocorrect {
-                    "Slips in spelling are put right as they are typed"
+                    "Autocorrect on"
                 } else {
-                    "Spelling is left as it is typed"
+                    "Autocorrect off"
                 });
             }
             Command::ToggleKeepOutput => {
                 self.settings.keep_output = !self.settings.keep_output;
                 self.save_settings();
                 self.message(if self.settings.keep_output {
-                    "What code prints is kept in the note"
+                    "Output is kept in the note"
                 } else {
-                    "What code prints is shown, and not kept in the note"
+                    "Output is only shown"
                 });
             }
             Command::ToggleRunOnOpen => {
                 self.settings.run_on_open = !self.settings.run_on_open;
                 self.save_settings();
                 self.message(if self.settings.run_on_open {
-                    "Code whose output is not kept runs when its note is opened"
+                    "Run on open on"
                 } else {
-                    "Code runs only when asked to"
+                    "Run on open off"
                 });
             }
             Command::TogglePanel => {
@@ -2517,9 +2597,9 @@ impl Workspace {
                 self.settings.suggestions = !self.settings.suggestions;
                 self.save_settings();
                 self.message(if self.settings.suggestions {
-                    "Suggestions while typing on"
+                    "Suggestions on"
                 } else {
-                    "Suggestions while typing off"
+                    "Suggestions off"
                 });
             }
             Command::Reference => {
@@ -3017,22 +3097,31 @@ impl Workspace {
             | PickerKind::Folders
             | PickerKind::Confirm => Vec::new(),
             PickerKind::Agents => {
-                let agents = self.settings.agents.iter();
                 let current = &self.settings.agent;
+                let agents = self.settings.agents.iter();
                 agents
                     .map(|spec| {
-                        let command = format!("{} {}", spec.command, spec.args.join(" "));
-                        Item::new(
-                            spec.name.clone(),
-                            command,
-                            Action::SetAgent(spec.name.clone()),
-                        )
-                        .checked(spec.name == *current)
+                        Item::new(spec.name.clone(), "", Action::SetAgent(spec.name.clone()))
+                            .checked(spec.name == *current)
                     })
                     .collect()
             }
             PickerKind::Problems => self.problem_items(),
             PickerKind::Vaults => self.vault_items(),
+            // (The values of one are listed by what chooses it.)
+            PickerKind::AgentValues => Vec::new(),
+            PickerKind::AgentSettings => {
+                let settings = self.talk.iter().flat_map(|talk| &talk.settings);
+                settings
+                    .map(|setting| {
+                        Item::new(
+                            setting.name.clone(),
+                            setting.value_name().to_owned(),
+                            Action::AgentSetting(setting.id.clone()),
+                        )
+                    })
+                    .collect()
+            }
             PickerKind::Trash => match self.trash_items() {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
@@ -3075,8 +3164,8 @@ impl Workspace {
                 names
                     .map(|name| {
                         let about = match name.as_str() {
-                            "dark" | "light" => "comes with folio",
-                            _ => "one of this vault's own",
+                            "dark" | "light" => "",
+                            _ => "this vault's",
                         };
                         Item::new(name.clone(), about, Action::SetTheme(name.clone()))
                             .checked(name == *current)
@@ -3487,7 +3576,12 @@ impl Workspace {
                     self.overlay = Overlay::Picker(picker);
                 }
             }
-            Action::OpenPicker(kind) => self.open_picker(kind),
+            Action::OpenPicker(kind) => {
+                self.agents_from_settings = picker.kind == PickerKind::Settings;
+                self.open_picker(kind);
+            }
+            Action::AgentSetting(id) => self.choose_agent_value(&id),
+            Action::SetAgentValue { id, value } => self.set_agent_value(id, value),
             Action::OpenVault(root) => self.switch_vault(&root),
             Action::ForgetVault(root) => {
                 if let Some(registry) = &self.registry {
@@ -3495,7 +3589,7 @@ impl Workspace {
                 }
                 self.open_picker(PickerKind::Vaults);
                 self.message(format!(
-                    "{} is off the list; the folder is as it was",
+                    "Forgot {} (its folder is untouched)",
                     vaults::name(&root)
                 ));
             }
@@ -3506,8 +3600,8 @@ impl Workspace {
                 let from = vaults::home()
                     .map_or(String::new(), |home| format!("{}{stroke}", home.display()));
                 let title = match new {
-                    true => "A folder for the new vault (Tab carries the path on)",
-                    false => "The folder to open as a vault (Tab carries the path on)",
+                    true => "New vault: its folder",
+                    false => "Open folder as a vault",
                 };
                 self.overlay = Overlay::Input(InputBox {
                     title: title.to_owned(),
@@ -3520,7 +3614,7 @@ impl Workspace {
                 // in one.
                 let within = self.new_in.take().filter(|folder| !folder.is_empty());
                 self.overlay = Overlay::Input(InputBox {
-                    title: format!("Name the new note (it starts from \"{preset}\")"),
+                    title: format!("New note ({preset})"),
                     text: within.map_or(String::new(), |folder| format!("{folder}/")),
                     purpose: Purpose::NewNote { preset },
                 });
@@ -3651,9 +3745,20 @@ impl Workspace {
             }
             Action::Custom(index) => self.run_custom(index),
             Action::SetAgent(name) => {
+                // Another agent is another conversation: the one that was
+                // being talked to is done with.
+                let another = (self.talk.as_ref()).is_some_and(|talk| talk.spec != name);
+                if let Some(talk) = self.talk.take_if(|_| another)
+                    && let Some(link) = &talk.link
+                {
+                    link.stop();
+                }
                 self.settings.agent = name;
                 self.save_settings();
-                self.open_picker(PickerKind::Settings);
+                match self.agents_from_settings {
+                    true => self.open_picker(PickerKind::Settings),
+                    false => self.open_agent(),
+                }
             }
             Action::Restore(id) => match self.session.restore(id) {
                 Ok(path) => {
@@ -3784,23 +3889,9 @@ impl Workspace {
         notes.sort_by_key(|note| note.path.as_str().to_lowercase());
         let here = self.browsing.as_str();
         let all = folders::all(self.session.root(), notes.iter().map(|note| &note.path));
-        let within = |text: &str| match here {
-            "" => text.to_owned(),
-            here => format!("{text}, in {here}"),
-        };
         let mut items = vec![
-            Item::new(
-                "+ New note",
-                within("choose what it starts from"),
-                Action::NewNoteHere,
-            )
-            .when(When::Browsing),
-            Item::new(
-                "+ New folder",
-                within("somewhere to keep notes together"),
-                Action::NewFolder,
-            )
-            .when(When::Browsing),
+            Item::new("+ New note", "", Action::NewNoteHere).when(When::Browsing),
+            Item::new("+ New folder", "", Action::NewFolder).when(When::Browsing),
         ];
         // What has been deleted is a place to look in too, from the top.
         let deleted = self.session.trash().map_or(0, |notes| notes.len());
@@ -3895,16 +3986,16 @@ impl Workspace {
     /// What can be switched and chosen, as it stands.
     fn settings_items(&self) -> Vec<Item> {
         let settings = &self.settings;
+        // (Whether a thing is on is said by its mark, and only by that.)
         let switch = |name: &'static str, on: bool, command: Command| {
-            Item::new(name, if on { "on" } else { "off" }, Action::Run(command)).checked(on)
+            Item::new(name, "", Action::Run(command)).checked(on)
         };
         let numbers = match settings.numbers {
-            Numbers::Off => "off",
-            Numbers::On => "on",
-            Numbers::Relative => "relative to the cursor",
+            Numbers::Relative => "relative",
+            _ => "",
         };
         let font = match settings.font.as_str() {
-            "" => "the one that comes with folio",
+            "" => "built in",
             font => font,
         };
         vec![
@@ -3912,43 +4003,35 @@ impl Workspace {
                 .checked(settings.numbers != Numbers::Off),
             switch("Spell check", settings.spelling, Command::ToggleSpelling),
             switch(
-                "Suggestions while typing",
+                "Suggestions",
                 settings.suggestions,
                 Command::ToggleSuggestions,
             ),
             switch(
-                "Spelling corrected while typing",
+                "Autocorrect",
                 settings.autocorrect,
                 Command::ToggleAutocorrect,
             ),
+            switch("Code checking", settings.checking, Command::ToggleChecking),
             switch(
-                "Code checked as it is written",
-                settings.checking,
-                Command::ToggleChecking,
+                "Keep code output",
+                settings.keep_output,
+                Command::ToggleKeepOutput,
             ),
-            Item::new(
-                "What code prints",
-                match settings.keep_output {
-                    true => "kept in the note",
-                    false => "only shown, not kept in the note",
-                },
-                Action::Run(Command::ToggleKeepOutput),
-            )
-            .checked(settings.keep_output),
             switch(
-                "Code run when a note opens",
+                "Run on open",
                 settings.run_on_open,
                 Command::ToggleRunOnOpen,
             ),
             switch(
-                "Markdown shown rendered",
+                "Rendered Markdown",
                 settings.rendered,
                 Command::ToggleRendered,
             ),
             switch("Side panel", settings.panel, Command::TogglePanel),
             switch("Typst preview", settings.preview, Command::TogglePreview),
             switch(
-                "The view glides when it moves",
+                "Smooth scrolling",
                 settings.smooth_scroll,
                 Command::ToggleSmoothScroll,
             ),
@@ -3971,7 +4054,7 @@ impl Workspace {
             .button("smaller", Action::Resize(-1))
             .button("larger", Action::Resize(1)),
             Item::new(
-                "New notes start from",
+                "Default preset",
                 settings.preset.clone(),
                 Action::OpenPicker(PickerKind::Presets),
             ),
@@ -3981,12 +4064,8 @@ impl Workspace {
     /// The typefaces to choose from, the one in use marked.
     fn font_items(&self) -> Vec<Item> {
         let current = &self.settings.font;
-        let own = Item::new(
-            "The one that comes with folio",
-            "JetBrains Mono",
-            Action::SetFont(String::new()),
-        )
-        .checked(current.is_empty());
+        let own = Item::new("Built in", "JetBrains Mono", Action::SetFont(String::new()))
+            .checked(current.is_empty());
         let others = self.fonts.iter().map(|name| {
             Item::new(name.clone(), "", Action::SetFont(name.clone())).checked(name == current)
         });
@@ -4099,7 +4178,7 @@ impl Workspace {
         self.message(match gone {
             true => format!("Deleted {folder}{notes}"),
             false => {
-                format!("Deleted what notes were in {folder}; what else is in it is still there")
+                format!("Deleted the notes in {folder}; other files are left")
             }
         });
     }
@@ -4132,7 +4211,7 @@ impl Workspace {
                 self.active -= 1;
             }
         }
-        self.message(format!("Deleted {path}; it is in the vault's trash"));
+        self.message(format!("Deleted {path} (kept in trash)"));
     }
 
     /// Which note is at a path.
@@ -4192,9 +4271,7 @@ fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
         1 => "a line".to_owned(),
         lines => format!("{lines} lines"),
     };
-    tab.editor.set_message(format!(
-        "{who} changed {changed} here; Space a u puts it back"
-    ));
+    tab.editor.set_message(format!("{who} changed {changed}"));
     tab.others.push(Foreign {
         who,
         at: Instant::now(),

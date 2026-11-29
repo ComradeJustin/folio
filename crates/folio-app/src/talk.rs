@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::agent::{Agent, Choice, Event, ToolUpdate};
+use crate::agent::{Agent, Choice, Event, Setting, ToolUpdate};
 
 /// One thing in the conversation, in the order they happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +69,10 @@ pub struct Keys {
 pub struct Talk {
     /// What the agent is called.
     pub agent: String,
+    /// Which of the agents in the settings it is.
+    pub spec: String,
+    /// What can be chosen about the session: its model, and so on.
+    pub settings: Vec<Setting>,
     pub keys: Keys,
     pub entries: Vec<Entry>,
     /// What it means to do, a step at a time, each with how far it has got.
@@ -91,7 +95,9 @@ pub struct Talk {
 impl Talk {
     pub(crate) fn new(agent: String, link: Agent) -> Talk {
         Talk {
+            spec: agent.clone(),
             agent,
+            settings: Vec::new(),
             keys: Keys::default(),
             entries: Vec::new(),
             plan: Vec::new(),
@@ -122,7 +128,7 @@ impl Talk {
                 self.status = Status::Working;
             }
             Some(_) if self.status != Status::Stopped => self.unsaid.push(blocks),
-            _ => self.note("There is no agent to say it to. Start one again from the menu."),
+            _ => self.note("No agent running."),
         }
     }
 
@@ -154,6 +160,7 @@ impl Talk {
             },
             Event::Tool(update) => self.tool(update),
             Event::Plan(steps) => self.plan = steps,
+            Event::Settings(settings) => self.settings = settings,
             Event::Permission {
                 request,
                 title,
@@ -199,18 +206,24 @@ impl Talk {
                 self.drop_question();
                 self.link = None;
                 let gone = match started {
-                    true => "The agent has gone.",
-                    false => "The agent stopped before it was ready to be talked to.",
+                    true => "The agent stopped.",
+                    false => "The agent could not start.",
                 };
                 let words = crate::agent::last_words(&said);
                 self.entries.push(Entry::Note(match words.is_empty() {
                     true => gone.to_owned(),
-                    false => format!("{gone} It said:\n{}", words.join("\n")),
+                    false => format!("{gone}\n{}", words.join("\n")),
                 }));
             }
             asks @ (Event::Read { .. } | Event::Write { .. }) => return Some(asks),
         }
         None
+    }
+
+    /// The setting of a kind, if the agent has one: `model`, say.
+    pub fn setting(&self, category: &str) -> Option<&Setting> {
+        let of_kind = |setting: &&Setting| setting.category == category;
+        self.settings.iter().find(of_kind)
     }
 
     /// A question the agent is no longer waiting on.

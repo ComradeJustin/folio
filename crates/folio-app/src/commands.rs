@@ -48,6 +48,10 @@ pub enum Command {
     Agent,
     /// Say which agent is talked to.
     ChooseAgent,
+    /// Say which model the agent answers with.
+    ChooseModel,
+    /// What else the agent lets be chosen about a session.
+    AgentOptions,
     /// Put back what another writer (an agent, say) last changed here.
     UndoOthers,
     /// Put the agent's panel out of sight, or bring it back.
@@ -87,11 +91,24 @@ pub const NO_KEY: &str = "";
 /// that no key needs Shift held and the keys of a kind are found together.
 pub const GROUPS: &[(char, &str)] = &[
     ('a', "Agent"),
-    ('n', "Notes"),
-    ('r', "Run code"),
-    ('t', "Switch on or off"),
-    ('w', "Window and tabs"),
+    ('n', "Note"),
+    ('r', "Run"),
+    ('t', "Toggle"),
+    ('w', "Window"),
 ];
+
+/// What a command is called where it is listed in a group: its name
+/// without the group's, which is said once, over the list.
+fn short(name: &str) -> String {
+    let Some((_, rest)) = name.split_once(": ") else {
+        return name.to_owned();
+    };
+    let mut letters = rest.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => name.to_owned(),
+    }
+}
 
 const fn info(
     command: Command,
@@ -109,152 +126,84 @@ const fn info(
 
 /// Every command, in the order the Space menu and the palette list them.
 pub const COMMANDS: &[CommandInfo] = &[
-    info(Command::FindNote, "f", "Find or create a note", "Ctrl-P"),
-    info(Command::SearchNotes, "s", "Search in all notes", ""),
-    info(Command::ManageNotes, "g", "All notes and folders", ""),
-    info(Command::Outline, "h", "Go to a heading", ""),
-    info(Command::Backlinks, "b", "Notes that link here", ""),
-    info(
-        Command::FollowLink,
-        "l",
-        "Follow link under cursor",
-        "Enter, gd",
-    ),
-    info(Command::Back, "o", "Go back", "Ctrl-O"),
-    info(Command::Forward, "i", "Go forward", "Ctrl-I"),
-    info(Command::DailyNote, "d", "Open today's note", ""),
-    info(Command::Capture, "c", "Capture a thought to the inbox", ""),
-    info(
-        Command::ToggleCheckbox,
-        "x",
-        "Tick or untick a checkbox",
-        "",
-    ),
-    info(Command::TogglePanel, "e", "Show or hide the side panel", ""),
-    info(
-        Command::Vaults,
-        "v",
-        "Vaults: open another, or make one",
-        "",
-    ),
-    info(Command::CloseTab, "q", "Close this tab", ":q"),
-    info(
-        Command::ClearHighlight,
-        "/",
-        "Clear search highlight",
-        ":noh",
-    ),
-    info(
-        Command::Reference,
-        "?",
-        "How to write formatting and math",
-        "",
-    ),
-    info(Command::AllCommands, "p", "All commands", ""),
+    info(Command::FindNote, "f", "Find note", "Ctrl-P"),
+    info(Command::SearchNotes, "s", "Search notes", ""),
+    info(Command::ManageNotes, "g", "Notes and folders", ""),
+    info(Command::Outline, "h", "Headings", ""),
+    info(Command::Backlinks, "b", "Backlinks", ""),
+    info(Command::FollowLink, "l", "Follow link", "Enter, gd"),
+    info(Command::Back, "o", "Back", "Ctrl-O"),
+    info(Command::Forward, "i", "Forward", "Ctrl-I"),
+    info(Command::DailyNote, "d", "Today's note", ""),
+    info(Command::Capture, "c", "Capture to inbox", ""),
+    info(Command::ToggleCheckbox, "x", "Tick checkbox", ""),
+    info(Command::TogglePanel, "e", "Side panel", ""),
+    info(Command::Vaults, "v", "Vaults", ""),
+    info(Command::CloseTab, "q", "Close tab", ":q"),
+    info(Command::ClearHighlight, "/", "Clear highlight", ":noh"),
+    info(Command::Reference, "?", "Writing reference", ""),
+    info(Command::AllCommands, "p", "Commands", ""),
     info(Command::Settings, ",", "Settings", ""),
     // An agent.
-    info(Command::Agent, "aa", "Talk to an agent", ""),
-    info(
-        Command::HideAgent,
-        "ah",
-        "Hide the agent's panel, or show it",
-        "",
-    ),
-    info(Command::StopAgent, "ae", "End the agent's session", ""),
-    info(
-        Command::UndoOthers,
-        "au",
-        "Undo what another writer just changed here",
-        "",
-    ),
-    info(Command::ChooseAgent, "ac", "Choose which agent", ""),
+    info(Command::Agent, "aa", "Agent: talk", ""),
+    info(Command::HideAgent, "ah", "Agent: hide panel", ""),
+    info(Command::StopAgent, "ae", "Agent: end session", ""),
+    info(Command::UndoOthers, "au", "Agent: undo their change", ""),
+    info(Command::ChooseAgent, "ac", "Agent: choose agent", ""),
+    info(Command::ChooseModel, "am", "Agent: model", ""),
+    info(Command::AgentOptions, "ao", "Agent: options", ""),
     // Notes.
-    info(Command::NewNote, "nn", "New note from a preset", ""),
-    info(Command::MoveNote, "nm", "Move this note to a folder", ""),
-    info(Command::Labels, "nl", "Labels on this note", ""),
-    info(Command::Trash, "nt", "Deleted notes: bring one back", ""),
+    info(Command::NewNote, "nn", "Note: new", ""),
+    info(Command::MoveNote, "nm", "Note: move", ""),
+    info(Command::Labels, "nl", "Note: labels", ""),
+    info(Command::Trash, "nt", "Note: trash", ""),
     // Code.
-    info(Command::RunBlock, "rr", "Run the code block here", ""),
-    info(
-        Command::RunAll,
-        "ra",
-        "Run every code block in the note",
-        "",
-    ),
-    info(Command::StopRun, "rs", "Stop the code that is running", ""),
+    info(Command::RunBlock, "rr", "Run: block", ""),
+    info(Command::RunAll, "ra", "Run: all blocks", ""),
+    info(Command::StopRun, "rs", "Run: stop", ""),
     info(
         Command::ToggleBlockOutput,
         "rk",
-        "Keep this block's output in the note, or not",
+        "Run: keep this output",
         "",
     ),
-    info(
-        Command::Problems,
-        "rp",
-        "Problems found in the code",
-        "]d [d",
-    ),
+    info(Command::Problems, "rp", "Run: problems", "]d [d"),
     // What can be switched on and off.
     info(
         Command::ToggleRendered,
         "tm",
-        "Rendered Markdown on or off",
+        "Toggle: rendered Markdown",
         "",
     ),
-    info(Command::TogglePreview, "tv", "Typst preview on or off", ""),
-    info(
-        Command::ToggleNumbers,
-        "tn",
-        "Line numbers on, relative or off",
-        "",
-    ),
+    info(Command::TogglePreview, "tv", "Toggle: Typst preview", ""),
+    info(Command::ToggleNumbers, "tn", "Toggle: line numbers", ""),
     info(
         Command::ToggleSpelling,
         "ts",
-        "Spell check on or off",
+        "Toggle: spell check",
         "z= ]s zg",
     ),
-    info(
-        Command::ToggleSuggestions,
-        "ta",
-        "Typing suggestions on or off",
-        "",
-    ),
-    info(
-        Command::ToggleChecking,
-        "tc",
-        "Checking of code on or off",
-        "",
-    ),
-    info(
-        Command::ToggleAutocorrect,
-        "to",
-        "Correcting spelling while typing on or off",
-        "",
-    ),
-    info(
-        Command::ToggleKeepOutput,
-        "tk",
-        "Output kept in the note, or only shown",
-        "",
-    ),
-    info(
-        Command::ToggleRunOnOpen,
-        "tr",
-        "Running code when a note opens on or off",
-        "",
-    ),
+    info(Command::ToggleSuggestions, "ta", "Toggle: suggestions", ""),
+    info(Command::ToggleChecking, "tc", "Toggle: code checking", ""),
+    info(Command::ToggleAutocorrect, "to", "Toggle: autocorrect", ""),
+    info(Command::ToggleKeepOutput, "tk", "Toggle: keep output", ""),
+    info(Command::ToggleRunOnOpen, "tr", "Toggle: run on open", ""),
     info(
         Command::ToggleSmoothScroll,
         "tg",
-        "Gliding to where the view is going, or jumping",
+        "Toggle: smooth scrolling",
         "",
     ),
     // The window.
-    info(Command::NextTab, "wn", "Next tab", "gt, Ctrl-Tab"),
-    info(Command::PrevTab, "wp", "Previous tab", "gT, Ctrl-Shift-Tab"),
-    info(Command::Save, "ww", "Write to disk now", ":w"),
-    info(Command::Quit, "wq", "Quit", ":qa"),
+    info(Command::NextTab, "wn", "Window: next tab", "gt, Ctrl-Tab"),
+    info(
+        Command::PrevTab,
+        "wp",
+        "Window: previous tab",
+        "gT, Ctrl-Shift-Tab",
+    ),
+    info(Command::Save, "ww", "Window: save", ":w"),
+    info(Command::Quit, "wq", "Window: quit", ":qa"),
 ];
 
 impl Command {
@@ -424,7 +373,10 @@ impl Menu {
         let mut entries = Vec::new();
         for info in COMMANDS {
             for key in keys_of(Bound::Command(info.command)) {
-                entries.push(entry(key, info.name));
+                match group {
+                    Some(_) => entries.push(entry(key, &short(info.name))),
+                    None => entries.push(entry(key, info.name)),
+                }
             }
         }
         if group.is_none() {
@@ -458,7 +410,8 @@ impl Menu {
                 let named = GROUPS.iter().find(|(key, _)| *key == group);
                 named.map_or(String::new(), |(_, name)| (*name).to_owned())
             }
-            None => "Quick actions".to_owned(),
+            // (What Space opens needs no name.)
+            None => String::new(),
         };
         self.entries = entries;
     }
@@ -587,7 +540,7 @@ mod tests {
         assert_eq!(menu.key_of(Bound::Custom(2)), None);
         assert_eq!(menu.bound("ak"), Some(Bound::Custom(3)));
         let listed = shown(&menu);
-        assert!(listed.contains(&("x", "Find or create a note")));
+        assert!(listed.contains(&("x", "Find note")));
         assert!(listed.contains(&("Z", "Count words")) && listed.contains(&("f", "Tidy")));
         assert!(!listed.iter().any(|(_, label)| *label == "No key"));
         assert!(
@@ -607,23 +560,21 @@ mod tests {
         let menu = Menu::with(&given, &[]);
         assert_eq!(menu.bound("a"), Some(Bound::Command(Command::Agent)));
         assert_eq!(menu.key_of(Bound::Command(Command::HideAgent)), None);
-        assert!(
-            !shown(&menu)
-                .iter()
-                .any(|(_, label)| label.starts_with("Agent"))
-        );
+        let listed = shown(&menu);
+        assert!(listed.contains(&("a", "Agent: talk")), "by its whole name");
+        assert!(!listed.iter().any(|(_, label)| *label == "Agent \u{2026}"));
         assert_eq!(spoken("au"), "Space a u");
     }
 
     #[test]
     fn a_group_is_gone_into_by_its_key() {
         let mut menu = Menu::new();
-        assert!(menu.at_root() && menu.title == "Quick actions");
+        assert!(menu.at_root() && menu.title.is_empty());
         let listed = shown(&menu);
-        assert!(listed.contains(&("f", "Find or create a note")));
+        assert!(listed.contains(&("f", "Find note")));
         assert!(listed.contains(&("a", "Agent \u{2026}")));
         assert!(
-            !listed.iter().any(|(_, label)| *label == "Talk to an agent"),
+            !listed.iter().any(|(_, label)| *label == "Agent: talk"),
             "what is in a group is not on the menu itself"
         );
 
@@ -631,8 +582,8 @@ mod tests {
         assert!(!menu.at_root());
         assert_eq!(menu.title, "Agent");
         let listed = shown(&menu);
-        assert_eq!(listed[0], ("a", "Talk to an agent"));
-        assert!(listed.contains(&("e", "End the agent's session")));
+        assert_eq!(listed[0], ("a", "Talk"));
+        assert!(listed.contains(&("e", "End session")));
         assert!(!listed.iter().any(|(key, _)| *key == "1-9"));
         assert_eq!(
             menu.press('u'),

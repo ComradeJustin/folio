@@ -99,14 +99,9 @@ fn another_vault_is_gone_to_and_come_back_to() {
     assert_eq!(kind(&ws), Some(PickerKind::Vaults));
     assert_eq!(
         labels(&ws),
-        [
-            "Work",
-            "Home",
-            "Open a folder as a vault\u{2026}",
-            "New vault\u{2026}"
-        ]
+        ["Work", "Home", "Open folder\u{2026}", "New vault\u{2026}"]
     );
-    assert!(rows(&ws)[0].1.starts_with("open now"));
+    assert!(rows(&ws)[0].1.ends_with("Work"), "where it is");
 
     // Choosing one goes to it: to its inbox, it never having been left
     // anywhere. A frontend is told that the vault is another.
@@ -115,7 +110,7 @@ fn another_vault_is_gone_to_and_come_back_to() {
     assert!(matches!(ws.overlay(), Overlay::None));
     assert!(vaults::same(ws.session().root(), &home));
     assert_eq!(ws.tab().path, "inbox.md");
-    assert_eq!(said(&ws), "This is the vault Home");
+    assert_eq!(said(&ws), "Vault: Home");
     assert!(ws.take_vault_changed() && !ws.take_vault_changed());
     // What is written now is written there.
     ws.feed(":e garden<CR>Gogrows<Esc>:w<CR>");
@@ -135,7 +130,7 @@ fn another_vault_is_gone_to_and_come_back_to() {
     // The one that is open is where one is already.
     ws.take_vault_changed();
     ws.feed("<Space>v<CR>");
-    assert_eq!(said(&ws), "Work is the vault that is open");
+    assert_eq!(said(&ws), "Work is already open");
     assert!(!ws.take_vault_changed());
 
     // One can be taken off the list; its folder is left alone.
@@ -194,7 +189,7 @@ fn a_folder_is_opened_as_a_vault_by_its_path() {
     ws.feed("<Space>vopen<CR>");
     type_path(&mut ws, &fresh);
     ws.feed("<CR>");
-    assert!(said(&ws).starts_with("There is no folder"), "{}", said(&ws));
+    assert!(said(&ws).starts_with("No folder"), "{}", said(&ws));
     assert!(!ws.take_vault_changed() && !fresh.exists());
     // but a new vault makes it, with somewhere to start writing.
     ws.feed("<Space>vnew<CR>");
@@ -244,11 +239,9 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     // Shift, and the groups.
     ws.feed("<Space>");
     let (title, entries) = shown(&ws);
-    assert_eq!(title, "Quick actions");
-    assert!(has(&entries, "f", "Find or create a note"));
-    assert!(
-        has(&entries, "a", "Agent \u{2026}") && has(&entries, "t", "Switch on or off \u{2026}")
-    );
+    assert_eq!(title, "", "what Space opens needs no name");
+    assert!(has(&entries, "f", "Find note"));
+    assert!(has(&entries, "a", "Agent \u{2026}") && has(&entries, "t", "Toggle \u{2026}"));
     assert!(
         entries
             .iter()
@@ -260,12 +253,12 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     // A group's key goes into it: the menu stays up, showing what is there.
     ws.feed("t");
     let (title, entries) = shown(&ws);
-    assert_eq!(title, "Switch on or off");
-    assert!(has(&entries, "n", "Line numbers on, relative or off"));
+    assert_eq!(title, "Toggle");
+    assert!(has(&entries, "n", "Line numbers"));
     assert!(!entries.iter().any(|(key, _)| key == "f"));
     // Backspace comes back out of it; a key of the group does its thing.
     ws.feed("<BS>");
-    assert_eq!(shown(&ws).0, "Quick actions");
+    assert_eq!(shown(&ws).0, "");
     ws.feed("ts");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert!(!ws.settings().spelling);
@@ -292,8 +285,8 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     let notes = entries.iter().position(|(key, _)| key == "n").unwrap();
     assert_eq!(ws.menu_click(notes), Flow::Continue);
     let (title, entries) = shown(&ws);
-    assert_eq!(title, "Notes");
-    let trash = (entries.iter()).position(|(_, label)| label.starts_with("Deleted notes"));
+    assert_eq!(title, "Note");
+    let trash = (entries.iter()).position(|(_, label)| label == "Trash");
     ws.menu_click(trash.unwrap());
     assert_eq!(kind(&ws), Some(PickerKind::Trash));
     ws.feed("<Esc>");
@@ -305,9 +298,9 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
         let found = listed.iter().find(|(label, _)| label == name);
         found.map_or(String::new(), |(_, keys)| keys.clone())
     };
-    assert_eq!(keys("Talk to an agent"), "Space a a");
-    assert_eq!(keys("Find or create a note"), "Space f, Ctrl-P");
-    assert_eq!(keys("Quit"), "Space w q, :qa");
+    assert_eq!(keys("Agent: talk"), "Space a a");
+    assert_eq!(keys("Find note"), "Space f, Ctrl-P");
+    assert_eq!(keys("Window: quit"), "Space w q, :qa");
     ws.feed("<Esc><Space>wq");
     ws.shutdown();
 }
@@ -361,10 +354,7 @@ fn leaving_an_agents_panel_is_coming_back_to_normal_mode() {
     // the same again shows it, with the keys.
     ws.feed("<Space>ah");
     assert!(ws.view().agent.is_none() && ws.agent().is_some());
-    assert_eq!(
-        said(&ws),
-        "The agent's panel is hidden; Space a h shows it, Space a e ends the session"
-    );
+    assert_eq!(said(&ws), "Agent hidden (Space a h shows it)");
     ws.feed("ix");
     assert_eq!(ws.tab().editor.mode(), Mode::Insert);
     ws.run_command(folio_app::Command::HideAgent);

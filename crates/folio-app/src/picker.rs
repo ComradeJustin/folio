@@ -42,6 +42,10 @@ pub enum PickerKind {
     Themes,
     /// The vaults there are, to go to another or to make one.
     Vaults,
+    /// What an agent lets be chosen about a session.
+    AgentSettings,
+    /// The values one of those can have: its models, say.
+    AgentValues,
 }
 
 /// What choosing an item does.
@@ -140,6 +144,13 @@ pub(crate) enum Action {
     AskVault {
         new: bool,
     },
+    /// List the values one of an agent's settings can have.
+    AgentSetting(String),
+    /// Have one of an agent's settings be a value.
+    SetAgentValue {
+        id: String,
+        value: String,
+    },
 }
 
 /// When a row is listed.
@@ -216,6 +227,8 @@ pub struct Picker {
     /// Where in the vault the list is of, when it is of one place: the
     /// folder being looked round.
     pub place: String,
+    /// What the list is of, where that is not always the same thing.
+    pub named: Option<String>,
     /// Everything that could be listed, before filtering.
     source: Vec<Item>,
     /// Identifies the latest search, so that a slower, older one is ignored.
@@ -231,6 +244,7 @@ impl Picker {
             selected: 0,
             loading: false,
             place: String::new(),
+            named: None,
             source,
             generation: 0,
         };
@@ -259,29 +273,26 @@ impl Picker {
             PickerKind::Agents => "Agent",
             PickerKind::Themes => "Theme",
             PickerKind::Vaults => "Vaults",
+            PickerKind::AgentSettings => "Agent options",
+            PickerKind::AgentValues => "Agent option",
         }
     }
 
     /// The title, and where in the vault the list is of.
     pub fn heading(&self) -> String {
-        match self.place.as_str() {
-            "" => self.title().to_owned(),
-            place => format!("{}  in {place}/", self.title()),
+        match (&self.named, self.place.as_str()) {
+            (Some(named), _) => named.clone(),
+            (None, "") => self.title().to_owned(),
+            (None, place) => format!("{}  in {place}/", self.title()),
         }
     }
 
     /// What can be done here beyond choosing a row, to say under the list.
     pub fn hint(&self) -> &'static str {
         match self.kind {
-            PickerKind::Manage => {
-                "Enter opens   Ctrl-R renames   Ctrl-T moves   Delete deletes   Left goes up"
-            }
-            PickerKind::Presets => "Enter names the new note    Ctrl-E edits the preset",
-            PickerKind::Trash => "Enter brings the note back to where it was",
-            PickerKind::Vaults => {
-                "Enter opens   Delete takes one off this list, and leaves its folder alone"
-            }
-            PickerKind::Settings => "Enter changes    Left and Right make text smaller and larger",
+            PickerKind::Manage => "Ctrl-R rename   Ctrl-T move   Del delete",
+            PickerKind::Presets => "Ctrl-E edit",
+            PickerKind::Vaults => "Del forget",
             _ => "",
         }
     }
@@ -291,7 +302,7 @@ impl Picker {
         match (self.kind, self.loading, self.query.trim().chars().count()) {
             (PickerKind::Search, true, _) => "Searching...",
             (PickerKind::Search, _, 0..=1) => "Type at least two characters",
-            (PickerKind::Labels, _, 0) => "No labels yet. Type a name to make one.",
+            (PickerKind::Labels, _, 0) => "Type a name to make one",
             (PickerKind::Problems, _, 0) => "Nothing was found wrong",
             (PickerKind::Trash, _, 0) => "Nothing has been deleted",
             _ => "No matches",

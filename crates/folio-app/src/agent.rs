@@ -92,6 +92,127 @@ pub struct Choice {
     pub kind: String,
 }
 
+/// Something about a session that can be chosen: which model answers, how
+/// it goes about its work, how hard it thinks. What the agent calls it, the
+/// values it can have, and the one it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    pub id: String,
+    pub name: String,
+    /// What kind of thing it is, where the agent says: `model`, `mode`,
+    /// `thought_level`.
+    pub category: String,
+    /// The value it has.
+    pub current: String,
+    pub values: Vec<Offer>,
+    how: How,
+}
+
+/// A value that a [`Setting`] can have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub value: String,
+    pub name: String,
+    pub about: String,
+}
+
+/// How a setting is set: as the protocol has it now, or one of the two
+/// ways it had before, which some agents still speak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    Option,
+    Switch,
+    Model,
+    Mode,
+}
+
+impl Setting {
+    /// What its value is called.
+    pub fn value_name(&self) -> &str {
+        let found = self.values.iter().find(|offer| offer.value == self.current);
+        found.map_or(self.current.as_str(), |offer| offer.name.as_str())
+    }
+}
+
+/// What a session says can be chosen about it, as it says so when it is
+/// opened: its options, and the models and modes of agents that still say
+/// those apart.
+fn settings(result: &Value) -> Vec<Setting> {
+    let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
+    let offer = |entry: &Value, value: &str| Offer {
+        value: text(&entry[value]),
+        name: text(&entry["name"]),
+        about: text(&entry["description"]),
+    };
+    let mut found: Vec<Setting> = Vec::new();
+    for option in result["configOptions"].as_array().into_iter().flatten() {
+        let switch = option["type"] == "boolean";
+        let (current, values) = match switch {
+            true => {
+                let named = |value: &str, name: &str| Offer {
+                    value: value.to_owned(),
+                    name: name.to_owned(),
+                    about: String::new(),
+                };
+                let on = option["currentValue"].as_bool().unwrap_or(false);
+                (
+                    on.to_string(),
+                    vec![named("true", "on"), named("false", "off")],
+                )
+            }
+            false => {
+                // The values, which may come in groups.
+                let mut values = Vec::new();
+                for entry in option["options"].as_array().into_iter().flatten() {
+                    match entry["options"].as_array() {
+                        Some(group) => values.extend(group.iter().map(|e| offer(e, "value"))),
+                        None => values.push(offer(entry, "value")),
+                    }
+                }
+                (text(&option["currentValue"]), values)
+            }
+        };
+        found.push(Setting {
+            id: text(&option["id"]),
+            name: text(&option["name"]),
+            category: text(&option["category"]),
+            current,
+            values,
+            how: if switch { How::Switch } else { How::Option },
+        });
+    }
+    let has = |found: &[Setting], kind: &str| found.iter().any(|known| known.category == kind);
+    let models = &result["models"];
+    if models.is_object() && !has(&found, "model") {
+        let offered = models["availableModels"].as_array().into_iter().flatten();
+        found.insert(
+            0,
+            Setting {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: "model".to_owned(),
+                current: text(&models["currentModelId"]),
+                values: offered.map(|entry| offer(entry, "modelId")).collect(),
+                how: How::Model,
+            },
+        );
+    }
+    let modes = &result["modes"];
+    if modes.is_object() && !has(&found, "mode") {
+        let offered = modes["availableModes"].as_array().into_iter().flatten();
+        found.push(Setting {
+            id: "mode".to_owned(),
+            name: "Mode".to_owned(),
+            category: "mode".to_owned(),
+            current: text(&modes["currentModeId"]),
+            values: offered.map(|entry| offer(entry, "id")).collect(),
+            how: How::Mode,
+        });
+    }
+    found.retain(|setting| !setting.id.is_empty() && !setting.values.is_empty());
+    found
+}
+
 /// What is known of a tool an agent is using, as far as an update says:
 /// what is not said is as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -140,6 +261,9 @@ pub enum Event {
         path: String,
         content: String,
     },
+    /// What can be chosen about the session, and what is: all of it, each
+    /// time any of it changes.
+    Settings(Vec<Setting>),
     /// It has finished answering: why it stopped (`end_turn`, `cancelled`,
     /// and so on).
     Done(String),
@@ -157,6 +281,11 @@ enum Asked {
     },
     Session,
     Prompt,
+    /// A setting, to have this value.
+    Set {
+        id: String,
+        value: String,
+    },
 }
 
 struct Link {
@@ -173,6 +302,8 @@ struct Link {
     /// The last of what it wrote for the log: said when it goes, as the
     /// likeliest reason why.
     said: Mutex<VecDeque<String>>,
+    /// What can be chosen about the session, as last heard.
+    settings: Mutex<Vec<Setting>>,
 }
 
 impl Link {
@@ -212,7 +343,7 @@ impl Link {
         let result = &message["result"];
         match (asked, why) {
             (Asked::Hello { .. }, Some(why)) => {
-                self.emit(Event::Failed(format!("The agent would not start: {why}")))
+                self.emit(Event::Failed(format!("Could not start: {why}")))
             }
             (Asked::Hello { session }, None) => {
                 if result["protocolVersion"].as_u64() != Some(PROTOCOL) {
@@ -241,20 +372,17 @@ impl Link {
                 // is signed in to with its own program, on this machine.
                 let ways = self.sign_in.lock().unwrap().join("; ");
                 let how = match ways.is_empty() {
-                    true => "If it needs signing in, run its own program once in a terminal \
-                             and sign in there (for Claude Code: `claude`, then `/login`)"
+                    true => "If it wants signing in, do that with its own program in a \
+                             terminal (Claude Code: `claude`, then `/login`)"
                         .to_owned(),
-                    false => {
-                        format!("It is signed in to with its own program, in a terminal: {ways}")
-                    }
+                    false => format!("Sign in with its own program, in a terminal: {ways}"),
                 };
-                self.emit(Event::Failed(format!(
-                    "The agent would not open a session: {why}. {how}. Then start it again."
-                )))
+                self.emit(Event::Failed(format!("No session: {why}. {how}.")))
             }
             (Asked::Session, None) => match result["sessionId"].as_str() {
                 Some(id) => {
                     *self.session.lock().unwrap() = Some(id.to_owned());
+                    self.heard(settings(result), true);
                     let name = self.name.lock().unwrap().clone();
                     self.emit(Event::Ready(name));
                 }
@@ -267,7 +395,47 @@ impl Link {
                 let stop = result["stopReason"].as_str().unwrap_or("end_turn");
                 self.emit(Event::Done(stop.to_owned()));
             }
+            (Asked::Set { .. }, Some(why)) => {
+                self.emit(Event::Failed(format!("Could not change that: {why}")))
+            }
+            // It says what everything is now; or, the older ways, nothing,
+            // and it is as it was asked to be.
+            (Asked::Set { id, value }, None) => match result["configOptions"].is_array() {
+                true => self.heard(settings(result), false),
+                false => self.now(&id, &value),
+            },
         }
+    }
+
+    /// Take in what the agent says its options are, and tell of them.
+    /// `all` is whether that is everything there is to choose; otherwise
+    /// what was said the older ways (its models and modes, apart) is kept.
+    fn heard(&self, mut said: Vec<Setting>, all: bool) {
+        let mut settings = self.settings.lock().unwrap();
+        if !all {
+            let apart = |known: &&Setting| matches!(known.how, How::Model | How::Mode);
+            let kept: Vec<Setting> = settings.iter().filter(apart).cloned().collect();
+            for known in kept {
+                match known.how {
+                    How::Model => said.insert(0, known),
+                    _ => said.push(known),
+                }
+            }
+        }
+        *settings = said.clone();
+        drop(settings);
+        self.emit(Event::Settings(said));
+    }
+
+    /// A setting has a value now: one of those said the older ways.
+    fn now(&self, id: &str, value: &str) {
+        let mut settings = self.settings.lock().unwrap();
+        if let Some(known) = settings.iter_mut().find(|known| known.id == id) {
+            known.current = value.to_owned();
+        }
+        let all = settings.clone();
+        drop(settings);
+        self.emit(Event::Settings(all));
     }
 
     /// The agent told of something, without asking anything.
@@ -289,7 +457,18 @@ impl Link {
                         .collect(),
                 ))
             }
-            // What it says of its modes, commands and usage is not shown.
+            // What can be chosen has changed, or what was chosen has.
+            Some("config_option_update") => {
+                self.heard(settings(update), false);
+                None
+            }
+            Some("current_mode_update") => {
+                if let Some(mode) = update["currentModeId"].as_str() {
+                    self.now("mode", mode);
+                }
+                None
+            }
+            // What it says of its commands and usage is not shown.
             _ => None,
         };
         if let Some(event) = event {
@@ -477,6 +656,7 @@ impl Agent {
             events: Mutex::new(events),
             waker,
             said: Mutex::new(VecDeque::new()),
+            settings: Mutex::new(Vec::new()),
         });
         let child = Arc::new(Mutex::new(None));
         let agent = Agent {
@@ -583,6 +763,44 @@ impl Agent {
         };
         let params = json!({ "sessionId": session, "prompt": blocks });
         self.link.request("session/prompt", params, Asked::Prompt)
+    }
+
+    /// Choose something about the session: the value a setting is to
+    /// have. The agent says when it has it. Returns whether there was such
+    /// a setting, and an agent to tell.
+    pub fn set(&self, id: &str, value: &str) -> bool {
+        let Some(session) = self.link.session.lock().unwrap().clone() else {
+            return false;
+        };
+        let settings = self.link.settings.lock().unwrap();
+        let Some(how) = (settings.iter().find(|known| known.id == id)).map(|known| known.how)
+        else {
+            return false;
+        };
+        drop(settings);
+        let (method, params) = match how {
+            How::Option => (
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": id, "value": value }),
+            ),
+            How::Switch => (
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": id, "type": "boolean", "value": value == "true" }),
+            ),
+            How::Model => (
+                "session/set_model",
+                json!({ "sessionId": session, "modelId": value }),
+            ),
+            How::Mode => (
+                "session/set_mode",
+                json!({ "sessionId": session, "modeId": value }),
+            ),
+        };
+        let asked = Asked::Set {
+            id: id.to_owned(),
+            value: value.to_owned(),
+        };
+        self.link.request(method, params, asked)
     }
 
     /// Ask the agent to stop what it is doing. It says when it has.
@@ -724,6 +942,66 @@ mod tests {
 
         assert_eq!(shown(&json!({ "type": "text", "text": "hello" })), "hello");
         assert_eq!(shown(&json!({ "type": "image", "data": "..." })), "[image]");
+    }
+
+    #[test]
+    fn what_can_be_chosen_about_a_session_is_read() {
+        // As the protocol has it now: options, whose values may be grouped.
+        let opened = json!({
+            "sessionId": "s",
+            "configOptions": [
+                {
+                    "id": "model", "name": "Model", "category": "model", "type": "select",
+                    "currentValue": "big",
+                    "options": [
+                        { "value": "big", "name": "Big", "description": "the most able" },
+                        { "value": "small", "name": "Small" },
+                    ],
+                },
+                {
+                    "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                    "currentValue": "high",
+                    "options": [{ "group": "g", "name": "Levels", "options": [
+                        { "value": "low", "name": "Low" }, { "value": "high", "name": "High" },
+                    ] }],
+                },
+                { "id": "fast", "name": "Fast", "type": "boolean", "currentValue": true },
+                { "id": "empty", "name": "Nothing to choose", "type": "select", "options": [] },
+            ],
+        });
+        let found = settings(&opened);
+        let ids: Vec<&str> = found.iter().map(|setting| setting.id.as_str()).collect();
+        assert_eq!(ids, ["model", "effort", "fast"]);
+        assert_eq!((found[0].value_name(), found[0].values.len()), ("Big", 2));
+        assert_eq!(found[0].values[0].about, "the most able");
+        assert_eq!(found[1].value_name(), "High");
+        assert_eq!((found[2].value_name(), found[2].how), ("on", How::Switch));
+
+        // As it was before, and as some agents still say it.
+        let older = json!({
+            "sessionId": "s",
+            "models": { "currentModelId": "b", "availableModels": [
+                { "modelId": "a", "name": "A" }, { "modelId": "b", "name": "B" },
+            ] },
+            "modes": { "currentModeId": "ask", "availableModes": [
+                { "id": "ask", "name": "Ask first" }, { "id": "go", "name": "Go ahead" },
+            ] },
+        });
+        let found = settings(&older);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[0].category.as_str(), found[0].value_name()),
+            ("model", "B")
+        );
+        assert_eq!(
+            (found[1].how, found[1].value_name()),
+            (How::Mode, "Ask first")
+        );
+        // Said both ways, it is taken as the newer way says it.
+        let mut both = opened.clone();
+        both["models"] = older["models"].clone();
+        assert_eq!(settings(&both)[0].how, How::Option);
+        assert!(settings(&json!({ "sessionId": "s" })).is_empty());
     }
 
     #[test]

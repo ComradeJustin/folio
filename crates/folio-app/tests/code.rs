@@ -330,7 +330,7 @@ fn mistakes_in_code_are_found_as_it_is_written() {
         ws.tab()
             .editor
             .message()
-            .is_some_and(|message| message.contains("not being checked"))
+            .is_some_and(|message| message == "Code checking is off")
     );
     ws.shutdown();
 }

@@ -132,10 +132,7 @@ fn spell_check_can_be_switched_off_and_stays_off() {
     ws.feed("<Space>ts");
     assert!(ws.view().spelling.is_none());
     ws.feed("]s");
-    assert_eq!(
-        ws.tab().editor.message(),
-        Some("Spell check is off; Space z turns it on")
-    );
+    assert_eq!(ws.tab().editor.message(), Some("Spell check is off"));
     ws.feed("<Space>tn");
     assert_eq!(ws.view().numbers, Numbers::Relative);
     ws.shutdown();

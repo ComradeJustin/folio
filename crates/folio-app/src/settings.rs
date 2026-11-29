@@ -96,6 +96,10 @@ pub struct Settings {
     /// The agents there are to talk to: what each is called, and the
     /// command that starts it speaking the Agent Client Protocol.
     pub agents: Vec<crate::agent::Spec>,
+    /// What was last chosen for each agent, by its name: its model, and
+    /// whatever else it lets be chosen, each by the name the agent has for
+    /// it. Chosen again when the agent is next started.
+    pub agent_choices: BTreeMap<String, BTreeMap<String, String>>,
     /// Commands to run code blocks with, by language, in place of the
     /// built-in ones: `"python": "python3.12"`. The code is passed as a file
     /// after the command.
@@ -125,6 +129,7 @@ impl Default for Settings {
             keys: BTreeMap::new(),
             agent: "Claude Code".to_owned(),
             agents: crate::agent::Spec::known(),
+            agent_choices: BTreeMap::new(),
             run: BTreeMap::new(),
         }
     }
