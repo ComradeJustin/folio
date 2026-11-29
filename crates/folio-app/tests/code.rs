@@ -1,0 +1,534 @@
+//! Help with the code in a note: what it prints shown without being kept,
+//! mistakes found as it is written, names suggested while typing; and slips
+//! in spelling put right. Driven by keystrokes on a real vault, with no
+//! screen.
+//!
+//! Much of this starts Python. A machine without one skips those tests
+//! rather than failing them.
+
+use std::{
+    fs,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use folio_app::{Command, Options, Output, Overlay, PickerKind, Session, Workspace};
+use folio_core::Vault;
+use folio_editor::Keymap;
+use tempfile::TempDir;
+
+fn vault(notes: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    Vault::init(dir.path()).unwrap();
+    for (path, text) in notes {
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+fn open(dir: &TempDir, note: &str) -> Workspace {
+    let session = Session::connect(dir.path(), "test").unwrap();
+    let options = Options {
+        actor: "test".into(),
+        keymap: Keymap::Modal,
+        waker: Arc::new(|| {}),
+        clipboard: None,
+    };
+    Workspace::open(session, note, options).unwrap()
+}
+
+fn workspace(note: &str) -> (TempDir, Workspace) {
+    let dir = vault(&[("lab/book.md", note)]);
+    let workspace = open(&dir, "lab/book.md");
+    (dir, workspace)
+}
+
+/// Whether there is a Python to start.
+fn python() -> bool {
+    let programs: &[&str] = if cfg!(windows) {
+        &["python", "py"]
+    } else {
+        &["python3", "python"]
+    };
+    programs.iter().any(|program| {
+        let ran = std::process::Command::new(program)
+            .arg("--version")
+            .output();
+        ran.is_ok_and(|ran| ran.status.success())
+    })
+}
+
+/// Type keys, then wait for whatever they set running to finish.
+fn run(ws: &mut Workspace, keys: &str) -> String {
+    ws.feed(keys);
+    wait(ws, "the code finishes", |ws| !ws.is_running());
+    ws.tab().editor.text()
+}
+
+/// Keep taking in what arrives until something is so.
+fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        ws.pump();
+        if done(ws) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "waited too long until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What is shown under blocks without being in the note.
+fn shown(ws: &mut Workspace) -> Vec<Output> {
+    ws.view().outputs.to_vec()
+}
+
+/// What the suggestions showing are.
+fn offered(ws: &mut Workspace) -> Vec<String> {
+    let view = ws.view();
+    view.completion.map_or(Vec::new(), |completion| {
+        completion.items.iter().map(|s| s.label.clone()).collect()
+    })
+}
+
+/// What was found wrong, as the line, whether it only looks wrong, and what
+/// is said of it.
+fn problems(ws: &mut Workspace) -> Vec<(usize, bool, String)> {
+    let view = ws.view();
+    let found = view.problems.iter();
+    found
+        .map(|problem| (problem.line, problem.warning, problem.message.clone()))
+        .collect()
+}
+
+#[test]
+fn what_a_block_prints_can_be_shown_without_being_kept() {
+    if !python() {
+        return;
+    }
+    let note = "# Lab\n\n```python nosave\nprint(6 * 7)\n```\n\nAfter.\n";
+    let (_dir, mut ws) = workspace(note);
+    let text = run(&mut ws, "4G<Space>r");
+    assert_eq!(text, note, "the note holds only what was typed into it");
+    let output = |text: &str, after: usize| Output {
+        after,
+        text: text.to_owned(),
+        pictures: Vec::new(),
+    };
+    assert_eq!(shown(&mut ws), [output("42", 4)]);
+
+    // It stays under its block as the note changes round it, and running
+    // the block again shows what it prints now.
+    ws.feed("ggOA line above<Esc>");
+    assert_eq!(shown(&mut ws), [output("42", 5)]);
+    ws.feed("5Gf6r7");
+    run(&mut ws, "<Space>r");
+    assert_eq!(shown(&mut ws), [output("49", 5)]);
+
+    // The block can be told to keep it: then it is written in the note, and
+    // the block says so.
+    ws.feed("<Space>K");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "A line above\n# Lab\n\n```python save\nprint(7 * 7)\n```\n```output\n49\n```\n\nAfter.\n"
+    );
+    assert!(shown(&mut ws).is_empty());
+    // And told again not to: it is taken out of the note, and still shown.
+    ws.feed("<Space>K");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "A line above\n# Lab\n\n```python nosave\nprint(7 * 7)\n```\n\nAfter.\n"
+    );
+    assert_eq!(shown(&mut ws), [output("49", 5)]);
+
+    // A block that is deleted takes what it showed with it.
+    ws.feed("4Gd3j");
+    assert!(shown(&mut ws).is_empty());
+    ws.shutdown();
+}
+
+#[test]
+fn keeping_output_is_a_setting_that_a_block_can_go_against() {
+    if !python() {
+        return;
+    }
+    let note =
+        "```python\nprint('one')\n```\n```output\nold\n```\n\n```python save\nprint('two')\n```\n";
+    let (dir, mut ws) = workspace(note);
+    assert!(ws.settings().keep_output, "kept, unless told otherwise");
+    ws.run_command(Command::ToggleKeepOutput);
+    assert!(!ws.settings().keep_output);
+
+    // With keeping off, what was written before goes, and what is printed
+    // is shown; but a block that says `save` has its output written.
+    let text = run(&mut ws, "gg<Space>R");
+    assert_eq!(
+        text,
+        "```python\nprint('one')\n```\n\n```python save\nprint('two')\n```\n```output\ntwo\n```\n"
+    );
+    let outputs = shown(&mut ws);
+    assert_eq!(outputs.len(), 1);
+    assert_eq!((outputs[0].after, outputs[0].text.as_str()), (2, "one"));
+    ws.shutdown();
+
+    // The setting is still off the next time; what was only shown is gone.
+    let mut ws = open(&dir, "lab/book.md");
+    assert!(!ws.settings().keep_output);
+    assert!(shown(&mut ws).is_empty());
+    ws.shutdown();
+}
+
+#[test]
+fn pictures_that_are_only_shown_stay_out_of_the_notes() {
+    if !python() {
+        return;
+    }
+    let note =
+        "```python nosave\nimport matplotlib.pyplot as plt\nplt.plot([1, 4, 9])\nplt.show()\n```\n";
+    let (dir, mut ws) = workspace(note);
+    let text = run(&mut ws, "<Space>r");
+    assert_eq!(text, note);
+    let outputs = shown(&mut ws);
+    if outputs
+        .first()
+        .is_some_and(|output| output.text.contains("No module named"))
+    {
+        return;
+    }
+    // The picture is in the vault's own folder, not among its assets; and
+    // it is reached from the note, which is in a folder.
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    let [picture] = outputs[0].pictures.as_slice() else {
+        panic!("not one picture: {outputs:?}")
+    };
+    assert!(
+        picture.starts_with("../.folio/run/run-") && picture.ends_with(".png"),
+        "{picture}"
+    );
+    assert!(dir.path().join("lab").join(picture).is_file());
+    assert!(!dir.path().join("assets").exists());
+
+    // Kept after all, it is copied to where kept pictures go.
+    ws.feed("<Space>K");
+    let text = ws.tab().editor.text();
+    assert!(text.contains("```python save\n"), "{text}");
+    assert!(text.contains("\n![output](../assets/run-"), "{text}");
+    assert_eq!(dir.path().join("assets").read_dir().unwrap().count(), 1);
+    ws.shutdown();
+}
+
+#[test]
+fn code_that_is_only_shown_can_run_when_its_note_opens() {
+    if !python() {
+        return;
+    }
+    let note = "```python\nbase = 40\nprint('kept')\n```\n```output\nfrom before\n```\n\n```python nosave\nprint(base + 2)\n```\n";
+    let dir = vault(&[("lab/book.md", note), ("plain.md", "# Plain\n")]);
+
+    // Not unless asked: opening a note runs nothing.
+    let mut ws = open(&dir, "lab/book.md");
+    assert!(!ws.is_running() && !ws.settings().run_on_open);
+    ws.run_command(Command::ToggleRunOnOpen);
+    assert!(ws.settings().run_on_open);
+    ws.shutdown();
+
+    // Asked, the block that is only shown has something to show, having
+    // run after the Python it builds on; and what is written in the note
+    // is left as it was.
+    let mut ws = open(&dir, "lab/book.md");
+    assert!(ws.is_running());
+    wait(&mut ws, "the code finishes", |ws| !ws.is_running());
+    assert_eq!(ws.tab().editor.text(), note);
+    let outputs = shown(&mut ws);
+    assert_eq!(outputs.len(), 1);
+    assert_eq!((outputs[0].after, outputs[0].text.as_str()), (10, "42"));
+
+    // A note with nothing that is only shown is left alone.
+    ws.feed(":e plain<CR>");
+    assert!(!ws.is_running());
+    ws.shutdown();
+}
+
+#[test]
+fn mistakes_in_code_are_found_as_it_is_written() {
+    let note = "# Lab\n\n```python\nimport os\nimport math\nprint(math.pi, undefined_thing)\n```\n\n```python\nfor x in range(3)\n    print(x)\n```\n";
+    let (_dir, mut ws) = workspace(note);
+    if !python() {
+        return;
+    }
+    wait(&mut ws, "the code is looked over", |ws| {
+        !problems(ws).is_empty()
+    });
+    let found = problems(&mut ws);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert_eq!(
+        (found[0].0, found[0].1, found[0].2.as_str()),
+        (3, true, "'os' is imported and never used")
+    );
+    assert_eq!(
+        (found[1].0, found[1].1, found[1].2.as_str()),
+        (
+            5,
+            true,
+            "'undefined_thing' is not defined anywhere in this note"
+        )
+    );
+    assert_eq!((found[2].0, found[2].1), (9, false), "{found:?}");
+    let columns = ws.view().problems[1].columns.clone();
+    assert_eq!(columns, 15..30, "just the name");
+
+    // From one to the next, and what is wrong is said where the cursor is.
+    assert_eq!(ws.view().problem, None);
+    ws.feed("]d");
+    assert_eq!(ws.tab().editor.line_col(), (3, 0));
+    assert_eq!(ws.view().problem, Some("'os' is imported and never used"));
+    ws.feed("]d]d");
+    assert_eq!(ws.tab().editor.line_col().0, 9);
+    ws.feed("]d");
+    assert_eq!(
+        ws.tab().editor.line_col().0,
+        3,
+        "past the last is the first"
+    );
+    ws.feed("[d");
+    assert_eq!(ws.tab().editor.line_col().0, 9);
+
+    // They can be listed, to go to one.
+    ws.feed("<Space>!");
+    let Overlay::Picker(picker) = ws.overlay() else {
+        panic!("no list of problems")
+    };
+    assert_eq!(picker.kind, PickerKind::Problems);
+    let listed: Vec<&str> = picker
+        .items
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect();
+    assert_eq!(listed, ["line 4", "line 6", "line 10"]);
+    ws.feed("undefined<CR>");
+    assert_eq!(ws.tab().editor.line_col(), (5, 15));
+
+    // Putting it right clears it; a name another block defines is defined.
+    ws.feed("4Gdd");
+    ws.feed("Go<CR>```python<CR>undefined_thing = 1<CR>```<Esc>");
+    ws.feed("9GA:<Esc>");
+    wait(&mut ws, "it is looked over again", |ws| {
+        problems(ws).is_empty()
+    });
+
+    // Switched off, nothing is said.
+    ws.feed("9G$x");
+    wait(&mut ws, "the mistake is back", |ws| {
+        !problems(ws).is_empty()
+    });
+    ws.run_command(Command::ToggleChecking);
+    assert!(problems(&mut ws).is_empty());
+    ws.feed("]d");
+    assert!(
+        ws.tab()
+            .editor
+            .message()
+            .is_some_and(|message| message.contains("not being checked"))
+    );
+    ws.shutdown();
+}
+
+#[test]
+fn a_block_left_open_is_found_without_any_python() {
+    let (_dir, mut ws) = workspace("# Notes\n\n```text\nnever closed\n");
+    wait(&mut ws, "the note is looked over", |ws| {
+        !problems(ws).is_empty()
+    });
+    assert_eq!(
+        problems(&mut ws),
+        [(2, false, "This block of code is never closed".to_owned())]
+    );
+    ws.feed("Go```<Esc>");
+    wait(&mut ws, "it is looked over again", |ws| {
+        problems(ws).is_empty()
+    });
+
+    // A note with no code in it has nothing to find, and nothing is asked.
+    ws.feed(":e plain<CR>Some words.<Esc>");
+    assert!(problems(&mut ws).is_empty());
+    ws.shutdown();
+}
+
+#[test]
+fn names_are_suggested_while_typing_code() {
+    let note = "# Lab\n\n```python\nimport math\ntotal_cost = 1\n\n```\n\n```js\nlet answer = 42;\n\n```\n\nSome prose here.\n";
+    let (_dir, mut ws) = workspace(note);
+
+    // In Python: what the note's code has in it, and what comes with the
+    // language.
+    ws.feed("6Gito");
+    assert_eq!(offered(&mut ws), ["total_cost"]);
+    ws.feed("<Tab>");
+    assert_eq!(ws.tab().editor.text().lines().nth(5), Some("total_cost"));
+    ws.feed(" = pri");
+    assert_eq!(offered(&mut ws), ["print"]);
+    ws.feed("<Tab>(");
+    assert_eq!(
+        ws.tab().editor.text().lines().nth(5),
+        Some("total_cost = print(")
+    );
+    // Not in a string, nor in a comment.
+    ws.feed("\"tot");
+    assert!(offered(&mut ws).is_empty());
+    ws.feed("\")  # tot");
+    assert!(offered(&mut ws).is_empty());
+
+    // In another language, its own words and the note's.
+    ws.feed("<Esc>11Gians");
+    assert_eq!(offered(&mut ws), ["answer"]);
+    ws.feed("<Esc>ccfunc");
+    assert_eq!(offered(&mut ws), ["function"]);
+
+    // And in prose, none of it.
+    ws.feed("<Esc>GAtot");
+    assert!(offered(&mut ws).is_empty());
+
+    // What is in a thing that is imported, once Python has been asked.
+    if python() {
+        ws.feed("<Esc>6Gccmath.sq");
+        wait(&mut ws, "math is looked into", |ws| !offered(ws).is_empty());
+        // (Those that start as typed come before those that only have it.)
+        assert_eq!(offered(&mut ws)[0], "sqrt");
+        ws.feed("<Tab>");
+        assert_eq!(ws.tab().editor.text().lines().nth(5), Some("math.sqrt"));
+        // What the note defines is known for what it is.
+        ws.feed("<Esc>cctotal");
+        let view = ws.view();
+        let hint = view
+            .completion
+            .map(|completion| completion.items[0].hint.clone());
+        assert_eq!(hint.as_deref(), Some("variable"));
+    }
+    ws.shutdown();
+}
+
+#[test]
+fn typst_functions_are_suggested_in_typst() {
+    let dir = vault(&[
+        ("paper.typ", "= Paper\n\n"),
+        ("note.md", "# Note\n\n```typst\n\n```\n"),
+    ]);
+    let mut ws = open(&dir, "paper.typ");
+    ws.feed("Go#fig");
+    assert_eq!(offered(&mut ws), ["#figure"]);
+    ws.feed("<Tab>plot.png");
+    assert_eq!(
+        ws.tab().editor.text().lines().last(),
+        Some("#figure(image(\"plot.png\"), caption: [])")
+    );
+
+    // In a block of Typst in a Markdown note too, where `#` would
+    // otherwise start a label.
+    ws.feed("<Esc>:e note<CR>4Gi#tab");
+    assert_eq!(offered(&mut ws), ["#table"]);
+    ws.shutdown();
+}
+
+#[test]
+fn slips_in_spelling_are_put_right_as_they_are_typed() {
+    let dir = vault(&[("note.md", "# Notes\n\n")]);
+    let mut ws = open(&dir, "note.md");
+    wait(&mut ws, "the dictionary is read", |ws| {
+        ws.view().spelling.is_some()
+    });
+    let last = |ws: &Workspace| ws.tab().editor.text().lines().last().unwrap().to_owned();
+
+    // Not unless asked.
+    ws.feed("Goteh cat ");
+    assert_eq!(last(&ws), "teh cat ");
+    assert!(!ws.settings().autocorrect);
+    ws.feed("<Esc>");
+    ws.run_command(Command::ToggleAutocorrect);
+    assert!(ws.settings().autocorrect);
+
+    // Asked: a word is put right as it is finished, by a space or a stop.
+    ws.feed("ccteh ");
+    assert_eq!(last(&ws), "the ");
+    assert!(
+        ws.tab()
+            .editor
+            .message()
+            .is_some_and(|message| message.starts_with("teh \u{2192} the"))
+    );
+    ws.feed("cat sat on teh mat, adn taht was taht.");
+    assert_eq!(last(&ws), "the cat sat on the mat, and that was that.");
+
+    // Backspace, straight away, puts back what was typed; and then is
+    // Backspace again.
+    ws.feed("<Esc>ccteh ");
+    assert_eq!(last(&ws), "the ");
+    ws.feed("<BS>");
+    assert_eq!(last(&ws), "teh ");
+    ws.feed("<BS>");
+    assert_eq!(last(&ws), "teh");
+
+    // A word that could have been several is left for the writer.
+    ws.feed("<Esc>ccwich one ");
+    assert_eq!(last(&ws), "wich one ");
+
+    // Code is not prose.
+    ws.feed("<Esc>cc```<CR>teh = 1 <CR>```<Esc>");
+    assert!(ws.tab().editor.text().contains("\nteh = 1 \n"));
+
+    // One step to undo, as any change is.
+    ws.feed("Goteh <Esc>");
+    assert_eq!(last(&ws), "the ");
+    ws.feed("u");
+    assert_eq!(last(&ws), "teh ");
+    ws.shutdown();
+
+    // It stays on.
+    let ws = open(&dir, "note.md");
+    assert!(ws.settings().autocorrect);
+    ws.shutdown();
+}
+
+#[test]
+fn a_misspelled_word_can_be_kept_from_the_list_of_spellings() {
+    let dir = vault(&[("note.md", "A frist qwertzia.\n")]);
+    let mut ws = open(&dir, "note.md");
+    wait(&mut ws, "the dictionary is read", |ws| {
+        ws.view().spelling.is_some()
+    });
+
+    // The other button of the mouse, on a misspelled word, lists what it
+    // may have been; anywhere else it brings the menu.
+    ws.context_click(Some(3));
+    let Overlay::Picker(picker) = ws.overlay() else {
+        panic!("no spellings")
+    };
+    assert_eq!(picker.kind, PickerKind::Spelling);
+    assert!(picker.items.iter().any(|item| item.label == "first"));
+    assert_eq!(
+        picker.items.last().map(|item| item.label.as_str()),
+        Some("Keep \"frist\" as a word")
+    );
+    ws.context_click(None);
+    assert!(matches!(ws.overlay(), Overlay::None), "a click away");
+    ws.context_click(Some(0));
+    assert!(matches!(ws.overlay(), Overlay::Menu(_)));
+    ws.feed("<Esc>");
+
+    // Keeping a word is the last thing on the list.
+    ws.feed("fqz=");
+    ws.feed("keep<CR>");
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("\"qwertzia\" is a word in this vault now")
+    );
+    ws.feed("ggwz=");
+    let Overlay::Picker(picker) = ws.overlay() else {
+        panic!("frist is still misspelled")
+    };
+    assert!(picker.items.iter().any(|item| item.label == "first"));
+    ws.feed("<Esc>]s]s");
+    assert_eq!(ws.tab().editor.line_col(), (0, 2), "only frist is left");
+    ws.shutdown();
+}

@@ -67,6 +67,19 @@ pub struct Settings {
     pub font_size: u32,
     /// The preset that new notes start from.
     pub preset: String,
+    /// Slips in spelling put right as they are typed, where it is clear
+    /// what was meant.
+    pub autocorrect: bool,
+    /// Code looked over for mistakes as it is written.
+    pub checking: bool,
+    /// What code prints written into the note under it. When this is off it
+    /// is only shown, and the note holds nothing that was not typed into it.
+    pub keep_output: bool,
+    /// Code whose output is only shown run again when its note is opened,
+    /// so that there is something to show.
+    pub run_on_open: bool,
+    /// The folders shown closed in the side panel.
+    pub folded: Vec<String>,
     /// Commands to run code blocks with, by language, in place of the
     /// built-in ones: `"python": "python3.12"`. The code is passed as a file
     /// after the command.
@@ -85,6 +98,11 @@ impl Default for Settings {
             font: String::new(),
             font_size: 15,
             preset: crate::presets::DEFAULT.to_owned(),
+            autocorrect: false,
+            checking: true,
+            keep_output: true,
+            run_on_open: false,
+            folded: Vec::new(),
             run: BTreeMap::new(),
         }
     }

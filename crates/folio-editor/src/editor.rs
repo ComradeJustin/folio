@@ -70,6 +70,11 @@ pub enum Request {
     Misspelling {
         forward: bool,
     },
+    /// `]d` and `[d`: go to the next thing found wrong with the note (in its
+    /// code, say), or the one before.
+    Problem {
+        forward: bool,
+    },
 }
 
 /// Moving the view without moving the cursor.

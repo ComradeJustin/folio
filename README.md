@@ -28,8 +28,11 @@ Five milestones are done, and the sixth is under way:
    pictures pasted, dropped and shown; line numbers, spell check, and
    suggestions and a reference for how things are written; a page of all
    the notes, presets for new ones, a settings page, and a pointer that can
-   do what the keys do. Still to come: Jupyter kernels and interactive
-   output.
+   do what the keys do; folders to keep notes in; code looked over for
+   mistakes as it is written, and names suggested while typing it; output
+   that can be shown without being written into the note; and spelling put
+   right as it is typed, for those who ask. Still to come: Jupyter kernels
+   and interactive output.
 
 Built and tested on Windows only, and not yet run on Linux. The vault, the
 daemon, the editor, the application layer and the command line type-check for
@@ -74,7 +77,8 @@ away: find a note, search all notes, labels, today's note, and so on.
 |---|---|
 | Find or create a note | `Space f` or Ctrl-P, type a few letters, Enter |
 | New note from a preset | `Space +`: choose what it starts from, then name it |
-| All notes | `Space g`: open, add, rename (Ctrl-R) or delete (Delete) |
+| All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-T) or delete (Delete); Right goes into a folder, Left back out; typing finds a note anywhere |
+| Move this note | `Space M`: choose the folder it goes in |
 | Settings | `Space ,`: everything that can be switched, the font and its size |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Go to a heading | `Space h` |
@@ -86,8 +90,10 @@ away: find a note, search all notes, labels, today's note, and so on.
 | Rendered or source | `Space m` |
 | Typst preview | `Space v` shows or hides the pages beside a `.typ` note |
 | Run code | `Space r` runs the code block the cursor is in, `Space R` every block in the note, `Space k` stops it |
+| Keep output, or not | `Space K`: whether what this block prints is written into the note or only shown |
+| Problems in code | `Space !` lists them; `]d` `[d` go to the next and the one before |
 | Line numbers | `Space #` goes round: on, relative to the cursor, off |
-| Spell check | `Space z` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings, `zg` it is a word |
+| Spell check | `Space z` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
 | Suggestions | `Space a` on or off. While typing: Tab takes one, Down/Up (Ctrl-N/Ctrl-P) choose, Esc waves them away |
 | How to write it | `Space ?`: formatting and math, searchable; Enter puts the thing in |
 | Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
@@ -191,6 +197,40 @@ run a block at a time, each on its own, if the program for them is installed;
 a picture such a block writes into the folder named by `FOLIO_OUT` is shown
 too. Code runs in the note's folder, and only when you ask.
 
+**Output does not have to be written down.** A block opened with
+` ```python nosave ` has what it prints, and the pictures it makes, shown
+under it and not put in the note: the file holds only what was typed into
+it, and the output is made again by running the block. `Space K` in a block
+changes which it is, says so on the block's first line, and takes what it
+last printed out of the note or puts it in. The settings say what blocks do
+that do not say for themselves ("What code prints": kept in the note, or
+only shown), and ` ```python save ` keeps a block's output whatever the
+settings say. What is only shown is gone when the window closes. If you
+would rather it were there whenever a note is opened, the settings have
+"Code run when a note opens", which runs such blocks then (and the note's
+other Python before them, so that they have what they build on). It is off
+unless you turn it on, because it means that opening a note runs its code.
+
+**Code is looked over as you write it.** Python that will not parse is
+underlined in red, where it stops making sense; a name that nothing in the
+note defines, and something imported and never used, are underlined in the
+colour of a warning. The blocks of a note are read together, as they run:
+one may use what another defines. JavaScript that will not parse is marked
+too, and so are a block of code or of math that is never closed, and math
+that cannot be typeset. With the cursor on something marked, the status
+line says what is wrong; `]d` and `[d` go from one to the next, and `Space !`
+lists them all. Nothing is run to find any of this out. It can be switched
+off in the settings.
+
+**Names are suggested as you type code.** In Python: what the note's own
+code defines (with what it is: a function and its arguments, a class, a
+variable), what comes with the language, and after a full stop what is in
+the thing before it, for modules that came with Python or were installed
+(`np.lin` offers `linspace`, `linalg`). In JavaScript and shell: the words of
+the language. In any language: the names already written in the note's code
+of that kind. In a Typst note or block, `#` offers Typst's functions, each
+put in with the cursor where its first argument goes.
+
 **Pictures** are written the Markdown way, `![what it shows](path.png)`, and
 shown in place: on a line of their own, or within a sentence. Paste one from
 the clipboard (`p`, or Ctrl-V while typing) or drop a file on the window, and
@@ -201,6 +241,16 @@ PNG, JPEG, GIF, WebP and SVG are shown, at their own size or as large as fits.
 word. Only prose is checked: code, math, links, labels and names in capitals
 are left alone, and so is the word you are still typing. The dictionary is
 English and built in; words you accept with `zg` are kept with the vault.
+`z=` on a marked word, or a right-click on it, lists what it may have been
+meant to be, and ends with a way to keep it as it is.
+
+**Slips can be put right as you type**, if you turn that on in the settings
+("Spelling corrected while typing"; it is off to begin with). A word is
+corrected as you finish it, and only where there is no doubt what was meant:
+two letters changed round (`teh`, `recieve`), or one letter out with only
+one word it could be (`adress`). `wich` could be *which* or *witch*, and is
+left for you. The status line says what was changed; Backspace straight
+afterwards puts back what you typed, and `u` undoes it like any change.
 
 **Help with what to type.** In a piece of math, a backslash lists the LaTeX
 commands that fit what you have typed, each with what it gives, and Tab puts
@@ -209,9 +259,10 @@ its labels, and three backticks the languages a code block can hold. `Space ?`
 is a reference of how formatting and math are written, to look up or to
 insert from.
 
-**What is switched on stays on.** Line numbers, spell check, suggestions, the
-rendered view, the side panel and the Typst preview are each remembered for
-the vault, in `.folio/settings.json`. That file can also name the command to
+**What is switched on stays on.** Line numbers, spell check and correction,
+suggestions, the checking of code, what is done with output, the rendered
+view, the side panel (and which of its folders are closed) and the Typst
+preview are each remembered for the vault, in `.folio/settings.json`. That file can also name the command to
 run a language with: `"run": {"python": "python3.12"}`.
 
 **New notes start from a preset**: a note to copy, with the labels and
@@ -225,9 +276,29 @@ which. A vault changes them and adds its own by keeping notes in a
 on the list opens one there. `{{title}}`, `{{date}}` and `{{time}}` in a
 preset are filled in. A new note opens ready to type in.
 
-**All the notes are on one page**, `Space g`: every note with its labels, to
-open, rename or move, or delete; and a way to make a new one. Deleting asks
-first, and what is deleted is kept in the vault's trash.
+**Notes are kept in folders**, and `Space g` is the page for looking after
+both. It shows one folder at a time: the folders in it, each with how many
+notes it holds, then its notes with their labels. Enter or Right goes into a
+folder, Left or Backspace back out, and typing finds a note anywhere in the
+vault by its path. From there:
+
+- "+ New note" makes a note in the folder being shown, from a preset; "+
+  New folder" makes a folder in it, which can be several deep at once
+  (`projects/2026/q3`).
+- A note is renamed where it is or moved by giving it another path
+  (Ctrl-R), or put in a folder chosen from a list (Ctrl-T; `Space M` does
+  the same for the note being shown).
+- A folder is renamed or moved the same way, and takes with it every note
+  in it, the folders in it, and anything else that is there.
+- Deleting asks first. A deleted note is kept in the vault's trash; a
+  deleted folder is its notes deleted, and the folder itself goes if
+  nothing else is left in it.
+
+Pictures stay in view through all of this: when a note moves, or a folder
+with pictures in it does, the paths written in the notes that show them are
+rewritten to lead to the same files. The side panel lists the vault the
+same way, folders first, and a click on a folder opens it out or closes it
+up.
 
 **The pointer can do what the keys do.** Drag to select text, double-click
 for a word, triple-click for a line, Shift-click to select up to there; then
@@ -237,10 +308,13 @@ what else can be done with them as buttons, and the wheel scrolls whatever
 it is over. Tabs can be clicked, and `Menu` at the end of the status line
 opens the quick actions without a key.
 
-**Settings have a page**, `Space ,`: line numbers, spell check, suggestions,
-the rendered view, the side panel and the Typst preview; the typeface the
-note is set in (any installed one whose characters are all one width) and
-the size of its text; and the preset new notes start from.
+**Settings have a page**, `Space ,`: line numbers, spell check, spelling
+corrected while typing, suggestions, the checking of code, whether what code
+prints is kept in the note, whether code runs when a note opens, the
+rendered view, the side panel and the Typst preview; the typeface the note
+is set in (any installed one whose characters are all one width) and the
+size of its text, which the line numbers follow; and the preset new notes
+start from.
 
 ### Editing keys
 
@@ -270,6 +344,8 @@ Where it differs from Neovim on purpose:
 - A note with front matter opens with the cursor on the line below it.
 - While suggestions are showing, Tab takes one and Down/Up choose among them.
 - With something selected, Backspace deletes it, as Delete does.
+- `]d` and `[d` go between the problems found in a note's code, as they go
+  between diagnostics in Neovim.
 - Only the cursor's line is shown as written; the rest of a selection stays
   as it reads.
 
@@ -281,8 +357,9 @@ undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
 for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab.
 
 Mouse: click to place the cursor, drag to select, tick a checkbox, click
-anything in the side panel, a list or the menu; wheel to scroll; drop a
-picture to put it in the note.
+anything in the side panel, a list or the menu; right-click a misspelled
+word for other spellings, and anywhere else for the menu; wheel to scroll;
+drop a picture to put it in the note.
 
 ## How it works
 
@@ -371,10 +448,15 @@ A terminal frontend would replace only `folio-gui`.
   and the arrow keys. Dragging past the edge of the window does not scroll.
 - Links to headings (`[[Note#Heading]]`) open the note, not the heading.
 - Renaming a note does not rewrite `[label](path.md)` links that point at it
-  (`[[name]]` links keep working if only the folder changed).
-
+  (`[[name]]` links keep working if only the folder changed). Links to
+  pictures are rewritten; links to other kinds of file are not.
+- A folder named `assets` holds pictures and is not listed as a folder of
+  notes. A folder left empty when its last note moves out stays until it is
+  deleted. Notes are listed by name; there is no other order to choose.
+- Notes cannot be dragged between folders in the side panel.
 - The side panel is for the pointer; it cannot be moved through with the
-  keyboard (the lists do that job), and its sections cannot be folded.
+  keyboard (the lists do that job), and its sections cannot be folded,
+  though its folders can.
 - Labels are added and removed one note at a time; there is no renaming a
   label across the vault.
 - Icons are plain characters; no icon font is bundled.
@@ -395,13 +477,30 @@ A terminal frontend would replace only `folio-gui`.
   block runs at a time in a note. More than 200 lines are cut down to the
   first and last hundred.
 - Compiled languages (C, Rust, Java) are not run.
+- Output that is only shown is not part of the note, so it cannot be
+  scrolled through line by line or selected: at most sixteen lines of it
+  are shown, and it scrolls away with its block. Keep the output in the
+  note to have all of it.
+- Checking finds what can be found by reading: it does not know what a
+  name was given by a block that has since been deleted, by `exec`, or by
+  `from x import *` (after which no name is called undefined). A block
+  that will not parse says only that, not what else is wrong in it. Only
+  Python and JavaScript are checked, the second only for whether it parses.
+- What is in an imported thing is found by importing it, in a Python kept
+  for the purpose, and only for modules that came with Python or were
+  installed: a script of your own beside the note is never imported to
+  look inside it. Nothing is known of what a value is (`df.` offers
+  nothing), since that would mean running the code.
 
 **Writing help**
 
 - Spell check is English only, with no grammar checking, and does not check
   `.typ` notes.
-- Suggestions cover LaTeX commands, note names, labels and code languages;
-  not Typst's own math names, and not words.
+- Suggestions cover LaTeX commands, note names, labels, code languages,
+  names in code and Typst's functions; not Typst's own math names, and not
+  words.
+- Correcting while typing is English only, and does not touch a word it has
+  any doubt about: most misspellings are still left to `z=`.
 - A picture is saved as it is pasted; there is no resizing or cropping, and
   pictures on the web are not fetched.
 
@@ -459,8 +558,10 @@ A terminal frontend would replace only `folio-gui`.
    fetching packages, PDF export, click-to-source in the preview, and splits
    for two notes side by side.
 6. **Code blocks, in progress.** Done: running blocks by a Python session
-   or a plain command, output and pictures written into the note; pictures
-   in notes; line numbers, spell check, suggestions. Still to come: Jupyter
+   or a plain command, output and pictures written into the note or only
+   shown; pictures in notes; line numbers, spell check and correction,
+   suggestions in prose, math and code; code checked as it is written;
+   folders, presets and pages for notes and settings. Still to come: Jupyter
    kernels (state and rich output for every language), output as it is
    printed, and interactive output in a webview, which starts with a spike
    that is still open: embedding a webview inside the GPU window on Linux

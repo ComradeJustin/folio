@@ -86,6 +86,49 @@ impl Speller {
         found
     }
 
+    /// What a misspelled word was surely meant to be, if that is clear
+    /// enough to put right without asking: a word one slip of the fingers
+    /// away that starts as this one does, when two letters changing places
+    /// gives exactly one such word, or failing that when there is only one
+    /// such word at all.
+    pub fn correction(&self, word: &str) -> Option<String> {
+        let typed = word.to_lowercase();
+        let first = typed.chars().next()?;
+        if typed.chars().count() < 3 || self.knows(word) {
+            return None;
+        }
+        let mut near: Vec<String> = suggest_correct_spelling_str(word, 40, 2, &self.dictionary)
+            .into_iter()
+            .map(|found| found.to_lowercase())
+            .filter(|found| found.starts_with(first) && slips(&typed, found) == 1)
+            .collect();
+        near.sort_unstable();
+        near.dedup();
+        let letters = |word: &str| {
+            let mut letters: Vec<char> = word.chars().collect();
+            letters.sort_unstable();
+            letters
+        };
+        let swapped: Vec<&String> = near
+            .iter()
+            .filter(|found| letters(found) == letters(&typed))
+            .collect();
+        let meant = match (swapped.as_slice(), near.as_slice()) {
+            ([only], _) => (*only).clone(),
+            ([], [only]) => only.clone(),
+            _ => return None,
+        };
+        // Written the way the word was: capitalised if it was.
+        let mut chars = meant.chars();
+        match (
+            word.chars().next().is_some_and(char::is_uppercase),
+            chars.next(),
+        ) {
+            (true, Some(first)) => Some(first.to_uppercase().chain(chars).collect()),
+            _ => Some(meant),
+        }
+    }
+
     /// Take a word as spelled correctly from now on, in this vault.
     pub fn accept(&mut self, word: &str) -> io::Result<()> {
         let word = word.replace('\u{2019}', "'").to_lowercase();
@@ -179,6 +222,32 @@ impl Speller {
             (start..=end).contains(&column).then_some(start..end)
         })
     }
+}
+
+/// How many slips of the fingers lie between two words: a letter wrong,
+/// one missing, one too many, or two next to each other changed round.
+fn slips(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let differ = usize::from(a[i - 1] != b[j - 1]);
+            let mut least = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + differ);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                least = least.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = least;
+        }
+    }
+    rows[a.len()][b.len()]
 }
 
 /// Where the block structure of a note stands at the start of a line.
@@ -365,5 +434,36 @@ mod tests {
         let again = Speller::open(vault.path());
         assert!(again.knows("qwertzia"));
         assert!(!again.knows("qwzx"));
+    }
+
+    #[test]
+    fn a_slip_is_put_right_only_where_it_is_clear_what_was_meant() {
+        assert_eq!(slips("the", "the"), 0);
+        assert_eq!(slips("teh", "the"), 1, "two letters changed round");
+        assert_eq!(slips("adress", "address"), 1);
+        assert_eq!(slips("helo", "hello"), 1);
+        assert_eq!(slips("cat", "dog"), 3);
+
+        let (_vault, mut speller) = speller();
+        let meant = |word: &str| speller.correction(word);
+        // Letters changed round: there is one word they can have been.
+        assert_eq!(meant("teh").as_deref(), Some("the"));
+        assert_eq!(meant("Teh").as_deref(), Some("The"), "written as it was");
+        assert_eq!(meant("recieve").as_deref(), Some("receive"));
+        assert_eq!(meant("taht").as_deref(), Some("that"));
+        // One letter out, and only one word it can be.
+        assert_eq!(meant("mistaek").as_deref(), Some("mistake"));
+        assert_eq!(meant("adress").as_deref(), Some("address"));
+        // Several words it could be: left for the writer to say.
+        assert_eq!(meant("thr"), None);
+        assert_eq!(meant("wich"), None);
+        // Nothing near it, nothing wrong with it, or too short to tell.
+        assert_eq!(meant("qwertzia"), None);
+        assert_eq!(meant("the"), None);
+        assert_eq!(meant("te"), None);
+
+        // A word the vault has made its own is not corrected.
+        speller.accept("teh").unwrap();
+        assert_eq!(speller.correction("teh"), None);
     }
 }

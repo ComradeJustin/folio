@@ -73,6 +73,12 @@ impl Session {
         self.client.is_connected()
     }
 
+    /// Whether this session is the one running the vault's daemon: the
+    /// first to have the vault open.
+    pub fn is_host(&self) -> bool {
+        self.daemon.is_some()
+    }
+
     /// Open a note for editing. If it does not exist it is created holding
     /// what `initial` returns; the second value says whether that happened.
     /// Updates from other writers are held for the editor to apply itself.

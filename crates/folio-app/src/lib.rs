@@ -13,7 +13,9 @@
 
 pub mod assist;
 pub mod attach;
+pub mod check;
 mod commands;
+pub mod folders;
 pub mod markdown;
 mod picker;
 pub mod presets;
@@ -29,5 +31,6 @@ pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};
 pub use spell::Speller;
 pub use workspace::{
-    ClipboardFactory, Completion, Flow, InputBox, Options, Overlay, Panel, Tab, View, Workspace,
+    ClipboardFactory, Completion, Flow, InputBox, Options, Output, Overlay, Panel, Tab, View,
+    Workspace,
 };

@@ -6,7 +6,9 @@
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
 
 use folio_app::{
-    Command, Completion, InputBox, Menu, Numbers, Overlay, Panel, Picker, Speller, View,
+    Command, Completion, InputBox, Menu, Numbers, Output, Overlay, Panel, Picker, Speller, View,
+    check::Problem,
+    folders,
     markdown::{self, Block, LABEL_COLORS, LineKind, Tone, Typeset, label_color},
 };
 use folio_core::structure::Heading;
@@ -28,6 +30,11 @@ const ADVANCE_EM: f32 = 0.6;
 
 /// Longest line before wrapping, in characters. Prose reads badly wider.
 const MAX_COLUMNS: f32 = 88.0;
+
+/// Most rows of what code printed that are shown under a block when the
+/// output is not kept in the note. (What is in the note can be scrolled
+/// through; what is only shown cannot.)
+const SHOWN_ROWS: usize = 16;
 
 /// Most rows a picker lists at once.
 const PICKER_ROWS: usize = 12;
@@ -51,6 +58,8 @@ pub struct Theme {
     pub quote: Rgba,
     pub rule: Rgba,
     pub warning: Rgba,
+    /// The mark under what will not run, or cannot be typeset.
+    pub error: Rgba,
     pub cursor: Rgba,
     pub selection: Rgba,
     pub search_match: Rgba,
@@ -84,6 +93,7 @@ impl Theme {
             quote: Rgba::rgb(160, 164, 176),
             rule: Rgba::rgb(58, 61, 70),
             warning: Rgba::rgb(232, 170, 110),
+            error: Rgba::rgb(242, 92, 92),
             // Solid rather than translucent: blending happens in linear
             // light, where a faint white wash comes out far too bright.
             cursor: Rgba::rgb(88, 96, 114),
@@ -135,6 +145,8 @@ pub enum Target {
     Heading(usize),
     /// A note in the side panel.
     Note(String),
+    /// A folder in the side panel, to open out or close up.
+    Folder(String),
     /// A label in the side panel.
     Label(String),
     /// A button that does what a command does.
@@ -156,6 +168,9 @@ pub enum Target {
 
 /// A rectangle on screen: left, top, right, bottom.
 type Rect = [f32; 4];
+
+/// A row of the body: how it is displayed, and what is laid out for it.
+type Row = (markdown::Line, BufferLine);
 
 /// A row of the side panel.
 enum SideRow {
@@ -196,6 +211,8 @@ struct BodyKey {
     numbers: Numbers,
     /// How many pictures had been made: a new one may belong in the text.
     pictures: u64,
+    /// Which showing of what code printed this was built with.
+    outputs: u64,
 }
 
 /// Room made in the text, under a piece that is being edited, for the
@@ -289,6 +306,9 @@ pub struct Ui {
     edges: Option<(f32, f32, f32)>,
     /// Room made under the piece the cursor is in, for the picture of it.
     room: Option<Room>,
+    /// The rows of the body that are not lines of the note, in order: the
+    /// room, and what code printed that is shown without being in the note.
+    extras: Vec<usize>,
     /// The last picture shown of a piece being edited, and which piece (the
     /// note, its first line, and where in the line it starts): shown until
     /// the picture of what it has become is made.
@@ -368,6 +388,7 @@ impl Ui {
             folder: String::new(),
             edges: None,
             room: None,
+            extras: Vec::new(),
             last_preview: None,
             float_quads: Vec::new(),
             float_images: Vec::new(),
@@ -422,6 +443,12 @@ impl Ui {
 
     fn bar_height(&self) -> f32 {
         (self.small_line_px() + 12.0 * self.scale).round()
+    }
+
+    /// The size of line numbers: a little smaller than the text they number,
+    /// whatever size that is set to.
+    fn number_px(&self) -> f32 {
+        (self.font_px() * 13.0 / 15.0).round().max(6.0)
     }
 
     /// How typeset pieces should look to sit well in the text.
@@ -644,7 +671,7 @@ impl Ui {
         let digits = written_lines(view.editor.rope()).to_string().len().max(3) as f32;
         let gutter = match view.numbers {
             Numbers::Off => 0.0,
-            _ => ((digits + 2.5) * ADVANCE_EM * self.small_px()).round(),
+            _ => ((digits + 2.5) * ADVANCE_EM * self.number_px()).round(),
         };
         let margin = pad.max(gutter);
         let area = beside - self.preview_width;
@@ -682,8 +709,9 @@ impl Ui {
             self.top_line = cursor_line + 1 - rows;
         }
         let mut caret = None;
+        let shown = (view.outputs, view.outputs_version);
         for _ in 0..=rows {
-            self.build_body(fonts, editor, rows, view.path, view.rendered);
+            self.build_body(fonts, editor, rows, view.path, view.rendered, shown);
             caret = self
                 .row_of(cursor_line)
                 .and_then(|row| self.caret(row, cursor_byte));
@@ -731,6 +759,7 @@ impl Ui {
             let typing = (editor.mode() == Mode::Insert).then_some((row, cursor_byte));
             self.mark_spelling(speller, typing);
         }
+        self.mark_problems(view.problems, typst_note.then_some(view.path));
         self.layout_preview(fonts, editor, view.path, status_height);
 
         let last_shown = self.top_line + self.lines.len().saturating_sub(1);
@@ -774,7 +803,15 @@ impl Ui {
             cursor_line,
             status_height,
         );
-        self.layout_status(fonts, editor, view.path, view.connected, pad, status_height);
+        self.layout_status(
+            fonts,
+            editor,
+            view.path,
+            view.problem,
+            view.connected,
+            pad,
+            status_height,
+        );
 
         self.overlay_quads.clear();
         self.overlay_images.clear();
@@ -791,21 +828,31 @@ impl Ui {
 
     /// The row of the body that a line of the note is on.
     fn row_of(&self, line: usize) -> Option<usize> {
-        let row = line.checked_sub(self.top_line)?;
-        Some(match &self.room {
-            Some(room) if row >= room.row => row + 1,
-            _ => row,
-        })
+        let mut row = line.checked_sub(self.top_line)?;
+        for extra in &self.extras {
+            if *extra > row {
+                break;
+            }
+            row += 1;
+        }
+        Some(row)
     }
 
-    /// The line of the note that a row of the body shows: none for the room
-    /// made under a piece being edited.
+    /// The line of the note that a row of the body shows: none for a row
+    /// that is not a line of the note (the room made under a piece being
+    /// edited, what code printed that is only shown).
     fn line_of(&self, row: usize) -> Option<usize> {
-        match &self.room {
-            Some(room) if row == room.row => None,
-            Some(room) if row > room.row => Some(self.top_line + row - 1),
-            _ => Some(self.top_line + row),
+        if self.extras.binary_search(&row).is_ok() {
+            return None;
         }
+        let before = self.extras.iter().filter(|extra| **extra < row).count();
+        Some(self.top_line + row - before)
+    }
+
+    /// The row of a line of the note, for a row of the body that may be one
+    /// that is not: such a row belongs to the line it is under.
+    fn line_row(&self, row: usize) -> Option<usize> {
+        (0..=row).rev().find(|row| self.line_of(*row).is_some())
     }
 
     /// Fill `body` with the document lines that may be visible.
@@ -821,6 +868,7 @@ impl Ui {
         rows: usize,
         path: &str,
         rendered: bool,
+        (outputs, outputs_version): (&[Output], u64),
     ) {
         let rope = editor.rope();
         let total = rope.len_lines();
@@ -851,6 +899,7 @@ impl Ui {
             math: self.math,
             numbers: self.numbers,
             pictures: self.renderer.generation(),
+            outputs: outputs_version,
         };
         if self.body_key.as_ref() == Some(&key) {
             return;
@@ -1030,6 +1079,52 @@ impl Ui {
             ));
         }
 
+        // Rows that are not lines of the note, each lot with the row it
+        // goes in before, and whether it is the room.
+        let mut added: Vec<(usize, bool, Vec<Row>)> = Vec::new();
+
+        // What code printed that is only shown goes under its block.
+        for output in outputs {
+            let under = output.after.checked_sub(first);
+            let Some(under) = under.filter(|row| *row < lines.len()) else {
+                continue;
+            };
+            let printed: Vec<&str> = output.text.lines().collect();
+            let kept = match printed.len() > SHOWN_ROWS {
+                true => SHOWN_ROWS - 1,
+                false => printed.len(),
+            };
+            let more = (printed.len() > kept).then(|| {
+                let more = printed.len() - kept;
+                format!("\u{2026} {more} more lines: keep the output in the note to see them all")
+            });
+            let ink = to_color(self.theme.tone(Tone::Quote));
+            let mut under_block = Vec::new();
+            let texts = printed[..kept].iter().map(|text| (*text).to_owned());
+            for text in texts.chain(more) {
+                let text = if text.is_empty() {
+                    " ".to_owned()
+                } else {
+                    text
+                };
+                let styles = AttrsList::new(&attrs.clone().color(ink));
+                let buffer =
+                    BufferLine::new(text.clone(), LineEnding::Lf, styles, Shaping::Advanced);
+                under_block.push((printed_line(text), buffer));
+            }
+            for picture in &output.pictures {
+                let piece = Typeset::Image(picture.clone());
+                let height = self
+                    .picture_of(&piece)
+                    .map_or(line_px, |picture| picture.height as f32);
+                let tall = Metrics::new(font_px, height + (line_px * 0.6).round());
+                let styles = AttrsList::new(&attrs.clone().metrics(tall));
+                let buffer = BufferLine::new(" ", LineEnding::Lf, styles, Shaping::Advanced);
+                under_block.push((picture_line(piece), buffer));
+            }
+            added.push((under + 1, false, under_block));
+        }
+
         // The piece the cursor is in is shown as written, so its picture
         // gets a row of its own right under it: in the flow of the text,
         // where it covers nothing.
@@ -1095,11 +1190,8 @@ impl Ui {
                 let height = (content + 2.0 * inner + (line_px * 0.4).round()).ceil();
                 let row = above + 1;
                 let styles = AttrsList::new(&attrs.clone().metrics(Metrics::new(1.0, height)));
-                buffer_lines.insert(
-                    row,
-                    BufferLine::new(" ", LineEnding::Lf, styles, Shaping::Advanced),
-                );
-                lines.insert(row, room_line());
+                let blank = BufferLine::new(" ", LineEnding::Lf, styles, Shaping::Advanced);
+                added.push((row, true, vec![(room_line(), blank)]));
                 let centred = matches!(typeset, Typeset::Display(_));
                 self.room = Some(Room {
                     row,
@@ -1108,6 +1200,37 @@ impl Ui {
                     centred,
                 });
             }
+        }
+
+        // Put what was added in among the lines, noting which rows they
+        // come to be.
+        self.extras.clear();
+        if !added.is_empty() {
+            added.sort_by_key(|(before, room, _)| (*before, !*room));
+            let count = lines.len() + added.iter().map(|(.., rows)| rows.len()).sum::<usize>();
+            let mut all_lines = Vec::with_capacity(count);
+            let mut all_buffers = Vec::with_capacity(count);
+            let mut added = added.into_iter().peekable();
+            let originals = lines.into_iter().zip(buffer_lines).map(Some).chain([None]);
+            for (index, original) in originals.enumerate() {
+                while let Some((_, is_room, rows)) = added.next_if(|(before, ..)| *before <= index)
+                {
+                    if let (true, Some(room)) = (is_room, self.room.as_mut()) {
+                        room.row = all_lines.len();
+                    }
+                    for (line, buffer) in rows {
+                        self.extras.push(all_lines.len());
+                        all_lines.push(line);
+                        all_buffers.push(buffer);
+                    }
+                }
+                if let Some((line, buffer)) = original {
+                    all_lines.push(line);
+                    all_buffers.push(buffer);
+                }
+            }
+            lines = all_lines;
+            buffer_lines = all_buffers;
         }
         self.lines = lines;
 
@@ -1137,7 +1260,8 @@ impl Ui {
         if self.numbers == Numbers::Off {
             return;
         }
-        let (small_px, small_line) = (self.small_px(), self.small_line_px());
+        let small_px = self.number_px();
+        let small_line = (small_px * 1.4).round();
         // Where a number's baseline is below its top, to set it on the
         // baseline of the text it numbers.
         let shrink = small_px / self.font_px();
@@ -1524,6 +1648,83 @@ impl Ui {
                         });
                         along += 2.0 * dot;
                     }
+                }
+            }
+        }
+    }
+
+    /// Where on screen a stretch of a line of the note is: its row, and the
+    /// bytes of what the row shows.
+    fn shown_bytes(&self, line: usize, columns: Range<usize>) -> Option<(usize, Range<usize>)> {
+        let row = self.row_of(line).filter(|row| *row < self.lines.len())?;
+        let shown = &self.lines[row];
+        let columns = shown.display_columns(columns)?;
+        let start = char_to_byte(&shown.text, columns.start);
+        Some((row, start..char_to_byte(&shown.text, columns.end)))
+    }
+
+    /// A line under each thing found wrong that is on screen: one colour
+    /// under what will not run or cannot be typeset, another under what only
+    /// looks wrong. `typst_note` is the note's path if it is a Typst note,
+    /// whose own compiler has things to say of it.
+    fn mark_problems(&mut self, problems: &[Problem], typst_note: Option<&str>) {
+        // Each as a row, the bytes of it, and whether it is only a warning.
+        let mut marks: Vec<(usize, Range<usize>, bool)> = Vec::new();
+        for problem in problems {
+            if let Some((row, bytes)) = self.shown_bytes(problem.line, problem.columns.clone()) {
+                marks.push((row, bytes, problem.warning));
+            }
+        }
+        // Math, pictures and Typst that could not be typeset, where they are
+        // written.
+        for (row, line) in self.lines.iter().enumerate() {
+            if self.line_of(row).is_none() {
+                continue;
+            }
+            for embed in &line.embeds {
+                let made = self.renderer.piece(&self.piece(&embed.piece), &self.look());
+                if !matches!(made, Some(Outcome::Failed(_))) {
+                    continue;
+                }
+                if let Some(columns) = line.display_columns(embed.source.clone()) {
+                    let start = char_to_byte(&line.text, columns.start);
+                    marks.push((row, start..char_to_byte(&line.text, columns.end), false));
+                }
+            }
+        }
+        if let Some(preview) = typst_note.and_then(|path| self.renderer.preview(path)) {
+            for problem in &preview.problems {
+                let Some((line, column)) = problem.at else {
+                    continue;
+                };
+                if let Some((row, bytes)) = self.shown_bytes(line, column..usize::MAX) {
+                    marks.push((row, bytes, problem.warning));
+                }
+            }
+        }
+        if marks.is_empty() {
+            return;
+        }
+        let (left, top, scale) = (self.body_left, self.body_top, self.scale);
+        let thick = (1.5 * scale).round().max(1.0);
+        let least = ADVANCE_EM * self.font_px() * 0.5;
+        for run in self.body.layout_runs() {
+            for (_, bytes, warning) in marks.iter().filter(|(row, ..)| *row == run.line_i) {
+                let (from, to) = (
+                    Cursor::new(run.line_i, bytes.start),
+                    Cursor::new(run.line_i, bytes.end),
+                );
+                for (x, w) in run.highlight(from, to) {
+                    self.quads.push(Quad {
+                        x: (left + x).round(),
+                        y: (top + run.line_y + 2.0 * scale).round(),
+                        w: w.max(least),
+                        h: thick,
+                        color: match warning {
+                            true => self.theme.warning,
+                            false => self.theme.error,
+                        },
+                    });
                 }
             }
         }
@@ -2178,24 +2379,7 @@ impl Ui {
 
         rows.push(SideRow::Gap);
         rows.push(SideRow::Header("ALL NOTES", panel.notes.len()));
-        let mut folder = None;
-        for note in &panel.notes {
-            let parent = note.path.parent();
-            if folder != Some(parent) {
-                folder = Some(parent);
-                if !parent.is_empty() {
-                    rows.push(item(format!("\u{25be} {parent}"), self.theme.dim, None));
-                }
-            }
-            let indent = if parent.is_empty() { "" } else { "  " };
-            rows.push(SideRow::Item {
-                text: format!("{indent}{}", note.path.stem()),
-                color: self.theme.text,
-                target: Some(Target::Note(note.path.to_string())),
-                current: note.path.as_str() == path,
-                chip: None,
-            });
-        }
+        folder_rows(panel, "", 0, path, &self.theme, &mut rows);
 
         // Laid out as one column of text that scrolls under the buttons.
         let list_top = (tools_top + row + inner * 0.7).round();
@@ -2299,11 +2483,13 @@ impl Ui {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layout_status(
         &mut self,
         fonts: &mut FontSystem,
         editor: &Editor,
         path: &str,
+        problem: Option<&str>,
         connected: bool,
         pad: f32,
         height: f32,
@@ -2350,9 +2536,11 @@ impl Ui {
                 badge = 0..left.len();
                 push("  ", theme.status_text, &mut left);
             }
-            match editor.message() {
-                Some(message) => push(message, theme.warning, &mut left),
-                None => push(path, theme.status_text, &mut left),
+            match (editor.message(), problem) {
+                (Some(message), _) => push(message, theme.warning, &mut left),
+                // What is wrong where the cursor is.
+                (None, Some(problem)) => push(problem, theme.warning, &mut left),
+                (None, None) => push(path, theme.status_text, &mut left),
             }
         }
         set_lines(
@@ -2687,8 +2875,8 @@ impl Ui {
     fn layout_picker(&mut self, fonts: &mut FontSystem, picker: &Picker, pad: f32) {
         let listed = picker.items.len().clamp(1, PICKER_ROWS);
         let title = match picker.items.len() {
-            0 => picker.title().to_owned(),
-            count => format!("{}  ({count})", picker.title()),
+            0 => picker.heading(),
+            count => format!("{}  ({count})", picker.heading()),
         };
         let hint = picker.hint();
         let extra = if hint.is_empty() { 0.0 } else { 1.2 };
@@ -3000,11 +3188,9 @@ impl Ui {
             return None;
         }
         let cursor = self.body.hit(x - self.body_left, y - self.body_top)?;
-        // A click in the room under a piece is a click on the piece.
-        let row = match self.line_of(cursor.line) {
-            Some(_) => cursor.line,
-            None => cursor.line.checked_sub(1)?,
-        };
+        // A click on a row that is not a line of the note (the room under a
+        // piece, what code printed) is a click on the line it is under.
+        let row = self.line_row(cursor.line)?;
         let cursor = if row == cursor.line {
             cursor
         } else {
@@ -3038,10 +3224,7 @@ impl Ui {
         let x = x.clamp(self.body_left, self.body_left + self.text_width);
         let y = y.clamp(self.body_top + 1.0, self.body_top + self.body_height - 1.0);
         if let Some(cursor) = self.body.hit(x - self.body_left, y - self.body_top) {
-            let row = match self.line_of(cursor.line) {
-                Some(_) => cursor.line,
-                None => cursor.line.checked_sub(1)?,
-            };
+            let row = self.line_row(cursor.line)?;
             let line = self.line_of(row)?.min(rope.len_lines() - 1);
             let shown = self.lines.get(row)?;
             let column = match row == cursor.line {
@@ -3060,9 +3243,8 @@ impl Ui {
             );
         }
         // Below the last line: the end of what is shown.
-        let last = self
-            .line_of(self.lines.len().checked_sub(1)?)?
-            .min(rope.len_lines() - 1);
+        let last = self.line_row(self.lines.len().checked_sub(1)?)?;
+        let last = self.line_of(last)?.min(rope.len_lines() - 1);
         Some(line_end(rope, last))
     }
 
@@ -3078,7 +3260,8 @@ impl Ui {
         self.top_line = target;
         *view.scroll_top = target;
         let rows = (self.body_height / self.line_px()).floor().max(1.0) as usize;
-        self.build_body(fonts, editor, rows, view.path, view.rendered);
+        let shown = (view.outputs, view.outputs_version);
+        self.build_body(fonts, editor, rows, view.path, view.rendered, shown);
         // The last document line that is entirely on screen.
         let last_visible = self
             .body
@@ -3111,6 +3294,90 @@ fn room_line() -> markdown::Line {
         labels: Vec::new(),
         checkbox: None,
         embeds: Vec::new(),
+    }
+}
+
+/// A line of what code printed, shown under the code without being a line
+/// of the note.
+fn printed_line(text: String) -> markdown::Line {
+    let style = markdown::Style {
+        tone: Tone::Quote,
+        bold: false,
+        italic: false,
+    };
+    markdown::Line {
+        spans: vec![markdown::Span {
+            range: 0..text.len(),
+            style,
+        }],
+        text,
+        kind: LineKind::Printed,
+        map: None,
+        code: Vec::new(),
+        labels: Vec::new(),
+        checkbox: None,
+        embeds: Vec::new(),
+    }
+}
+
+/// A row for a picture that code made, shown in the same way.
+fn picture_line(piece: Typeset) -> markdown::Line {
+    markdown::Line {
+        kind: LineKind::Picture { collapsed: 0 },
+        embeds: vec![markdown::Embed {
+            piece,
+            source: 0..0,
+            shown: Some(0..1),
+        }],
+        ..room_line()
+    }
+}
+
+/// The rows of the side panel for what is in a folder: the folders in it,
+/// each followed by what is in it unless it is closed up, and then its
+/// notes.
+fn folder_rows(
+    panel: &Panel,
+    folder: &str,
+    depth: usize,
+    showing: &str,
+    theme: &Theme,
+    rows: &mut Vec<SideRow>,
+) {
+    let indent = "  ".repeat(depth);
+    for inner in folders::children(&panel.folders, folder) {
+        let closed = panel.folded.iter().any(|folded| folded == inner);
+        // Closed up, it says how much is in it.
+        let text = if closed {
+            let notes = panel.notes.iter();
+            let count = notes.filter(|note| note.path.is_at_or_under(inner)).count();
+            format!("{indent}\u{25b8} {}  {count}", folders::name(inner))
+        } else {
+            format!("{indent}\u{25be} {}", folders::name(inner))
+        };
+        rows.push(SideRow::Item {
+            text,
+            color: theme.status_text,
+            target: Some(Target::Folder(inner.to_owned())),
+            current: false,
+            chip: None,
+        });
+        if !closed {
+            folder_rows(panel, inner, depth + 1, showing, theme, rows);
+        }
+    }
+    for note in panel
+        .notes
+        .iter()
+        .filter(|note| note.path.parent() == folder)
+    {
+        rows.push(SideRow::Item {
+            text: format!("{indent}{}", note.path.stem()),
+            color: theme.text,
+            target: Some(Target::Note(note.path.to_string())),
+            current: note.path.as_str() == showing,
+            chip: None,
+        });
     }
 }
 
@@ -3307,6 +3574,10 @@ mod tests {
             running: None,
             spelling: None,
             completion: None,
+            problems: &[],
+            problem: None,
+            outputs: &[],
+            outputs_version: 0,
             font: "",
             font_size: 15.0,
             connected: true,
@@ -4051,5 +4322,331 @@ mod tests {
             ui.lines[1].text, "second **bold** line",
             "the cursor is on this one"
         );
+    }
+
+    /// What each number down the side says.
+    fn numbers_shown(ui: &Ui) -> Vec<String> {
+        let numbers = ui.gutter.iter();
+        numbers
+            .map(|(buffer, ..)| buffer.lines[0].text().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn what_code_printed_is_shown_under_its_block_without_being_a_line_of_the_note() {
+        let mut fonts = fonts();
+        let text = "```python nosave\nprint('one')\n```\nafter\n";
+        let mut editor = editor_with(text);
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 500, 1.0);
+        let outputs = [Output {
+            after: 2,
+            text: "one\n\ntwo".to_owned(),
+            pictures: Vec::new(),
+        }];
+        let mut shown = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            numbers: Numbers::On,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut shown);
+
+        // Three rows under the block, which are no lines of the note: they
+        // have no numbers, and the lines after them keep theirs.
+        assert_eq!(ui.extras, [3, 4, 5]);
+        let printed: Vec<&str> = ui.lines[3..6]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(printed, ["one", " ", "two"]);
+        assert!(
+            ui.lines[3..6]
+                .iter()
+                .all(|line| line.kind == LineKind::Printed)
+        );
+        assert_eq!(ui.lines[6].text, "after");
+        assert_eq!(
+            (ui.line_of(2), ui.line_of(4), ui.line_of(6)),
+            (Some(2), None, Some(3))
+        );
+        assert_eq!((ui.row_of(2), ui.row_of(3)), (Some(2), Some(6)));
+        assert_eq!(numbers_shown(&ui), ["1", "2", "3", "4"]);
+
+        // A click on what was printed is a click on the block it is under;
+        // and the line after is where it is drawn, below it all.
+        let row = |ui: &Ui, row: usize| {
+            let run = ui.body.layout_runs().find(|run| run.line_i == row).unwrap();
+            ui.body_top + run.line_top + run.line_height / 2.0
+        };
+        let fence = text.rfind("```").unwrap();
+        assert_eq!(
+            ui.hit(ui.body_left + 4.0, row(&ui, 4), editor.rope()),
+            Some(Target::Text(fence))
+        );
+        assert_eq!(
+            ui.hit(ui.body_left + 4.0, row(&ui, 6), editor.rope()),
+            Some(Target::Text(text.find("after").unwrap()))
+        );
+        // The cursor goes past it as past nothing: from the block's last
+        // line to the line after.
+        editor.feed("2jj");
+        let mut shown = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut shown);
+        let caret = ui.caret(ui.row_of(3).unwrap(), 0).unwrap();
+        let y = ui.body_top + caret.top + caret.height / 2.0;
+        assert!(
+            (y - row(&ui, 6)).abs() < 1.0,
+            "the cursor is on its own line"
+        );
+
+        // A great deal of output is cut short, and says so.
+        let long = [Output {
+            after: 2,
+            text: (1..=40).map(|n| format!("line {n}\n")).collect(),
+            pictures: Vec::new(),
+        }];
+        let mut cut = View {
+            outputs: &long,
+            outputs_version: 2,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut cut);
+        assert_eq!(ui.extras.len(), SHOWN_ROWS);
+        let last = &ui.lines[*ui.extras.last().unwrap()].text;
+        assert!(last.contains("25 more lines"), "{last}");
+
+        // When there is nothing to show, there are only the lines. (All
+        // that output had pushed the first line off the top.)
+        top = 0;
+        let mut plain = View {
+            outputs_version: 3,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut plain);
+        assert!(ui.extras.is_empty());
+        assert_eq!(ui.line_of(3), Some(3));
+    }
+
+    #[test]
+    fn what_is_shown_and_the_room_for_a_piece_keep_out_of_each_others_way() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("so $x^2$ here\n```python\n1\n```\nend\n");
+        editor.feed("f$l");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 500, 1.0);
+        let outputs = [Output {
+            after: 3,
+            text: "1".to_owned(),
+            pictures: Vec::new(),
+        }];
+        let mut both = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut both);
+        // The room under the first line, and the output under the block
+        // four lines on: rows 1 and 5 of seven.
+        assert_eq!(ui.extras, [1, 5]);
+        assert_eq!(ui.room.as_ref().map(|room| room.row), Some(1));
+        assert_eq!(ui.lines[5].text, "1");
+        assert_eq!(
+            (ui.row_of(0), ui.row_of(1), ui.row_of(4)),
+            (Some(0), Some(2), Some(6))
+        );
+        assert_eq!(
+            (ui.line_of(1), ui.line_of(5), ui.line_of(6)),
+            (None, None, Some(4))
+        );
+        assert_eq!(
+            ui.line_row(5),
+            Some(4),
+            "the output belongs to the fence above it"
+        );
+    }
+
+    #[test]
+    fn what_is_wrong_is_marked_where_it_is_and_said_where_the_cursor_is() {
+        let mut fonts = fonts();
+        let text = "```python\nprint(undefined)\nfor x in y\n```\n\nsee $x^$ here\n";
+        let mut editor = editor_with(text);
+        editor.feed("j");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 500, 1.0);
+        let marks = |ui: &Ui, color: Rgba| -> Vec<(f32, f32, f32)> {
+            let quads = ui.quads.iter().filter(|quad| quad.color == color);
+            quads.map(|quad| (quad.x, quad.y, quad.w)).collect()
+        };
+        ui.layout_complete(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert!(marks(&ui, ui.theme.warning).is_empty());
+        // (Math that cannot be typeset is marked whether or not anything
+        // was found in the code.)
+        let broken = marks(&ui, ui.theme.error);
+        assert_eq!(broken.len(), 1, "the math that cannot be typeset");
+        let math_row = ui.body.layout_runs().find(|run| run.line_i == 5).unwrap();
+        assert!(broken[0].1 > ui.body_top + math_row.line_top);
+
+        let problems = [
+            Problem {
+                line: 1,
+                columns: 6..15,
+                message: "'undefined' is not defined anywhere in this note".to_owned(),
+                warning: true,
+            },
+            Problem {
+                line: 2,
+                columns: 9..10,
+                message: "expected ':'".to_owned(),
+                warning: false,
+            },
+        ];
+        let mut checked = View {
+            problems: &problems,
+            problem: Some(problems[0].message.as_str()),
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut checked);
+        // Under the name, as wide as the name, in the colour of a warning;
+        // and under the end of the line that will not run, in another.
+        let cell = ADVANCE_EM * ui.font_px();
+        let warned = marks(&ui, ui.theme.warning);
+        assert_eq!(warned.len(), 1);
+        assert!(
+            (warned[0].0 - (ui.body_left + 6.0 * cell)).abs() < 1.5,
+            "{warned:?}"
+        );
+        assert!((warned[0].2 - 9.0 * cell).abs() < 1.5, "{warned:?}");
+        let wrong = marks(&ui, ui.theme.error);
+        assert_eq!(wrong.len(), 2);
+        assert!(wrong[0].1 > warned[0].1, "a line further down");
+        // What is wrong where the cursor is, is said on the status line.
+        assert!(
+            ui.status_left.lines[0]
+                .text()
+                .contains("is not defined anywhere"),
+            "{}",
+            ui.status_left.lines[0].text()
+        );
+        // Something the editor has to say comes first.
+        editor.feed(":nosuchcommand<CR>");
+        let said = editor.message().map(str::to_owned);
+        let mut both = View {
+            problems: &problems,
+            problem: Some(problems[0].message.as_str()),
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut both);
+        if let Some(said) = said {
+            assert!(ui.status_left.lines[0].text().contains(&said));
+        }
+    }
+
+    #[test]
+    fn folders_in_the_side_panel_open_out_and_close_up() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("# Note\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 1000, 600, 1.0);
+        let note = |path: &str| folio_core::NoteSummary {
+            id: folio_core::DocId::generate(),
+            path: folio_core::NotePath::parse(path).unwrap(),
+            title: None,
+            labels: Vec::new(),
+        };
+        let mut panel = Panel::default();
+        panel.folders = ["ideas", "work", "work/old"].map(str::to_owned).to_vec();
+        panel.notes = vec![
+            note("a.md"),
+            note("ideas/later.md"),
+            note("work/old/done.md"),
+            note("work/plan.md"),
+        ];
+        let listed = |ui: &Ui| -> Vec<String> {
+            let rows = ui
+                .side
+                .lines
+                .iter()
+                .map(|line| line.text().trim_end().to_owned());
+            let from = rows
+                .clone()
+                .position(|row| row.starts_with("ALL NOTES"))
+                .unwrap();
+            rows.skip(from + 1).collect()
+        };
+        let mut beside = View {
+            panel: Some(&panel),
+            path: "work/plan.md",
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut beside);
+        // Folders first, each with what is in it under it; then the notes
+        // that are in no folder.
+        assert_eq!(
+            listed(&ui),
+            [
+                " \u{25be} ideas",
+                "   later",
+                " \u{25be} work",
+                "   \u{25be} old",
+                "     done",
+                "   plan",
+                " a"
+            ]
+        );
+        let rope = editor.rope().clone();
+        let folder = find(&ui, &rope, &Target::Folder("work".to_owned()));
+        assert!(
+            folder.is_some_and(|at| at.0 < ui.side_width),
+            "a folder can be clicked"
+        );
+        assert!(find(&ui, &rope, &Target::Note("work/old/done.md".to_owned())).is_some());
+
+        // Closed up, a folder says how much is in it and shows none of it.
+        panel.folded = vec!["work".to_owned()];
+        let mut closed = View {
+            panel: Some(&panel),
+            path: "work/plan.md",
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut closed);
+        assert_eq!(
+            listed(&ui),
+            [" \u{25be} ideas", "   later", " \u{25b8} work  2", " a"]
+        );
+        assert!(find(&ui, &rope, &Target::Note("work/plan.md".to_owned())).is_none());
+        assert!(find(&ui, &rope, &Target::Folder("work".to_owned())).is_some());
+    }
+
+    #[test]
+    fn line_numbers_are_sized_with_the_text() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("one\ntwo\nthree\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 400, 1.0);
+        let mut size = |ui: &mut Ui, font_size: f32| {
+            let mut numbered = View {
+                numbers: Numbers::On,
+                font_size,
+                ..view(&mut editor, &mut top, true)
+            };
+            ui.layout_complete(&mut fonts, &mut numbered);
+            let number = ui.gutter[0].0.metrics().font_size;
+            (number, ui.body_left, ui.gutter[1].2 - ui.gutter[0].2)
+        };
+        let (small, left, apart) = size(&mut ui, 15.0);
+        let (large, left_large, apart_large) = size(&mut ui, 30.0);
+        assert_eq!(small, 13.0, "as it has always been, at the usual size");
+        assert_eq!(large, 26.0, "twice the text, twice the numbers");
+        assert!(apart_large > apart * 1.8, "and each beside its own line");
+        assert!(left_large >= left, "with room made for them");
+        // Each number sits on the baseline of the line it numbers.
+        let run = ui.body.layout_runs().next().unwrap();
+        let (_, _, down) = &ui.gutter[0];
+        assert!(*down >= run.line_top - 1.0 && *down < run.line_top + run.line_height);
     }
 }

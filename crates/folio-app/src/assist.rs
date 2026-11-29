@@ -2,9 +2,13 @@
 //!
 //! Two kinds. While typing, a short list of what could come next: the
 //! command being typed in a piece of math, the note being linked to, the
-//! label being put on. And on request, a reference of how things are
-//! written, in Markdown and in math, which can be searched and which puts
-//! the thing chosen into the note.
+//! label being put on; in a block of code, the names the note's code
+//! defines, what is in the things it imports, and the words of the
+//! language; in Typst, its functions. And on request, a reference of how
+//! things are written, in Markdown and in math, which can be searched and
+//! which puts the thing chosen into the note.
+
+use crate::{check::Names, run};
 
 /// Something that could be typed, offered in place of what has been.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +47,406 @@ pub enum Typing {
     Label(String),
     /// What a code block holds, after its backticks.
     Language(String),
+    /// A name in a block of code: the names joined by full stops that it
+    /// comes after (`np.linalg` in `np.linalg.no`), and what has been typed
+    /// of the name itself.
+    Code { owner: String, typed: String },
+    /// A Typst function, after its `#`.
+    Typst(String),
 }
+
+/// Whether a line of code, as far as it is given, ends inside a string or
+/// after the start of a comment: where a name is not a name.
+fn in_words(chars: &[char], language: &str) -> bool {
+    let hash = run::is_python(language)
+        || matches!(
+            language,
+            "bash"
+                | "sh"
+                | "shell"
+                | "zsh"
+                | "fish"
+                | "ruby"
+                | "rb"
+                | "r"
+                | "julia"
+                | "jl"
+                | "perl"
+                | "pl"
+                | "powershell"
+                | "ps1"
+                | "pwsh"
+        );
+    let script = matches!(language, "javascript" | "js" | "node" | "typescript" | "ts");
+    let slashes = script || matches!(language, "go" | "rust" | "c" | "cpp" | "java" | "php");
+    let mut quote = None;
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        match quote {
+            Some(_) if c == '\\' => at += 1,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'') || (script && c == '`') => quote = Some(c),
+            None if hash && c == '#' => return true,
+            None if slashes && c == '/' && chars.get(at + 1) == Some(&'/') => return true,
+            None => {}
+        }
+        at += 1;
+    }
+    quote.is_some()
+}
+
+/// What is being typed at the end of `before`, a line of code up to the
+/// cursor, and the column it starts at.
+pub fn typing_code(before: &str, language: &str) -> Option<(usize, Typing)> {
+    let chars: Vec<char> = before.chars().collect();
+    let part = |c: &char| c.is_alphanumeric() || *c == '_';
+    let typed = chars.iter().rev().take_while(|c| part(c)).count();
+    let start = chars.len() - typed;
+    if chars.get(start).is_some_and(|c| c.is_numeric()) || in_words(&chars[..start], language) {
+        return None;
+    }
+    let word: String = chars[start..].iter().collect();
+    if start > 0 && chars[start - 1] == '.' {
+        let dot = start - 1;
+        let owned = chars[..dot]
+            .iter()
+            .rev()
+            .take_while(|c| part(c) || **c == '.')
+            .count();
+        let owner: String = chars[dot - owned..dot].iter().collect();
+        let named = owner
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_');
+        return named.then_some((start, Typing::Code { owner, typed: word }));
+    }
+    // A letter alone could be the start of anything.
+    (typed >= 2).then_some((
+        start,
+        Typing::Code {
+            owner: String::new(),
+            typed: word,
+        },
+    ))
+}
+
+/// A Typst function being typed at the end of `before`: a `#` and what
+/// follows it, where a `#` starts one.
+pub fn typing_typst(before: &str) -> Option<(usize, Typing)> {
+    let chars: Vec<char> = before.chars().collect();
+    let typed = chars
+        .iter()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '.'))
+        .count();
+    let start = chars.len() - typed;
+    let hash = start.checked_sub(1).filter(|&at| chars[at] == '#')?;
+    if hash > 0 && (chars[hash - 1].is_alphanumeric() || chars[hash - 1] == '\\') {
+        return None;
+    }
+    Some((hash, Typing::Typst(chars[start..].iter().collect())))
+}
+
+/// The names written in some code, each once, in the order they first come.
+pub fn words(code: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in code.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        let named = word.chars().next().is_some_and(|c| !c.is_numeric());
+        if named && word.chars().count() >= 3 && !found.iter().any(|known| known == word) {
+            found.push(word.to_owned());
+        }
+    }
+    found
+}
+
+/// Names for a block of code in `language`. After a full stop, what is in
+/// `owner`, as far as that is known. Otherwise what the note's Python
+/// defines, the words of the language, what comes with Python, and the
+/// names already written in the note's code (`written`), in that order.
+pub fn code(
+    language: &str,
+    owner: &str,
+    typed: &str,
+    names: &Names,
+    written: &[String],
+) -> Vec<Suggestion> {
+    let plain = |name: &str, hint: &str| Suggestion::new(name, hint, name, 0);
+    if !owner.is_empty() {
+        let Some(inside) = names.members.get(owner) else {
+            return Vec::new();
+        };
+        // Those that start as typed, capitals and all, come before those
+        // that start so but for their capitals, or only have it in them.
+        let mut found = matching(inside.iter(), |name| name.as_str(), typed);
+        found.sort_by_key(|name| !name.starts_with(typed));
+        return found
+            .into_iter()
+            .filter(|name| name.as_str() != typed)
+            .map(|name| plain(name, owner))
+            .collect();
+    }
+    let python = run::is_python(language);
+    let (keywords, built_in): (&[&str], &[&str]) = match language {
+        _ if python => (PYTHON_KEYWORDS, PYTHON_BUILT_IN),
+        "javascript" | "js" | "node" | "typescript" | "ts" => (JAVASCRIPT_KEYWORDS, &[]),
+        "bash" | "sh" | "shell" | "zsh" => (SHELL_KEYWORDS, &[]),
+        _ => (&[], &[]),
+    };
+    let defined = names
+        .defined
+        .iter()
+        .filter(|_| python)
+        .map(|(name, kind)| plain(name, kind));
+    let all = defined
+        .chain(keywords.iter().map(|word| plain(word, "keyword")))
+        .chain(built_in.iter().map(|word| plain(word, "comes with Python")))
+        .chain(written.iter().map(|word| plain(word, "in this note")));
+    // Those that start as typed, capitals and all, before those that start
+    // so but for their capitals; and each name only once.
+    let lower = typed.to_lowercase();
+    let mut found: Vec<Suggestion> = Vec::new();
+    let mut loose: Vec<Suggestion> = Vec::new();
+    for suggestion in all {
+        let name = &suggestion.label;
+        let known = |list: &[Suggestion]| list.iter().any(|other| other.label == *name);
+        if name == typed || known(&found) || known(&loose) {
+            continue;
+        }
+        if name.starts_with(typed) {
+            found.push(suggestion);
+        } else if name.to_lowercase().starts_with(&lower) {
+            loose.push(suggestion);
+        }
+    }
+    found.extend(loose);
+    found.truncate(MOST);
+    found
+}
+
+/// Typst functions that start as typed, then the rest that have it in them.
+pub fn typst(typed: &str) -> Vec<Suggestion> {
+    matching(TYPST.iter(), |(name, ..)| name, typed)
+        .into_iter()
+        .map(|(name, hint, insert, back)| Suggestion::new(&format!("#{name}"), hint, insert, *back))
+        .collect()
+}
+
+const PYTHON_KEYWORDS: &[&str] = &[
+    "def", "return", "import", "from", "for", "while", "if", "elif", "else", "class", "try",
+    "except", "finally", "with", "lambda", "yield", "pass", "break", "continue", "raise", "assert",
+    "global", "nonlocal", "True", "False", "None", "and", "not", "async", "await", "match", "case",
+    "del",
+];
+
+const PYTHON_BUILT_IN: &[&str] = &[
+    "print",
+    "len",
+    "range",
+    "enumerate",
+    "zip",
+    "sorted",
+    "reversed",
+    "sum",
+    "min",
+    "max",
+    "abs",
+    "round",
+    "open",
+    "isinstance",
+    "int",
+    "float",
+    "str",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "bool",
+    "type",
+    "input",
+    "map",
+    "filter",
+    "any",
+    "all",
+    "repr",
+    "format",
+    "super",
+    "property",
+    "staticmethod",
+    "classmethod",
+    "getattr",
+    "setattr",
+    "hasattr",
+    "iter",
+    "next",
+    "divmod",
+    "pow",
+    "bytes",
+    "frozenset",
+    "Exception",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "RuntimeError",
+    "FileNotFoundError",
+    "ZeroDivisionError",
+    "NotImplementedError",
+    "StopIteration",
+];
+
+const JAVASCRIPT_KEYWORDS: &[&str] = &[
+    "function",
+    "return",
+    "const",
+    "let",
+    "var",
+    "if",
+    "else",
+    "for",
+    "while",
+    "switch",
+    "case",
+    "break",
+    "continue",
+    "class",
+    "extends",
+    "new",
+    "this",
+    "typeof",
+    "instanceof",
+    "import",
+    "export",
+    "default",
+    "async",
+    "await",
+    "try",
+    "catch",
+    "finally",
+    "throw",
+    "null",
+    "undefined",
+    "true",
+    "false",
+    "console",
+    "require",
+    "document",
+    "window",
+    "Object",
+    "Array",
+    "String",
+    "Number",
+    "Promise",
+    "JSON",
+    "Math",
+];
+
+const SHELL_KEYWORDS: &[&str] = &[
+    "echo", "if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac",
+    "function", "return", "export", "local", "read", "exit", "printf", "source", "shift",
+];
+
+/// Typst functions: the name, what it is for, what is put in, and how far
+/// back the cursor is left. The common ones come first.
+const TYPST: &[(&str, &str, &str, usize)] = &[
+    ("set", "a rule for what follows", "#set ", 0),
+    ("show", "change how something looks", "#show ", 0),
+    ("let", "give a value or a function a name", "#let ", 0),
+    ("image", "a picture", "#image(\"\")", 2),
+    (
+        "figure",
+        "a picture or table with a caption",
+        "#figure(image(\"\"), caption: [])",
+        16,
+    ),
+    ("table", "a table", "#table(columns: 2, [], [])", 6),
+    ("link", "a link", "#link(\"\")[]", 4),
+    ("emph", "emphasis", "#emph[]", 1),
+    ("strong", "strong emphasis", "#strong[]", 1),
+    ("text", "text with its own settings", "#text()[]", 3),
+    ("align", "left, center or right", "#align(center)[]", 1),
+    (
+        "footnote",
+        "a note at the foot of the page",
+        "#footnote[]",
+        1,
+    ),
+    ("cite", "a source, by its key", "#cite(<>)", 2),
+    (
+        "bibliography",
+        "the list of sources",
+        "#bibliography(\"\")",
+        2,
+    ),
+    ("heading", "a heading", "#heading[]", 1),
+    ("list", "a list", "#list([], [])", 6),
+    ("enum", "a numbered list", "#enum([], [])", 6),
+    (
+        "grid",
+        "things side by side",
+        "#grid(columns: 2, [], [])",
+        6,
+    ),
+    ("box", "something kept in the line", "#box[]", 1),
+    ("block", "something on its own", "#block[]", 1),
+    ("rect", "a rectangle", "#rect[]", 1),
+    ("circle", "a circle", "#circle[]", 1),
+    ("line", "a line", "#line(length: 100%)", 0),
+    ("v", "space down the page", "#v(1em)", 0),
+    ("h", "space along the line", "#h(1em)", 0),
+    ("pagebreak", "a new page", "#pagebreak()", 0),
+    ("outline", "the table of contents", "#outline()", 0),
+    ("import", "use what another file defines", "#import \"\"", 1),
+    ("include", "put another file here", "#include \"\"", 1),
+    ("underline", "underlined", "#underline[]", 1),
+    ("strike", "struck out", "#strike[]", 1),
+    ("highlight", "marked", "#highlight[]", 1),
+    ("smallcaps", "small capitals", "#smallcaps[]", 1),
+    ("sub", "set low", "#sub[]", 1),
+    ("super", "set high", "#super[]", 1),
+    ("raw", "code, as written", "#raw(\"\")", 2),
+    ("quote", "a quotation", "#quote[]", 1),
+    ("columns", "text in columns", "#columns(2)[]", 1),
+    (
+        "place",
+        "something put at a place on the page",
+        "#place(top + right)[]",
+        1,
+    ),
+    ("rotate", "something turned", "#rotate(90deg)[]", 1),
+    ("lorem", "filler text", "#lorem(30)", 0),
+    (
+        "set text",
+        "the typeface and size",
+        "#set text(size: 11pt)",
+        0,
+    ),
+    (
+        "set page",
+        "the paper and its margins",
+        "#set page(margin: 2cm)",
+        0,
+    ),
+    (
+        "set par",
+        "how paragraphs are set",
+        "#set par(justify: true)",
+        0,
+    ),
+    (
+        "set heading",
+        "numbered headings",
+        "#set heading(numbering: \"1.\")",
+        0,
+    ),
+    (
+        "datetime.today",
+        "today's date",
+        "#datetime.today().display()",
+        0,
+    ),
+];
 
 /// What is being typed at the end of `before` (a line up to the cursor), and
 /// the column it starts at. `in_math` is whether the line is inside a block
@@ -509,10 +912,134 @@ mod tests {
     }
 
     #[test]
+    fn names_in_code_are_recognised() {
+        let code = |owner: &str, typed: &str| Typing::Code {
+            owner: owner.into(),
+            typed: typed.into(),
+        };
+        assert_eq!(typing_code("    pri", "python"), Some((4, code("", "pri"))));
+        assert_eq!(
+            typing_code("x = np.lin", "python"),
+            Some((7, code("np", "lin")))
+        );
+        assert_eq!(
+            typing_code("np.linalg.", "python"),
+            Some((10, code("np.linalg", "")))
+        );
+        // One letter is not enough to go on; nor is a number a name.
+        assert_eq!(typing_code("x", "python"), None);
+        assert_eq!(typing_code("x = 12", "python"), None);
+        assert_eq!(typing_code("x = 1.5", "python"), None);
+        // Not in a string, nor in a comment.
+        assert_eq!(typing_code("print(\"hello wor", "python"), None);
+        assert_eq!(typing_code("x = 1  # then pri", "python"), None);
+        assert_eq!(typing_code("let s = 'it\\'s don", "js"), None);
+        assert_eq!(typing_code("let a = 1; // retu", "js"), None);
+        assert_eq!(
+            typing_code("print(\"a\", val", "python"),
+            Some((11, code("", "val")))
+        );
+        // A `#` is not a comment everywhere.
+        assert_eq!(typing_code("a #pri", "js"), Some((3, code("", "pri"))));
+
+        assert_eq!(
+            typing_typst("see #fig"),
+            Some((4, Typing::Typst("fig".into())))
+        );
+        assert_eq!(typing_typst("#"), Some((0, Typing::Typst(String::new()))));
+        assert_eq!(typing_typst("#set tex"), None, "past the function's name");
+        assert_eq!(typing_typst("issue#1"), None);
+        assert_eq!(typing_typst("no hash"), None);
+
+        assert_eq!(
+            words("total = add(total, x1)\nprint(total, 42)"),
+            ["total", "add", "print"]
+        );
+    }
+
+    #[test]
+    fn code_is_suggested_from_what_is_known() {
+        let mut names = Names {
+            defined: vec![
+                ("prices".to_owned(), "variable".to_owned()),
+                ("price_of".to_owned(), "function(item)".to_owned()),
+            ],
+            ..Names::default()
+        };
+        names.members.insert(
+            "np".to_owned(),
+            vec![
+                "array".to_owned(),
+                "linspace".to_owned(),
+                "logspace".to_owned(),
+            ],
+        );
+        let written = ["printer".to_owned(), "prices".to_owned()];
+        let labels = |found: &[Suggestion]| -> Vec<String> {
+            found.iter().map(|s| s.label.clone()).collect()
+        };
+
+        // What the note defines first, then what comes with the language,
+        // then what is written elsewhere; nothing twice.
+        let found = code("python", "", "pri", &names, &written);
+        assert_eq!(labels(&found), ["prices", "price_of", "print", "printer"]);
+        assert_eq!(found[1].hint, "function(item)");
+        assert_eq!((found[0].insert.as_str(), found[0].back), ("prices", 0));
+        // What is typed out already needs no suggesting.
+        assert_eq!(
+            labels(&code("python", "", "print", &names, &written)),
+            ["printer"]
+        );
+        assert!(code("python", "", "zzz", &names, &written).is_empty());
+        // Capitals as typed come first.
+        assert_eq!(labels(&code("python", "", "Tr", &names, &[]))[0], "True");
+        assert_eq!(
+            labels(&code("python", "", "tr", &names, &[]))[..2],
+            ["try", "True"]
+        );
+
+        // After a full stop, what is in the thing before it.
+        assert_eq!(
+            labels(&code("python", "np", "", &names, &written)),
+            ["array", "linspace", "logspace"]
+        );
+        assert_eq!(
+            labels(&code("python", "np", "space", &names, &written)),
+            ["linspace", "logspace"]
+        );
+        let mut os = Names::default();
+        let inside = ["PathLike", "pardir", "path", "spawnl"].map(str::to_owned);
+        os.members.insert("os".to_owned(), inside.to_vec());
+        assert_eq!(
+            labels(&code("python", "os", "pa", &os, &[])),
+            ["pardir", "path", "PathLike", "spawnl"],
+            "as typed first, then but for capitals, then anywhere in the name"
+        );
+        assert!(code("python", "unknown", "", &names, &written).is_empty());
+
+        // Another language has its own words, and no Python.
+        assert_eq!(labels(&code("js", "", "fun", &names, &[])), ["function"]);
+        assert_eq!(
+            labels(&code("lua", "", "pri", &names, &written)),
+            ["printer", "prices"]
+        );
+
+        let found = typst("fig");
+        assert_eq!((found[0].label.as_str(), found[0].back), ("#figure", 16));
+        assert_eq!(typst("").len(), MOST);
+    }
+
+    #[test]
     fn everything_in_the_reference_leaves_the_cursor_inside_it() {
         for (name, shown, insert, back) in REFERENCE {
             assert!(*back <= insert.chars().count(), "{name}");
             assert!(!shown.is_empty() && !insert.is_empty(), "{name}");
+        }
+        for (name, _, insert, back) in TYPST {
+            assert!(
+                insert.starts_with('#') && *back <= insert.chars().count(),
+                "{name}"
+            );
         }
         for (name, _, insert, back) in COMMANDS {
             assert!(

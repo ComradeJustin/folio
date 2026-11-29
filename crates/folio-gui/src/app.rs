@@ -477,6 +477,7 @@ impl ApplicationHandler<UserEvent> for App {
                             Some(Target::Checkbox(pos)) => workspace.toggle_checkbox_at(pos),
                             Some(Target::Heading(line)) => workspace.goto_line(line),
                             Some(Target::Note(path)) => workspace.open_path(&path, None),
+                            Some(Target::Folder(folder)) => workspace.toggle_folder(&folder),
                             Some(Target::Label(label)) => workspace.find_by_label(&label),
                             Some(Target::Command(command)) => {
                                 return workspace.run_command(command);
@@ -490,6 +491,27 @@ impl ApplicationHandler<UserEvent> for App {
                     // What is under the pointer may be something else now.
                     self.hovered = None;
                 }
+            }
+            // The other button: other spellings of a misspelled word, and
+            // anywhere else the menu of everything there is to do.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let hit = self.screen.as_ref().and_then(|s| {
+                    let rope = self.workspace.tab().editor.rope();
+                    s.ui.hit(self.mouse.0, self.mouse.1, rope)
+                });
+                self.pressed = None;
+                self.input(event_loop, |workspace| {
+                    workspace.context_click(match hit {
+                        Some(Target::Text(pos)) => Some(pos),
+                        _ => None,
+                    });
+                    Flow::Continue
+                });
+                self.hovered = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {

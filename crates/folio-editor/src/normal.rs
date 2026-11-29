@@ -194,6 +194,7 @@ impl Editor {
                 self.pending = Pending::default();
                 return match key {
                     Key::Char('s') => Some(Request::Misspelling { forward }),
+                    Key::Char('d') => Some(Request::Problem { forward }),
                     _ => None,
                 };
             }

@@ -23,6 +23,18 @@ pub enum Command {
     ToggleSpelling,
     ToggleSuggestions,
     Reference,
+    /// What was found wrong with the note's code, to go to.
+    Problems,
+    ToggleChecking,
+    ToggleAutocorrect,
+    /// Whether what code prints is written into the note, for every block
+    /// that does not say for itself.
+    ToggleKeepOutput,
+    /// The same for the block the cursor is in, which then says so.
+    ToggleBlockOutput,
+    ToggleRunOnOpen,
+    /// Put the note being shown in another folder.
+    MoveNote,
     FollowLink,
     Back,
     Forward,
@@ -41,9 +53,13 @@ pub struct CommandInfo {
     pub name: &'static str,
     /// How else to reach it, shown beside the name.
     pub keys: &'static str,
-    /// The key that runs it from the Space menu.
+    /// The key that runs it from the Space menu; [`NO_KEY`] for one that is
+    /// reached from the list of all commands and from the settings.
     pub menu_key: char,
 }
+
+/// The menu key of a command that is not on the Space menu.
+pub const NO_KEY: char = '\0';
 
 const fn info(
     command: Command,
@@ -63,12 +79,8 @@ const fn info(
 pub const COMMANDS: &[CommandInfo] = &[
     info(Command::FindNote, 'f', "Find or create a note", "Ctrl-P"),
     info(Command::NewNote, '+', "New note from a preset", ""),
-    info(
-        Command::ManageNotes,
-        'g',
-        "All notes: add, rename, delete",
-        "",
-    ),
+    info(Command::ManageNotes, 'g', "All notes and folders", ""),
+    info(Command::MoveNote, 'M', "Move this note to a folder", ""),
     info(Command::SearchNotes, 's', "Search in all notes", ""),
     info(Command::Outline, 'h', "Go to a heading", ""),
     info(Command::Labels, 't', "Labels on this note", ""),
@@ -84,6 +96,18 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::RunBlock, 'r', "Run the code block here", ""),
     info(Command::RunAll, 'R', "Run every code block in the note", ""),
     info(Command::StopRun, 'k', "Stop the code that is running", ""),
+    info(
+        Command::ToggleBlockOutput,
+        'K',
+        "Keep this block's output in the note, or not",
+        "",
+    ),
+    info(
+        Command::Problems,
+        '!',
+        "Problems found in the code",
+        "]d [d",
+    ),
     info(Command::TogglePanel, 'e', "Show or hide the side panel", ""),
     info(
         Command::ToggleRendered,
@@ -114,6 +138,30 @@ pub const COMMANDS: &[CommandInfo] = &[
         Command::Reference,
         '?',
         "How to write formatting and math",
+        "",
+    ),
+    info(
+        Command::ToggleChecking,
+        NO_KEY,
+        "Checking of code on or off",
+        "",
+    ),
+    info(
+        Command::ToggleAutocorrect,
+        NO_KEY,
+        "Correcting spelling while typing on or off",
+        "",
+    ),
+    info(
+        Command::ToggleKeepOutput,
+        NO_KEY,
+        "Output kept in the note, or only shown",
+        "",
+    ),
+    info(
+        Command::ToggleRunOnOpen,
+        NO_KEY,
+        "Running code when a note opens on or off",
         "",
     ),
     info(
@@ -155,6 +203,7 @@ impl Menu {
     pub fn new() -> Self {
         let mut entries: Vec<MenuEntry> = COMMANDS
             .iter()
+            .filter(|info| info.menu_key != NO_KEY)
             .map(|info| MenuEntry {
                 key: info.menu_key.to_string(),
                 label: info.name,
@@ -171,7 +220,7 @@ impl Menu {
     pub fn command_for(&self, key: char) -> Option<Command> {
         COMMANDS
             .iter()
-            .find(|info| info.menu_key == key)
+            .find(|info| info.menu_key == key && key != NO_KEY)
             .map(|info| info.command)
     }
 }
@@ -188,7 +237,12 @@ mod tests {
 
     #[test]
     fn menu_keys_are_unique() {
-        let mut keys: Vec<char> = COMMANDS.iter().map(|info| info.menu_key).collect();
+        let mut keys: Vec<char> = COMMANDS
+            .iter()
+            .map(|info| info.menu_key)
+            .filter(|key| *key != NO_KEY)
+            .collect();
+        assert!(Menu::new().command_for(NO_KEY).is_none());
         keys.sort_unstable();
         let total = keys.len();
         keys.dedup();

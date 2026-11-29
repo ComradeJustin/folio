@@ -58,39 +58,52 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     let mut ws = open(&dir, "index.md");
     ws.feed("<Space>g");
     assert_eq!(kind(&ws), Some(PickerKind::Manage));
+    // The top of the vault: ways to make more, its folders, and the notes
+    // that are in no folder.
     assert_eq!(
         rows(&ws),
-        ["+ New note", "index.md", "old.md", "work/plan.md"]
+        ["+ New note", "+ New folder", "work/", "index.md", "old.md"]
     );
     let Overlay::Picker(picker) = ws.overlay() else {
         unreachable!()
     };
-    assert_eq!(picker.items[3].detail, "#work");
-    let buttons: Vec<&str> = picker.items[2]
-        .buttons
-        .iter()
-        .map(|button| button.label)
-        .collect();
-    assert_eq!(buttons, ["rename", "delete"]);
+    assert_eq!(picker.items[2].detail, "1 note");
+    let buttons = |row: usize| -> Vec<&str> {
+        let buttons = picker.items[row].buttons.iter();
+        buttons.map(|button| button.label).collect()
+    };
+    assert_eq!(buttons(2), ["rename", "delete"]);
+    assert_eq!(buttons(4), ["rename", "move", "delete"]);
 
     // Deleting asks first, and the answer a stray Enter gives is no.
-    ws.feed("<Down><Down><Del>");
+    ws.feed("<Down><Down><Down><Down><Del>");
     assert_eq!(kind(&ws), Some(PickerKind::Confirm));
     assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
     ws.feed("<CR>");
     assert_eq!(
         rows(&ws).len(),
-        4,
+        5,
         "still there, and back on the page of notes"
     );
     assert!(dir.path().join("old.md").exists());
 
-    ws.feed("<Down><Down><Del><Up><CR>");
-    assert_eq!(rows(&ws), ["+ New note", "index.md", "work/plan.md"]);
+    ws.feed("<Down><Down><Down><Down><Del><Up><CR>");
+    assert_eq!(
+        rows(&ws),
+        ["+ New note", "+ New folder", "work/", "index.md"]
+    );
     assert!(!dir.path().join("old.md").exists());
 
+    // Typing finds a note wherever it is, by its path.
+    ws.feed("plan");
+    assert_eq!(rows(&ws), ["work/plan.md"]);
+    let Overlay::Picker(picker) = ws.overlay() else {
+        unreachable!()
+    };
+    assert_eq!(picker.items[0].detail, "#work");
+
     // Renaming asks where to, with where it is now filled in.
-    ws.feed("<Down><Down><C-r>");
+    ws.feed("<C-r>");
     let Overlay::Input(input) = ws.overlay() else {
         panic!("not asked where to")
     };
@@ -99,14 +112,24 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
         ("Move work/plan.md to", "work/plan.md")
     );
     ws.feed("<C-u>projects/roadmap<CR>");
-    assert_eq!(rows(&ws), ["+ New note", "index.md", "projects/roadmap.md"]);
+    // (The folder it left is still a folder, with nothing in it.)
+    assert_eq!(
+        rows(&ws),
+        [
+            "+ New note",
+            "+ New folder",
+            "projects/",
+            "work/",
+            "index.md"
+        ]
+    );
     assert!(
         dir.path().join("projects/roadmap.md").exists()
             && !dir.path().join("work/plan.md").exists()
     );
 
     // Enter on a note opens it.
-    ws.feed("<Down><Down><CR>");
+    ws.feed("roadmap<CR>");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.tab().path, "projects/roadmap.md");
     ws.shutdown();
@@ -116,7 +139,7 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
 fn deleting_the_note_being_shown_leaves_something_to_show() {
     let dir = vault(NOTES);
     let mut ws = open(&dir, "old.md");
-    ws.feed("<Space>g<Down><Down><Del><Up><CR><Esc>");
+    ws.feed("<Space>gold<Del><Up><CR><Esc>");
     assert_eq!(ws.tabs().len(), 1);
     assert_eq!(ws.tab().path, "inbox.md", "the last tab turns to the inbox");
     // (The inbox is new, and a new note opens ready to type in.)
@@ -125,9 +148,182 @@ fn deleting_the_note_being_shown_leaves_something_to_show() {
     // With other tabs open, the deleted note's tab just goes.
     ws.feed(":e index<CR>:e work/plan<CR>");
     assert_eq!(ws.tabs().len(), 3);
-    ws.feed("<Space>g<Down><Down><Down><Del><Up><CR><Esc>");
+    ws.feed("<Space>gwork/plan<Del><Up><CR><Esc>");
     let open: Vec<&str> = ws.tabs().iter().map(|tab| tab.path.as_str()).collect();
     assert_eq!(open, ["inbox.md", "index.md"]);
+    ws.shutdown();
+}
+
+#[test]
+fn folders_are_made_looked_round_moved_and_deleted() {
+    let dir = vault(&[
+        ("index.md", "# Index\n\n![chart](work/pics/chart.png)\n"),
+        (
+            "work/plan.md",
+            "# Plan\n\n![chart](pics/chart.png)\n![logo](../assets/logo.png)\n",
+        ),
+        ("work/2026/goals.md", "# Goals\n"),
+    ]);
+    fs::create_dir_all(dir.path().join("work/pics")).unwrap();
+    fs::write(dir.path().join("work/pics/chart.png"), "png").unwrap();
+    let mut ws = open(&dir, "index.md");
+    let heading = |ws: &Workspace| match ws.overlay() {
+        Overlay::Picker(picker) => picker.heading(),
+        _ => panic!("no list is up"),
+    };
+
+    // Into a folder and back out of it.
+    ws.feed("<Space>g<Down><Down>");
+    assert_eq!(
+        rows(&ws),
+        ["+ New note", "+ New folder", "work/", "index.md"]
+    );
+    ws.feed("<Right>");
+    assert_eq!(
+        rows(&ws),
+        [
+            "+ New note",
+            "+ New folder",
+            "..",
+            "2026/",
+            "pics/",
+            "plan.md"
+        ]
+    );
+    assert_eq!(heading(&ws), "All notes  in work/");
+    ws.feed("<Left>");
+    assert_eq!(heading(&ws), "All notes");
+
+    // A new folder is somewhere to be, and a note made there is in it.
+    ws.feed("<Down><CR>");
+    let Overlay::Input(input) = ws.overlay() else {
+        panic!("not asked for a name")
+    };
+    assert_eq!(input.title, "Name the new folder");
+    ws.feed("ideas/later<CR>");
+    assert!(dir.path().join("ideas/later").is_dir());
+    assert_eq!(heading(&ws), "All notes  in ideas/later/");
+    assert_eq!(rows(&ws), ["+ New note", "+ New folder", ".."]);
+    ws.feed("<CR>plain<CR>");
+    let Overlay::Input(input) = ws.overlay() else {
+        panic!("not asked for a name")
+    };
+    assert_eq!(input.text, "ideas/later/");
+    ws.feed("Someday<CR><Esc>");
+    assert_eq!(ws.tab().path, "ideas/later/Someday.md");
+
+    // Moving a folder takes its notes, the folders in it and its pictures;
+    // and the pictures stay in view, from inside it and from outside.
+    ws.feed("<Space>g<BS><BS>");
+    assert_eq!(
+        rows(&ws),
+        ["+ New note", "+ New folder", "ideas/", "work/", "index.md"]
+    );
+    ws.feed("<Down><Down><Down><C-r>");
+    let Overlay::Input(input) = ws.overlay() else {
+        panic!("not asked where to")
+    };
+    assert_eq!(
+        (input.title.as_str(), input.text.as_str()),
+        ("Move the folder work to", "work")
+    );
+    ws.feed("<C-u>projects/client<CR>");
+    for moved in ["plan.md", "2026/goals.md", "pics/chart.png"] {
+        assert!(
+            dir.path().join("projects/client").join(moved).exists(),
+            "{moved}"
+        );
+    }
+    assert!(!dir.path().join("work").exists());
+    assert_eq!(
+        rows(&ws),
+        [
+            "+ New note",
+            "+ New folder",
+            "ideas/",
+            "projects/",
+            "index.md"
+        ]
+    );
+    ws.open_path("index.md", None);
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Index\n\n![chart](projects/client/pics/chart.png)\n"
+    );
+    ws.open_path("projects/client/plan.md", None);
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Plan\n\n![chart](pics/chart.png)\n![logo](../../assets/logo.png)\n"
+    );
+
+    // A note is put in another folder by choosing the folder.
+    ws.feed("<Space>M");
+    assert_eq!(kind(&ws), Some(PickerKind::Folders));
+    assert_eq!(rows(&ws)[0], "The top of the vault");
+    assert!(rows(&ws).contains(&"projects/client/2026/".to_owned()));
+    ws.feed("2026<CR>");
+    assert!(matches!(ws.overlay(), Overlay::None));
+    assert_eq!(ws.tab().path, "projects/client/2026/plan.md");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Plan\n\n![chart](../pics/chart.png)\n![logo](../../../assets/logo.png)\n"
+    );
+
+    // Deleting a folder deletes the notes in it, after asking; a tab that
+    // was showing one of them goes.
+    let showing =
+        |ws: &Workspace| -> Vec<String> { ws.tabs().iter().map(|tab| tab.path.clone()).collect() };
+    assert!(showing(&ws).contains(&"ideas/later/Someday.md".to_owned()));
+    ws.feed("<Space>g<Down><Down><Del>");
+    assert_eq!(rows(&ws), ["Delete ideas and the note in it", "Keep it"]);
+    ws.feed("<Up><CR>");
+    assert!(!dir.path().join("ideas").exists());
+    assert_eq!(
+        rows(&ws),
+        ["+ New note", "+ New folder", "projects/", "index.md"]
+    );
+    assert!(!showing(&ws).contains(&"ideas/later/Someday.md".to_owned()));
+
+    // A folder cannot go into itself, and needs a name a note could have.
+    ws.feed("<Down><Down><C-r>/inner<CR>");
+    assert!(dir.path().join("projects/client").is_dir());
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("A folder cannot be moved into itself")
+    );
+    ws.shutdown();
+}
+
+#[test]
+fn folders_in_the_side_panel_open_and_close_and_stay_so() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "index.md");
+    ws.feed("<Space>e");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ws.panel().is_none_or(|panel| panel.folders.is_empty()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the panel never heard"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        ws.pump();
+    }
+    assert_eq!(ws.panel().unwrap().folders, ["work"]);
+    assert!(ws.panel().unwrap().folded.is_empty());
+
+    ws.toggle_folder("work");
+    assert_eq!(ws.panel().unwrap().folded, ["work"]);
+    ws.shutdown();
+
+    let mut ws = open(&dir, "index.md");
+    assert_eq!(ws.settings().folded, ["work"]);
+    assert_eq!(
+        ws.panel().unwrap().folded,
+        ["work"],
+        "the panel is up again"
+    );
+    ws.toggle_folder("work");
+    assert!(ws.settings().folded.is_empty());
     ws.shutdown();
 }
 
@@ -301,11 +497,17 @@ fn a_pointer_can_do_what_keys_do() {
         unreachable!()
     };
     assert_eq!(picker.selected, 3);
-    ws.picker_click(2, Some(1));
+    ws.picker_click(4, Some(2));
     assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
     ws.picker_click(0, None);
-    assert_eq!(rows(&ws), ["+ New note", "index.md", "work/plan.md"]);
+    assert_eq!(
+        rows(&ws),
+        ["+ New note", "+ New folder", "work/", "index.md"]
+    );
+    // A folder is gone into by clicking it, and a note opened.
     ws.picker_click(2, None);
+    assert_eq!(rows(&ws), ["+ New note", "+ New folder", "..", "plan.md"]);
+    ws.picker_click(3, None);
     assert_eq!(ws.tab().path, "work/plan.md");
 
     // A command can be asked for outright, and a label's notes listed.

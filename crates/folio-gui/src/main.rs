@@ -189,10 +189,14 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             workspace.pump();
+            // (Looking at the note is what has its code looked over.)
+            let no_dictionary =
+                workspace.settings().spelling && workspace.view().spelling.is_none();
             let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading)
                 || workspace.panel().is_some_and(|panel| panel.is_loading())
                 || workspace.is_running()
-                || (workspace.settings().spelling && workspace.view().spelling.is_none());
+                || workspace.is_checking()
+                || no_dictionary;
             if !waiting || Instant::now() > deadline {
                 break;
             }
@@ -255,6 +259,10 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             running: None,
             spelling: None,
             completion: None,
+            problems: &[],
+            problem: None,
+            outputs: &[],
+            outputs_version: 0,
             font: "",
             font_size: 15.0,
             connected: true,

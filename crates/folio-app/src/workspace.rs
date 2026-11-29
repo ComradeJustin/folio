@@ -23,9 +23,10 @@ use tokio::task::JoinHandle;
 use crate::{
     assist::{self, Suggestion, Typing},
     attach,
+    check::{Checker, Names, Problem},
     commands::{COMMANDS, Command, Menu},
-    markdown,
-    picker::{Action, Item, Picker, PickerKind},
+    folders,
+    picker::{Action, Item, Picker, PickerKind, When},
     presets, run,
     session::Session,
     settings::{Numbers, Settings},
@@ -91,6 +92,12 @@ enum Purpose {
     Rename {
         path: String,
     },
+    /// Name a new folder.
+    NewFolder,
+    /// Say where a folder moves to.
+    RenameFolder {
+        path: String,
+    },
 }
 
 /// One open note.
@@ -113,6 +120,55 @@ pub struct Tab {
     outline: Vec<Heading>,
     typst_math: bool,
     derived_at: Option<u64>,
+    /// What was found wrong with the note's code when it was last looked
+    /// over, the names found in it, and which text was last sent to be
+    /// looked over.
+    problems: Vec<Problem>,
+    names: Names,
+    asked: Option<u64>,
+    /// Which text the last answer to that was about.
+    checked: Option<u64>,
+    /// What blocks of code printed that is shown under them and is not in
+    /// the note, and a number that changes whenever any of it does.
+    shown: Vec<Shown>,
+    shown_version: u64,
+    /// The same as where it goes in the text as it now is, and the text and
+    /// showing that was worked out for.
+    outputs: Vec<Output>,
+    outputs_at: Option<(u64, u64)>,
+}
+
+/// What a block of code printed, kept here and not in the note.
+struct Shown {
+    /// Where the block's opening line is.
+    anchor: Anchor,
+    text: String,
+    /// The pictures it made, as their paths in the vault.
+    pictures: Vec<String>,
+}
+
+/// What a block of code printed, to show under the block: it is not part of
+/// the note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The line of the note it goes under: the one that closes the block.
+    pub after: usize,
+    pub text: String,
+    /// The pictures the block made, each as a link to it from the note
+    /// would be written.
+    pub pictures: Vec<String>,
+}
+
+/// A slip in spelling that was put right as it was typed, for as long as it
+/// can be taken back with Backspace.
+struct Corrected {
+    doc: DocId,
+    /// Where the word starts.
+    start: usize,
+    typed: String,
+    meant: String,
+    /// Where the cursor was left: just past what was typed after the word.
+    cursor: usize,
 }
 
 /// What could be typed next, offered while typing.
@@ -146,6 +202,9 @@ struct Running {
     handle: run::Handle,
     /// The blocks to run after it, when a whole note is being run.
     queue: VecDeque<Anchor>,
+    /// Run because the note was opened, to have something to show: what is
+    /// written in the note is left as it is.
+    opening: bool,
 }
 
 /// A run that has finished: the note it was in, which run, and how it went.
@@ -157,6 +216,9 @@ type RunResult = (DocId, u64, run::Outcome);
 pub struct Panel {
     pub backlinks: Vec<Backlink>,
     pub notes: Vec<NoteSummary>,
+    /// Every folder of the vault, and those of them that are shown closed.
+    pub folders: Vec<String>,
+    pub folded: Vec<String>,
     fetched_for: Option<DocId>,
     fetched_at: Option<Instant>,
     fetching: bool,
@@ -209,6 +271,14 @@ pub struct View<'a> {
     pub spelling: Option<&'a Speller>,
     /// What could be typed next, when there is something to suggest.
     pub completion: Option<&'a Completion>,
+    /// What was found wrong with the note's code, when it is being checked;
+    /// and what is wrong where the cursor is, to say so.
+    pub problems: &'a [Problem],
+    pub problem: Option<&'a str>,
+    /// What code printed that is shown under it and is not in the note; and
+    /// a number that changes when any of it does.
+    pub outputs: &'a [Output],
+    pub outputs_version: u64,
     /// The typeface to show the note in (nothing for the one that comes
     /// with the program), and the size of its text.
     pub font: &'a str,
@@ -222,7 +292,7 @@ type SearchResults = (u64, Vec<SearchHit>);
 
 /// What the side panel asked the daemon for, tagged with the note it was
 /// asked about.
-type Surroundings = (DocId, Vec<Backlink>, Vec<NoteSummary>);
+type Surroundings = (DocId, Vec<Backlink>, Vec<NoteSummary>, Vec<String>);
 
 /// The application without a screen: open notes in tabs, and the menus and
 /// navigation around them.
@@ -254,6 +324,17 @@ pub struct Workspace {
     known: Known,
     /// The typefaces the frontend can show notes in.
     fonts: Vec<String>,
+    /// What looks notes' code over, once there has been any to look over.
+    checker: Option<Checker>,
+    /// The last slip in spelling put right, while Backspace still takes
+    /// that back.
+    corrected: Option<Corrected>,
+    /// The folder that the page of all notes is showing, and whether that
+    /// page is where a note is being moved from.
+    browsing: String,
+    from_page: bool,
+    /// The folder a note about to be named is to go in.
+    new_in: Option<String>,
 }
 
 impl Workspace {
@@ -281,14 +362,25 @@ impl Workspace {
             dismissed: None,
             known: Known::default(),
             fonts: Vec::new(),
+            checker: None,
+            corrected: None,
+            browsing: String::new(),
+            from_page: false,
+            new_in: None,
         };
         // What was switched on and off the last time this vault was open.
         workspace.settings = Settings::load(workspace.session.root());
         if workspace.settings.panel {
-            workspace.panel = Some(Panel::default());
+            workspace.panel = Some(workspace.fresh_panel());
         }
-        if workspace.settings.spelling {
+        if workspace.settings.spelling || workspace.settings.autocorrect {
             workspace.read_dictionary();
+        }
+        // Pictures that were only shown the last time are not kept; a
+        // window that joins one already open leaves that one's alone.
+        if workspace.session.is_host() {
+            let shown = workspace.session.root().join(run::shown_folder());
+            let _ = std::fs::remove_dir_all(shown);
         }
         let template = workspace.template_for(first_note, None);
         let (note, created) = workspace.session.open(first_note, template)?;
@@ -297,7 +389,24 @@ impl Workspace {
             tab.editor.start_typing_at_end();
         }
         workspace.tabs.push(tab);
+        workspace.opened(0);
         Ok(workspace)
+    }
+
+    /// A side panel with nothing in it yet.
+    fn fresh_panel(&self) -> Panel {
+        Panel {
+            folded: self.settings.folded.clone(),
+            ..Panel::default()
+        }
+    }
+
+    /// The folder on disk that a note is in, which its code runs in.
+    fn folder_of(&self, path: &str) -> PathBuf {
+        match path.rsplit_once('/') {
+            Some((folder, _)) => self.session.root().join(folder),
+            None => self.session.root().to_path_buf(),
+        }
     }
 
     pub fn session(&self) -> &Session {
@@ -332,9 +441,21 @@ impl Workspace {
     pub fn view(&mut self) -> View<'_> {
         self.refresh_derived();
         self.speller();
+        self.ask_check();
         let tabs = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
         let connected = self.session.is_connected();
         let tab = &mut self.tabs[self.active];
+        let problems: &[Problem] = match self.settings.checking {
+            true => &tab.problems,
+            false => &[],
+        };
+        // Of what is wrong on the cursor's line, what the cursor is on.
+        let (line, column) = tab.editor.line_col();
+        let problem = problems
+            .iter()
+            .filter(|problem| problem.line == line)
+            .min_by_key(|problem| !(problem.columns.start..=problem.columns.end).contains(&column))
+            .map(|problem| problem.message.as_str());
         View {
             tabs,
             active: self.active,
@@ -355,6 +476,10 @@ impl Workspace {
                 .map(|running| running.language.as_str()),
             spelling: self.speller.as_ref().filter(|_| self.settings.spelling),
             completion: self.completion.as_ref(),
+            problems,
+            problem,
+            outputs: &tab.outputs,
+            outputs_version: tab.shown_version,
             font: &self.settings.font,
             font_size: self.settings.font_size as f32,
             connected,
@@ -377,6 +502,73 @@ impl Workspace {
                 .is_some_and(|value| value.eq_ignore_ascii_case("typst"));
             tab.derived_at = Some(revision);
         }
+        // Where what is only shown goes, in the text as it now is. What
+        // belonged to a block that is gone is gone with it.
+        let showing = (revision, tab.shown_version);
+        if tab.outputs_at != Some(showing) {
+            tab.outputs_at = Some(showing);
+            tab.outputs.clear();
+            if !tab.shown.is_empty() {
+                let text = tab.editor.text();
+                let lines: Vec<&str> = text.lines().collect();
+                let blocks = run::blocks(&lines);
+                let rope = tab.editor.rope();
+                let (editor, path) = (&tab.editor, &tab.path);
+                let mut outputs = Vec::new();
+                tab.shown.retain(|shown| {
+                    let line = editor
+                        .resolve(&shown.anchor)
+                        .map(|pos| rope.char_to_line(pos.min(rope.len_chars())));
+                    let block = blocks.iter().find(|block| Some(block.open) == line);
+                    if let Some(block) = block {
+                        outputs.push(Output {
+                            after: block.close,
+                            text: shown.text.clone(),
+                            pictures: (shown.pictures.iter())
+                                .map(|picture| attach::relative(path, picture))
+                                .collect(),
+                        });
+                    }
+                    block.is_some()
+                });
+                tab.outputs = outputs;
+            }
+        }
+    }
+
+    /// Have the note being shown looked over for mistakes in its code, if
+    /// its text has changed since it last was.
+    fn ask_check(&mut self) {
+        if !self.settings.checking {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let revision = tab.editor.revision();
+        if tab.asked == Some(revision) {
+            return;
+        }
+        let text = tab.editor.text();
+        // Only code and math can have anything found wrong with them.
+        let nothing_to_read = tab.path.ends_with(".typ")
+            || !["```", "~~~", "$$"].iter().any(|mark| text.contains(mark));
+        if nothing_to_read {
+            let tab = &mut self.tabs[self.active];
+            tab.problems.clear();
+            tab.asked = Some(revision);
+            tab.checked = Some(revision);
+            return;
+        }
+        let python = match run::runner_for("python", &self.settings.run) {
+            Some(run::Runner::Python(programs)) => programs,
+            _ => Vec::new(),
+        };
+        let (doc, folder) = (tab.note.id(), self.folder_of(&tab.path));
+        let waker = &self.options.waker;
+        let checker = self
+            .checker
+            .get_or_insert_with(|| Checker::start(waker.clone()));
+        checker.check(doc, revision, text, folder, python);
+        self.tabs[self.active].asked = Some(revision);
     }
 
     /// A change of view the editor asked for (`zz`, Ctrl-E, ...), once.
@@ -393,11 +585,17 @@ impl Workspace {
             Overlay::Menu(_) => self.menu_key(press),
             Overlay::Picker(_) => self.picker_key(press),
             Overlay::Input(_) => self.input_key(press),
-            Overlay::None => match self.completion_key(press) {
+            Overlay::None => match self
+                .completion_key(press)
+                .or_else(|| self.take_back_correction(press))
+            {
                 Some(flow) => flow,
                 None => {
                     let request = self.tab_mut().editor.key(press);
-                    self.after_editor(request)
+                    let flow = self.after_editor(request);
+                    self.corrected = None;
+                    self.autocorrect(press);
+                    flow
                 }
             },
         };
@@ -500,14 +698,22 @@ impl Workspace {
         self.tab_mut().editor.set_cursor(cursor);
     }
 
+    /// Whether the note being shown has been sent to have its code looked
+    /// over and what was found has yet to come back.
+    pub fn is_checking(&self) -> bool {
+        let tab = self.tab();
+        self.settings.checking && tab.asked.is_some() && tab.checked != tab.asked
+    }
+
     /// Whether code is running in the note being shown.
     pub fn is_running(&self) -> bool {
         self.tab().running.is_some()
     }
 
     /// Run the code block at an anchor in a tab's note, and after it the
-    /// blocks in `queue`.
-    fn start_run(&mut self, index: usize, anchor: Anchor, queue: VecDeque<Anchor>) {
+    /// blocks in `queue`. `opening` is whether this is because the note was
+    /// opened.
+    fn start_run(&mut self, index: usize, anchor: Anchor, queue: VecDeque<Anchor>, opening: bool) {
         if self.tabs[index].running.is_some() {
             return self.message("Code is still running here; Space k stops it");
         }
@@ -538,10 +744,7 @@ impl Workspace {
         else {
             return;
         };
-        let folder = match tab.path.rsplit_once('/') {
-            Some((folder, _)) => self.session.root().join(folder),
-            None => self.session.root().to_path_buf(),
-        };
+        let folder = self.folder_of(&tab.path);
         let job = run::Job {
             language: block.language.clone(),
             code: block.code,
@@ -564,7 +767,36 @@ impl Workspace {
             language: block.language,
             handle,
             queue,
+            opening,
         });
+    }
+
+    /// A note has just been opened in a tab. If code is to be run when that
+    /// happens, the blocks whose output is only shown are run, so that
+    /// there is something to show; and with them the note's other Python,
+    /// which they may build on.
+    fn opened(&mut self, index: usize) {
+        if !self.settings.run_on_open {
+            return;
+        }
+        let editor = &self.tabs[index].editor;
+        let text = editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let blocks = run::blocks(&lines);
+        let runs =
+            |block: &run::Block| run::runner_for(&block.language, &self.settings.run).is_some();
+        let kept = |block: &run::Block| block.keep.unwrap_or(self.settings.keep_output);
+        if !blocks.iter().any(|block| runs(block) && !kept(block)) {
+            return;
+        }
+        let mut queue: VecDeque<Anchor> = blocks
+            .iter()
+            .filter(|block| runs(block) && (!kept(block) || run::is_python(&block.language)))
+            .filter_map(|block| editor.anchor(folio_editor::line_start(editor.rope(), block.open)))
+            .collect();
+        if let Some(first) = queue.pop_front() {
+            self.start_run(index, first, queue, true);
+        }
     }
 
     /// Write what a finished run printed under its block, and go on to the
@@ -578,44 +810,76 @@ impl Workspace {
             return;
         };
         let root = self.session.root().to_path_buf();
+        let keep_usually = self.settings.keep_output;
         let tab = &mut self.tabs[index];
-
-        // Pictures go into the vault; the note links to them.
-        let mut pictures = Vec::new();
-        for (extension, bytes) in &outcome.pictures {
-            match attach::save_asset(&root, "run", extension, bytes) {
-                Ok(saved) => pictures.push(attach::relative(&tab.path, &saved)),
-                Err(e) => tracing::warn!("could not save a picture a run made: {e}"),
-            }
-        }
-        let written = run::output_text(&outcome.text, &pictures);
 
         let text = tab.editor.text();
         let lines: Vec<&str> = text.lines().collect();
         let rope = tab.editor.rope();
-        let block = tab
-            .editor
-            .resolve(&running.anchor)
-            .and_then(|pos| run::block_at(&lines, rope.char_to_line(pos.min(rope.len_chars()))));
+        let at = tab.editor.resolve(&running.anchor);
+        let block =
+            at.and_then(|pos| run::block_at(&lines, rope.char_to_line(pos.min(rope.len_chars()))));
+        let nothing = outcome.text.is_empty() && outcome.pictures.is_empty();
         if let Some(block) = block {
-            // From the end of the line before the old output to the end of
-            // its last line; or, with no old output, the end of the block.
+            let keep = block.keep.unwrap_or(keep_usually);
+            // Pictures go into the vault: among its own if the note is to
+            // link to them, and out of the way if they are only shown.
+            let folder = match keep {
+                true => attach::ASSETS.to_owned(),
+                false => run::shown_folder(),
+            };
+            // (A run made by opening the note writes nothing into it.)
+            let quiet = keep && running.opening;
+            let mut pictures = Vec::new();
+            for (extension, bytes) in outcome.pictures.iter().filter(|_| !quiet) {
+                match attach::save_in(&root, &folder, "run", extension, bytes) {
+                    Ok(saved) => pictures.push(saved),
+                    Err(e) => tracing::warn!("could not save a picture a run made: {e}"),
+                }
+            }
+            // What is written under the block, from the end of the line
+            // before it to the end of its last line; or, with nothing
+            // written there, the end of the block.
             let end_of = |line: usize| folio_editor::line_end(rope, line);
             let (start, end) = match block.output {
                 Some((first, last)) => (end_of(first - 1), end_of(last)),
                 None => (end_of(block.close), end_of(block.close)),
             };
-            let replacement = if written.is_empty() {
-                String::new()
-            } else {
-                format!("\n{written}")
-            };
-            tab.editor.replace_range(start, end, &replacement);
-            for update in tab.editor.take_updates() {
-                tab.note.push_update(update);
+            let was_shown = tab.shown.len();
+            tab.shown
+                .retain(|shown| tab.editor.resolve(&shown.anchor) != at);
+            let mut replacement = None;
+            if !keep {
+                // Shown, and what was written before taken away.
+                if !nothing {
+                    tab.shown.push(Shown {
+                        anchor: running.anchor.clone(),
+                        text: outcome.text.clone(),
+                        pictures,
+                    });
+                }
+                replacement = Some(String::new());
+            } else if !quiet {
+                let links: Vec<String> = (pictures.iter())
+                    .map(|saved| attach::relative(&tab.path, saved))
+                    .collect();
+                let written = run::output_text(&outcome.text, &links);
+                replacement = Some(match written.is_empty() {
+                    true => String::new(),
+                    false => format!("\n{written}"),
+                });
             }
-            if tab.editor.take_needs_sync() {
-                tab.note.request_sync();
+            if !keep || tab.shown.len() != was_shown {
+                tab.shown_version += 1;
+            }
+            if let Some(replacement) = replacement.filter(|with| start != end || !with.is_empty()) {
+                tab.editor.replace_range(start, end, &replacement);
+                for update in tab.editor.take_updates() {
+                    tab.note.push_update(update);
+                }
+                if tab.editor.take_needs_sync() {
+                    tab.note.request_sync();
+                }
             }
         }
 
@@ -626,18 +890,88 @@ impl Workspace {
             format!("{seconds:.0}s")
         };
         let language = &running.language;
-        tab.editor
-            .set_message(match (outcome.ok, written.is_empty()) {
-                (true, false) => format!("Ran {language} in {took}"),
-                (true, true) => format!("Ran {language} in {took}; it printed nothing"),
-                (false, _) => format!("{language} did not finish cleanly ({took})"),
-            });
+        tab.editor.set_message(match (outcome.ok, nothing) {
+            (true, false) => format!("Ran {language} in {took}"),
+            (true, true) => format!("Ran {language} in {took}; it printed nothing"),
+            (false, _) => format!("{language} did not finish cleanly ({took})"),
+        });
         // A block that failed stops a run of the whole note.
         if outcome.ok
             && let Some(next) = running.queue.pop_front()
         {
-            self.start_run(index, next, std::mem::take(&mut running.queue));
+            let opening = running.opening;
+            self.start_run(index, next, std::mem::take(&mut running.queue), opening);
         }
+    }
+
+    /// Change whether the output of the block the cursor is in is kept in
+    /// the note, and have the block say so. What it last printed goes with
+    /// the change: out of the note to be only shown, or into it.
+    fn toggle_block_output(&mut self) {
+        let root = self.session.root().to_path_buf();
+        let keep_usually = self.settings.keep_output;
+        let tab = &mut self.tabs[self.active];
+        let text = tab.editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let Some(block) = run::block_at(&lines, tab.editor.line_col().0) else {
+            return self.message("There is no code block here");
+        };
+        let keep = !block.keep.unwrap_or(keep_usually);
+        let rope = tab.editor.rope();
+        let end_of = |line: usize| folio_editor::line_end(rope, line);
+        let opens = folio_editor::line_start(rope, block.open);
+        let fence = (opens, end_of(block.open));
+        let said = run::fence_with(lines[block.open], keep);
+        let Some(anchor) = tab.editor.anchor(opens) else {
+            return;
+        };
+        // What is shown for this block now, if anything is.
+        let at = Some(opens);
+        let had = tab
+            .shown
+            .iter()
+            .position(|shown| tab.editor.resolve(&shown.anchor) == at)
+            .map(|index| tab.shown.remove(index));
+        // Changes are made from the end of the note back, so that the
+        // places of those still to be made stay where they are.
+        if keep {
+            let mut links = Vec::new();
+            for picture in had.iter().flat_map(|shown| &shown.pictures) {
+                let extension = picture.rsplit('.').next().unwrap_or("png");
+                let saved = std::fs::read(root.join(picture))
+                    .and_then(|bytes| attach::save_asset(&root, "run", extension, &bytes));
+                if let Ok(saved) = saved {
+                    links.push(attach::relative(&tab.path, &saved));
+                }
+            }
+            let written = had.map_or(String::new(), |shown| run::output_text(&shown.text, &links));
+            if !written.is_empty() && block.output.is_none() {
+                let under = end_of(block.close);
+                tab.editor
+                    .replace_range(under, under, &format!("\n{written}"));
+            }
+        } else if let Some((first, last)) = block.output {
+            let (text, written) = run::written_output(&lines, &block);
+            let pictures = (written.iter())
+                .filter_map(|written| attach::resolve(&tab.path, written))
+                .collect();
+            tab.editor
+                .replace_range(end_of(first - 1), end_of(last), "");
+            tab.shown.push(Shown {
+                anchor,
+                text,
+                pictures,
+            });
+        } else if let Some(shown) = had {
+            tab.shown.push(shown);
+        }
+        tab.editor.replace_range(fence.0, fence.1, &said);
+        tab.shown_version += 1;
+        self.after_editor(None);
+        self.message(match keep {
+            true => "What this block prints is kept in the note",
+            false => "What this block prints is shown, and not kept in the note",
+        });
     }
 
     /// Read the spelling dictionary into memory, off to one side: it takes
@@ -653,7 +987,7 @@ impl Workspace {
 
     /// What to check spelling with, if that is on and ready.
     fn speller(&mut self) -> Option<&mut Speller> {
-        if !self.settings.spelling {
+        if !self.settings.spelling && !self.settings.autocorrect {
             return None;
         }
         if self.speller.is_none() && self.dictionary.load(Ordering::Acquire) {
@@ -699,13 +1033,16 @@ impl Workspace {
             .as_ref()
             .map(|speller| speller.suggest(&word))
             .unwrap_or_default();
-        if suggestions.is_empty() {
-            return self.message(format!("No other spelling of \"{word}\" comes to mind"));
-        }
-        let items = suggestions
+        let mut items: Vec<Item> = suggestions
             .into_iter()
             .map(|text| Item::new(text.clone(), "", Action::Replace { start, end, text }))
             .collect();
+        // Or it is right as it is, and the dictionary is what is missing it.
+        items.push(Item::new(
+            format!("Keep \"{word}\" as a word"),
+            "it is not marked again in this vault",
+            Action::AcceptWord(word),
+        ));
         self.overlay = Overlay::Picker(Picker::new(PickerKind::Spelling, items));
     }
 
@@ -714,14 +1051,174 @@ impl Workspace {
         if self.speller().is_none() {
             return self.no_speller();
         }
-        let Some((_, _, word)) = self.misspelling_here() else {
-            return self.message("Nothing here is misspelled");
-        };
-        let saved = self.speller.as_mut().map(|speller| speller.accept(&word));
+        match self.misspelling_here() {
+            Some((_, _, word)) => self.keep_word(&word),
+            None => self.message("Nothing here is misspelled"),
+        }
+    }
+
+    /// Take a word as spelled correctly from now on, in this vault.
+    fn keep_word(&mut self, word: &str) {
+        let saved = self.speller.as_mut().map(|speller| speller.accept(word));
         self.message(match saved {
             Some(Err(e)) => format!("Could not keep \"{word}\": {e}"),
             _ => format!("\"{word}\" is a word in this vault now"),
         });
+    }
+
+    /// A key has been typed. If it ended a word that is misspelled, and it
+    /// is clear what the word was meant to be, that is put in its place.
+    fn autocorrect(&mut self, press: KeyPress) {
+        if !self.settings.autocorrect || press.ctrl || press.alt {
+            return;
+        }
+        let ends_word = match press.key {
+            Key::Char(c) => {
+                c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')')
+            }
+            Key::Enter => true,
+            _ => false,
+        };
+        if !ends_word || self.speller().is_none() {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let editor = &tab.editor;
+        let typing = editor.keymap() == Keymap::Plain || editor.mode() == Mode::Insert;
+        if !typing || tab.path.ends_with(".typ") {
+            return;
+        }
+        // Where the word ended: just before what was typed, which after
+        // Enter is the end of the line above.
+        let rope = editor.rope();
+        let (line, column) = editor.line_col();
+        let text = editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let (line, end) = match press.key {
+            Key::Enter if line > 0 => {
+                let above = lines.get(line - 1).map_or(0, |above| above.chars().count());
+                (line - 1, above)
+            }
+            Key::Enter => return,
+            _ => (line, column.saturating_sub(1)),
+        };
+        let (Some(source), Some(speller)) = (lines.get(line), self.speller.as_ref()) else {
+            return;
+        };
+        let found = speller
+            .misspelling_at(source, spell::block_before(&lines, line), end)
+            .filter(|word| word.end == end && end > 0);
+        let Some(word) = found else { return };
+        let typed: String = source.chars().skip(word.start).take(word.len()).collect();
+        let Some(meant) = speller.correction(&typed) else {
+            return;
+        };
+        let start = folio_editor::line_start(rope, line) + word.start;
+        let doc = tab.note.id();
+        let editor = &mut self.tabs[self.active].editor;
+        editor.replace_range(start, start + word.len(), &meant);
+        let cursor = editor.cursor();
+        self.after_editor(None);
+        self.message(format!(
+            "{typed} \u{2192} {meant}   (Backspace puts it back)"
+        ));
+        self.corrected = Some(Corrected {
+            doc,
+            start,
+            typed,
+            meant,
+            cursor,
+        });
+    }
+
+    /// Backspace, straight after a word was put right for the typist: what
+    /// was typed is put back. Any other key leaves the correction be.
+    fn take_back_correction(&mut self, press: KeyPress) -> Option<Flow> {
+        let corrected = self.corrected.as_ref()?;
+        let tab = &self.tabs[self.active];
+        let wanted = press.key == Key::Backspace
+            && !press.ctrl
+            && !press.alt
+            && tab.note.id() == corrected.doc
+            && tab.editor.cursor() == corrected.cursor;
+        if !wanted {
+            return None;
+        }
+        let Corrected {
+            start,
+            typed,
+            meant,
+            ..
+        } = self.corrected.take()?;
+        self.tab_mut()
+            .editor
+            .replace_range(start, start + meant.chars().count(), &typed);
+        self.after_editor(None);
+        self.message(format!("Left as \"{typed}\""));
+        Some(Flow::Continue)
+    }
+
+    /// The other button of the mouse, on a place in the text: other
+    /// spellings if the word there is misspelled, and otherwise the menu of
+    /// quick actions, as it is anywhere else.
+    pub fn context_click(&mut self, pos: Option<usize>) {
+        self.pump();
+        if !matches!(self.overlay, Overlay::None) {
+            self.overlay = Overlay::None;
+            return;
+        }
+        self.completion = None;
+        if let Some(pos) = pos {
+            self.tab_mut().editor.set_cursor(pos);
+            if self.settings.spelling
+                && self.speller().is_some()
+                && self.misspelling_here().is_some()
+            {
+                return self.suggest_spelling();
+            }
+        }
+        self.overlay = Overlay::Menu(Menu::new());
+    }
+
+    /// The things found wrong with the note's code, to choose one to go to.
+    fn problem_items(&self) -> Vec<Item> {
+        let tab = self.tab();
+        let listed = tab.problems.iter().map(|problem| {
+            let at = Some((problem.line, problem.columns.start));
+            let path = tab.path.clone();
+            Item::new(
+                format!("line {}", problem.line + 1),
+                problem.message.clone(),
+                Action::Open { path, at },
+            )
+        });
+        listed.collect()
+    }
+
+    /// `]d` and `[d`: the next thing found wrong, or the one before.
+    fn go_to_problem(&mut self, forward: bool) {
+        if !self.settings.checking {
+            return self.message("Code is not being checked; the settings turn that on");
+        }
+        let tab = self.tab();
+        let here = tab.editor.line_col();
+        let place = |problem: &Problem| (problem.line, problem.columns.start);
+        let problems = &tab.problems;
+        let found = if forward {
+            let after = problems.iter().find(|problem| place(problem) > here);
+            after.or(problems.first())
+        } else {
+            let before = problems.iter().rev().find(|problem| place(problem) < here);
+            before.or(problems.last())
+        };
+        match found.map(|problem| (place(problem), problem.message.clone())) {
+            Some(((line, column), message)) => {
+                self.tab_mut().editor.jump_to(line, column);
+                self.after_editor(None);
+                self.message(message);
+            }
+            None => self.message("Nothing was found wrong"),
+        }
     }
 
     /// `]s` and `[s`: the next misspelled word, or the one before.
@@ -792,7 +1289,7 @@ impl Workspace {
         let tab = &self.tabs[self.active];
         let editor = &tab.editor;
         let typing = editor.keymap() == Keymap::Plain || editor.mode() == Mode::Insert;
-        if !typing || editor.prompt().is_some() || tab.path.ends_with(".typ") {
+        if !typing || editor.prompt().is_some() {
             // Having stopped typing, what was waved away may come back.
             self.dismissed = None;
             return;
@@ -801,24 +1298,26 @@ impl Workspace {
         let (line, column) = editor.line_col();
         let start = folio_editor::line_start(rope, line);
         let written: String = rope.slice(start..start + column).to_string();
-        // Whether the line is in a block of math or of code matters only
-        // if something on it could be the start of a suggestion.
-        let block = if written.contains(['\\', '[', '#', '`']) {
-            let mut block = markdown::Block::default();
-            for above in 0..line {
-                let text = rope.slice(
-                    folio_editor::line_start(rope, above)..folio_editor::line_end(rope, above),
-                );
-                markdown::skip_line(&text.to_string(), &mut block);
-            }
-            block
-        } else {
-            markdown::Block::default()
+        // What the line is part of says what could be meant: a Typst note,
+        // code in some language, math, or prose.
+        let text = editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let typst_note = tab.path.ends_with(".typ");
+        let language = match typst_note {
+            true => None,
+            false => run::language_at(&lines, line),
         };
-        if block.in_code() {
-            return;
-        }
-        let Some((at, typing)) = assist::typing(&written, block.in_math()) else {
+        let found = match language.as_deref() {
+            _ if typst_note => assist::typing_typst(&written),
+            Some("typst") => assist::typing_typst(&written),
+            Some(run::OUTPUT) => None,
+            Some(language) => assist::typing_code(&written, language),
+            None => {
+                let in_math = written.contains('\\') && spell::block_before(&lines, line).in_math();
+                assist::typing(&written, in_math)
+            }
+        };
+        let Some((at, typing)) = found else {
             self.dismissed = None;
             return;
         };
@@ -840,6 +1339,18 @@ impl Workspace {
             Typing::Label(typed) => {
                 self.read_known();
                 assist::labels(&typed, &self.known.labels)
+            }
+            Typing::Typst(typed) => assist::typst(&typed),
+            Typing::Code { owner, typed } => {
+                // The names already written in the note's code of the kind.
+                let language = language.unwrap_or_default();
+                let alike: Vec<String> = run::blocks(&lines)
+                    .into_iter()
+                    .filter(|block| block.language == language)
+                    .map(|block| block.code)
+                    .collect();
+                let written = assist::words(&alike.join("\n"));
+                assist::code(&language, &owner, &typed, &tab.names, &written)
             }
         };
         if items.is_empty() {
@@ -966,7 +1477,45 @@ impl Workspace {
             if tab.note.is_removed() && !std::mem::replace(&mut tab.told_removed, true) {
                 tab.editor.set_message("This note was deleted");
             }
-            tab.path = tab.note.path();
+            let path = tab.note.path();
+            if path != tab.path {
+                // A note that has moved pastes pictures from where it is now.
+                tab.path = path;
+                let made = self.options.clipboard.as_ref();
+                if let Some(clipboard) = made.and_then(|make| make(self.session.root(), &tab.path))
+                {
+                    tab.editor.set_clipboard(clipboard);
+                }
+            }
+        }
+        let reports = self.checker.as_ref().map(Checker::take);
+        let showing = self.tabs[self.active].note.id();
+        let mut heard = false;
+        for report in reports.into_iter().flatten() {
+            heard |= report.doc == showing;
+            let Some(tab) = self.tabs.iter_mut().find(|tab| tab.note.id() == report.doc) else {
+                continue;
+            };
+            // Code that is half typed does not parse, and so says nothing
+            // of the names in it: those known before are kept meanwhile.
+            let unread = report.problems.iter().any(|problem| !problem.warning);
+            let Names { defined, members } = report.names;
+            if unread {
+                let known = std::mem::take(&mut tab.names.defined);
+                let before = known
+                    .into_iter()
+                    .filter(|(name, _)| !defined.iter().any(|(new, _)| new == name));
+                tab.names.defined = defined.iter().cloned().chain(before).collect();
+            } else {
+                tab.names.defined = defined;
+            }
+            tab.names.members.extend(members);
+            tab.problems = report.problems;
+            tab.checked = Some(report.revision);
+        }
+        if heard {
+            // There may be more to suggest for what is being typed.
+            self.refresh_completion();
         }
         while let Ok((generation, hits)) = self.search_results.1.try_recv() {
             if let Overlay::Picker(picker) = &mut self.overlay
@@ -981,12 +1530,13 @@ impl Workspace {
             self.finish_run(doc, id, outcome);
         }
         let current = self.tab().note.id();
-        while let Ok((doc, backlinks, notes)) = self.surroundings.1.try_recv() {
+        while let Ok((doc, backlinks, notes, folders)) = self.surroundings.1.try_recv() {
             if let Some(panel) = self.panel.as_mut() {
                 panel.fetching = false;
                 if doc == current {
                     panel.backlinks = backlinks;
                     panel.notes = notes;
+                    panel.folders = folders;
                     panel.fetched_for = Some(doc);
                     panel.fetched_at = Some(Instant::now());
                 }
@@ -1059,6 +1609,10 @@ impl Workspace {
                 self.go_to_misspelling(forward);
                 Flow::Continue
             }
+            Some(Request::Problem { forward }) => {
+                self.go_to_problem(forward);
+                Flow::Continue
+            }
         }
     }
 
@@ -1087,7 +1641,7 @@ impl Workspace {
                 let editor = &self.tab().editor;
                 let line = editor.line_col().0;
                 match editor.anchor(folio_editor::line_start(editor.rope(), line)) {
-                    Some(here) => self.start_run(self.active, here, VecDeque::new()),
+                    Some(here) => self.start_run(self.active, here, VecDeque::new(), false),
                     None => self.message("There is no code block here"),
                 }
             }
@@ -1106,7 +1660,7 @@ impl Workspace {
                     })
                     .collect();
                 match queue.pop_front() {
-                    Some(first) => self.start_run(self.active, first, queue),
+                    Some(first) => self.start_run(self.active, first, queue, false),
                     None => self.message("There is no code here to run"),
                 }
             }
@@ -1124,10 +1678,57 @@ impl Workspace {
                     "Nothing is running"
                 });
             }
+            Command::ToggleBlockOutput => self.toggle_block_output(),
+            Command::Problems => self.open_picker(PickerKind::Problems),
+            Command::MoveNote => {
+                self.from_page = false;
+                self.choose_folder(self.tab().path.clone());
+            }
+            Command::ToggleChecking => {
+                self.settings.checking = !self.settings.checking;
+                self.save_settings();
+                // What has changed meanwhile is looked over afresh.
+                self.tabs.iter_mut().for_each(|tab| tab.asked = None);
+                self.message(if self.settings.checking {
+                    "Code is checked as it is written"
+                } else {
+                    "Code is not checked"
+                });
+            }
+            Command::ToggleAutocorrect => {
+                self.settings.autocorrect = !self.settings.autocorrect;
+                self.save_settings();
+                if self.settings.autocorrect && !self.dictionary.load(Ordering::Acquire) {
+                    self.read_dictionary();
+                }
+                self.message(if self.settings.autocorrect {
+                    "Slips in spelling are put right as they are typed"
+                } else {
+                    "Spelling is left as it is typed"
+                });
+            }
+            Command::ToggleKeepOutput => {
+                self.settings.keep_output = !self.settings.keep_output;
+                self.save_settings();
+                self.message(if self.settings.keep_output {
+                    "What code prints is kept in the note"
+                } else {
+                    "What code prints is shown, and not kept in the note"
+                });
+            }
+            Command::ToggleRunOnOpen => {
+                self.settings.run_on_open = !self.settings.run_on_open;
+                self.save_settings();
+                self.message(if self.settings.run_on_open {
+                    "Code whose output is not kept runs when its note is opened"
+                } else {
+                    "Code runs only when asked to"
+                });
+            }
             Command::TogglePanel => {
                 self.panel = match self.panel.take() {
                     Some(_) => None,
-                    None => Some(Panel::default()),
+                    None => Some(self.fresh_panel()),
                 };
                 self.settings.panel = self.panel.is_some();
                 self.save_settings();
@@ -1195,7 +1796,10 @@ impl Workspace {
             }
             Command::FindNote => self.open_picker(PickerKind::Notes),
             Command::ManageNotes => self.open_picker(PickerKind::Manage),
-            Command::NewNote => self.open_picker(PickerKind::Presets),
+            Command::NewNote => {
+                self.new_in = None;
+                self.open_picker(PickerKind::Presets);
+            }
             Command::Settings => self.open_picker(PickerKind::Settings),
             Command::SearchNotes => self.open_picker(PickerKind::Search),
             Command::Outline => self.open_picker(PickerKind::Outline),
@@ -1245,6 +1849,14 @@ impl Workspace {
             outline: Vec::new(),
             typst_math: false,
             derived_at: None,
+            problems: Vec::new(),
+            names: Names::default(),
+            asked: None,
+            checked: None,
+            shown: Vec::new(),
+            shown_version: 0,
+            outputs: Vec::new(),
+            outputs_at: None,
         }
     }
 
@@ -1312,6 +1924,7 @@ impl Workspace {
                     }
                     self.active = (self.active + 1).min(self.tabs.len());
                     self.tabs.insert(self.active, tab);
+                    self.opened(self.active);
                 }
                 Err(e) => {
                     self.message(format!("{e:#}"));
@@ -1338,6 +1951,7 @@ impl Workspace {
                     let tab = self.new_tab(note);
                     self.active = (self.active + 1).min(self.tabs.len());
                     self.tabs.insert(self.active, tab);
+                    self.opened(self.active);
                 }
                 Err(_) => {
                     self.message("That note no longer exists");
@@ -1529,9 +2143,11 @@ impl Workspace {
         panel.fetching = true;
         let results = self.surroundings.0.clone();
         let waker = self.options.waker.clone();
+        let root = self.session.root().to_path_buf();
         self.session
             .surroundings_in_background(doc, move |backlinks, notes| {
-                let _ = results.send((doc, backlinks, notes));
+                let folders = folders::all(&root, notes.iter().map(|note| &note.path));
+                let _ = results.send((doc, backlinks, notes, folders));
                 waker();
             });
     }
@@ -1573,7 +2189,15 @@ impl Workspace {
                 match input.purpose {
                     Purpose::Capture => self.capture(&input.text),
                     Purpose::NewNote { preset } => self.create_note(input.text.trim(), &preset),
-                    Purpose::Rename { path } => self.rename_note(&path, input.text.trim()),
+                    Purpose::Rename { path } => {
+                        self.rename_note(&path, input.text.trim());
+                        self.back_to_page();
+                    }
+                    Purpose::NewFolder => self.create_folder(&input.text),
+                    Purpose::RenameFolder { path } => {
+                        self.rename_folder(&path, &input.text);
+                        self.back_to_page();
+                    }
                 }
             }
             (Key::Backspace, _) | (Key::Char('h'), true) => {
@@ -1602,7 +2226,9 @@ impl Workspace {
             PickerKind::Search
             | PickerKind::Spelling
             | PickerKind::Reference
+            | PickerKind::Folders
             | PickerKind::Confirm => Vec::new(),
+            PickerKind::Problems => self.problem_items(),
             PickerKind::Manage => match self.manage_items() {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
@@ -1683,7 +2309,12 @@ impl Workspace {
                 Err(e) => return self.message(format!("{e:#}")),
             },
         };
-        self.overlay = Overlay::Picker(Picker::new(kind, source));
+        let mut picker = Picker::new(kind, source);
+        if kind == PickerKind::Manage {
+            picker.place = self.browsing.clone();
+            self.from_page = true;
+        }
+        self.overlay = Overlay::Picker(picker);
     }
 
     /// Every label in the vault, those on the current note first and ticked,
@@ -1745,12 +2376,26 @@ impl Workspace {
         let Overlay::Picker(picker) = &mut self.overlay else {
             return Flow::Continue;
         };
+        // The page of all notes is a place to go round as well as a list:
+        // Right goes into a folder, Left and Backspace back out of it.
+        if picker.kind == PickerKind::Manage && picker.query.is_empty() && !press.ctrl {
+            let folder = matches!(picker.selected_action(), Some(Action::Browse(_)));
+            match press.key {
+                Key::Left | Key::Backspace => return self.browse_up(),
+                Key::Right if folder => return self.accept_picker(),
+                _ => {}
+            }
+        }
+        let Overlay::Picker(picker) = &mut self.overlay else {
+            return Flow::Continue;
+        };
         let mut changed = false;
         match (press.key, press.ctrl) {
             (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.overlay = Overlay::None,
             (Key::Enter, _) => return self.accept_picker(),
             (Key::Delete, _) => return self.press_button("delete"),
             (Key::Char('r'), true) => return self.press_button("rename"),
+            (Key::Char('t'), true) => return self.press_button("move"),
             (Key::Char('e'), true) => return self.press_button("edit"),
             (Key::Left, _) => return self.press_button("smaller"),
             (Key::Right, _) => return self.press_button("larger"),
@@ -1998,9 +2643,12 @@ impl Workspace {
             }
             Action::OpenPicker(kind) => self.open_picker(kind),
             Action::NewNote { preset } => {
+                // In the folder it was asked for in, if it was asked for
+                // in one.
+                let within = self.new_in.take().filter(|folder| !folder.is_empty());
                 self.overlay = Overlay::Input(InputBox {
                     title: format!("Name the new note (it starts from \"{preset}\")"),
-                    text: String::new(),
+                    text: within.map_or(String::new(), |folder| format!("{folder}/")),
                     purpose: Purpose::NewNote { preset },
                 });
             }
@@ -2061,36 +2709,230 @@ impl Workspace {
                 picker.replace_source(self.settings_items());
                 self.overlay = Overlay::Picker(picker);
             }
+            Action::Browse(folder) => {
+                self.browsing = folder;
+                self.open_picker(PickerKind::Manage);
+            }
+            Action::NewNoteHere => {
+                self.new_in = Some(self.browsing.clone());
+                self.open_picker(PickerKind::Presets);
+            }
+            Action::NewFolder => {
+                let within = match self.browsing.as_str() {
+                    "" => String::new(),
+                    folder => format!("{folder}/"),
+                };
+                self.overlay = Overlay::Input(InputBox {
+                    title: "Name the new folder".to_owned(),
+                    text: within,
+                    purpose: Purpose::NewFolder,
+                });
+            }
+            Action::RenameFolder { path } => {
+                self.overlay = Overlay::Input(InputBox {
+                    title: format!("Move the folder {path} to"),
+                    text: path.clone(),
+                    purpose: Purpose::RenameFolder { path },
+                });
+            }
+            Action::DeleteFolder { path } => {
+                let inside = match self.session.overview() {
+                    Ok(notes) => (notes.iter())
+                        .filter(|note| note.path.is_at_or_under(&path))
+                        .count(),
+                    Err(e) => return self.say(format!("{e:#}")),
+                };
+                let what = match inside {
+                    0 => format!("Delete the folder {path}"),
+                    1 => format!("Delete {path} and the note in it"),
+                    count => format!("Delete {path} and the {count} notes in it"),
+                };
+                let kept = match inside {
+                    0 => "there are no notes in it",
+                    _ => "they are kept in the vault's trash",
+                };
+                let ask = vec![
+                    Item::new(what, kept, Action::ConfirmDeleteFolder { path }),
+                    Item::new("Keep it", "", Action::OpenPicker(PickerKind::Manage)),
+                ];
+                let mut confirm = Picker::new(PickerKind::Confirm, ask);
+                confirm.selected = 1;
+                self.overlay = Overlay::Picker(confirm);
+            }
+            Action::ConfirmDeleteFolder { path } => {
+                self.delete_folder(&path);
+                self.open_picker(PickerKind::Manage);
+            }
+            Action::MoveNote { path } => self.choose_folder(path),
+            Action::MoveTo { path, folder } => {
+                let to = folders::join(&folder, folders::name(&path));
+                self.rename_note(&path, &to);
+                self.back_to_page();
+            }
+            Action::AcceptWord(word) => self.keep_word(&word),
         }
         Flow::Continue
     }
 
-    /// Every note, with what can be done to it, under a way to make more.
+    /// Say something on the status line, and carry on.
+    fn say(&mut self, text: String) -> Flow {
+        self.message(text);
+        Flow::Continue
+    }
+
+    /// Back to the page of all notes, if that is where what was just done
+    /// was asked for.
+    fn back_to_page(&mut self) {
+        if self.from_page {
+            self.open_picker(PickerKind::Manage);
+        }
+    }
+
+    /// Show the folder that the one being looked round is in.
+    fn browse_up(&mut self) -> Flow {
+        if !self.browsing.is_empty() {
+            self.browsing = folders::parent(&self.browsing).to_owned();
+            self.open_picker(PickerKind::Manage);
+        }
+        Flow::Continue
+    }
+
+    /// List the folders there are, for a note to be put in one.
+    fn choose_folder(&mut self, path: String) {
+        let notes = match self.session.overview() {
+            Ok(notes) => notes,
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        let all = folders::all(self.session.root(), notes.iter().map(|note| &note.path));
+        let now = folders::parent(&path);
+        let place = |folder: &str, label: String| {
+            let about = if folder == now { "where it is now" } else { "" };
+            let to = Action::MoveTo {
+                path: path.clone(),
+                folder: folder.to_owned(),
+            };
+            Item::new(label, about, to)
+        };
+        let top = place("", "The top of the vault".to_owned());
+        let rest = all.iter().map(|folder| place(folder, format!("{folder}/")));
+        let items = std::iter::once(top).chain(rest).collect();
+        self.overlay = Overlay::Picker(Picker::new(PickerKind::Folders, items));
+    }
+
+    /// Make a folder, and show it.
+    fn create_folder(&mut self, typed: &str) {
+        let made = folders::clean(typed).and_then(|folder| {
+            let made = folders::create(self.session.root(), &folder);
+            made.map(|()| folder).map_err(|e| e.to_string())
+        });
+        match made {
+            Ok(folder) => {
+                self.message(format!("Made the folder {folder}"));
+                self.browsing = folder;
+                self.open_picker(PickerKind::Manage);
+            }
+            Err(why) => self.message(format!("Could not make that folder: {why}")),
+        }
+    }
+
+    /// Show a folder of the side panel opened out, or closed up.
+    pub fn toggle_folder(&mut self, folder: &str) {
+        let folded = &mut self.settings.folded;
+        match folded.iter().position(|closed| closed == folder) {
+            Some(index) => {
+                folded.remove(index);
+            }
+            None => folded.push(folder.to_owned()),
+        }
+        self.save_settings();
+        if let Some(panel) = self.panel.as_mut() {
+            panel.folded = self.settings.folded.clone();
+        }
+    }
+
+    /// The folder being looked round: the folders and the notes in it,
+    /// with what can be done to each, under ways to make more. Once
+    /// something is typed, it is every note of the vault that is searched.
     fn manage_items(&self) -> anyhow::Result<Vec<Item>> {
-        let new = Item::new(
-            "+ New note",
-            "choose what it starts from",
-            Action::OpenPicker(PickerKind::Presets),
-        );
-        let notes = self.session.overview()?.into_iter().map(|note| {
+        let mut notes = self.session.overview()?;
+        notes.sort_by_key(|note| note.path.as_str().to_lowercase());
+        let here = self.browsing.as_str();
+        let all = folders::all(self.session.root(), notes.iter().map(|note| &note.path));
+        let within = |text: &str| match here {
+            "" => text.to_owned(),
+            here => format!("{text}, in {here}"),
+        };
+        let mut items = vec![
+            Item::new(
+                "+ New note",
+                within("choose what it starts from"),
+                Action::NewNoteHere,
+            )
+            .when(When::Browsing),
+            Item::new(
+                "+ New folder",
+                within("somewhere to keep notes together"),
+                Action::NewFolder,
+            )
+            .when(When::Browsing),
+        ];
+        if !here.is_empty() {
+            let above = folders::parent(here);
+            let named = match above {
+                "" => "the top of the vault",
+                above => above,
+            };
+            let up = Item::new(
+                "..",
+                format!("up to {named}"),
+                Action::Browse(above.to_owned()),
+            );
+            items.push(up.when(When::Browsing));
+        }
+        for folder in folders::children(&all, here) {
+            let inside = (notes.iter())
+                .filter(|note| note.path.is_at_or_under(folder))
+                .count();
+            let holds = match inside {
+                0 => "empty".to_owned(),
+                1 => "1 note".to_owned(),
+                count => format!("{count} notes"),
+            };
+            let path = folder.to_owned();
+            let name = format!("{}/", folders::name(folder));
+            items.push(
+                Item::new(name, holds, Action::Browse(path.clone()))
+                    .when(When::Browsing)
+                    .button("rename", Action::RenameFolder { path: path.clone() })
+                    .button("delete", Action::DeleteFolder { path }),
+            );
+        }
+        let row = |note: &NoteSummary, name: &str, when: When| {
             let path = note.path.to_string();
             let labels: Vec<String> = note
                 .labels
                 .iter()
                 .map(|label| format!("#{label}"))
                 .collect();
-            Item::new(
-                path.clone(),
-                labels.join(" "),
-                Action::Open {
-                    path: path.clone(),
-                    at: None,
-                },
-            )
-            .button("rename", Action::RenameNote { path: path.clone() })
-            .button("delete", Action::DeleteNote { path })
-        });
-        Ok(std::iter::once(new).chain(notes).collect())
+            let open = Action::Open {
+                path: path.clone(),
+                at: None,
+            };
+            Item::new(name, labels.join(" "), open)
+                .when(when)
+                .button("rename", Action::RenameNote { path: path.clone() })
+                .button("move", Action::MoveNote { path: path.clone() })
+                .button("delete", Action::DeleteNote { path })
+        };
+        // Those in this folder, by their names; and all of them by their
+        // paths, to be found from anywhere.
+        for note in notes.iter().filter(|note| note.path.parent() == here) {
+            items.push(row(note, note.path.file_name(), When::Browsing));
+        }
+        for note in &notes {
+            items.push(row(note, note.path.as_str(), When::Searching));
+        }
+        Ok(items)
     }
 
     /// What a new note can start from, the usual one marked.
@@ -2139,6 +2981,30 @@ impl Workspace {
                 Command::ToggleSuggestions,
             ),
             switch(
+                "Spelling corrected while typing",
+                settings.autocorrect,
+                Command::ToggleAutocorrect,
+            ),
+            switch(
+                "Code checked as it is written",
+                settings.checking,
+                Command::ToggleChecking,
+            ),
+            Item::new(
+                "What code prints",
+                match settings.keep_output {
+                    true => "kept in the note",
+                    false => "only shown, not kept in the note",
+                },
+                Action::Run(Command::ToggleKeepOutput),
+            )
+            .checked(settings.keep_output),
+            switch(
+                "Code run when a note opens",
+                settings.run_on_open,
+                Command::ToggleRunOnOpen,
+            ),
+            switch(
                 "Markdown shown rendered",
                 settings.rendered,
                 Command::ToggleRendered,
@@ -2185,27 +3051,162 @@ impl Workspace {
         self.open_note_from(name, None, Some(preset));
     }
 
-    /// Move a note to another path.
+    /// Move a note to another path. The pictures it shows stay in view.
     fn rename_note(&mut self, from: &str, to: &str) {
-        let to = if to.contains('.') {
+        // A bare name means a Markdown note.
+        let to = if to.is_empty() || folders::name(to).contains('.') {
             to.to_owned()
         } else {
             format!("{to}.md")
         };
         if to.is_empty() || to == from {
-            return self.open_picker(PickerKind::Manage);
+            return;
         }
-        let moved = self
-            .note_id(from)
-            .and_then(|id| self.session.rename(id, &to));
+        let moved = self.note_id(from).and_then(|id| {
+            self.session.rename(id, &to)?;
+            Ok(id)
+        });
         match moved {
-            Ok(()) => {
+            Ok(id) => {
+                self.relink(id, from, &to, &|_| None);
                 self.pump();
-                self.open_picker(PickerKind::Manage);
                 self.message(format!("Moved {from} to {to}"));
             }
             Err(e) => self.message(format!("Could not move {from}: {e:#}")),
         }
+    }
+
+    /// Write again the paths of the pictures a note shows, after the note,
+    /// or the pictures, moved: `moved` says where a file has gone.
+    fn relink(&mut self, id: DocId, from: &str, to: &str, moved: &dyn Fn(&str) -> Option<String>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.note.id() == id) {
+            for (start, end, with) in attach::relinks(&tab.editor.text(), from, to, moved) {
+                tab.editor.replace_range(start, end, &with);
+            }
+            for update in tab.editor.take_updates() {
+                tab.note.push_update(update);
+            }
+            if tab.editor.take_needs_sync() {
+                tab.note.request_sync();
+            }
+            return;
+        }
+        // Not open here: changed where it is kept.
+        let Ok(note) = self.session.open_id(id) else {
+            return;
+        };
+        let doc = note.doc();
+        for (start, end, with) in attach::relinks(&doc.text(), from, to, moved) {
+            if let Ok(update) = doc.splice(&self.options.actor, start, end - start, &with) {
+                note.push_update(update);
+            }
+        }
+        self.session.close(note);
+    }
+
+    /// Move a folder, with everything in it, to another path.
+    fn rename_folder(&mut self, from: &str, to: &str) {
+        let to = match folders::clean(to) {
+            Ok(to) => to,
+            Err(why) => return self.message(why),
+        };
+        if to == from {
+            return;
+        }
+        if folders::is_under(&to, from) {
+            return self.message("A folder cannot be moved into itself");
+        }
+        let notes = match self.session.overview() {
+            Ok(notes) => notes,
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        let root = self.session.root().to_path_buf();
+        let moved = |path: &str| folders::moved(path, from, &to);
+        let mut count = 0;
+        for note in notes.iter().filter(|note| note.path.is_at_or_under(from)) {
+            let old = note.path.as_str();
+            let Some(new) = moved(old) else { continue };
+            if let Err(e) = self.session.rename(note.id, &new) {
+                return self.message(format!("Could not move {old}: {e:#}"));
+            }
+            self.relink(note.id, old, &new, &moved);
+            count += 1;
+        }
+        // What else was in the folder goes with it; and a note elsewhere
+        // that shows a picture from it is pointed at where that is now.
+        let carried = folders::move_rest(&root, from, &to);
+        let _ = self.session.flush();
+        let name = folders::name(from);
+        for note in notes.iter().filter(|note| !note.path.is_at_or_under(from)) {
+            let path = note.path.as_str();
+            let written = std::fs::read_to_string(note.path.to_fs(&root)).unwrap_or_default();
+            if written.contains(name) && !attach::relinks(&written, path, path, &moved).is_empty() {
+                self.relink(note.id, path, path, &moved);
+            }
+        }
+        // The page of all notes, and the side panel, follow it.
+        if let Some(now) = moved(&self.browsing) {
+            self.browsing = now;
+        }
+        for folder in &mut self.settings.folded {
+            if let Some(now) = folders::moved(folder, from, &to) {
+                *folder = now;
+            }
+        }
+        self.save_settings();
+        if let Some(panel) = self.panel.as_mut() {
+            panel.folded = self.settings.folded.clone();
+            panel.fetched_at = None;
+        }
+        self.pump();
+        let notes = match count {
+            1 => "1 note".to_owned(),
+            count => format!("{count} notes"),
+        };
+        self.message(match carried {
+            Ok(()) => format!("Moved {from} to {to}, with {notes}"),
+            Err(e) => format!("Moved {notes} from {from} to {to}; not everything else: {e}"),
+        });
+    }
+
+    /// Delete a folder and the notes in it. Anything else that is in it is
+    /// left where it is, and the folder with it.
+    fn delete_folder(&mut self, folder: &str) {
+        let notes = match self.session.overview() {
+            Ok(notes) => notes,
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        let inside: Vec<String> = (notes.iter())
+            .filter(|note| note.path.is_at_or_under(folder))
+            .map(|note| note.path.to_string())
+            .collect();
+        for path in &inside {
+            self.delete_note(path);
+        }
+        let root = self.session.root().to_path_buf();
+        let gone = folders::remove_empty(&root, folder);
+        if folders::is_under(&self.browsing, folder) {
+            self.browsing = folders::parent(folder).to_owned();
+        }
+        self.settings
+            .folded
+            .retain(|closed| !folders::is_under(closed, folder));
+        self.save_settings();
+        if let Some(panel) = self.panel.as_mut() {
+            panel.folded = self.settings.folded.clone();
+            panel.fetched_at = None;
+        }
+        let notes = match inside.len() {
+            0 => String::new(),
+            1 => " and the note in it, which is in the vault's trash".to_owned(),
+            count => format!(" and the {count} notes in it, which are in the vault's trash"),
+        };
+        self.message(match gone {
+            true => format!("Deleted {folder}{notes}"),
+            false => {
+                format!("Deleted what notes were in {folder}; what else is in it is still there")
+            }
+        });
     }
 
     /// Delete a note, and stop showing it.

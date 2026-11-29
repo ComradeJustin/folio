@@ -18,6 +18,12 @@
 //! note is opened, other tools and other writers see it, and running the
 //! block again replaces it.
 //!
+//! That is the usual way, and it can be turned off: for every block, in the
+//! settings, or for one, by a word after its language. A block opened with
+//! "```python nosave" has what it prints shown under it and not written
+//! down, so that the note holds only what was typed into it; "```python
+//! save" has it written down whatever the settings say.
+//!
 //! Python is run in a session that lasts as long as the note is open, so one
 //! block can use what an earlier one defined, and figures drawn with
 //! matplotlib are picked up without being saved by hand. Other languages run
@@ -54,6 +60,83 @@ pub struct Block {
     /// The first and last lines of what it printed the last time it ran, if
     /// that is still under it.
     pub output: Option<(usize, usize)>,
+    /// Whether the block says for itself that what it prints is kept in the
+    /// note (`save`) or only shown (`nosave`).
+    pub keep: Option<bool>,
+}
+
+/// The folder of a vault where pictures go that code made and that are only
+/// shown, not kept: out of the way of the notes, and emptied when the vault
+/// is next opened.
+pub fn shown_folder() -> String {
+    format!("{}/run", folio_core::SIDECAR_DIR)
+}
+
+/// Whether a language is Python by one of its names.
+pub fn is_python(language: &str) -> bool {
+    matches!(language, "python" | "py" | "python3")
+}
+
+/// What a word after a block's language says about keeping its output.
+fn keep_word(word: &str) -> Option<bool> {
+    match word.trim_matches(['{', '}']).to_lowercase().as_str() {
+        "save" | "save=true" | "save=yes" | "save=on" => Some(true),
+        "nosave" | "save=false" | "save=no" | "save=off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the line that opens a block says what to do with its output.
+pub fn keeps(fence: &str) -> Option<bool> {
+    let info = fence.trim_start().trim_start_matches(['`', '~']);
+    info.split(|c: char| c.is_whitespace() || c == ',')
+        .skip(1)
+        .filter_map(keep_word)
+        .last()
+}
+
+/// The line that opens a block, saying as well whether its output is kept.
+pub fn fence_with(fence: &str, keep: bool) -> String {
+    let indent = fence.len() - fence.trim_start().len();
+    let marks = fence[indent..]
+        .chars()
+        .take_while(|c| matches!(c, '`' | '~'))
+        .count();
+    let (head, info) = fence.split_at(indent + marks);
+    let mut words: Vec<&str> = info
+        .split_whitespace()
+        .filter(|word| keep_word(word).is_none())
+        .collect();
+    words.push(if keep { "save" } else { "nosave" });
+    format!("{head}{}", words.join(" "))
+}
+
+/// What a block's output in the note says: the text that was printed, and
+/// the pictures linked under it, as their paths are written there.
+pub fn written_output(lines: &[&str], block: &Block) -> (String, Vec<String>) {
+    let Some((first, last)) = block.output else {
+        return (String::new(), Vec::new());
+    };
+    let (mut text, mut pictures) = (Vec::new(), Vec::new());
+    let mut at = first;
+    while at <= last && at < lines.len() {
+        let line = lines[at];
+        if fence(line).is_some()
+            && let Some(end) = closing(lines, at)
+        {
+            text.extend(lines[at + 1..end].iter().copied());
+            at = end + 1;
+            continue;
+        }
+        if is_output_picture(line)
+            && let Some((_, rest)) = line.split_once("](")
+        {
+            let path = rest.trim_end().trim_end_matches(')');
+            pictures.push(path.trim_matches(['<', '>']).to_owned());
+        }
+        at += 1;
+    }
+    (text.join("\n"), pictures)
 }
 
 /// What a code block is said to hold: `python` for "```python", for
@@ -91,12 +174,10 @@ fn is_output_picture(line: &str) -> bool {
     line.trim_start().starts_with(&format!("![{OUTPUT}]("))
 }
 
-/// Every code block of a note, in order. Blocks that hold output are part of
-/// the block they are the output of, not blocks of their own.
-pub fn blocks(lines: &[&str]) -> Vec<Block> {
-    let mut found: Vec<Block> = Vec::new();
-    // Front matter is not Markdown.
-    let mut at = match lines.first() {
+/// The first line of a note that is past its front matter, which is not
+/// Markdown.
+fn past_front(lines: &[&str]) -> usize {
+    match lines.first() {
         Some(first) if first.trim_end() == "---" => {
             let closing = lines
                 .iter()
@@ -105,7 +186,36 @@ pub fn blocks(lines: &[&str]) -> Vec<Block> {
             closing.map_or(0, |closing| closing + 2)
         }
         _ => 0,
-    };
+    }
+}
+
+/// What the code block that a line is inside holds, whether or not the
+/// block has been closed yet: for helping with a line as it is typed.
+pub fn language_at(lines: &[&str], line: usize) -> Option<String> {
+    let mut open: Option<(char, usize, String)> = None;
+    for text in lines.iter().take(line).skip(past_front(lines)) {
+        let Some((mark, length)) = fence(text) else {
+            continue;
+        };
+        match &open {
+            Some((opened, least, _)) => {
+                let closes =
+                    mark == *opened && length >= *least && text.trim().chars().all(|c| c == mark);
+                if closes {
+                    open = None;
+                }
+            }
+            None => open = Some((mark, length, language_of(text))),
+        }
+    }
+    open.map(|(_, _, language)| language)
+}
+
+/// Every code block of a note, in order. Blocks that hold output are part of
+/// the block they are the output of, not blocks of their own.
+pub fn blocks(lines: &[&str]) -> Vec<Block> {
+    let mut found: Vec<Block> = Vec::new();
+    let mut at = past_front(lines);
     while at < lines.len() {
         if fence(lines[at]).is_none() {
             at += 1;
@@ -152,6 +262,7 @@ pub fn blocks(lines: &[&str]) -> Vec<Block> {
             open,
             close,
             output: last.map(|last| (first, last)),
+            keep: keeps(lines[open]),
         });
     }
     found
@@ -267,7 +378,7 @@ pub fn runner_for(language: &str, overrides: &BTreeMap<String, String>) -> Optio
             extension: extension.to_owned(),
         })
     };
-    let python = matches!(language, "python" | "py" | "python3");
+    let python = is_python(language);
     if let Some(line) = overrides.get(language) {
         let mut words = line.split_whitespace();
         let program = words.next()?;
@@ -435,7 +546,8 @@ impl Outcome {
 }
 
 /// A command that will not open a console window of its own.
-fn quiet(program: &str) -> Command {
+pub(crate) fn quiet(program: &str) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
@@ -446,7 +558,7 @@ fn quiet(program: &str) -> Command {
 }
 
 /// A fresh folder for a run to leave pictures in.
-fn scratch() -> std::io::Result<PathBuf> {
+pub(crate) fn scratch() -> std::io::Result<PathBuf> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let name = format!(
         "folio-run-{}-{}",
@@ -684,6 +796,81 @@ mod tests {
 
         // A block left open is not one.
         assert!(blocks(&["```python", "print(1)"]).is_empty());
+    }
+
+    #[test]
+    fn a_line_knows_what_code_it_is_in() {
+        let note = [
+            "---",
+            "tags: []",
+            "---",
+            "text",
+            "```python",
+            "x = 1",
+            "",
+            "```",
+            "after",
+            "~~~js",
+            "let y",
+        ];
+        assert_eq!(language_at(&note, 3), None);
+        assert_eq!(language_at(&note, 4), None, "the line that opens it");
+        assert_eq!(language_at(&note, 5).as_deref(), Some("python"));
+        assert_eq!(language_at(&note, 7).as_deref(), Some("python"));
+        assert_eq!(language_at(&note, 8), None);
+        // A block that is still being written counts.
+        assert_eq!(language_at(&note, 10).as_deref(), Some("js"));
+        assert_eq!(language_at(&note, 99).as_deref(), Some("js"));
+    }
+
+    #[test]
+    fn a_block_can_say_whether_its_output_is_kept() {
+        assert_eq!(keeps("```python"), None);
+        assert_eq!(keeps("```python nosave"), Some(false));
+        assert_eq!(keeps("``` {python save}"), Some(true));
+        assert_eq!(keeps("~~~js title=x save=no"), Some(false));
+        assert_eq!(keeps("```save"), None, "that is a language, of sorts");
+        let note = ["```python nosave", "1", "```", "", "```r", "2", "```"];
+        let found = blocks(&note);
+        assert_eq!(
+            (found[0].language.as_str(), found[0].keep, found[1].keep),
+            ("python", Some(false), None)
+        );
+
+        // Saying so on the line that opens the block, once.
+        assert_eq!(fence_with("```python", false), "```python nosave");
+        assert_eq!(fence_with("```python nosave", true), "```python save");
+        assert_eq!(
+            fence_with("  ````python title=x save=no", false),
+            "  ````python title=x nosave"
+        );
+
+        // What is written under a block can be read back.
+        let note = [
+            "```python",
+            "plot()",
+            "```",
+            "````output",
+            "a",
+            "```",
+            "b",
+            "````",
+            "![output](assets/run-1.png)",
+            "![output](<my assets/run 2.png>)",
+            "after",
+        ];
+        let block = &blocks(&note)[0];
+        assert_eq!(block.output, Some((3, 9)));
+        assert_eq!(
+            written_output(&note, block),
+            (
+                "a\n```\nb".to_owned(),
+                vec![
+                    "assets/run-1.png".to_owned(),
+                    "my assets/run 2.png".to_owned()
+                ]
+            )
+        );
     }
 
     #[test]

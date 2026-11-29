@@ -28,6 +28,10 @@ pub enum PickerKind {
     /// A question to answer before something that cannot be taken back with
     /// undo.
     Confirm,
+    /// The folders there are, to put a note in.
+    Folders,
+    /// What was found wrong with the note's code.
+    Problems,
 }
 
 /// What choosing an item does.
@@ -82,6 +86,46 @@ pub(crate) enum Action {
     SetFont(String),
     /// Make text larger or smaller by this much.
     Resize(i32),
+    /// Show a folder on the page of all notes.
+    Browse(String),
+    /// Start a note in the folder being shown.
+    NewNoteHere,
+    /// Ask what to call a new folder.
+    NewFolder,
+    /// Ask where a folder should move to.
+    RenameFolder {
+        path: String,
+    },
+    /// Ask whether a folder and what is in it should really be deleted.
+    DeleteFolder {
+        path: String,
+    },
+    ConfirmDeleteFolder {
+        path: String,
+    },
+    /// Ask which folder a note should go in.
+    MoveNote {
+        path: String,
+    },
+    /// Put it there.
+    MoveTo {
+        path: String,
+        folder: String,
+    },
+    /// Take a word as spelled correctly from now on.
+    AcceptWord(String),
+}
+
+/// When a row is listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum When {
+    #[default]
+    Always,
+    /// Only while nothing has been typed: the rows of a place being looked
+    /// round.
+    Browsing,
+    /// Only once something has been typed: what is everywhere, to be found.
+    Searching,
 }
 
 /// Something more that can be done with a row than choosing it.
@@ -103,6 +147,7 @@ pub struct Item {
     /// What else can be done with it, for a pointer to press.
     pub buttons: Vec<Button>,
     pub(crate) action: Action,
+    pub(crate) when: When,
 }
 
 impl Item {
@@ -114,7 +159,13 @@ impl Item {
             checked: None,
             buttons: Vec::new(),
             action,
+            when: When::Always,
         }
+    }
+
+    pub(crate) fn when(mut self, when: When) -> Self {
+        self.when = when;
+        self
     }
 
     pub(crate) fn button(mut self, label: &'static str, action: Action) -> Self {
@@ -136,6 +187,9 @@ pub struct Picker {
     pub selected: usize,
     /// True while a search is on its way.
     pub loading: bool,
+    /// Where in the vault the list is of, when it is of one place: the
+    /// folder being looked round.
+    pub place: String,
     /// Everything that could be listed, before filtering.
     source: Vec<Item>,
     /// Identifies the latest search, so that a slower, older one is ignored.
@@ -150,6 +204,7 @@ impl Picker {
             items: Vec::new(),
             selected: 0,
             loading: false,
+            place: String::new(),
             source,
             generation: 0,
         };
@@ -172,13 +227,25 @@ impl Picker {
             PickerKind::Settings => "Settings",
             PickerKind::Fonts => "Font",
             PickerKind::Confirm => "Are you sure?",
+            PickerKind::Folders => "Move to",
+            PickerKind::Problems => "Problems in this note",
+        }
+    }
+
+    /// The title, and where in the vault the list is of.
+    pub fn heading(&self) -> String {
+        match self.place.as_str() {
+            "" => self.title().to_owned(),
+            place => format!("{}  in {place}/", self.title()),
         }
     }
 
     /// What can be done here beyond choosing a row, to say under the list.
     pub fn hint(&self) -> &'static str {
         match self.kind {
-            PickerKind::Manage => "Enter opens    Ctrl-R renames    Delete deletes",
+            PickerKind::Manage => {
+                "Enter opens   Ctrl-R renames   Ctrl-T moves   Delete deletes   Left goes up"
+            }
             PickerKind::Presets => "Enter names the new note    Ctrl-E edits the preset",
             PickerKind::Settings => "Enter changes    Left and Right make text smaller and larger",
             _ => "",
@@ -191,6 +258,7 @@ impl Picker {
             (PickerKind::Search, true, _) => "Searching...",
             (PickerKind::Search, _, 0..=1) => "Type at least two characters",
             (PickerKind::Labels, _, 0) => "No labels yet. Type a name to make one.",
+            (PickerKind::Problems, _, 0) => "Nothing was found wrong",
             _ => "No matches",
         }
     }
@@ -228,9 +296,15 @@ impl Picker {
             return;
         }
         let query = self.query.trim();
+        let listed = |item: &&Item| match item.when {
+            When::Always => true,
+            When::Browsing => query.is_empty(),
+            When::Searching => !query.is_empty(),
+        };
         let mut ranked: Vec<(i32, Item)> = self
             .source
             .iter()
+            .filter(listed)
             .filter_map(|item| {
                 let (score, matched) = fuzzy(query, &item.label).or_else(|| {
                     // Context lines, labels and key hints can be matched too,
