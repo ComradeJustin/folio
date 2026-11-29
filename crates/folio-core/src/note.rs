@@ -1,7 +1,9 @@
 use std::{ops::ControlFlow, sync::Mutex};
 
 use loro::{
-    ExportMode, Frontiers, ID, LoroDoc, LoroText, UpdateOptions, UpdateTimeoutError, VersionVector,
+    ExportMode, Frontiers, ID, LoroDoc, LoroText, UndoManager, UpdateOptions, UpdateTimeoutError,
+    VersionVector,
+    cursor::{Cursor, Side},
 };
 
 use crate::{Error, Result};
@@ -26,7 +28,14 @@ pub struct NoteDoc {
     /// Serializes local edits against imports so that a commit always carries
     /// the actor that made it.
     gate: Mutex<()>,
+    /// Present once [`NoteDoc::enable_undo`] has been called.
+    undo: Mutex<Option<UndoManager>>,
 }
+
+/// A position in a note that stays attached to the text around it while
+/// other replicas insert and delete elsewhere.
+#[derive(Debug, Clone)]
+pub struct Anchor(Cursor);
 
 /// Result of importing an update blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +100,7 @@ impl NoteDoc {
             doc,
             text,
             gate: Mutex::new(()),
+            undo: Mutex::new(None),
         }
     }
 
@@ -175,6 +185,80 @@ impl NoteDoc {
 
     pub fn append(&self, actor: &str, s: &str) -> Result<Vec<u8>> {
         self.edit(actor, |t| t.insert(t.len_unicode(), s))
+    }
+
+    /// Replace `len` characters at `pos` with `s`, as one change.
+    pub fn splice(&self, actor: &str, pos: usize, len: usize, s: &str) -> Result<Vec<u8>> {
+        self.edit(actor, |t| t.splice(pos, len, s).map(|_| ()))
+    }
+
+    /// A stable handle on the character position `pos`.
+    pub fn anchor(&self, pos: usize) -> Option<Anchor> {
+        self.text.get_cursor(pos, Side::Left).map(Anchor)
+    }
+
+    /// Where an anchor points now.
+    pub fn resolve(&self, anchor: &Anchor) -> Option<usize> {
+        self.doc
+            .get_cursor_pos(&anchor.0)
+            .ok()
+            .map(|found| found.current.pos)
+    }
+
+    /// Start recording this replica's own edits so they can be undone.
+    /// Edits made by other replicas are never undone from here.
+    pub fn enable_undo(&self) {
+        let _gate = self.gate.lock().unwrap();
+        let mut slot = self.undo.lock().unwrap();
+        if slot.is_none() {
+            self.doc.commit();
+            // Undo steps are delimited by explicit checkpoints, never by
+            // time: every edit made while a group is open joins that group.
+            let mut manager = UndoManager::new(&self.doc);
+            manager.set_merge_interval(0);
+            let _ = manager.group_start();
+            *slot = Some(manager);
+        }
+    }
+
+    /// End the current undo step. Edits made after this are undone separately
+    /// from edits made before it.
+    pub fn undo_checkpoint(&self) {
+        let _gate = self.gate.lock().unwrap();
+        if let Some(manager) = self.undo.lock().unwrap().as_mut() {
+            self.doc.commit();
+            manager.group_end();
+            let _ = manager.group_start();
+        }
+    }
+
+    /// Undo this replica's latest step. Returns the update blob that carries
+    /// the reversal, or an empty one if there was nothing to undo.
+    pub fn undo(&self) -> Result<Vec<u8>> {
+        self.step_history(|manager| manager.undo())
+    }
+
+    pub fn redo(&self) -> Result<Vec<u8>> {
+        self.step_history(|manager| manager.redo())
+    }
+
+    fn step_history(
+        &self,
+        step: impl FnOnce(&mut UndoManager) -> loro::LoroResult<bool>,
+    ) -> Result<Vec<u8>> {
+        let _gate = self.gate.lock().unwrap();
+        let mut slot = self.undo.lock().unwrap();
+        let Some(manager) = slot.as_mut() else {
+            return Ok(Vec::new());
+        };
+        self.doc.commit();
+        let before = self.doc.oplog_vv();
+        manager.group_end();
+        let stepped = step(manager);
+        self.doc.commit();
+        let _ = manager.group_start();
+        stepped.map_err(Error::crdt)?;
+        self.updates_since(&before)
     }
 
     /// Make the text equal to `new_text` by applying the smallest diff, so
@@ -363,6 +447,98 @@ mod tests {
         let note = NoteDoc::with_text("old", "a");
         note.merge_external(None, "new", "fs").unwrap();
         assert_eq!(note.text(), "new");
+    }
+
+    #[test]
+    fn anchors_follow_the_text_they_point_at() {
+        let note = NoteDoc::with_text("hello world", "a");
+        let on_w = note.anchor(6).unwrap();
+        let at_end = note.anchor(11).unwrap();
+
+        note.insert("b", 0, ">> ").unwrap();
+        assert_eq!(note.resolve(&on_w), Some(9));
+        assert_eq!(note.resolve(&at_end), Some(14));
+
+        // Deleting the text under an anchor leaves it where the text was.
+        note.delete("b", 3, 9).unwrap(); // ">> " + "ld"
+        assert_eq!(note.text(), ">> ld");
+        assert_eq!(note.resolve(&on_w), Some(3));
+    }
+
+    #[test]
+    fn undo_reverts_only_this_replicas_edits() {
+        let mine = NoteDoc::with_text(
+            "base
+", "setup",
+        );
+        let theirs = NoteDoc::from_bytes(&mine.snapshot().unwrap()).unwrap();
+        mine.enable_undo();
+
+        mine.append(
+            "me", "mine
+",
+        )
+        .unwrap();
+        theirs
+            .insert(
+                "them", 0, "theirs
+",
+            )
+            .unwrap();
+        sync(&mine, &theirs);
+        assert_eq!(
+            mine.text(),
+            "theirs
+base
+mine
+"
+        );
+
+        let reversal = mine.undo().unwrap();
+        assert!(!reversal.is_empty());
+        assert_eq!(
+            mine.text(),
+            "theirs
+base
+"
+        );
+
+        // The reversal travels like any other edit.
+        theirs.import(&reversal).unwrap();
+        assert_eq!(
+            theirs.text(),
+            "theirs
+base
+"
+        );
+
+        mine.redo().unwrap();
+        assert_eq!(
+            mine.text(),
+            "theirs
+base
+mine
+"
+        );
+        // Nothing of ours is left to redo, and their edit is never ours to undo.
+        assert!(mine.redo().unwrap().is_empty());
+    }
+
+    #[test]
+    fn checkpoints_separate_undo_steps() {
+        let note = NoteDoc::with_text("", "a");
+        note.enable_undo();
+
+        note.append("a", "one").unwrap();
+        note.append("a", " two").unwrap();
+        note.undo_checkpoint();
+        note.append("a", " three").unwrap();
+
+        note.undo().unwrap();
+        assert_eq!(note.text(), "one two");
+        note.undo().unwrap();
+        assert_eq!(note.text(), "");
+        assert!(note.undo().unwrap().is_empty());
     }
 
     #[test]

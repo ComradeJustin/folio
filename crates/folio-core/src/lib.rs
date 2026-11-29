@@ -22,7 +22,7 @@ mod vault;
 pub use error::{Error, Result};
 pub use fsutil::{Hash, hash_bytes};
 pub use id::DocId;
-pub use note::{ChangeInfo, ImportOutcome, NoteDoc};
+pub use note::{Anchor, ChangeInfo, ImportOutcome, NoteDoc};
 pub use path::{NOTE_EXTENSIONS, NotePath};
 pub use vault::{NoteInfo, SIDECAR_DIR, Vault, VaultEvent};
 

@@ -44,6 +44,9 @@ struct Inner {
     events: broadcast::Sender<Event>,
     /// `Some(id)` resynchronises one note, `None` all of them.
     resync: mpsc::UnboundedSender<Option<DocId>>,
+    /// For work started from threads that are not part of the runtime, such
+    /// as a UI thread.
+    runtime: tokio::runtime::Handle,
     /// Dropping this stops the reader task.
     _alive: oneshot::Sender<()>,
 }
@@ -51,7 +54,10 @@ struct Inner {
 struct NoteState {
     id: DocId,
     path: Mutex<String>,
-    doc: NoteDoc,
+    doc: Arc<NoteDoc>,
+    /// `Some` once the owner has asked to apply remote updates itself; they
+    /// queue up here instead of being imported on arrival.
+    held: Mutex<Option<Vec<Vec<u8>>>>,
     /// Bumped whenever the text may have changed, locally or remotely.
     changed: watch::Sender<u64>,
     removed: AtomicBool,
@@ -60,6 +66,20 @@ struct NoteState {
 impl NoteState {
     fn bump(&self) {
         self.changed.send_modify(|n| *n += 1);
+    }
+
+    /// Take in an update from the daemon. Returns false if the replica turned
+    /// out to be missing something the update builds on.
+    fn receive(&self, update: &[u8]) -> bool {
+        let complete = match self.held.lock().unwrap().as_mut() {
+            Some(queue) => {
+                queue.push(update.to_vec());
+                true
+            }
+            None => matches!(self.doc.import(update), Ok(outcome) if !outcome.pending),
+        };
+        self.bump();
+        complete
     }
 }
 
@@ -106,6 +126,7 @@ impl Client {
             open: Mutex::new(HashMap::new()),
             events,
             resync,
+            runtime: tokio::runtime::Handle::current(),
             _alive: alive,
         });
 
@@ -224,6 +245,15 @@ impl Client {
     }
 
     async fn request(&self, body: Request) -> Result<Response> {
+        match self.send(body)?.await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(IpcError::Disconnected),
+        }
+    }
+
+    /// Queue a request without waiting for its response. Requests go out in
+    /// the order this is called.
+    fn send(&self, body: Request) -> Result<oneshot::Receiver<Result<Response, WireError>>> {
         let inner = &self.inner;
         let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = codec::encode(&RequestFrame { id, body })?;
@@ -236,10 +266,12 @@ impl Client {
             inner.pending.lock().unwrap().remove(&id);
             return Err(IpcError::Disconnected);
         }
-        match response.await {
-            Ok(result) => Ok(result?),
-            Err(_) => Err(IpcError::Disconnected),
-        }
+        Ok(response)
+    }
+
+    /// False once the connection to the daemon has been lost.
+    pub fn is_connected(&self) -> bool {
+        !self.inner.closed.load(Ordering::SeqCst)
     }
 
     /// Exchange whatever this replica and the daemon are missing from each
@@ -283,32 +315,30 @@ impl Inner {
                 Arc::new(NoteState {
                     id,
                     path: Mutex::new(path.to_owned()),
-                    doc: NoteDoc::new(),
+                    doc: Arc::new(NoteDoc::new()),
+                    held: Mutex::new(None),
                     changed: watch::channel(0).0,
                     removed: AtomicBool::new(false),
                 })
             })
             .clone();
         *state.path.lock().unwrap() = path.to_owned();
-        if !update.is_empty()
-            && let Err(e) = state.doc.import(update)
-        {
-            tracing::warn!(%id, error = %e, "could not apply the daemon's state");
+        if update.is_empty() {
+            state.bump();
+        } else if !state.receive(update) {
+            tracing::warn!(%id, "could not apply the daemon's state");
         }
-        state.bump();
     }
 
     fn on_event(&self, event: Event) {
         match &event {
             Event::Update { doc, update } => {
                 let state = self.open.lock().unwrap().get(doc).cloned();
-                if let Some(state) = state {
-                    match state.doc.import(update) {
-                        Ok(outcome) if !outcome.pending => {}
-                        // Something this update builds on never reached us.
-                        _ => drop(self.resync.send(Some(*doc))),
-                    }
-                    state.bump();
+                if let Some(state) = state
+                    && !state.receive(update)
+                {
+                    // Something this update builds on never reached us.
+                    let _ = self.resync.send(Some(*doc));
                 }
                 return;
             }
@@ -478,6 +508,66 @@ impl Note {
         self.client
             .expect_done(Request::Close { doc: self.state.id })
             .await
+    }
+
+    // ---- for an owner that edits the replica itself (an editor UI) --------
+
+    /// The replica. An editor holds this and edits it directly, then hands
+    /// the resulting update blobs to [`Note::push_update`].
+    pub fn doc(&self) -> Arc<NoteDoc> {
+        self.state.doc.clone()
+    }
+
+    /// From now on, queue updates from the daemon instead of applying them
+    /// as they arrive. The owner collects them with
+    /// [`Note::take_remote_updates`] and imports them when it is ready, so
+    /// the text never changes underneath it in the middle of an edit.
+    pub fn hold_remote_updates(&self) {
+        self.state.held.lock().unwrap().get_or_insert_with(Vec::new);
+    }
+
+    /// The updates that arrived since the last call, oldest first.
+    pub fn take_remote_updates(&self) -> Vec<Vec<u8>> {
+        self.state
+            .held
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Send an update produced by editing [`Note::doc`] directly. Returns at
+    /// once and may be called from any thread. If the connection is down the
+    /// edit stays in the replica and goes out with the next sync.
+    pub fn push_update(&self, update: Vec<u8>) {
+        if update.is_empty() {
+            return;
+        }
+        let id = self.state.id;
+        let request = Request::Push {
+            doc: id,
+            update: ByteBuf::from(update),
+        };
+        let Ok(response) = self.client.send(request) else {
+            return;
+        };
+        let client = self.client.clone();
+        self.client.inner.runtime.spawn(async move {
+            match response.await {
+                Ok(Ok(Response::Pushed { pending: true })) => {
+                    let _ = client.inner.resync.send(Some(id));
+                }
+                Ok(Err(e)) => tracing::warn!(%id, error = %e, "the daemon rejected an edit"),
+                _ => {}
+            }
+        });
+    }
+
+    /// Ask for a resync in the background, for example after importing an
+    /// update that turned out to depend on something not yet received.
+    pub fn request_sync(&self) {
+        let _ = self.client.inner.resync.send(Some(self.state.id));
     }
 
     async fn push(&self, update: Vec<u8>) -> Result<()> {

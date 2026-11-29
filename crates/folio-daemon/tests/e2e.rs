@@ -281,3 +281,47 @@ async fn one_daemon_per_vault_and_no_daemon_is_reported_clearly() {
         Err(IpcError::NotRunning(_))
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_can_own_its_replica_and_apply_remote_edits_when_it_chooses() {
+    let dir = vault_dir();
+    write(&dir, "a.md", "start\n");
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+
+    let ui = connect(dir.path(), "ui").await;
+    let other = connect(dir.path(), "other").await;
+    let ui_note = ui.open("a.md").await.unwrap();
+    let other_note = other.open("a.md").await.unwrap();
+
+    // The UI takes over its replica: nothing changes it but the UI itself.
+    let doc = ui_note.doc();
+    ui_note.hold_remote_updates();
+    let mut changes = ui_note.changes();
+    changes.mark_unchanged();
+
+    other_note.append("from other\n").await.unwrap();
+    eventually("the UI is told something arrived", || async {
+        changes.has_changed().unwrap_or(false)
+    })
+    .await;
+    assert_eq!(
+        doc.text(),
+        "start\n",
+        "held updates must not touch the replica"
+    );
+
+    // The UI edits first, then applies what it was holding.
+    ui_note.push_update(doc.insert("ui", 0, "from ui\n").unwrap());
+    for update in ui_note.take_remote_updates() {
+        doc.import(&update).unwrap();
+    }
+
+    let expected = "from ui\nstart\nfrom other\n";
+    assert_eq!(doc.text(), expected);
+    eventually("the other client converges", || async {
+        other_note.text() == expected
+    })
+    .await;
+
+    daemon.shutdown().await;
+}

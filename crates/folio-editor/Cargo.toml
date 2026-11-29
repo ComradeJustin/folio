@@ -1,0 +1,11 @@
+[package]
+name = "folio-editor"
+description = "The editor core: modal editing on a live note replica, independent of any UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-core.workspace = true
+ropey.workspace = true
+unicode-segmentation.workspace = true
