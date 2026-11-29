@@ -2641,6 +2641,8 @@ dependencies = [
  "folio-core",
  "folio-daemon",
  "folio-ipc",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

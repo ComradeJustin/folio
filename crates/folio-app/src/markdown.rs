@@ -23,6 +23,8 @@ use std::ops::Range;
 
 use folio_core::links::is_fence;
 
+use crate::highlight::{self, Language};
+
 /// How many colours labels are spread over.
 pub const LABEL_COLORS: u8 = 6;
 
@@ -54,6 +56,17 @@ pub enum Tone {
     Label(u8),
     /// A finished task, or struck-through text.
     Done,
+    /// In code: a word of the language.
+    Keyword,
+    /// In code: a value that has a name, or something that comes with the
+    /// language: `true`, `None`, `String`.
+    Name,
+    /// In code: the name of something being called.
+    Call,
+    /// In code: a number.
+    Number,
+    /// In code: a comment.
+    Comment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +169,8 @@ pub enum LineKind {
     /// A line of a block whose picture is on the block's first line; it
     /// shows nothing.
     Collapsed,
+    /// A row of a table, set out in columns with the table's other rows.
+    Table,
 }
 
 /// One line, ready to display.
@@ -234,6 +249,10 @@ pub struct Block {
     seen: u32,
     /// The line on which the block being read opened.
     opened: u32,
+    /// What the code block being read holds, and what of it (a comment, a
+    /// piece of text) is still open from the line before.
+    language: Language,
+    scan: highlight::State,
 }
 
 impl Block {
@@ -254,6 +273,8 @@ impl Block {
         self.output = self.in_fence && fence_language(source) == "output";
         if self.in_fence {
             self.opened = self.seen - 1;
+            self.language = Language::named(fence_language(source));
+            self.scan = highlight::State::Code;
         }
     }
 
@@ -291,6 +312,21 @@ enum Front {
     /// Inside, in the list under a `tags:` key.
     InsideLabels,
     Past,
+}
+
+/// Nothing yet, to build a line on.
+fn fresh_out(hide: bool, pictures: Pictures<'_>) -> Out<'_> {
+    Out {
+        text: String::new(),
+        spans: Vec::new(),
+        map: Vec::new(),
+        hid_something: false,
+        code: Vec::new(),
+        labels: Vec::new(),
+        embeds: Vec::new(),
+        hide,
+        pictures,
+    }
 }
 
 /// Builds one display line: the text, its styles and its map to the source.
@@ -620,12 +656,16 @@ pub fn render_line_with(
     }
     if block.in_fence {
         // What a run printed is text, not code.
-        let (tone, kind) = match block.output {
-            true => (Tone::Quote, LineKind::Printed),
-            false => (Tone::Code, LineKind::Code),
-        };
-        whole(&mut out, Style::tone(tone));
-        return out.finish(kind, None);
+        if block.output {
+            whole(&mut out, Style::tone(Tone::Quote));
+            return out.finish(LineKind::Printed, None);
+        }
+        // Code has the colours of its language.
+        let tones = highlight::line(&chars, block.language, &mut block.scan);
+        for (index, (&c, tone)) in chars.iter().zip(tones).enumerate() {
+            out.push(c, index, Style::tone(tone));
+        }
+        return out.finish(LineKind::Code, None);
     }
 
     let indent = chars.iter().take_while(|c| c.is_whitespace()).count();
@@ -788,6 +828,11 @@ pub fn skip_line(source: &str, block: &mut Block) {
     }
     if is_fence(source) {
         block.fence(source);
+    } else if block.in_fence && !block.output {
+        // What is open in the code at the end of this line is open at the
+        // start of the next.
+        let chars: Vec<char> = source.chars().collect();
+        highlight::line(&chars, block.language, &mut block.scan);
     }
 }
 
@@ -846,6 +891,8 @@ pub fn render(request: &Request<'_>) -> Rendered {
     let mut lines = Vec::with_capacity(last.saturating_sub(request.lines.start));
     let mut under_cursor = None;
     let mut at = request.lines.start;
+    // The table that the last row looked at belongs to.
+    let mut table: Option<Table> = None;
 
     while at < last {
         let source = line(at);
@@ -880,6 +927,18 @@ pub fn render(request: &Request<'_>) -> Rendered {
 
         let Some((start, end, math)) = whole else {
             let hide = rendered && !(editing.0..=editing.1).contains(&at);
+            // A row of a table is set out in columns with the table's
+            // other rows; the row being edited is shown as written.
+            if hide && outside {
+                if !table.as_ref().is_some_and(|table| table.has(at)) {
+                    table = Table::at(at, line, total, pictures);
+                }
+                if let Some(table) = &table {
+                    lines.push(table.row(&source, &mut block, at, pictures));
+                    at += 1;
+                    continue;
+                }
+            }
             let shown = render_line_with(&source, &mut block, hide, pictures);
             if at == cursor.0
                 && let Some(embed) = shown
@@ -947,6 +1006,177 @@ pub fn render(request: &Request<'_>) -> Rendered {
     Rendered {
         lines,
         under_cursor,
+    }
+}
+
+/// How what is in a column of a table sits in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Centre,
+    Right,
+}
+
+/// A table: the lines it runs over, and how wide each column has to be for
+/// everything in it to fit.
+struct Table {
+    start: usize,
+    end: usize,
+    widths: Vec<usize>,
+    aligns: Vec<Align>,
+}
+
+/// The cells of a row of a table: where each is in the line, in characters,
+/// without the spaces round it. Nothing if the line is not such a row: a
+/// row starts with a `|`.
+fn table_cells(chars: &[char]) -> Option<Vec<Range<usize>>> {
+    let first = chars.iter().position(|c| !c.is_whitespace())?;
+    let last = chars.iter().rposition(|c| !c.is_whitespace())?;
+    if chars[first] != '|' {
+        return None;
+    }
+    let mut cells = Vec::new();
+    let mut start = first + 1;
+    for at in first + 1..=last {
+        let closes = chars[at] == '|' && chars[at - 1] != '\\';
+        if !closes && at < last {
+            continue;
+        }
+        // (A row need not end with a `|`.)
+        let end = if closes { at } else { at + 1 };
+        let from = (start..end)
+            .find(|&at| !chars[at].is_whitespace())
+            .unwrap_or(end);
+        let to = (from..end)
+            .rfind(|&at| !chars[at].is_whitespace())
+            .map_or(from, |at| at + 1);
+        cells.push(from..to);
+        start = at + 1;
+    }
+    (!cells.is_empty()).then_some(cells)
+}
+
+/// What the line under a table's head says of its columns, if that is what
+/// the line is: `|---|:-:|--:|`.
+fn table_rule(chars: &[char]) -> Option<Vec<Align>> {
+    let cells = table_cells(chars)?;
+    let align = |cell: &Range<usize>| {
+        let text = &chars[cell.clone()];
+        let ruled = text.contains(&'-') && text.iter().all(|c| matches!(c, '-' | ':'));
+        ruled.then(|| match (text.first(), text.last()) {
+            (Some(':'), Some(':')) => Align::Centre,
+            (_, Some(':')) => Align::Right,
+            _ => Align::Left,
+        })
+    };
+    cells.iter().map(align).collect()
+}
+
+/// How many characters wide a cell is once it is rendered.
+fn cell_width(chars: &[char], cell: Range<usize>, pictures: Pictures<'_>) -> usize {
+    let mut out = fresh_out(true, pictures);
+    let start = cell.start;
+    inline(&chars[cell], start, Style::tone(Tone::Text), &mut out);
+    out.text.chars().count()
+}
+
+impl Table {
+    fn has(&self, line: usize) -> bool {
+        (self.start..=self.end).contains(&line)
+    }
+
+    /// The table that a line is a row of, if it is one: a run of rows, the
+    /// second of which rules off the head.
+    fn at(
+        at: usize,
+        line: &dyn Fn(usize) -> String,
+        total: usize,
+        pictures: Pictures<'_>,
+    ) -> Option<Table> {
+        let chars = |index: usize| line(index).chars().collect::<Vec<char>>();
+        let row = |index: usize| table_cells(&chars(index)).is_some();
+        if !row(at) {
+            return None;
+        }
+        let (mut start, mut end) = (at, at);
+        while start > 0 && at - start < LONGEST_BLOCK && row(start - 1) {
+            start -= 1;
+        }
+        while end + 1 < total && end - at < LONGEST_BLOCK && row(end + 1) {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        let aligns = table_rule(&chars(start + 1))?;
+        let mut widths = vec![3; aligns.len()];
+        for index in (start..=end).filter(|index| *index != start + 1) {
+            let chars = chars(index);
+            let cells = table_cells(&chars).unwrap_or_default();
+            for (width, cell) in widths.iter_mut().zip(cells) {
+                *width = (*width).max(cell_width(&chars, cell, pictures));
+            }
+        }
+        Some(Table {
+            start,
+            end,
+            widths,
+            aligns,
+        })
+    }
+
+    /// A row of the table, set out in its columns.
+    fn row(&self, source: &str, block: &mut Block, at: usize, pictures: Pictures<'_>) -> Line {
+        block.seen += 1;
+        if block.front == Front::Start {
+            block.front = Front::Past;
+        }
+        let chars: Vec<char> = source.chars().collect();
+        let mut out = fresh_out(true, pictures);
+        let dim = Style::tone(Tone::Dim);
+        let columns = self.widths.len();
+        if at == self.start + 1 {
+            // The rule under the head.
+            let mut rule = String::from("\u{251c}");
+            for (column, width) in self.widths.iter().enumerate() {
+                rule.push_str(&"\u{2500}".repeat(width + 2));
+                rule.push(if column + 1 == columns {
+                    '\u{2524}'
+                } else {
+                    '\u{253c}'
+                });
+            }
+            out.insert(&rule, 0, dim);
+            return out.finish(LineKind::Table, None);
+        }
+        let cells = table_cells(&chars).unwrap_or_default();
+        let style = Style {
+            tone: Tone::Text,
+            bold: at == self.start,
+            italic: false,
+        };
+        let end = chars.len().saturating_sub(1);
+        out.insert("\u{2502} ", 0, dim);
+        for (column, width) in self.widths.iter().enumerate() {
+            let cell = cells
+                .get(column)
+                .cloned()
+                .unwrap_or(chars.len()..chars.len());
+            let spare = width.saturating_sub(cell_width(&chars, cell.clone(), pictures));
+            let (before, after) = match self.aligns[column] {
+                Align::Left => (0, spare),
+                Align::Right => (spare, 0),
+                Align::Centre => (spare / 2, spare - spare / 2),
+            };
+            out.insert(&" ".repeat(before), cell.start.min(end), style);
+            inline(&chars[cell.clone()], cell.start, style, &mut out);
+            out.insert(&" ".repeat(after), cell.end.min(end), style);
+            out.insert(" \u{2502}", cell.end.min(end), dim);
+            if column + 1 < columns {
+                out.insert(" ", cell.end.min(end), dim);
+            }
+        }
+        out.finish(LineKind::Table, None)
     }
 }
 
@@ -1780,5 +2010,108 @@ mod tests {
             }
             assert_eq!(skipped, read, "after {upto} lines");
         }
+    }
+
+    #[test]
+    fn a_table_is_set_out_in_columns() {
+        let lines = [
+            "Before.",
+            "| Name | Qty | Price |",
+            "|:-----|:---:|------:|",
+            "| **Tea** | 2 | 3.50 |",
+            "| Coffee beans | 10 |",
+            "After.",
+        ];
+        let none = |_: &Typeset| None;
+        let shown = note(&lines, true, (0, 0), &none);
+        let text: Vec<&str> = shown.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            [
+                "Before.",
+                "\u{2502} Name         \u{2502} Qty \u{2502} Price \u{2502}",
+                "\u{251c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}",
+                "\u{2502} Tea          \u{2502}  2  \u{2502}  3.50 \u{2502}",
+                "\u{2502} Coffee beans \u{2502} 10  \u{2502}       \u{2502}",
+                "After.",
+            ]
+        );
+        let kinds: Vec<LineKind> = shown.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(kinds[1..5], [LineKind::Table; 4]);
+        assert_eq!((kinds[0], kinds[5]), (LineKind::Text, LineKind::Text));
+        // The head is bold, and so is what is written bold in a cell.
+        assert_eq!(
+            styled(&shown.lines[1], |s| s.bold),
+            ["Name        ", "Qty", "Price"]
+        );
+        assert_eq!(styled(&shown.lines[3], |s| s.bold), ["Tea"]);
+        // A place in a row is a place in what was written.
+        let row = &shown.lines[3];
+        let tea = row.text.chars().position(|c| c == 'T').unwrap();
+        assert_eq!(row.source_column(tea), lines[3].find("Tea").unwrap());
+        let price = row.text.chars().position(|c| c == '3').unwrap();
+        assert_eq!(row.source_column(price), lines[3].find("3.50").unwrap());
+
+        // The row being edited is shown as it is written; the others stay.
+        let editing = note(&lines, true, (3, 4), &none);
+        assert_eq!(editing.lines[3].text, lines[3]);
+        assert!(
+            editing.lines[4]
+                .text
+                .starts_with("\u{2502} Coffee beans \u{2502}")
+        );
+        // As is all of it when nothing is rendered.
+        let source = note(&lines, false, (0, 0), &none);
+        assert_eq!(source.lines[1].text, lines[1]);
+
+        // Lines that only look like rows are not a table: there has to be
+        // the rule under a head; and code is code.
+        let not = ["| just | pipes |", "| and | more |"];
+        assert_eq!(note(&not, true, (9, 0), &none).lines[0].text, not[0]);
+        let code = ["```", "| a | b |", "|---|---|", "```"];
+        assert_eq!(
+            note(&code, true, (9, 0), &none).lines[1].kind,
+            LineKind::Code
+        );
+    }
+
+    #[test]
+    fn code_has_the_colours_of_its_language() {
+        let lines = [
+            "```python",
+            "def area(r):  # of a circle",
+            "    return \"\"\"text",
+            "more\"\"\" + 3",
+            "```",
+            "```",
+            "def nothing",
+            "```",
+        ];
+        let none = |_: &Typeset| None;
+        let shown = note(&lines, true, (9, 0), &none);
+        let toned = |line: usize, tone: Tone| styled(&shown.lines[line], |s| s.tone == tone);
+        assert_eq!(toned(1, Tone::Keyword), ["def"]);
+        assert_eq!(toned(1, Tone::Call), ["area"]);
+        assert_eq!(toned(1, Tone::Comment), ["# of a circle"]);
+        assert_eq!(toned(2, Tone::Keyword), ["return"]);
+        assert_eq!(toned(2, Tone::Code), ["\"\"\"text"]);
+        // What is open at the end of a line is open on the next.
+        assert_eq!(toned(3, Tone::Code), ["more\"\"\""]);
+        assert_eq!(toned(3, Tone::Number), ["3"]);
+        // A block that does not say what it holds is all one colour.
+        assert_eq!(toned(6, Tone::Code), ["def nothing"]);
+        assert!(
+            shown.lines[1..4]
+                .iter()
+                .all(|line| line.kind == LineKind::Code)
+        );
+
+        // Starting part-way down a block comes to the same thing.
+        let mut block = Block::default();
+        lines[..3]
+            .iter()
+            .for_each(|line| skip_line(line, &mut block));
+        let fourth = render_line(lines[3], &mut block, true);
+        assert_eq!(styled(&fourth, |s| s.tone == Tone::Code), ["more\"\"\""]);
     }
 }

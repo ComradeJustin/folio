@@ -33,6 +33,15 @@ Five milestones are done, and the sixth is under way:
    that can be shown without being written into the note; and spelling put
    right as it is typed, for those who ask. Still to come: Jupyter kernels
    and interactive output.
+7. **Agents** (in progress): an agent talked to in a panel of the window,
+   over the Agent Client Protocol; the vault served to any agent over the
+   Model Context Protocol; what another writer changes marked in the note,
+   and put back with a key. Still to come: a terminal pane, and
+   conversations that are kept.
+
+And along the way, the things that make it one's own: themes, commands that
+run a vault's own programs, plugins that bring some, and keys that do what
+the vault says.
 
 Built and tested on Windows only, and not yet run on Linux. The vault, the
 daemon, the editor, the application layer and the command line type-check for
@@ -65,7 +74,9 @@ folio labels project                                       # notes with that lab
 ```
 
 `folio daemon` runs the daemon on its own, without a window. Other commands:
-`ls`, `new`, `cat`, `insert`, `replace`, `write`, `mv`, `rm`, `watch`.
+`ls`, `new`, `cat`, `insert`, `replace`, `write`, `mv` (a note, or a folder
+with all that is in it; links follow), `rm`, `trash`, `restore`, `watch`,
+and `mcp`, which serves the vault to an agent (see Agents, below).
 
 ## Using the window
 
@@ -81,6 +92,8 @@ away: find a note, search all notes, labels, today's note, and so on.
 | Move this note | `Space M`: choose the folder it goes in |
 | Settings | `Space ,`: everything that can be switched, the font and its size |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
+| Talk to an agent | `Space A`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it |
+| Undo another writer | `Space u` puts back what an agent, or anyone else, last changed in this note |
 | Go to a heading | `Space h` |
 | Labels on this note | `Space t`; Enter puts one on or takes it off, typing a new name makes it |
 | Today's note | `Space d` opens `daily/YYYY-MM-DD.md` for today, making it if need be |
@@ -276,6 +289,107 @@ which. A vault changes them and adds its own by keeping notes in a
 on the list opens one there. `{{title}}`, `{{date}}` and `{{time}}` in a
 preset are filled in. A new note opens ready to type in.
 
+**Agents work in the vault with you.** `Space A` opens a panel beside the
+note and starts an agent in it: Claude Code to begin with, or whichever the
+settings name. What you type there is said to the agent, along with which
+note is on screen; what it says, what it means to do, and each thing it does
+are shown as they happen. When it asks leave to do something, the answers
+it offers are listed: `y` allows, `n` refuses, a digit or a click picks one.
+Ctrl-C stops it mid-answer, Esc gives the keys back to the note, and
+`Space A` takes them to the agent again.
+
+folio speaks the Agent Client Protocol to the agent, so any agent that
+speaks it can be used. Which there are is in the vault's settings, each with
+the command that starts it:
+
+```json
+"agent": "Claude Code",
+"agents": [
+  { "name": "Claude Code", "command": "npx", "args": ["-y", "@zed-industries/claude-code-acp"] },
+  { "name": "Gemini", "command": "gemini", "args": ["--experimental-acp"] }
+]
+```
+
+The agent is handed the vault's own tools, and what it writes goes through
+the vault's daemon like anyone else's writing. So it appears in the window
+as it is written, merges with what you are typing, and is in the note's
+history under the agent's name. It reads and writes only inside the vault
+through folio; what it does with tools of its own is its own affair, and it
+asks before it does it.
+
+**Any agent can use the vault, with or without the window.** `folio mcp`
+serves it over the Model Context Protocol: listing, reading and searching
+notes, editing a stretch of one, appending, creating, moving (links follow),
+deleting and restoring, backlinks, labels and history. For Claude Code:
+
+```sh
+claude mcp add folio -- folio --vault ~/notes mcp
+```
+
+It runs the vault's daemon itself if nothing else is, and a window opened
+meanwhile joins it; when the agent goes, the window takes the vault over
+without losing what was typed.
+
+**What others change is marked, and can be put back.** When an agent, or
+another window, or another program changes the note on screen, the status
+line says who changed how much, and the lines have a bar in the margin for
+a few minutes. `Space u` puts back the last such change, if it is still as
+they left it; that is then a change of your own, which `u` undoes. Your own
+`u` never undoes anyone else's writing.
+
+**Deleted notes are kept**, and the page of all notes has a Trash to bring
+them back from: to where they were, with their history, or beside there
+under another name if something else is there now.
+
+**Links follow what they lead to.** When a note is renamed or moved, in the
+window or by an agent or from the command line, every link to it is written
+again to find it: `[[Old name]]` becomes `[[New name]]`, a path becomes the
+new path, each with its label and heading kept. Links in the note that
+moved, to other notes and to pictures, are written again to be found from
+where it is now. A folder moves the same way, whole. `[[Note#Heading]]`
+goes to the heading.
+
+**Tables are set out in columns.** A Markdown table (rows that start with
+`|`, the second ruling off the head) is shown with its columns aligned and
+its head bold, left, right or centred as its rule says. The row the cursor
+is on is shown as it is written.
+
+**Code is in colour**: the words of the language, text, numbers, comments
+and what is called, for Python, JavaScript and TypeScript, Rust, Go, the
+C family, shell, SQL, Lua, Ruby, and JSON, TOML and YAML.
+
+**The window is yours to change.**
+
+- *Colours.* The settings choose a theme: `dark` and `light` come with
+  folio, and a file in `.folio/themes` adds one. `paper.json` there is the
+  theme `paper`; it says which of the two it starts from and the colours
+  that differ, such as `{ "base": "light", "background": "#fbf7ee" }`.
+- *Commands.* A vault can have commands of its own: programs, in any
+  language, run on the note. Each says what it is given (nothing, what is
+  selected, or the whole note) and what is done with what it prints (said
+  on the status line, put in at the cursor, put in place of what it was
+  given, or added to the end). They are listed with every other command
+  (`Space p`), and can have a key in the Space menu:
+
+  ```json
+  "commands": [
+    { "name": "Sort lines", "key": "S", "run": "sort",
+      "input": "selection", "output": "replace" }
+  ]
+  ```
+
+  The program is told the vault, the note and the cursor's line in
+  `FOLIO_VAULT`, `FOLIO_NOTE`, `FOLIO_NOTE_FILE` and `FOLIO_LINE`.
+- *Plugins.* A folder in `.folio/plugins` with a `plugin.json` listing
+  commands in the same way, and the programs they run beside it, is a
+  plugin: something to copy from one vault to another.
+- *Keys.* Which key of the Space menu does what can be changed, for folio's
+  own commands and the vault's: `"keys": { "x": "find-note", "W": "Sort lines" }`.
+  A command's name for this is as it is called with dashes: `find-note`,
+  `daily-note`, `toggle-checkbox`.
+- And, as before: the command each language runs with, the presets new
+  notes start from, and the agents there are.
+
 **Notes are kept in folders**, and `Space g` is the page for looking after
 both. It shows one folder at a time: the folders in it, each with how many
 notes it holds, then its notes with their labels. Enter or Right goes into a
@@ -422,9 +536,9 @@ drop a picture to put it in the note.
 | `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher. |
 | `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
 | `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
-| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, and the settings. Also tested by keystrokes, against a real daemon. |
+| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, and a vault's own commands. Also tested by keystrokes, against a real daemon. |
 | `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
-| `folio-cli` | The `folio` binary: runs the daemon and acts as a client. |
+| `folio-cli` | The `folio` binary: runs the daemon, acts as a client, and serves the vault to agents over MCP. |
 
 A terminal frontend would replace only `folio-gui`.
 
@@ -446,10 +560,10 @@ A terminal frontend would replace only `folio-gui`.
 - No splits: one note is visible at a time.
 - In the plain keymap text is selected with the mouse only, not with Shift
   and the arrow keys. Dragging past the edge of the window does not scroll.
-- Links to headings (`[[Note#Heading]]`) open the note, not the heading.
-- Renaming a note does not rewrite `[label](path.md)` links that point at it
-  (`[[name]]` links keep working if only the folder changed). Links to
-  pictures are rewritten; links to other kinds of file are not.
+- Renaming a heading does not rewrite the links that name it.
+- A link is written again when what it leads to moves through folio (the
+  window, the command line, an agent). A file moved behind folio's back, in
+  a file manager, takes no links with it.
 - A folder named `assets` holds pictures and is not listed as a folder of
   notes. A folder left empty when its last note moves out stays until it is
   deleted. Notes are listed by name; there is no other order to choose.
@@ -461,8 +575,13 @@ A terminal frontend would replace only `folio-gui`.
   label across the vault.
 - Icons are plain characters; no icon font is bundled.
 - The interface itself (panel, lists, status line) stays in the built-in
-  typeface and one dark theme; only the note's text follows the font
-  settings.
+  typeface; only the note's text follows the font settings. A theme sets
+  colours, not the colours of labels, and nothing but colours.
+- Only the Space menu's keys can be changed. The editing keys are Vim's, or
+  the plain keymap's, as they come.
+- A vault's own commands and plugins are programs run as you, with
+  everything you can reach: a vault from someone else can bring some, and
+  they run when their key or name is chosen, never by themselves.
 - While the cursor is in a piece of math, a picture or a Typst block, its
   picture is shown in a row of its own under it, so the lines below move
   down while it is being edited and back up after.
@@ -508,10 +627,16 @@ A terminal frontend would replace only `folio-gui`.
 
 - Markdown is read a line at a time. That covers headings, emphasis, code,
   links, lists, tasks, quotations, rules, fenced code and front matter, but
-  not tables, images, footnotes, or emphasis that runs across a line break.
+  not footnotes, or emphasis that runs across a line break.
+- A table's columns are counted in characters, so a cell with characters
+  twice as wide as the rest (Chinese, Japanese, emoji) sits askew. The row
+  being edited is not in line with the others.
 - A list item or quotation that wraps continues at the left edge rather than
   under its own text.
-- Code blocks are not syntax-highlighted.
+- Code is coloured by its words, not parsed: a word of the language used as
+  a name is coloured as the word, and what is inside a string that looks
+  like code is left alone but what looks like a string inside a comment is
+  a comment. Languages not listed are shown in one colour.
 - Math in a heading is set at the size of body text.
 - A typeset block scrolls as one line: it is on screen whole or not at all.
 
@@ -531,7 +656,20 @@ A terminal frontend would replace only `folio-gui`.
 - The first build takes a long while: the compiler is a large dependency.
 - One bundled monospace face (JetBrains Mono, with bold and italic); no
   proportional font for prose. Characters it lacks fall back to system fonts.
-- One dark theme.
+
+**Agents**
+
+- The agent panel has been run against a stand-in agent that speaks the
+  protocol, not yet against Claude Code or Gemini themselves.
+- An agent has no terminal through folio, and is shown no pictures. What it
+  says is shown as it wrote it, Markdown and all, not rendered.
+- A conversation lasts as long as the window: it is not kept, and cannot be
+  taken up again. One agent at a time.
+- An agent that needs signing in has to be signed in once in a terminal.
+- What another writer changed can be put back only while the note was open
+  here when they changed it, and only until it is changed again.
+- Starting Claude Code this way fetches its adapter with `npx`, which needs
+  Node and, the first time, the network.
 
 **Vault**
 
@@ -542,7 +680,9 @@ A terminal frontend would replace only `folio-gui`.
 - Every client session is a new replica id, so a note's version vector grows
   over time. Needs a reuse or compaction scheme before heavy use.
 - Open notes stay in memory, and startup reads every note file to check it.
-- Clients do not reconnect if the daemon restarts.
+- A window finds the vault's daemon again when the one it had goes away,
+  and runs one itself if there is none. The command line does not: a
+  command that loses its daemon fails.
 - Other writers' cursors are not shown.
 
 ## Roadmap
@@ -566,9 +706,12 @@ A terminal frontend would replace only `folio-gui`.
    printed, and interactive output in a webview, which starts with a spike
    that is still open: embedding a webview inside the GPU window on Linux
    (X11 and Wayland).
-7. **Agents.** Embedded terminal pane; the vault as an MCP server; an agent
-   panel over the Agent Client Protocol; per-writer undo ("revert what that
-   agent just did").
+7. **Agents, in progress.** Done: the vault as an MCP server; an agent
+   panel over the Agent Client Protocol, with the vault's tools handed to
+   the agent; what another writer changed marked and put back; windows that
+   outlive the daemon they were using. Still to come: an embedded terminal
+   pane, conversations that are kept, several agents at once, and undoing a
+   writer's changes in notes that were not open.
 8. **Sync.** Self-hosted relay speaking the same update protocol, device
    pairing, encryption.
 9. **Terminal frontend.** Same daemon, editor core and application layer,

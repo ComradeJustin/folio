@@ -204,8 +204,17 @@ fn handle(
             })
         }
         Request::Rename { doc, to } => {
-            vault.rename(doc, NotePath::parse(&to)?)?;
+            vault.rename(doc, NotePath::parse(&to)?, actor)?;
             Ok(Response::Done)
+        }
+        Request::RenameFolder { from, to } => {
+            let notes = vault.rename_folder(&from, &to, actor)? as u32;
+            Ok(Response::Moved { notes })
+        }
+        Request::Trash => Ok(Response::Trash(vault.trashed())),
+        Request::Restore { doc } => {
+            let path = vault.restore_trashed(doc)?.to_string();
+            Ok(Response::Restored { path })
         }
         Request::Delete { doc } => {
             vault.delete(doc)?;

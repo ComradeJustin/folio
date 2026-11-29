@@ -72,6 +72,19 @@ impl LinkIndex {
         );
     }
 
+    /// The notes with a link in them of which `asked` says yes. Each link
+    /// is asked about as it is written, without its note being opened.
+    pub fn with_links(&self, mut asked: impl FnMut(DocId, LinkKind, &str) -> bool) -> Vec<DocId> {
+        let mut found = Vec::new();
+        for (id, entry) in &self.entries {
+            if (entry.links.iter()).any(|link| asked(*id, link.kind, &link.target)) {
+                found.push(*id);
+            }
+        }
+        found.sort();
+        found
+    }
+
     /// Every note with its title and labels, in the order given.
     pub fn overview(&self, notes: &[(DocId, NotePath)]) -> Vec<NoteSummary> {
         notes

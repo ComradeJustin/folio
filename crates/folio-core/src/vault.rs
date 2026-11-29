@@ -29,6 +29,17 @@ pub struct NoteInfo {
     pub path: NotePath,
 }
 
+/// A deleted note that is kept in the trash, and can be brought back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trashed {
+    pub id: DocId,
+    /// Where it was.
+    pub path: String,
+    /// When it was deleted, in seconds since the Unix epoch, if that is
+    /// known.
+    pub deleted: Option<i64>,
+}
+
 /// Something that happened to the vault that other replicas need to hear
 /// about. Collected by [`Vault`] and drained with [`Vault::take_events`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,7 +317,16 @@ impl Vault {
         Ok(id)
     }
 
-    pub fn rename(&mut self, id: DocId, to: NotePath) -> Result<()> {
+    /// Every note there is, with where it is.
+    fn everywhere(&self) -> Vec<(DocId, NotePath)> {
+        let notes = self.manifest.iter();
+        notes.map(|(id, path)| (id, path.clone())).collect()
+    }
+
+    /// Move a note to another path. The links that this would break are
+    /// written again, by `actor`: those to the note in other notes, and
+    /// those in it that are found from where it is.
+    pub fn rename(&mut self, id: DocId, to: NotePath, actor: &str) -> Result<()> {
         let from = self
             .manifest
             .path_of(id)
@@ -315,8 +335,70 @@ impl Vault {
         if from == to {
             return Ok(());
         }
+        // Who links to what is known from what is on disk: have that be
+        // everything, as far as it can be.
+        let _ = self.flush();
+        let before = self.everywhere();
+        self.move_note(id, &from, &to)?;
+        self.save_manifest()?;
+        let moved = |path: &str| (path == from.as_str()).then(|| to.to_string());
+        self.follow_moves(&before, &moved, actor);
+        Ok(())
+    }
+
+    /// Move a folder to another path, with everything in it: its notes, the
+    /// folders in it, and whatever else is there. Links follow, as they do
+    /// when one note moves. Returns how many notes moved.
+    pub fn rename_folder(&mut self, from: &str, to: &str, actor: &str) -> Result<usize> {
+        // A folder can be named whatever a note in it could be reached by.
+        NotePath::parse(&format!("{to}/note.md"))?;
+        let under = |path: &str, folder: &str| {
+            path == folder
+                || (path.starts_with(folder) && path.as_bytes().get(folder.len()) == Some(&b'/'))
+        };
+        if from.is_empty() || under(to, from) {
+            return Err(Error::InvalidPath {
+                path: to.to_owned(),
+                reason: "a folder cannot be moved into itself",
+            });
+        }
+        let _ = self.flush();
+        let before = self.everywhere();
+        let moved = |path: &str| under(path, from).then(|| format!("{to}{}", &path[from.len()..]));
+        // Every note in it, with where it goes; none of which may be taken.
+        let mut inside = Vec::new();
+        for (id, was) in &before {
+            let Some(now) = moved(was.as_str()) else {
+                continue;
+            };
+            let now = NotePath::parse(&now)?;
+            if self.manifest.id_of(&now).is_some() || now.to_fs(&self.root).exists() {
+                return Err(Error::AlreadyExists(now.to_string()));
+            }
+            inside.push((*id, was.clone(), now));
+        }
+        for (id, was, now) in &inside {
+            self.move_note(*id, was, now)?;
+        }
+        self.save_manifest()?;
+        // What else is in the folder goes with it, and what that leaves
+        // empty goes.
+        let directory = |folder: &str| {
+            let mut path = self.root.clone();
+            path.extend(folder.split('/'));
+            path
+        };
+        let (old, new) = (directory(from), directory(to));
+        carry(&old, &new).at(&old)?;
+        self.follow_moves(&before, &moved, actor);
+        Ok(inside.len())
+    }
+
+    /// Move a note's file, and say where the note is now. Links are not
+    /// looked at here.
+    fn move_note(&mut self, id: DocId, from: &NotePath, to: &NotePath) -> Result<()> {
         let to_abs = to.to_fs(&self.root);
-        if self.manifest.id_of(&to).is_some() || to_abs.exists() {
+        if self.manifest.id_of(to).is_some() || to_abs.exists() {
             return Err(Error::AlreadyExists(to.to_string()));
         }
         // The file must hold the latest text before it moves.
@@ -339,14 +421,139 @@ impl Vault {
         }
         self.manifest.set(id, to.clone())?;
         if let Some(projection) = self.read_meta(id) {
-            self.write_meta(id, &to, &projection)?;
+            self.write_meta(id, to, &projection)?;
         }
         if self.dirty.contains(&id) {
             self.flush_now(id)?;
         }
-        self.save_manifest()?;
-        self.events.push(VaultEvent::Renamed { id, from, to });
+        self.events.push(VaultEvent::Renamed {
+            id,
+            from: from.clone(),
+            to: to.clone(),
+        });
         Ok(())
+    }
+
+    /// Write again the links that moves would otherwise have broken.
+    /// `before` is every note as it was, and `moved` says where a path has
+    /// gone. A note whose links cannot be written is left as it is: the
+    /// move has happened, and stands.
+    fn follow_moves(
+        &mut self,
+        before: &[(DocId, NotePath)],
+        moved: &dyn Fn(&str) -> Option<String>,
+        actor: &str,
+    ) {
+        let now = |path: &NotePath| {
+            let gone = moved(path.as_str()).and_then(|path| NotePath::parse(&path).ok());
+            gone.unwrap_or_else(|| path.clone())
+        };
+        let were: Vec<NotePath> = before.iter().map(|(_, path)| path.clone()).collect();
+        let are: Vec<NotePath> = were.iter().map(now).collect();
+        let (was, is) = (
+            crate::links::Resolver::new(&were),
+            crate::links::Resolver::new(&are),
+        );
+        let places: std::collections::HashMap<DocId, (NotePath, NotePath)> = before
+            .iter()
+            .map(|(id, path)| (*id, (path.clone(), now(path))))
+            .collect();
+        // Only the notes with a link that no longer leads where it did are
+        // opened.
+        let sources = self.index.with_links(|id, kind, target| {
+            places.get(&id).is_some_and(|(was_at, is_at)| {
+                crate::links::link_changes(kind, target, (was_at, is_at), moved, &was, &is)
+            })
+        });
+        for source in sources {
+            let Some((was_at, is_at)) = places.get(&source) else {
+                continue;
+            };
+            let written = self.rewrite_links(source, (was_at, is_at), moved, &was, &is, actor);
+            if let Err(e) = written {
+                tracing::warn!(note = %is_at, error = %e, "could not write its links again");
+            }
+        }
+    }
+
+    fn rewrite_links(
+        &mut self,
+        source: DocId,
+        here: (&NotePath, &NotePath),
+        moved: &dyn Fn(&str) -> Option<String>,
+        was: &crate::links::Resolver,
+        is: &crate::links::Resolver,
+        actor: &str,
+    ) -> Result<()> {
+        let loaded = self.load(source)?;
+        let edits = crate::links::edits_for_move(&loaded.doc.text(), here, moved, was, is);
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let mut updates = Vec::with_capacity(edits.len());
+        for (start, end, with) in edits {
+            updates.push(loaded.doc.splice(actor, start, end - start, &with)?);
+        }
+        loaded.snapshot_stale = true;
+        self.dirty.insert(source);
+        // Whoever has the note open sees it change.
+        for update in updates {
+            self.events.push(VaultEvent::Updated { id: source, update });
+        }
+        self.flush_now(source)
+    }
+
+    /// The notes that have been deleted and can be brought back, the last
+    /// deleted first.
+    pub fn trashed(&mut self) -> Vec<Trashed> {
+        let sidecar = &self.sidecar;
+        let index = self.trash.get_or_insert_with(|| read_trash_index(sidecar));
+        let mut found: Vec<Trashed> = index
+            .iter()
+            .map(|entry| Trashed {
+                id: entry.id,
+                path: entry.path.clone(),
+                deleted: modified(&sidecar.trashed_meta(entry.id)),
+            })
+            .collect();
+        found.sort_by_key(|note| std::cmp::Reverse((note.deleted, note.id)));
+        found
+    }
+
+    /// Bring a deleted note back, with its history: to where it was, or
+    /// beside there under another name if something else is there now.
+    /// Returns where it is.
+    pub fn restore_trashed(&mut self, id: DocId) -> Result<NotePath> {
+        let sidecar = &self.sidecar;
+        let index = self.trash.get_or_insert_with(|| read_trash_index(sidecar));
+        let entry = index.iter().find(|entry| entry.id == id);
+        let was = entry
+            .map(|entry| entry.path.clone())
+            .ok_or(Error::UnknownDoc(id))?;
+        let (stem, extension) = was.rsplit_once('.').unwrap_or((&was, "md"));
+        let mut path = NotePath::parse(&was)?;
+        let mut tried = 1;
+        while self.manifest.id_of(&path).is_some() || path.to_fs(&self.root).exists() {
+            let mark = match tried {
+                1 => " (restored)".to_owned(),
+                more => format!(" (restored {more})"),
+            };
+            path = NotePath::parse(&format!("{stem}{mark}.{extension}"))?;
+            tried += 1;
+        }
+        self.restore(id, &path)?;
+        // Its file is written again from what was kept.
+        let loaded = self.load(id)?;
+        loaded.disk = None;
+        loaded.meta_stale = true;
+        self.dirty.insert(id);
+        self.flush_now(id)?;
+        self.save_manifest()?;
+        self.events.push(VaultEvent::Created {
+            id,
+            path: path.clone(),
+        });
+        Ok(path)
     }
 
     /// Delete a note's file. Its history is kept in the sidecar trash.
@@ -817,6 +1024,13 @@ impl Vault {
             &self.sidecar.trashed_snapshot(id),
         )?;
         move_if_present(&self.sidecar.meta(id), &self.sidecar.trashed_meta(id))?;
+        // When it was deleted is when its record was last touched.
+        let record = fs::OpenOptions::new()
+            .write(true)
+            .open(self.sidecar.trashed_meta(id));
+        if let Ok(record) = record {
+            let _ = record.set_modified(std::time::SystemTime::now());
+        }
         if let (Some(index), Some(entry)) = (self.trash.as_mut(), trashed) {
             index.push(entry);
         }
@@ -879,6 +1093,33 @@ fn read_trash_index(sidecar: &Sidecar) -> Vec<TrashEntry> {
     // Ids sort by creation time; searching from the back prefers recent notes.
     index.sort_by_key(|entry| entry.id);
     index
+}
+
+/// When a file was last changed, in seconds since the Unix epoch.
+fn modified(file: &Path) -> Option<i64> {
+    let changed = fs::metadata(file).ok()?.modified().ok()?;
+    let since = changed.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_secs()).ok()
+}
+
+/// Move what is still in one directory into another, and take away what
+/// that leaves empty. A file that is in the way is left where it was.
+fn carry(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            carry(&entry.path(), &target)?;
+        } else if !target.exists() {
+            fs::rename(entry.path(), target)?;
+        }
+    }
+    let _ = fs::remove_dir(from);
+    Ok(())
 }
 
 fn move_if_present(from: &Path, to: &Path) -> Result<()> {

@@ -1,0 +1,377 @@
+//! Working alongside other writers of a vault, agents among them: what
+//! happens to a window when whoever was running the vault goes away, and
+//! what it shows of what the others write.
+
+use std::{
+    fs,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use folio_app::{
+    Command, Options, Session, Workspace,
+    talk::{Entry, Status},
+};
+use folio_core::Vault;
+use folio_editor::Keymap;
+use tempfile::TempDir;
+
+fn vault(notes: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    Vault::init(dir.path()).unwrap();
+    for (path, text) in notes {
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+fn open(dir: &TempDir, note: &str) -> Workspace {
+    let session = Session::connect(dir.path(), "me").unwrap();
+    let options = Options {
+        actor: "me".into(),
+        keymap: Keymap::Modal,
+        waker: Arc::new(|| {}),
+        clipboard: None,
+    };
+    Workspace::open(session, note, options).unwrap()
+}
+
+/// Keep taking in what arrives until something is so.
+fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        ws.pump();
+        if done(ws) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "waited too long until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_window_takes_the_vault_over_when_whoever_was_running_it_goes() {
+    let dir = vault(&[("note.md", "# Note\n")]);
+    // Someone else is running the vault's daemon: an agent's session, say.
+    let host = tokio::runtime::Runtime::new().unwrap();
+    let daemon = host
+        .block_on(async { folio_daemon::Daemon::start(dir.path(), Default::default()) })
+        .unwrap();
+    let mut ws = open(&dir, "note.md");
+    ws.feed("Gofirst<Esc>:w<CR>");
+    assert!(ws.view().connected);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("note.md")).unwrap(),
+        "# Note\nfirst\n"
+    );
+
+    // They go. What is typed meanwhile is kept, and once the window has the
+    // vault to itself it is written down like anything else.
+    host.block_on(daemon.shutdown());
+    wait(&mut ws, "the window notices", |ws| {
+        !ws.view().connected || ws.session().is_connected()
+    });
+    ws.feed("osecond<Esc>");
+    wait(&mut ws, "the window has the vault", |ws| {
+        ws.view().connected
+    });
+    ws.feed("othird<Esc>:w<CR>");
+    assert_eq!(ws.tab().editor.text(), "# Note\nfirst\nsecond\nthird\n");
+    wait(&mut ws, "it is written down", |_| {
+        fs::read_to_string(dir.path().join("note.md")).unwrap() == "# Note\nfirst\nsecond\nthird\n"
+    });
+
+    // And the vault can still be looked round: this window runs it now.
+    ws.feed("<Space>g");
+    assert!(matches!(ws.overlay(), folio_app::Overlay::Picker(_)));
+    ws.shutdown();
+}
+
+/// Whether there is a Python to run the stand-in agent with.
+fn python() -> Option<&'static str> {
+    let programs: &[&'static str] = if cfg!(windows) {
+        &["python", "py"]
+    } else {
+        &["python3", "python"]
+    };
+    programs.iter().copied().find(|program| {
+        let ran = std::process::Command::new(program)
+            .arg("--version")
+            .output();
+        ran.is_ok_and(|ran| ran.status.success())
+    })
+}
+
+/// Have a vault talk to the stand-in agent (or to some other command).
+fn with_agent(dir: &TempDir, command: &str, args: &[&str]) {
+    let settings = serde_json::json!({
+        "agent": "Stand-in",
+        "agents": [{ "name": "Stand-in", "command": command, "args": args }],
+    });
+    fs::write(
+        dir.path().join(".folio/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+}
+
+/// What the agent has said so far, all of it together.
+fn said(ws: &Workspace) -> String {
+    let entries = ws.agent().map_or(&[][..], |talk| &talk.entries[..]);
+    let texts = entries.iter().filter_map(|entry| match entry {
+        Entry::Agent(text) => Some(text.as_str()),
+        _ => None,
+    });
+    texts.collect()
+}
+
+fn status(ws: &Workspace) -> Option<Status> {
+    ws.agent().map(|talk| talk.status)
+}
+
+#[test]
+fn an_agent_is_talked_to_in_the_window() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n\nSome words.\n")]);
+    with_agent(&dir, python, &[agent]);
+    let mut ws = open(&dir, "note.md");
+    assert!(ws.agent().is_none() && ws.view().agent.is_none());
+
+    // Space A starts it, and the keys go to it.
+    ws.feed("<Space>A");
+    assert_eq!(status(&ws), Some(Status::Starting));
+    assert!(ws.agent().unwrap().focused);
+    // What is typed before it is ready is said once it is.
+    ws.feed("hello there<CR>");
+    assert_eq!(ws.agent().unwrap().input, "");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Note\n\nSome words.\n",
+        "not typed in the note"
+    );
+    wait(&mut ws, "it answers", |ws| {
+        status(ws) == Some(Status::Ready) && !said(ws).is_empty()
+    });
+    assert_eq!(
+        ws.agent().unwrap().agent,
+        "Fake Agent",
+        "it says what it is called"
+    );
+    // It was told what was said, and which note is being shown.
+    assert_eq!(said(&ws), "You said: hello there (about note.md)");
+    assert!(matches!(&ws.agent().unwrap().entries[0], Entry::You(text) if text == "hello there"));
+
+    // It asks leave before it changes anything; the answer is the user's.
+    ws.feed("edit<CR>");
+    wait(&mut ws, "it asks leave", |ws| {
+        ws.agent().is_some_and(|talk| talk.asking.is_some())
+    });
+    let talk = ws.agent().unwrap();
+    let asking = talk.asking.as_ref().unwrap();
+    assert_eq!(asking.title, "Edit note.md");
+    let offered: Vec<&str> = asking
+        .choices
+        .iter()
+        .map(|choice| choice.name.as_str())
+        .collect();
+    assert_eq!(offered, ["Allow", "Reject"]);
+    assert_eq!(
+        talk.plan,
+        [("Rewrite the note".to_owned(), "in_progress".to_owned())]
+    );
+    assert_eq!(talk.status, Status::Working);
+    ws.feed("y");
+    wait(&mut ws, "it finishes", |ws| {
+        status(ws) == Some(Status::Ready)
+    });
+
+    // What it wrote went through the vault: it is in the note in the
+    // window, on disk, and in the note's history under its name. What it
+    // tried to write outside the vault was refused.
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Note\n\nSome words.\nAdded by the agent.\n"
+    );
+    assert!(
+        said(&ws).ends_with("Wrote it; first line: # Note; outside: refused"),
+        "{}",
+        said(&ws)
+    );
+    assert!(
+        !dir.path()
+            .parent()
+            .unwrap()
+            .join("outside-the-vault.txt")
+            .exists()
+    );
+    let tool = ws
+        .agent()
+        .unwrap()
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::Tool {
+                title,
+                kind,
+                status,
+                paths,
+                ..
+            } => Some((title, kind, status, paths.len())),
+            _ => None,
+        });
+    let expected = (
+        "Edit note.md".to_owned(),
+        "edit".to_owned(),
+        "completed".to_owned(),
+    );
+    assert_eq!(tool, Some((&expected.0, &expected.1, &expected.2, 1)));
+    ws.feed("<Esc>:w<CR>");
+    wait(&mut ws, "it is written down", |_| {
+        fs::read_to_string(dir.path().join("note.md"))
+            .unwrap()
+            .ends_with("Added by the agent.\n")
+    });
+    // The user's own undo does not undo what the agent wrote.
+    ws.feed("u");
+    assert!(ws.tab().editor.text().contains("Added by the agent."));
+
+    // Esc gave the keys back to the note; Space A takes them to the agent
+    // again, without starting another.
+    assert!(!ws.agent().unwrap().focused);
+    ws.feed("<Space>A");
+    assert!(ws.agent().unwrap().focused);
+
+    // Saying no is an answer too.
+    ws.feed("edit<CR>");
+    wait(&mut ws, "it asks leave", |ws| {
+        ws.agent().is_some_and(|talk| talk.asking.is_some())
+    });
+    ws.feed("n");
+    wait(&mut ws, "it finishes", |ws| {
+        status(ws) == Some(Status::Ready)
+    });
+    assert!(
+        said(&ws).ends_with("Not allowed: selected"),
+        "{}",
+        said(&ws)
+    );
+
+    // What is taking too long can be stopped.
+    ws.feed("slow<CR>");
+    wait(&mut ws, "it starts thinking", |ws| {
+        ws.agent()
+            .is_some_and(|talk| matches!(talk.entries.last(), Some(Entry::Thought(_))))
+    });
+    ws.feed("<C-c>");
+    wait(&mut ws, "it stops", |ws| status(ws) == Some(Status::Ready));
+    assert!(
+        matches!(ws.agent().unwrap().entries.last(), Some(Entry::Note(note)) if note == "Stopped.")
+    );
+
+    // Out of sight, and back; and ended.
+    ws.run_command(Command::HideAgent);
+    assert!(ws.view().agent.is_none() && ws.agent().is_some());
+    ws.feed("ix<Esc>");
+    assert!(
+        ws.tab().editor.text().starts_with("x# Note"),
+        "the keys are the note's"
+    );
+    ws.run_command(Command::HideAgent);
+    assert!(ws.view().agent.is_some());
+    ws.run_command(Command::StopAgent);
+    assert!(ws.agent().is_none());
+    ws.shutdown();
+}
+
+#[test]
+fn an_agent_that_is_not_there_says_so() {
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, "no-such-agent-program", &[]);
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>A");
+    wait(&mut ws, "it is known to be missing", |ws| {
+        status(ws) == Some(Status::Stopped)
+    });
+    let last = ws.agent().unwrap().entries.last().cloned();
+    assert!(
+        matches!(&last, Some(Entry::Note(note)) if note.contains("was not found")),
+        "{last:?}"
+    );
+    // Saying something to it says that there is nobody to say it to.
+    ws.feed("hello<CR>");
+    let last = ws.agent().unwrap().entries.last().cloned();
+    assert!(
+        matches!(&last, Some(Entry::Note(note)) if note.contains("no agent")),
+        "{last:?}"
+    );
+    ws.shutdown();
+}
+
+#[test]
+fn what_another_writer_changes_is_shown_and_can_be_put_back() {
+    let dir = vault(&[("note.md", "# Note\n\nfirst line\nsecond line\nthird line\n")]);
+    let mut ws = open(&dir, "note.md");
+    assert!(ws.view().others.is_empty());
+
+    // Someone else has the note open too, and changes its second line.
+    let other = Session::connect(dir.path(), "ana").unwrap();
+    let (theirs, _) = other.open("note.md", String::new).unwrap();
+    let at = "# Note\n\nfirst line\n".chars().count();
+    other
+        .runtime()
+        .block_on(theirs.splice(at, "second".chars().count(), "2nd"))
+        .unwrap();
+    wait(&mut ws, "their change arrives", |ws| {
+        ws.tab().editor.text().contains("2nd line")
+    });
+    // It is said who did what, and the line is marked.
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("ana changed a line here; Space u puts it back")
+    );
+    assert_eq!(ws.view().others, [(3, 3)]);
+
+    // One's own undo is for one's own changes; Space u is for theirs.
+    ws.feed("u");
+    assert!(ws.tab().editor.text().contains("2nd line"));
+    ws.feed("<Space>u");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Note\n\nfirst line\nsecond line\nthird line\n"
+    );
+    assert_eq!(ws.tab().editor.message(), Some("Put back what ana changed"));
+    assert!(ws.view().others.is_empty());
+    // And that is a change of one's own, which u undoes.
+    ws.feed("u");
+    assert!(ws.tab().editor.text().contains("2nd line"));
+    ws.feed("<C-r>");
+
+    // What has been changed again since is left as it is.
+    other
+        .runtime()
+        .block_on(theirs.append("fourth line\n"))
+        .unwrap();
+    wait(&mut ws, "their line arrives", |ws| {
+        ws.tab().editor.text().ends_with("fourth line\n")
+    });
+    assert_eq!(ws.view().others, [(5, 5)]);
+    ws.feed("GA!<Esc>");
+    assert!(
+        ws.view().others.is_empty(),
+        "it is no longer as they left it"
+    );
+    ws.feed("<Space>u");
+    assert!(ws.tab().editor.text().ends_with("fourth line!\n"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("Nobody else has changed this note lately")
+    );
+    other.close(theirs);
+    other.shutdown();
+    ws.shutdown();
+}

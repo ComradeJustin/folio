@@ -7,12 +7,12 @@
 
 use std::fmt;
 
-use folio_core::{Backlink, DocId, NoteInfo, NoteSummary, SearchHit};
+use folio_core::{Backlink, DocId, NoteInfo, NoteSummary, SearchHit, Trashed};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 /// Bumped on incompatible changes.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Largest accepted frame. A note's full history travels in one frame.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -74,6 +74,17 @@ pub enum Request {
     Delete {
         doc: DocId,
     },
+    /// Move a folder, with everything in it, to another path.
+    RenameFolder {
+        from: String,
+        to: String,
+    },
+    /// The notes that have been deleted and are kept in the trash.
+    Trash,
+    /// Bring a deleted note back.
+    Restore {
+        doc: DocId,
+    },
     /// Write all pending changes to disk now instead of after the usual delay.
     Flush,
     /// Every note with its title and labels.
@@ -112,6 +123,15 @@ pub enum Response {
         pending: bool,
     },
     Done,
+    /// How many notes moved with the folder.
+    Moved {
+        notes: u32,
+    },
+    Trash(Vec<Trashed>),
+    /// Where the note that was brought back is.
+    Restored {
+        path: String,
+    },
     Backlinks(Vec<Backlink>),
     Hits(Vec<SearchHit>),
     Overview(Vec<NoteSummary>),

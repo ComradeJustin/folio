@@ -39,6 +39,22 @@ fn rows(ws: &Workspace) -> Vec<String> {
     }
 }
 
+/// Wait for the note being shown to read as expected. What the vault
+/// writes in a note (a link, when what it leads to has moved) reaches the
+/// window a moment after the move itself.
+fn reads(ws: &mut Workspace, expected: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ws.tab().editor.text() != expected {
+        let now = ws.tab().editor.text();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the note reads {now:?} and not {expected:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        ws.pump();
+    }
+}
+
 fn kind(ws: &Workspace) -> Option<PickerKind> {
     match ws.overlay() {
         Overlay::Picker(picker) => Some(picker.kind),
@@ -90,9 +106,29 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     ws.feed("<Down><Down><Down><Down><Del><Up><CR>");
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "work/", "index.md"]
+        ["+ New note", "+ New folder", "Trash", "work/", "index.md"]
     );
     assert!(!dir.path().join("old.md").exists());
+
+    // What was deleted can be brought back, from the trash.
+    ws.feed("<Down><Down><CR>");
+    assert_eq!(kind(&ws), Some(PickerKind::Trash));
+    assert_eq!(rows(&ws), ["old.md"]);
+    let Overlay::Picker(picker) = ws.overlay() else {
+        unreachable!()
+    };
+    assert_eq!(picker.items[0].detail, "just now");
+    ws.feed("<CR>");
+    assert!(matches!(ws.overlay(), Overlay::None));
+    assert_eq!(ws.tab().path, "old.md");
+    assert_eq!(ws.tab().editor.text(), "# Old\n");
+    assert!(dir.path().join("old.md").exists());
+    // And deleted again, it is in the trash again.
+    ws.feed("<Space>gold<Del><Up><CR>");
+    assert_eq!(
+        rows(&ws),
+        ["+ New note", "+ New folder", "Trash", "work/", "index.md"]
+    );
 
     // Typing finds a note wherever it is, by its path.
     ws.feed("plan");
@@ -118,6 +154,7 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
         [
             "+ New note",
             "+ New folder",
+            "Trash",
             "projects/",
             "work/",
             "index.md"
@@ -246,14 +283,14 @@ fn folders_are_made_looked_round_moved_and_deleted() {
         ]
     );
     ws.open_path("index.md", None);
-    assert_eq!(
-        ws.tab().editor.text(),
-        "# Index\n\n![chart](projects/client/pics/chart.png)\n"
+    reads(
+        &mut ws,
+        "# Index\n\n![chart](projects/client/pics/chart.png)\n",
     );
     ws.open_path("projects/client/plan.md", None);
-    assert_eq!(
-        ws.tab().editor.text(),
-        "# Plan\n\n![chart](pics/chart.png)\n![logo](../../assets/logo.png)\n"
+    reads(
+        &mut ws,
+        "# Plan\n\n![chart](pics/chart.png)\n![logo](../../assets/logo.png)\n",
     );
 
     // A note is put in another folder by choosing the folder.
@@ -264,9 +301,9 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     ws.feed("2026<CR>");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.tab().path, "projects/client/2026/plan.md");
-    assert_eq!(
-        ws.tab().editor.text(),
-        "# Plan\n\n![chart](../pics/chart.png)\n![logo](../../../assets/logo.png)\n"
+    reads(
+        &mut ws,
+        "# Plan\n\n![chart](../pics/chart.png)\n![logo](../../../assets/logo.png)\n",
     );
 
     // Deleting a folder deletes the notes in it, after asking; a tab that
@@ -280,12 +317,18 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     assert!(!dir.path().join("ideas").exists());
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "projects/", "index.md"]
+        [
+            "+ New note",
+            "+ New folder",
+            "Trash",
+            "projects/",
+            "index.md"
+        ]
     );
     assert!(!showing(&ws).contains(&"ideas/later/Someday.md".to_owned()));
 
     // A folder cannot go into itself, and needs a name a note could have.
-    ws.feed("<Down><Down><C-r>/inner<CR>");
+    ws.feed("<Down><Down><Down><C-r>/inner<CR>");
     assert!(dir.path().join("projects/client").is_dir());
     assert_eq!(
         ws.tab().editor.message(),
@@ -502,10 +545,10 @@ fn a_pointer_can_do_what_keys_do() {
     ws.picker_click(0, None);
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "work/", "index.md"]
+        ["+ New note", "+ New folder", "Trash", "work/", "index.md"]
     );
     // A folder is gone into by clicking it, and a note opened.
-    ws.picker_click(2, None);
+    ws.picker_click(3, None);
     assert_eq!(rows(&ws), ["+ New note", "+ New folder", "..", "plan.md"]);
     ws.picker_click(3, None);
     assert_eq!(ws.tab().path, "work/plan.md");

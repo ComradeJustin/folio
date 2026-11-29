@@ -21,16 +21,20 @@ use folio_ipc::Note;
 use tokio::task::JoinHandle;
 
 use crate::{
+    agent::{Agent, Event as Asked, Tools},
     assist::{self, Suggestion, Typing},
     attach,
     check::{Checker, Names, Problem},
-    commands::{COMMANDS, Command, Menu},
+    commands::{Bound, COMMANDS, Command, Menu},
+    extend::{self, Custom},
     folders,
     picker::{Action, Item, Picker, PickerKind, When},
     presets, run,
     session::Session,
     settings::{Numbers, Settings},
     spell::{self, Speller},
+    talk::{Status, Talk},
+    theme::{self, Colours},
 };
 
 /// Most search results a picker asks for.
@@ -136,7 +140,26 @@ pub struct Tab {
     /// showing that was worked out for.
     outputs: Vec<Output>,
     outputs_at: Option<(u64, u64)>,
+    /// What other writers have lately changed here, the latest last.
+    others: Vec<Foreign>,
 }
+
+/// Something another writer changed in a note that is open here: kept for
+/// a while, so that it can be shown and, if it is not wanted, put back.
+struct Foreign {
+    who: String,
+    at: Instant,
+    /// Where what they wrote starts, and where what follows it starts
+    /// (nothing, if it runs to the end of the note).
+    start: Anchor,
+    end: Option<Anchor>,
+    /// What was there before, and what they put there.
+    was: String,
+    is: String,
+}
+
+/// How long what another writer changed stays marked.
+const MARKED_FOR: Duration = Duration::from_secs(300);
 
 /// What a block of code printed, kept here and not in the note.
 struct Shown {
@@ -271,6 +294,13 @@ pub struct View<'a> {
     pub spelling: Option<&'a Speller>,
     /// What could be typed next, when there is something to suggest.
     pub completion: Option<&'a Completion>,
+    /// The conversation with an agent, when there is one to show.
+    pub agent: Option<&'a Talk>,
+    /// The colours of the window.
+    pub theme: &'a Colours,
+    /// The lines that other writers have lately changed: the first and last
+    /// line of each stretch.
+    pub others: Vec<(usize, usize)>,
     /// What was found wrong with the note's code, when it is being checked;
     /// and what is wrong where the cursor is, to say so.
     pub problems: &'a [Problem],
@@ -335,6 +365,26 @@ pub struct Workspace {
     from_page: bool,
     /// The folder a note about to be named is to go in.
     new_in: Option<String>,
+    /// When to try next to find the vault's daemon again, while it is gone.
+    retry: Option<Instant>,
+    /// The conversation with an agent, once one has been started.
+    talk: Option<Talk>,
+    /// The colours of the window, as the vault's settings choose them.
+    colours: Colours,
+    /// The vault's own commands that have finished, and what they printed.
+    customs: (Sender<Finished>, Receiver<Finished>),
+}
+
+/// One of the vault's own commands, run: the note it was run on, what is to
+/// be done with what it printed, where in the note what it was given was,
+/// and how it came out.
+struct Finished {
+    doc: DocId,
+    command: Custom,
+    given: Option<(Anchor, Option<Anchor>)>,
+    /// Whether what it was given ended with the end of a line.
+    whole_lines: bool,
+    ran: extend::Ran,
 }
 
 impl Workspace {
@@ -367,9 +417,14 @@ impl Workspace {
             browsing: String::new(),
             from_page: false,
             new_in: None,
+            retry: None,
+            talk: None,
+            colours: Colours::default(),
+            customs: channel(),
         };
         // What was switched on and off the last time this vault was open.
         workspace.settings = Settings::load(workspace.session.root());
+        workspace.colours = theme::load(workspace.session.root(), &workspace.settings.theme);
         if workspace.settings.panel {
             workspace.panel = Some(workspace.fresh_panel());
         }
@@ -445,6 +500,7 @@ impl Workspace {
         let tabs = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
         let connected = self.session.is_connected();
         let tab = &mut self.tabs[self.active];
+        let others = marked(tab);
         let problems: &[Problem] = match self.settings.checking {
             true => &tab.problems,
             false => &[],
@@ -476,6 +532,9 @@ impl Workspace {
                 .map(|running| running.language.as_str()),
             spelling: self.speller.as_ref().filter(|_| self.settings.spelling),
             completion: self.completion.as_ref(),
+            agent: self.talk.as_ref().filter(|talk| !talk.hidden),
+            theme: &self.colours,
+            others,
             problems,
             problem,
             outputs: &tab.outputs,
@@ -581,6 +640,9 @@ impl Workspace {
     pub fn key(&mut self, press: KeyPress) -> Flow {
         // Act on the latest text, not on what it was before others edited.
         self.pump();
+        if matches!(self.overlay, Overlay::None) && self.talking() {
+            return self.agent_key(press);
+        }
         let flow = match self.overlay {
             Overlay::Menu(_) => self.menu_key(press),
             Overlay::Picker(_) => self.picker_key(press),
@@ -618,6 +680,14 @@ impl Workspace {
     pub fn text_input(&mut self, text: &str) {
         self.pump();
         let clean = || text.chars().filter(|c| !c.is_control());
+        if matches!(self.overlay, Overlay::None)
+            && self.talking()
+            && let Some(talk) = self.talk.as_mut()
+        {
+            talk.input.extend(clean());
+            talk.version += 1;
+            return;
+        }
         match &mut self.overlay {
             Overlay::Picker(picker) => {
                 picker.query.extend(clean());
@@ -641,6 +711,8 @@ impl Workspace {
             self.overlay = Overlay::None;
         } else if let Some(pos) = pos {
             self.tab_mut().editor.set_cursor(pos);
+            // The keys are for the note again.
+            self.focus_agent(false);
         }
     }
 
@@ -1177,7 +1249,7 @@ impl Workspace {
                 return self.suggest_spelling();
             }
         }
-        self.overlay = Overlay::Menu(Menu::new());
+        self.overlay = Overlay::Menu(self.menu());
     }
 
     /// The things found wrong with the note's code, to choose one to go to.
@@ -1402,6 +1474,443 @@ impl Workspace {
         };
     }
 
+    /// If the vault's daemon has gone away (it was run by another window,
+    /// or by an agent, that has closed), find the one there is now or run
+    /// one here. What is typed meanwhile is kept, and reaches the vault once
+    /// there is a daemon again.
+    fn stay_connected(&mut self) {
+        if self.session.is_connected() {
+            self.retry = None;
+            return;
+        }
+        if self.retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        if self.session.reconnect() {
+            self.retry = None;
+            return;
+        }
+        // Not yet: look again in a moment, whether or not a key is pressed.
+        let pause = Duration::from_millis(400);
+        self.retry = Some(Instant::now() + pause);
+        let waker = self.options.waker.clone();
+        self.session.runtime().spawn(async move {
+            tokio::time::sleep(pause + Duration::from_millis(50)).await;
+            waker();
+        });
+    }
+
+    // ---- what a vault adds ----------------------------------------------------
+
+    /// The vault's own commands: those in its settings, then those of its
+    /// plugins.
+    fn custom_commands(&self) -> Vec<Custom> {
+        let written = self.settings.commands.iter().cloned();
+        let named = written.filter(|own| !own.name.is_empty() && !own.run.is_empty());
+        named.chain(extend::plugins(self.session.root())).collect()
+    }
+
+    /// The Space menu as this vault has it: with its own commands, and the
+    /// keys it has changed.
+    fn menu(&self) -> Menu {
+        Menu::with(&self.settings.keys, &self.custom_commands())
+    }
+
+    /// Run one of the vault's own commands on the note being shown. It runs
+    /// off to one side; what it prints is dealt with when it has finished.
+    fn run_custom(&mut self, index: usize) {
+        let Some(command) = self.custom_commands().into_iter().nth(index) else {
+            return self.message("That command is no longer there");
+        };
+        let tab = &self.tabs[self.active];
+        let editor = &tab.editor;
+        let rope = editor.rope();
+        let line = editor.line_col().0;
+        // What it is given: what is selected, or the cursor's line; all of
+        // the note; or nothing.
+        let stretch = match command.input.as_str() {
+            "note" => Some((0, rope.len_chars())),
+            "selection" => Some(editor.selection().unwrap_or((
+                folio_editor::line_start(rope, line),
+                folio_editor::line_end(rope, line),
+            ))),
+            _ => None,
+        };
+        let input = stretch.map(|(start, end)| rope.slice(start..end).to_string());
+        let given = stretch.and_then(|(start, end)| {
+            let after = (end < rope.len_chars())
+                .then(|| editor.anchor(end))
+                .flatten();
+            Some((editor.anchor(start)?, after))
+        });
+        let whole_lines = input.as_deref().is_some_and(|text| text.ends_with('\n'));
+        let (doc, note) = (tab.note.id(), tab.path.clone());
+        let root = self.session.root().to_path_buf();
+        let (finished, waker) = (self.customs.0.clone(), self.options.waker.clone());
+        self.message(format!("Running {}\u{2026}", command.name));
+        std::thread::spawn(move || {
+            let ran = extend::run(&command, &root, &note, line, input.as_deref());
+            let done = Finished {
+                doc,
+                command,
+                given,
+                whole_lines,
+                ran,
+            };
+            if finished.send(done).is_ok() {
+                waker();
+            }
+        });
+    }
+
+    /// Do with what one of the vault's commands printed what the command
+    /// says is to be done with it.
+    fn finish_custom(&mut self, done: Finished) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.note.id() == done.doc) else {
+            return;
+        };
+        let Finished {
+            command,
+            given,
+            whole_lines,
+            ran,
+            ..
+        } = done;
+        let name = &command.name;
+        let editor = &mut self.tabs[index].editor;
+        if !ran.ok {
+            editor.set_message(ran.text);
+            return self.settle(index);
+        }
+        let printed = ran.text.trim_end_matches('\n');
+        let length = editor.rope().len_chars();
+        match command.output.as_str() {
+            "insert" => {
+                let at = editor.cursor().min(length);
+                editor.replace_range(at, at, printed);
+                editor.set_message(format!("{name}: put in at the cursor"));
+            }
+            "replace" => {
+                let place = given.as_ref().and_then(|(start, end)| {
+                    let end = match end {
+                        Some(end) => editor.resolve(end)?,
+                        None => length,
+                    };
+                    Some((editor.resolve(start)?, end))
+                });
+                match place.filter(|(start, end)| start <= end) {
+                    Some((start, end)) => {
+                        // Whole lines stay whole lines.
+                        let ending = if whole_lines { "\n" } else { "" };
+                        editor.replace_range(start, end, &format!("{printed}{ending}"));
+                        editor.set_message(format!("{name}: done"));
+                    }
+                    None => editor.set_message(format!(
+                        "{name}: what it was given is no longer there to replace"
+                    )),
+                }
+            }
+            "append" => {
+                let text = editor.text();
+                let lead = if text.is_empty() || text.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                editor.replace_range(length, length, &format!("{lead}{printed}\n"));
+                editor.set_message(format!("{name}: added to the end of the note"));
+            }
+            _ => {
+                // Said on the status line, as much of it as fits there.
+                let said = printed.lines().find(|line| !line.trim().is_empty());
+                editor.set_message(match said {
+                    Some(said) => format!("{name}: {}", said.trim()),
+                    None => format!("{name}: done"),
+                });
+            }
+        }
+        self.settle(index);
+    }
+
+    /// Send on what was just written in a tab's note that was not typed.
+    fn settle(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
+        for update in tab.editor.take_updates() {
+            tab.note.push_update(update);
+        }
+        if tab.editor.take_needs_sync() {
+            tab.note.request_sync();
+        }
+    }
+
+    // ---- an agent ----------------------------------------------------------
+
+    /// The conversation with an agent, if one has been started.
+    pub fn agent(&self) -> Option<&Talk> {
+        self.talk.as_ref()
+    }
+
+    /// Whether the keys are going to the agent rather than to the note.
+    fn talking(&self) -> bool {
+        (self.talk.as_ref()).is_some_and(|talk| talk.focused && !talk.hidden)
+    }
+
+    /// Have the keys go to the agent's panel, or back to the note: as a
+    /// click on one or the other does.
+    pub fn focus_agent(&mut self, focused: bool) {
+        if let Some(talk) = self.talk.as_mut().filter(|talk| talk.focused != focused) {
+            talk.focused = focused && !talk.hidden;
+            talk.version += 1;
+        }
+    }
+
+    /// Answer what the agent is asking leave for with one of its choices,
+    /// as a click on it does.
+    pub fn agent_choice(&mut self, choice: usize) {
+        if let Some(talk) = self.talk.as_mut()
+            && talk
+                .asking
+                .as_ref()
+                .is_some_and(|asking| choice < asking.choices.len())
+        {
+            talk.answer(Some(choice));
+        }
+    }
+
+    /// Put back what another writer last changed in the note being shown,
+    /// if it is still as they left it. It is put back as a change of one's
+    /// own, which `u` undoes like any other.
+    fn undo_others(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        let Some(change) = tab.others.pop() else {
+            return self.message("Nobody else has changed this note lately");
+        };
+        let editor = &mut tab.editor;
+        let length = editor.rope().len_chars();
+        let start = editor.resolve(&change.start);
+        let end = match &change.end {
+            Some(end) => editor.resolve(end),
+            None => Some(length),
+        };
+        let who = change.who;
+        let place = start
+            .zip(end)
+            .filter(|(start, end)| start <= end && *end <= length);
+        let unchanged = place.filter(|(start, end)| editor.rope().slice(*start..*end) == change.is);
+        let Some((start, end)) = unchanged else {
+            return self.message(format!(
+                "What {who} wrote has been changed since, and is left as it is"
+            ));
+        };
+        editor.replace_range(start, end, &change.was);
+        self.after_editor(None);
+        self.message(format!("Put back what {who} changed"));
+    }
+
+    /// Bring up the conversation with the agent, starting the agent if it
+    /// is not running.
+    fn open_agent(&mut self) {
+        self.completion = None;
+        if let Some(talk) = self.talk.as_mut() {
+            talk.hidden = false;
+            talk.focused = true;
+            talk.version += 1;
+            if talk.link.is_some() {
+                return;
+            }
+        }
+        let wanted = &self.settings.agent;
+        let mut known = self.settings.agents.iter();
+        let Some(spec) = known.find(|spec| spec.name == *wanted).cloned() else {
+            return self.message(format!(
+                "There is no agent called {wanted}: the settings say which there are"
+            ));
+        };
+        // The agent is given the vault's own tools, so that what it writes
+        // goes through the vault like anyone else's writing, under its name.
+        let root = self.session.root().to_path_buf();
+        let tools = folio_binary().map(|command| Tools {
+            name: "folio".to_owned(),
+            command,
+            args: vec![
+                "--vault".to_owned(),
+                root.to_string_lossy().into_owned(),
+                "--as".to_owned(),
+                slug(&spec.name),
+                "mcp".to_owned(),
+            ],
+        });
+        let link = Agent::start(&spec, &root, tools, self.options.waker.clone());
+        match self.talk.as_mut() {
+            Some(talk) => {
+                talk.link = Some(link);
+                talk.status = Status::Starting;
+                talk.agent = spec.name;
+                talk.note("Started again.");
+            }
+            None => self.talk = Some(Talk::new(spec.name, link)),
+        }
+    }
+
+    /// A key while the agent's panel has the keys.
+    fn agent_key(&mut self, press: KeyPress) -> Flow {
+        let Some(talk) = self.talk.as_mut() else {
+            return Flow::Continue;
+        };
+        talk.version += 1;
+        // What the agent is asking leave for comes before anything else.
+        if let Some(asking) = &talk.asking {
+            let offered = asking.choices.len();
+            match press.key {
+                Key::Char(digit @ '1'..='9') if (digit as usize - '1' as usize) < offered => {
+                    talk.answer(Some(digit as usize - '1' as usize))
+                }
+                Key::Char('y') | Key::Enter => talk.answer(talk.choice_of("allow")),
+                Key::Char('n') => talk.answer(talk.choice_of("reject")),
+                Key::Esc => talk.answer(None),
+                _ => {}
+            }
+            return Flow::Continue;
+        }
+        match (press.key, press.ctrl) {
+            (Key::Esc, _) => talk.focused = false,
+            (Key::Char('c'), true) => match (&talk.link, talk.status) {
+                (Some(link), Status::Working) => link.cancel(),
+                _ => talk.focused = false,
+            },
+            (Key::Enter, _) => self.say_to_agent(),
+            (Key::Backspace, _) | (Key::Char('h'), true) => {
+                talk.input.pop();
+            }
+            (Key::Char('u'), true) => talk.input.clear(),
+            (Key::Char('w'), true) if talk.input.is_empty() => {
+                talk.hidden = true;
+                talk.focused = false;
+            }
+            (Key::Char('w'), true) => {
+                let kept = talk.input.trim_end().rfind(char::is_whitespace);
+                talk.input.truncate(kept.map_or(0, |space| space + 1));
+            }
+            (Key::Char(c), false) if !press.alt => talk.input.push(c),
+            _ => {}
+        }
+        Flow::Continue
+    }
+
+    /// Say to the agent what has been typed to it. It is told which note is
+    /// being shown, as what "this" is.
+    fn say_to_agent(&mut self) {
+        let path = self.tab().path.clone();
+        let file = self.session.root().join(&path);
+        let Some(talk) = self.talk.as_mut() else {
+            return;
+        };
+        let typed = std::mem::take(&mut talk.input);
+        let text = typed.trim();
+        if text.is_empty() {
+            return;
+        }
+        let blocks = vec![
+            serde_json::json!({ "type": "resource_link", "uri": file_uri(&file), "name": path }),
+            serde_json::json!({ "type": "text", "text": text }),
+        ];
+        talk.say(text.to_owned(), blocks);
+    }
+
+    /// Take in what the agent has said, done and asked since the last look.
+    fn pump_agent(&mut self) {
+        let Some(talk) = self.talk.as_mut() else {
+            return;
+        };
+        let events = match &talk.link {
+            Some(link) => link.take(),
+            None => return,
+        };
+        let mut asked = Vec::new();
+        for event in events {
+            asked.extend(talk.take(event));
+        }
+        // What it asks of the vault, the vault answers.
+        for ask in asked {
+            let answer = match &ask {
+                Asked::Read {
+                    path, line, limit, ..
+                } => self.read_for_agent(path).map(|text| {
+                    let from = line.unwrap_or(1).saturating_sub(1);
+                    let lines = text.split_inclusive('\n').skip(from);
+                    let wanted: String = lines.take(limit.unwrap_or(usize::MAX)).collect();
+                    serde_json::json!({ "content": wanted })
+                }),
+                Asked::Write { path, content, .. } => self
+                    .write_for_agent(path, content)
+                    .map(|()| serde_json::json!({})),
+                _ => continue,
+            };
+            let (Asked::Read { request, .. } | Asked::Write { request, .. }) = &ask else {
+                continue;
+            };
+            let link = self.talk.as_ref().and_then(|talk| talk.link.as_ref());
+            match (link, answer) {
+                (Some(link), Ok(result)) => link.respond(request, result),
+                (Some(link), Err(e)) => link.refuse(request, &format!("{e:#}")),
+                (None, _) => {}
+            }
+        }
+    }
+
+    /// The text of a file of the vault, for an agent that asks: what is in
+    /// the window if the note is open here, and otherwise what is on disk.
+    fn read_for_agent(&mut self, path: &str) -> anyhow::Result<String> {
+        let root = self.session.root().to_path_buf();
+        let inside = vault_path(&root, Path::new(path)).ok_or_else(|| {
+            anyhow::anyhow!("{path} is not in the vault, and folio reads only what is")
+        })?;
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.path == inside) {
+            return Ok(tab.editor.text());
+        }
+        let _ = self.session.flush();
+        Ok(std::fs::read_to_string(root.join(&inside))?)
+    }
+
+    /// Write a file of the vault for an agent. A note is written through
+    /// the vault, as the agent's own change: it merges with what is being
+    /// typed, and is in the note's history under the agent's name.
+    fn write_for_agent(&mut self, path: &str, content: &str) -> anyhow::Result<()> {
+        let root = self.session.root().to_path_buf();
+        let inside = vault_path(&root, Path::new(path)).ok_or_else(|| {
+            anyhow::anyhow!("{path} is not in the vault, and folio writes only what is")
+        })?;
+        if NotePath::parse(&inside).is_err() {
+            // Not a note: a file like any other.
+            let file = root.join(&inside);
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            return Ok(std::fs::write(file, content)?);
+        }
+        let agent =
+            (self.talk.as_ref()).map_or_else(|| "agent".to_owned(), |talk| slug(&talk.agent));
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == inside) {
+            // Open here: the change is made on a copy of the note and taken
+            // in as another writer's, so that the cursor keeps its place.
+            let copy = folio_core::NoteDoc::from_bytes(&tab.note.doc().snapshot()?)?;
+            let update = copy.set_text(&agent, content)?;
+            take_in(tab, std::slice::from_ref(&update));
+            tab.note.push_update(update);
+            if tab.editor.take_needs_sync() {
+                tab.note.request_sync();
+            }
+            return Ok(());
+        }
+        let (note, created) = self.session.open(&inside, || content.to_owned())?;
+        if !created {
+            let update = note.doc().set_text(&agent, content)?;
+            note.push_update(update);
+        }
+        self.session.close(note);
+        self.session.flush()
+    }
+
     /// What is switched on and off.
     pub fn settings(&self) -> &Settings {
         &self.settings
@@ -1466,10 +1975,12 @@ impl Workspace {
     /// writers, for every open note; search results; and news of the vault
     /// for the side panel.
     pub fn pump(&mut self) {
+        self.stay_connected();
+        self.pump_agent();
         for tab in &mut self.tabs {
             let updates = tab.note.take_remote_updates();
             if !updates.is_empty() {
-                tab.editor.apply_remote(&updates);
+                take_in(tab, &updates);
                 if tab.editor.take_needs_sync() {
                     tab.note.request_sync();
                 }
@@ -1529,6 +2040,9 @@ impl Workspace {
         while let Ok((doc, id, outcome)) = self.runs.1.try_recv() {
             self.finish_run(doc, id, outcome);
         }
+        while let Ok(done) = self.customs.1.try_recv() {
+            self.finish_custom(done);
+        }
         let current = self.tab().note.id();
         while let Ok((doc, backlinks, notes, folders)) = self.surroundings.1.try_recv() {
             if let Some(panel) = self.panel.as_mut() {
@@ -1586,7 +2100,7 @@ impl Workspace {
             Some(Request::Back) => self.run(Command::Back),
             Some(Request::Forward) => self.run(Command::Forward),
             Some(Request::Leader) => {
-                self.overlay = Overlay::Menu(Menu::new());
+                self.overlay = Overlay::Menu(self.menu());
                 Flow::Continue
             }
             Some(Request::FindNote) => self.run(Command::FindNote),
@@ -1680,6 +2194,26 @@ impl Workspace {
             }
             Command::ToggleBlockOutput => self.toggle_block_output(),
             Command::Problems => self.open_picker(PickerKind::Problems),
+            Command::Trash => self.open_picker(PickerKind::Trash),
+            Command::Agent => self.open_agent(),
+            Command::UndoOthers => self.undo_others(),
+            Command::HideAgent => match self.talk.as_mut() {
+                Some(talk) => {
+                    talk.hidden = !talk.hidden;
+                    talk.focused = !talk.hidden;
+                    talk.version += 1;
+                }
+                None => self.message("No agent has been started; Space A starts one"),
+            },
+            Command::StopAgent => match self.talk.take() {
+                Some(talk) => {
+                    if let Some(link) = &talk.link {
+                        link.stop();
+                    }
+                    self.message(format!("Ended the session with {}", talk.agent));
+                }
+                None => self.message("No agent has been started"),
+            },
             Command::MoveNote => {
                 self.from_page = false;
                 self.choose_folder(self.tab().path.clone());
@@ -1857,6 +2391,7 @@ impl Workspace {
             shown_version: 0,
             outputs: Vec::new(),
             outputs_at: None,
+            others: Vec::new(),
         }
     }
 
@@ -2067,7 +2602,11 @@ impl Workspace {
         match target {
             Some(path) => {
                 self.remember_here();
-                self.open_note(path.as_str(), None);
+                if self.open_note(path.as_str(), None)
+                    && let Some(heading) = &link.heading
+                {
+                    self.go_to_heading(heading);
+                }
             }
             None => self.message(format!("Cannot follow a link to {}", link.target)),
         }
@@ -2163,11 +2702,11 @@ impl Workspace {
             Key::Char(digit @ '1'..='9') if !press.ctrl => {
                 self.goto_tab(digit as usize - '0' as usize)
             }
-            Key::Char(key) if !press.ctrl => {
-                if let Some(command) = menu.command_for(key) {
-                    return self.run(command);
-                }
-            }
+            Key::Char(key) if !press.ctrl => match menu.bound(key) {
+                Some(Bound::Command(command)) => return self.run(command),
+                Some(Bound::Custom(index)) => self.run_custom(index),
+                None => {}
+            },
             _ => {}
         }
         Flow::Continue
@@ -2228,7 +2767,26 @@ impl Workspace {
             | PickerKind::Reference
             | PickerKind::Folders
             | PickerKind::Confirm => Vec::new(),
+            PickerKind::Agents => {
+                let agents = self.settings.agents.iter();
+                let current = &self.settings.agent;
+                agents
+                    .map(|spec| {
+                        let command = format!("{} {}", spec.command, spec.args.join(" "));
+                        Item::new(
+                            spec.name.clone(),
+                            command,
+                            Action::SetAgent(spec.name.clone()),
+                        )
+                        .checked(spec.name == *current)
+                    })
+                    .collect()
+            }
             PickerKind::Problems => self.problem_items(),
+            PickerKind::Trash => match self.trash_items() {
+                Ok(items) => items,
+                Err(e) => return self.message(format!("{e:#}")),
+            },
             PickerKind::Manage => match self.manage_items() {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
@@ -2236,10 +2794,45 @@ impl Workspace {
             PickerKind::Presets => self.preset_items(),
             PickerKind::Settings => self.settings_items(),
             PickerKind::Fonts => self.font_items(),
-            PickerKind::Commands => COMMANDS
-                .iter()
-                .map(|info| Item::new(info.name, info.keys, Action::Run(info.command)))
-                .collect(),
+            PickerKind::Commands => {
+                // Those that come with folio, then the vault's own, each
+                // with the key it has in the Space menu.
+                let (menu, custom) = (self.menu(), self.custom_commands());
+                let key = |does: Bound| match menu.key_of(does) {
+                    Some(key) => format!("Space {key}"),
+                    None => String::new(),
+                };
+                let built_in = COMMANDS.iter().map(|info| {
+                    let keys = match (key(Bound::Command(info.command)), info.keys) {
+                        (space, "") => space,
+                        (space, more) if space.is_empty() => more.to_owned(),
+                        (space, more) => format!("{space}, {more}"),
+                    };
+                    Item::new(info.name, keys, Action::Run(info.command))
+                });
+                let own = custom.iter().enumerate().map(|(index, own)| {
+                    Item::new(
+                        own.name.clone(),
+                        key(Bound::Custom(index)),
+                        Action::Custom(index),
+                    )
+                });
+                built_in.chain(own).collect()
+            }
+            PickerKind::Themes => {
+                let current = &self.settings.theme;
+                let names = theme::names(self.session.root()).into_iter();
+                names
+                    .map(|name| {
+                        let about = match name.as_str() {
+                            "dark" | "light" => "comes with folio",
+                            _ => "one of this vault's own",
+                        };
+                        Item::new(name.clone(), about, Action::SetTheme(name.clone()))
+                            .checked(name == *current)
+                    })
+                    .collect()
+            }
             PickerKind::Notes => match self.session.overview() {
                 Ok(notes) => notes
                     .into_iter()
@@ -2537,12 +3130,19 @@ impl Workspace {
             .get(index)
             .map_or("", |entry| entry.key.as_str())
             .chars();
-        let command = match (key.next(), key.next()) {
-            (Some(key), None) => menu.command_for(key),
+        let does = match (key.next(), key.next()) {
+            (Some(key), None) => menu.bound(key),
             _ => None,
         };
         self.overlay = Overlay::None;
-        let flow = command.map_or(Flow::Continue, |command| self.run(command));
+        let flow = match does {
+            Some(Bound::Command(command)) => self.run(command),
+            Some(Bound::Custom(index)) => {
+                self.run_custom(index);
+                Flow::Continue
+            }
+            None => Flow::Continue,
+        };
         self.refresh_panel();
         flow
     }
@@ -2551,7 +3151,7 @@ impl Workspace {
     pub fn open_menu(&mut self) {
         self.pump();
         self.completion = None;
-        self.overlay = Overlay::Menu(Menu::new());
+        self.overlay = Overlay::Menu(self.menu());
     }
 
     /// Show a tab, counting from nothing, as clicking it does.
@@ -2770,8 +3370,61 @@ impl Workspace {
                 self.back_to_page();
             }
             Action::AcceptWord(word) => self.keep_word(&word),
+            Action::SetTheme(name) => {
+                self.colours = theme::load(self.session.root(), &name);
+                self.settings.theme = name;
+                self.save_settings();
+                self.open_picker(PickerKind::Settings);
+            }
+            Action::Custom(index) => self.run_custom(index),
+            Action::SetAgent(name) => {
+                self.settings.agent = name;
+                self.save_settings();
+                self.open_picker(PickerKind::Settings);
+            }
+            Action::Restore(id) => match self.session.restore(id) {
+                Ok(path) => {
+                    self.remember_here();
+                    self.open_note(&path, None);
+                    self.message(format!("Brought back {path}"));
+                }
+                Err(e) => self.message(format!("Could not bring it back: {e:#}")),
+            },
         }
         Flow::Continue
+    }
+
+    /// The notes that have been deleted, the last deleted first, each with
+    /// how long ago that was.
+    fn trash_items(&self) -> anyhow::Result<Vec<Item>> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        let listed = self.session.trash()?.into_iter().map(|note| {
+            let when = note.deleted.map_or(String::new(), |at| ago(now - at));
+            Item::new(note.path, when, Action::Restore(note.id))
+        });
+        Ok(listed.collect())
+    }
+
+    /// Put the cursor on a heading of the note being shown, as a link that
+    /// names one asks.
+    fn go_to_heading(&mut self, heading: &str) {
+        self.refresh_derived();
+        // As it is written, or as an address would have it: `next-steps`.
+        let plain = |text: &str| -> String {
+            let kept = text.chars().filter(|c| c.is_alphanumeric());
+            kept.flat_map(char::to_lowercase).collect()
+        };
+        let wanted = plain(heading);
+        let found = (self.tab().outline.iter()).find(|known| plain(&known.text) == wanted);
+        match found.map(|known| known.line) {
+            Some(line) => {
+                self.place_cursor(|editor| editor.jump_to(line, 0));
+                self.scroll = Some(Scroll::Top);
+            }
+            None => self.message(format!("This note has no heading \"{heading}\"")),
+        }
     }
 
     /// Say something on the status line, and carry on.
@@ -2876,6 +3529,16 @@ impl Workspace {
             )
             .when(When::Browsing),
         ];
+        // What has been deleted is a place to look in too, from the top.
+        let deleted = self.session.trash().map_or(0, |notes| notes.len());
+        if here.is_empty() && deleted > 0 {
+            let holds = match deleted {
+                1 => "1 deleted note, to bring back".to_owned(),
+                count => format!("{count} deleted notes, to bring back"),
+            };
+            let trash = Item::new("Trash", holds, Action::OpenPicker(PickerKind::Trash));
+            items.push(trash.when(When::Browsing));
+        }
         if !here.is_empty() {
             let above = folders::parent(here);
             let named = match above {
@@ -3011,6 +3674,16 @@ impl Workspace {
             ),
             switch("Side panel", settings.panel, Command::TogglePanel),
             switch("Typst preview", settings.preview, Command::TogglePreview),
+            Item::new(
+                "Theme",
+                settings.theme.clone(),
+                Action::OpenPicker(PickerKind::Themes),
+            ),
+            Item::new(
+                "Agent",
+                settings.agent.clone(),
+                Action::OpenPicker(PickerKind::Agents),
+            ),
             Item::new("Font", font, Action::OpenPicker(PickerKind::Fonts)),
             Item::new(
                 "Text size",
@@ -3051,7 +3724,8 @@ impl Workspace {
         self.open_note_from(name, None, Some(preset));
     }
 
-    /// Move a note to another path. The pictures it shows stay in view.
+    /// Move a note to another path. The vault writes again the links that
+    /// this would break: those to the note, and those in it.
     fn rename_note(&mut self, from: &str, to: &str) {
         // A bare name means a Markdown note.
         let to = if to.is_empty() || folders::name(to).contains('.') {
@@ -3062,46 +3736,16 @@ impl Workspace {
         if to.is_empty() || to == from {
             return;
         }
-        let moved = self.note_id(from).and_then(|id| {
-            self.session.rename(id, &to)?;
-            Ok(id)
-        });
+        let moved = self
+            .note_id(from)
+            .and_then(|id| self.session.rename(id, &to));
         match moved {
-            Ok(id) => {
-                self.relink(id, from, &to, &|_| None);
+            Ok(()) => {
                 self.pump();
                 self.message(format!("Moved {from} to {to}"));
             }
             Err(e) => self.message(format!("Could not move {from}: {e:#}")),
         }
-    }
-
-    /// Write again the paths of the pictures a note shows, after the note,
-    /// or the pictures, moved: `moved` says where a file has gone.
-    fn relink(&mut self, id: DocId, from: &str, to: &str, moved: &dyn Fn(&str) -> Option<String>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.note.id() == id) {
-            for (start, end, with) in attach::relinks(&tab.editor.text(), from, to, moved) {
-                tab.editor.replace_range(start, end, &with);
-            }
-            for update in tab.editor.take_updates() {
-                tab.note.push_update(update);
-            }
-            if tab.editor.take_needs_sync() {
-                tab.note.request_sync();
-            }
-            return;
-        }
-        // Not open here: changed where it is kept.
-        let Ok(note) = self.session.open_id(id) else {
-            return;
-        };
-        let doc = note.doc();
-        for (start, end, with) in attach::relinks(&doc.text(), from, to, moved) {
-            if let Ok(update) = doc.splice(&self.options.actor, start, end - start, &with) {
-                note.push_update(update);
-            }
-        }
-        self.session.close(note);
     }
 
     /// Move a folder, with everything in it, to another path.
@@ -3116,36 +3760,12 @@ impl Workspace {
         if folders::is_under(&to, from) {
             return self.message("A folder cannot be moved into itself");
         }
-        let notes = match self.session.overview() {
-            Ok(notes) => notes,
-            Err(e) => return self.message(format!("{e:#}")),
+        let count = match self.session.rename_folder(from, &to) {
+            Ok(count) => count,
+            Err(e) => return self.message(format!("Could not move {from}: {e:#}")),
         };
-        let root = self.session.root().to_path_buf();
-        let moved = |path: &str| folders::moved(path, from, &to);
-        let mut count = 0;
-        for note in notes.iter().filter(|note| note.path.is_at_or_under(from)) {
-            let old = note.path.as_str();
-            let Some(new) = moved(old) else { continue };
-            if let Err(e) = self.session.rename(note.id, &new) {
-                return self.message(format!("Could not move {old}: {e:#}"));
-            }
-            self.relink(note.id, old, &new, &moved);
-            count += 1;
-        }
-        // What else was in the folder goes with it; and a note elsewhere
-        // that shows a picture from it is pointed at where that is now.
-        let carried = folders::move_rest(&root, from, &to);
-        let _ = self.session.flush();
-        let name = folders::name(from);
-        for note in notes.iter().filter(|note| !note.path.is_at_or_under(from)) {
-            let path = note.path.as_str();
-            let written = std::fs::read_to_string(note.path.to_fs(&root)).unwrap_or_default();
-            if written.contains(name) && !attach::relinks(&written, path, path, &moved).is_empty() {
-                self.relink(note.id, path, path, &moved);
-            }
-        }
         // The page of all notes, and the side panel, follow it.
-        if let Some(now) = moved(&self.browsing) {
+        if let Some(now) = folders::moved(&self.browsing, from, &to) {
             self.browsing = now;
         }
         for folder in &mut self.settings.folded {
@@ -3163,10 +3783,7 @@ impl Workspace {
             1 => "1 note".to_owned(),
             count => format!("{count} notes"),
         };
-        self.message(match carried {
-            Ok(()) => format!("Moved {from} to {to}, with {notes}"),
-            Err(e) => format!("Moved {notes} from {from} to {to}; not everything else: {e}"),
-        });
+        self.message(format!("Moved {from} to {to}, with {notes}"));
     }
 
     /// Delete a folder and the notes in it. Anything else that is in it is
@@ -3248,6 +3865,169 @@ impl Workspace {
             .map(|note| note.id)
             .ok_or_else(|| anyhow::anyhow!("there is no note at {path}"))
     }
+}
+
+/// How long ago something was, in words: "3 hours ago".
+fn ago(seconds: i64) -> String {
+    let count = |number: i64, unit: &str| match number {
+        1 => format!("1 {unit} ago"),
+        number => format!("{number} {unit}s ago"),
+    };
+    match seconds {
+        ..60 => "just now".to_owned(),
+        60..3600 => count(seconds / 60, "minute"),
+        3600..86_400 => count(seconds / 3600, "hour"),
+        _ => count(seconds / 86_400, "day"),
+    }
+}
+
+/// Take what other writers have written into a note that is open here,
+/// and keep a record of what it changed: to show, and to put back if it is
+/// not wanted.
+fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
+    let before = tab.editor.text();
+    tab.editor.apply_remote(updates);
+    let after = tab.editor.text();
+    if before == after {
+        return;
+    }
+    // The one stretch that covers everything that changed.
+    let (was, is): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
+    let same_start = was.iter().zip(&is).take_while(|(a, b)| a == b).count();
+    let rest = (was.len() - same_start).min(is.len() - same_start);
+    let ends = was.iter().rev().zip(is.iter().rev());
+    let same_end = ends.take_while(|(a, b)| a == b).count().min(rest);
+    let (start, end) = (same_start, is.len() - same_end);
+    let Some(anchor) = tab.editor.anchor(start) else {
+        return;
+    };
+    // Whoever changed the note last is who this was.
+    let latest = tab
+        .note
+        .history()
+        .ok()
+        .and_then(|changes| changes.into_iter().next());
+    let who = latest.and_then(|change| change.actor);
+    let who = who.unwrap_or_else(|| "another writer".to_owned());
+    let lines = is[start..end].iter().filter(|c| **c == '\n').count() + 1;
+    let changed = match lines {
+        1 => "a line".to_owned(),
+        lines => format!("{lines} lines"),
+    };
+    tab.editor.set_message(format!(
+        "{who} changed {changed} here; Space u puts it back"
+    ));
+    tab.others.push(Foreign {
+        who,
+        at: Instant::now(),
+        start: anchor,
+        end: (end < is.len()).then(|| tab.editor.anchor(end)).flatten(),
+        was: was[same_start..was.len() - same_end].iter().collect(),
+        is: is[start..end].iter().collect(),
+    });
+    if tab.others.len() > 50 {
+        tab.others.remove(0);
+    }
+}
+
+/// The lines of a note that other writers have lately changed and that are
+/// still as they left them. What has been changed again since, or was
+/// changed long ago, is forgotten.
+fn marked(tab: &mut Tab) -> Vec<(usize, usize)> {
+    let editor = &tab.editor;
+    let rope = editor.rope();
+    let length = rope.len_chars();
+    let mut lines = Vec::new();
+    tab.others.retain(|change| {
+        let start = editor.resolve(&change.start);
+        let end = match &change.end {
+            Some(end) => editor.resolve(end),
+            None => Some(length),
+        };
+        let place = start
+            .zip(end)
+            .filter(|(start, end)| start <= end && *end <= length);
+        let still = place.filter(|(start, end)| rope.slice(*start..*end) == change.is);
+        match still {
+            Some((start, end)) if change.at.elapsed() < MARKED_FOR => {
+                // A stretch that ends with a line's end marks that line, not
+                // the one after.
+                let last = end.saturating_sub(1).max(start);
+                lines.push((
+                    rope.char_to_line(start),
+                    rope.char_to_line(last.min(length)),
+                ));
+                true
+            }
+            _ => false,
+        }
+    });
+    lines
+}
+
+/// Where in the vault a file is, as a path with `/` between its parts, if
+/// it is in the vault at all. The file need not exist yet.
+fn vault_path(root: &Path, file: &Path) -> Option<String> {
+    use std::path::Component;
+    let file = std::path::absolute(file).ok()?;
+    let (mut of_root, mut of_file) = (root.components(), file.components());
+    // The same place may be spelled with other capitals, on Windows.
+    let same = |a: Component, b: Component| match cfg!(windows) {
+        true => {
+            (a.as_os_str().to_string_lossy()).eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        }
+        false => a == b,
+    };
+    for part in of_root.by_ref() {
+        if !same(part, of_file.next()?) {
+            return None;
+        }
+    }
+    let mut parts = Vec::new();
+    for part in of_file {
+        match part {
+            Component::Normal(name) => parts.push(name.to_str()?.to_owned()),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// A file's address, as agents are told of files.
+fn file_uri(file: &Path) -> String {
+    let path = file
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    match path.starts_with('/') {
+        true => format!("file://{path}"),
+        false => format!("file:///{path}"),
+    }
+}
+
+/// A name for the history of notes, from what an agent is called.
+fn slug(name: &str) -> String {
+    let kept = name.trim().chars().map(|c| match c {
+        c if c.is_alphanumeric() => c.to_ascii_lowercase(),
+        _ => '-',
+    });
+    let slug: String = kept.collect();
+    match slug.trim_matches('-') {
+        "" => "agent".to_owned(),
+        slug => slug.to_owned(),
+    }
+}
+
+/// The `folio` program, which serves the vault's tools to an agent: beside
+/// this program, where it is installed with it.
+fn folio_binary() -> Option<String> {
+    let name = format!("folio{}", std::env::consts::EXE_SUFFIX);
+    let here = std::env::current_exe().ok()?;
+    let beside = here.parent()?;
+    let places = [Some(beside), beside.parent()];
+    let found = places.into_iter().flatten().map(|place| place.join(&name));
+    let found = found.into_iter().find(|file| file.is_file())?;
+    Some(found.to_string_lossy().into_owned())
 }
 
 fn search_item(hit: SearchHit) -> Item {

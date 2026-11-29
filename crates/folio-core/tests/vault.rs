@@ -213,7 +213,7 @@ fn renaming_and_deleting_through_the_vault_moves_the_files() {
     let (dir, mut vault) = new_vault();
     let id = vault.create(note("a.md"), "text", "test").unwrap();
 
-    vault.rename(id, note("sub/b.md")).unwrap();
+    vault.rename(id, note("sub/b.md"), "test").unwrap();
     assert_eq!(read(&dir, "sub/b.md"), "text");
     assert!(!dir.path().join("a.md").exists());
 
@@ -429,4 +429,181 @@ fn search_reads_every_note() {
 
     let hits = folio_core::search_files(vault.root(), &vault.list(), "indented", 10);
     assert_eq!(hits[0].context, "indented needle");
+}
+
+#[test]
+fn a_note_that_moves_takes_the_links_to_it_along() {
+    let (dir, mut vault) = new_vault();
+    let plan = vault
+        .create(
+            note("work/Plan.md"),
+            "# Plan\n\n![chart](pics/chart.png)\n",
+            "ana",
+        )
+        .unwrap();
+    let index = vault
+        .create(
+            note("index.md"),
+            "See [[Plan]] and [the plan](work/Plan.md).\n",
+            "ana",
+        )
+        .unwrap();
+    vault.take_events();
+
+    // Renamed and moved in one go.
+    vault
+        .rename(plan, note("archive/Roadmap.md"), "ben")
+        .unwrap();
+    assert_eq!(
+        read(&dir, "index.md"),
+        "See [[Roadmap]] and [the plan](archive/Roadmap.md).\n"
+    );
+    assert_eq!(
+        read(&dir, "archive/Roadmap.md"),
+        "# Plan\n\n![chart](../work/pics/chart.png)\n"
+    );
+    // Whoever has the notes open hears of the changes, and they are in the
+    // history as made by whoever moved the note.
+    let events = vault.take_events();
+    let changed = |id: DocId| {
+        let of_it = |event: &&VaultEvent| matches!(event, VaultEvent::Updated { id: doc, .. } if *doc == id);
+        events.iter().filter(of_it).count()
+    };
+    assert_eq!((changed(index), changed(plan)), (2, 1));
+    let last = vault.history(index).unwrap().remove(0);
+    assert_eq!(last.actor.as_deref(), Some("ben"));
+
+    // And back: the links follow again.
+    vault.rename(plan, note("work/Plan.md"), "ben").unwrap();
+    assert_eq!(
+        read(&dir, "index.md"),
+        "See [[Plan]] and [the plan](work/Plan.md).\n"
+    );
+    // (A link that still leads where it did is left as it is written, even
+    // where there is now a shorter way to write it.)
+    assert_eq!(
+        read(&dir, "work/Plan.md"),
+        "# Plan\n\n![chart](../work/pics/chart.png)\n"
+    );
+
+    // It all survives being opened again.
+    drop(vault);
+    let vault = reopen(dir.path());
+    assert_eq!(vault.backlinks(plan).unwrap().len(), 2);
+}
+
+#[test]
+fn deleted_notes_can_be_brought_back() {
+    let (dir, mut vault) = new_vault();
+    let first = vault.create(note("a.md"), "first", "ana").unwrap();
+    let second = vault.create(note("sub/b.md"), "second", "ana").unwrap();
+    assert!(vault.trashed().is_empty());
+
+    vault.delete(first).unwrap();
+    vault.delete(second).unwrap();
+    let trashed = vault.trashed();
+    let listed: Vec<(DocId, &str)> = trashed
+        .iter()
+        .map(|note| (note.id, note.path.as_str()))
+        .collect();
+    assert!(listed.contains(&(first, "a.md")) && listed.contains(&(second, "sub/b.md")));
+    assert!(trashed.iter().all(|note| note.deleted.is_some()));
+
+    // Back where it was, as the same note with its history.
+    assert_eq!(vault.restore_trashed(second).unwrap(), note("sub/b.md"));
+    assert_eq!(read(&dir, "sub/b.md"), "second");
+    assert_eq!(vault.resolve(&note("sub/b.md")), Some(second));
+    assert!(!vault.history(second).unwrap().is_empty());
+    assert_eq!(vault.trashed().len(), 1);
+    assert!(matches!(
+        vault.take_events().last(),
+        Some(VaultEvent::Created { id, .. }) if *id == second
+    ));
+
+    // Where something else has taken its place, it comes back beside it.
+    vault.create(note("a.md"), "another", "ana").unwrap();
+    assert_eq!(
+        vault.restore_trashed(first).unwrap(),
+        note("a (restored).md")
+    );
+    assert_eq!(read(&dir, "a (restored).md"), "first");
+    assert_eq!(read(&dir, "a.md"), "another");
+    assert!(vault.trashed().is_empty());
+    assert!(matches!(
+        vault.restore_trashed(first),
+        Err(Error::UnknownDoc(_))
+    ));
+
+    // The trash is still there the next time the vault is opened.
+    vault.delete(second).unwrap();
+    drop(vault);
+    let mut vault = reopen(dir.path());
+    assert_eq!(vault.trashed().len(), 1);
+    assert_eq!(vault.restore_trashed(second).unwrap(), note("sub/b.md"));
+    assert_eq!(read(&dir, "sub/b.md"), "second");
+}
+
+#[test]
+fn a_folder_moves_with_everything_in_it() {
+    let (dir, mut vault) = new_vault();
+    let plan = vault
+        .create(
+            note("work/Plan.md"),
+            "![chart](pics/chart.png) [goals](2026/Goals.md) [[Index]]\n",
+            "ana",
+        )
+        .unwrap();
+    vault
+        .create(note("work/2026/Goals.md"), "[plan](../Plan.md)\n", "ana")
+        .unwrap();
+    vault
+        .create(
+            note("Index.md"),
+            "![chart](work/pics/chart.png) [[Plan]] [g](work/2026/Goals.md)\n",
+            "ana",
+        )
+        .unwrap();
+    write(&dir, "work/pics/chart.png", "png");
+    vault.take_events();
+
+    let moved = vault.rename_folder("work", "projects/client", "ben");
+    assert_eq!(moved.unwrap(), 2, "two notes");
+    for file in ["Plan.md", "2026/Goals.md", "pics/chart.png"] {
+        assert!(
+            dir.path().join("projects/client").join(file).exists(),
+            "{file}"
+        );
+    }
+    assert!(!dir.path().join("work").exists(), "nothing is left behind");
+    assert_eq!(vault.resolve(&note("projects/client/Plan.md")), Some(plan));
+
+    // What moved together is linked as it was; what is linked from outside
+    // is found where it is now.
+    assert_eq!(
+        read(&dir, "projects/client/Plan.md"),
+        "![chart](pics/chart.png) [goals](2026/Goals.md) [[Index]]\n"
+    );
+    assert_eq!(
+        read(&dir, "projects/client/2026/Goals.md"),
+        "[plan](../Plan.md)\n"
+    );
+    assert_eq!(
+        read(&dir, "Index.md"),
+        "![chart](projects/client/pics/chart.png) [[Plan]] [g](projects/client/2026/Goals.md)\n"
+    );
+
+    // A folder cannot go into itself, nor over notes that are there.
+    assert!(matches!(
+        vault.rename_folder("projects", "projects/inner", "ben"),
+        Err(Error::InvalidPath { .. })
+    ));
+    vault.create(note("taken/Plan.md"), "x", "ana").unwrap();
+    assert!(matches!(
+        vault.rename_folder("projects/client", "taken", "ben"),
+        Err(Error::AlreadyExists(_))
+    ));
+    assert!(
+        dir.path().join("projects/client/Plan.md").exists(),
+        "nothing moved"
+    );
 }

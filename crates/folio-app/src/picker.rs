@@ -4,6 +4,8 @@
 //! and commands. Search results come from the daemon as the query changes;
 //! everything else is filtered here with a fuzzy match.
 
+use folio_core::DocId;
+
 use crate::commands::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,12 @@ pub enum PickerKind {
     Folders,
     /// What was found wrong with the note's code.
     Problems,
+    /// The notes that have been deleted, to bring one back.
+    Trash,
+    /// The agents there are to talk to.
+    Agents,
+    /// The colours there are for the window.
+    Themes,
 }
 
 /// What choosing an item does.
@@ -114,6 +122,14 @@ pub(crate) enum Action {
     },
     /// Take a word as spelled correctly from now on.
     AcceptWord(String),
+    /// Bring a deleted note back.
+    Restore(DocId),
+    /// Choose the agent that is talked to.
+    SetAgent(String),
+    /// Choose the colours of the window.
+    SetTheme(String),
+    /// Run one of the vault's own commands, by where it is among them.
+    Custom(usize),
 }
 
 /// When a row is listed.
@@ -229,6 +245,9 @@ impl Picker {
             PickerKind::Confirm => "Are you sure?",
             PickerKind::Folders => "Move to",
             PickerKind::Problems => "Problems in this note",
+            PickerKind::Trash => "Deleted notes",
+            PickerKind::Agents => "Agent",
+            PickerKind::Themes => "Theme",
         }
     }
 
@@ -247,6 +266,7 @@ impl Picker {
                 "Enter opens   Ctrl-R renames   Ctrl-T moves   Delete deletes   Left goes up"
             }
             PickerKind::Presets => "Enter names the new note    Ctrl-E edits the preset",
+            PickerKind::Trash => "Enter brings the note back to where it was",
             PickerKind::Settings => "Enter changes    Left and Right make text smaller and larger",
             _ => "",
         }
@@ -259,6 +279,7 @@ impl Picker {
             (PickerKind::Search, _, 0..=1) => "Type at least two characters",
             (PickerKind::Labels, _, 0) => "No labels yet. Type a name to make one.",
             (PickerKind::Problems, _, 0) => "Nothing was found wrong",
+            (PickerKind::Trash, _, 0) => "Nothing has been deleted",
             _ => "No matches",
         }
     }

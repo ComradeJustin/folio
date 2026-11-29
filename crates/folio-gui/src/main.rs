@@ -196,6 +196,11 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
                 || workspace.panel().is_some_and(|panel| panel.is_loading())
                 || workspace.is_running()
                 || workspace.is_checking()
+                || workspace.agent().is_some_and(|talk| {
+                    use folio_app::talk::Status;
+                    let busy = matches!(talk.status, Status::Starting | Status::Working);
+                    busy && talk.asking.is_none()
+                })
                 || no_dictionary;
             if !waiting || Instant::now() > deadline {
                 break;
@@ -242,6 +247,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         let labels = editor.labels();
         let outline = folio_core::structure::headings(&editor.text(), path.ends_with(".typ"));
         let mut scroll_top = 0;
+        let colours = folio_app::theme::Colours::default();
         let mut view = View {
             tabs: vec![path.clone()],
             active: 0,
@@ -259,6 +265,9 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             running: None,
             spelling: None,
             completion: None,
+            agent: None,
+            theme: &colours,
+            others: Vec::new(),
             problems: &[],
             problem: None,
             outputs: &[],

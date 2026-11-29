@@ -10,6 +10,9 @@
 //! Links are stored as written and resolved when asked, against the notes that
 //! exist at that moment. Renaming or moving a note therefore never leaves a
 //! stale entry behind: a link either finds its note or it does not.
+//!
+//! So that it does find it, the links a move would break are written again
+//! when a note moves: see [`edits_for_move`].
 
 use std::collections::HashMap;
 
@@ -31,6 +34,8 @@ pub struct Link {
     pub kind: LinkKind,
     /// The note name or path, without any `|label`, `#heading` or title.
     pub target: String,
+    /// The heading in that note the link is to, if it names one.
+    pub heading: Option<String>,
     /// Where the whole link sits in its line, as a half-open range of
     /// characters.
     pub start: usize,
@@ -89,11 +94,12 @@ pub fn links_in_line(line: &str) -> Vec<Link> {
                     Some(close) => {
                         let inner = text(i + 2, close);
                         if !inner.contains('[')
-                            && let Some(target) = wiki_target(&inner)
+                            && let Some((target, heading)) = wiki_target(&inner)
                         {
                             out.push(Link {
                                 kind: LinkKind::Wiki,
                                 target,
+                                heading,
                                 start: i,
                                 end: close + 2,
                             });
@@ -109,10 +115,11 @@ pub fn links_in_line(line: &str) -> Vec<Link> {
                     .and_then(|close| find(close + 2, ')').map(|end| (close, end)));
                 match end {
                     Some((close, end)) => {
-                        if let Some(target) = path_target(&text(close + 2, end)) {
+                        if let Some((target, heading)) = path_target(&text(close + 2, end)) {
                             out.push(Link {
                                 kind: LinkKind::Path,
                                 target,
+                                heading,
                                 start: i,
                                 end: end + 1,
                             });
@@ -135,12 +142,19 @@ pub fn link_at(line: &str, column: usize) -> Option<Link> {
         .find(|link| (link.start..link.end).contains(&column))
 }
 
-fn wiki_target(inner: &str) -> Option<String> {
-    let target = inner.split('|').next()?.split('#').next()?.trim();
-    (!target.is_empty()).then(|| target.to_owned())
+/// What follows a `#`, if anything does: the heading a link is to.
+fn heading_of(named: Option<&str>) -> Option<String> {
+    let heading = named?.trim();
+    (!heading.is_empty()).then(|| heading.to_owned())
 }
 
-fn path_target(destination: &str) -> Option<String> {
+fn wiki_target(inner: &str) -> Option<(String, Option<String>)> {
+    let mut parts = inner.split('|').next()?.splitn(2, '#');
+    let target = parts.next()?.trim();
+    (!target.is_empty()).then(|| (target.to_owned(), heading_of(parts.next())))
+}
+
+fn path_target(destination: &str) -> Option<(String, Option<String>)> {
     let destination = destination.trim();
     let destination = match destination.strip_prefix('<') {
         Some(rest) => rest.split('>').next()?,
@@ -151,8 +165,11 @@ fn path_target(destination: &str) -> Option<String> {
         return None;
     }
     let path = destination.split(['#', '?']).next()?;
+    let heading = destination
+        .split_once('#')
+        .map(|(_, heading)| percent_decode(heading));
     let decoded = percent_decode(path);
-    (!decoded.is_empty()).then_some(decoded)
+    (!decoded.is_empty()).then(|| (decoded, heading_of(heading.as_deref())))
 }
 
 /// `https:`, `mailto:` and the like: not a note.
@@ -218,6 +235,178 @@ fn join(directory: &str, relative: &str) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// How to get from a folder to a path, both from the top of the vault: from
+/// `projects` to `assets/a.png` is `../assets/a.png`.
+fn relative(directory: &str, path: &str) -> String {
+    let from: Vec<&str> = directory
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let to: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    // Not past the file's own name.
+    let shared = shared.min(to.len().saturating_sub(1));
+    let mut parts = vec![".."; from.len() - shared];
+    parts.extend(&to[shared..]);
+    parts.join("/")
+}
+
+/// The changes to a note's text that keep its links leading where they did,
+/// after things in the vault have moved.
+///
+/// `here` is the note the text is of: where it was, and where it is.
+/// `moved` says where a path of the vault has gone, for those that have
+/// gone anywhere: a note, or any other file. `before` and `after` look
+/// links up among the notes as they were and as they are.
+///
+/// A link to a note that moved is written again to name it where it is now,
+/// in the way it was written: a name stays a name, a path a path. A link
+/// that is found from where a note is (to another note by its path, to a
+/// picture or some other file) is written again if the note is somewhere
+/// else now, or what it leads to is.
+///
+/// Each change is a stretch of the text, in characters, and what to put in
+/// its place. The last in the text comes first, so that making them in the
+/// order given leaves the places of those still to be made as they were.
+pub fn edits_for_move(
+    text: &str,
+    here: (&NotePath, &NotePath),
+    moved: &dyn Fn(&str) -> Option<String>,
+    before: &Resolver,
+    after: &Resolver,
+) -> Vec<(usize, usize, String)> {
+    let mut edits = Vec::new();
+    let mut in_fence = false;
+    let mut offset = 0;
+    for raw in text.split('\n') {
+        let line_start = offset;
+        offset += raw.chars().count() + 1;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if is_fence(line) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        for link in links_in_line(line) {
+            let target = target_after_move(link.kind, &link.target, here, moved, before, after);
+            let Some(target) = target else {
+                continue;
+            };
+            let written: String = chars[link.start..link.end].iter().collect();
+            if let Some(rewritten) = with_target(&written, link.kind, &target) {
+                edits.push((line_start + link.start, line_start + link.end, rewritten));
+            }
+        }
+    }
+    edits.reverse();
+    edits
+}
+
+/// Whether a link, as it is written, has to be written again for it to lead
+/// where it did.
+pub(crate) fn link_changes(
+    kind: LinkKind,
+    target: &str,
+    here: (&NotePath, &NotePath),
+    moved: &dyn Fn(&str) -> Option<String>,
+    before: &Resolver,
+    after: &Resolver,
+) -> bool {
+    target_after_move(kind, target, here, moved, before, after).is_some()
+}
+
+/// What a link has to say to lead where it did, if what it says now no
+/// longer does.
+fn target_after_move(
+    kind: LinkKind,
+    target: &str,
+    here: (&NotePath, &NotePath),
+    moved: &dyn Fn(&str) -> Option<String>,
+    before: &Resolver,
+    after: &Resolver,
+) -> Option<String> {
+    let rooted = target.starts_with('/');
+    match before.resolve(kind, target, here.0) {
+        Some(found) => {
+            let gone = moved(found.as_str()).and_then(|path| NotePath::parse(&path).ok());
+            let now = gone.as_ref().unwrap_or(found);
+            if after.resolve(kind, target, here.1) == Some(now) {
+                return None;
+            }
+            Some(match kind {
+                LinkKind::Path if rooted => format!("/{now}"),
+                LinkKind::Path => relative(here.1.parent(), now.as_str()),
+                LinkKind::Wiki => {
+                    // As it was written: with its extension or without, and
+                    // by name alone if that still finds it.
+                    let extension = strip_note_extension(target).len() != target.len();
+                    let (name, full) = match extension {
+                        true => (now.file_name(), now.as_str()),
+                        false => (now.stem(), strip_note_extension(now.as_str())),
+                    };
+                    let by_name = !target.contains('/')
+                        && after.resolve(LinkKind::Wiki, name, here.1) == Some(now);
+                    let chosen = if by_name { name } else { full };
+                    chosen.to_owned()
+                }
+            })
+        }
+        // Not a note: a picture or some other file, found from where the
+        // note is.
+        None => {
+            if kind != LinkKind::Path || rooted {
+                return None;
+            }
+            let file = join(here.0.parent(), target)?;
+            let now = moved(&file).unwrap_or(file);
+            // Left as written if that still leads to the file.
+            if join(here.1.parent(), target).as_deref() == Some(now.as_str()) {
+                return None;
+            }
+            Some(relative(here.1.parent(), &now))
+        }
+    }
+}
+
+/// A link as it is written, with another target in place of its own. Its
+/// label, the heading it names and its title are kept.
+fn with_target(written: &str, kind: LinkKind, target: &str) -> Option<String> {
+    match kind {
+        LinkKind::Wiki => {
+            let inner = written.strip_prefix("[[")?.strip_suffix("]]")?;
+            let rest = inner.find(['|', '#']).map_or("", |at| &inner[at..]);
+            Some(format!("[[{target}{rest}]]"))
+        }
+        LinkKind::Path => {
+            let (label, destination) = written.split_at(written.find("](")? + 2);
+            let destination = destination.strip_suffix(')')?;
+            let rest = destination.trim_start();
+            let space = &destination[..destination.len() - rest.len()];
+            // The path is in angle brackets, or runs to the first space;
+            // a title may follow it.
+            let (token, after, bracketed) = match rest.strip_prefix('<') {
+                Some(inside) => {
+                    let close = inside.find('>')?;
+                    (&inside[..close], &inside[close + 1..], true)
+                }
+                None => {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    (&rest[..end], &rest[end..], false)
+                }
+            };
+            let suffix = token.find(['#', '?']).map_or("", |at| &token[at..]);
+            let path = match bracketed {
+                true => format!("<{target}{suffix}>"),
+                false => format!("{}{suffix}", target.replace(' ', "%20")),
+            };
+            Some(format!("{label}{space}{path}{after})"))
+        }
+    }
 }
 
 /// Where a link points if no note exists for it yet, so that following it
@@ -463,5 +652,129 @@ mod tests {
         );
         assert_eq!(made(LinkKind::Path, "../../out.md"), None);
         assert_eq!(made(LinkKind::Wiki, ".hidden"), None);
+    }
+
+    #[test]
+    fn a_link_can_name_a_heading() {
+        let found =
+            links_in_line("[[Plan#Next steps|soon]] and [x](a/b.md#Part%20two) and [[Plan]]");
+        let headings: Vec<Option<&str>> = found.iter().map(|l| l.heading.as_deref()).collect();
+        assert_eq!(headings, [Some("Next steps"), Some("Part two"), None]);
+        assert_eq!(found[0].target, "Plan");
+        assert_eq!(found[1].target, "a/b.md");
+    }
+
+    /// A note's text after the note at `from` moved to `to`, among `notes`.
+    fn after_move(text: &str, here: &str, from: &str, to: &str, notes: &[&str]) -> String {
+        let moved = |path: &str| (path == from).then(|| to.to_owned());
+        let now =
+            |path: &NotePath| moved(path.as_str()).map_or_else(|| path.clone(), |to| note(&to));
+        let were: Vec<NotePath> = notes.iter().map(|path| note(path)).collect();
+        let are: Vec<NotePath> = were.iter().map(now).collect();
+        let was_here = note(here);
+        let is_here = now(&was_here);
+        let edits = edits_for_move(
+            text,
+            (&was_here, &is_here),
+            &moved,
+            &Resolver::new(&were),
+            &Resolver::new(&are),
+        );
+        let mut chars: Vec<char> = text.chars().collect();
+        for (start, end, with) in edits {
+            chars.splice(start..end, with.chars());
+        }
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn links_to_a_note_that_moves_are_written_again() {
+        let notes = ["index.md", "work/Plan.md", "work/Ideas.md", "home/Plan.md"];
+        // Renamed: a name becomes the new name, with its label and heading
+        // kept; a path becomes the new path.
+        let text = "See [[Ideas]], [[Ideas|some]], [[ideas#Later]] and [them](work/Ideas.md \"t\").\n\
+                    ```\n[[Ideas]] in code is left\n```\r\nAnd [[Plan]] is another note.\n";
+        assert_eq!(
+            after_move(
+                text,
+                "index.md",
+                "work/Ideas.md",
+                "work/Thoughts.md",
+                &notes
+            ),
+            "See [[Thoughts]], [[Thoughts|some]], [[Thoughts#Later]] and [them](work/Thoughts.md \"t\").\n\
+             ```\n[[Ideas]] in code is left\n```\r\nAnd [[Plan]] is another note.\n"
+        );
+        // Moved to another folder under the same name: a name still finds
+        // it, and is left; a path does not, and is written again.
+        let text = "[[Ideas]] and [it](work/Ideas.md#Later) and [[work/Ideas]]";
+        assert_eq!(
+            after_move(
+                text,
+                "index.md",
+                "work/Ideas.md",
+                "archive/2026/Ideas.md",
+                &notes
+            ),
+            "[[Ideas]] and [it](archive/2026/Ideas.md#Later) and [[archive/2026/Ideas]]"
+        );
+        // A name that would now find another note is spelled out.
+        let two = ["home/Plan.md", "work/Ideas.md"];
+        assert_eq!(
+            after_move(
+                "[[Ideas]]",
+                "home/Plan.md",
+                "work/Ideas.md",
+                "work/Plan.md",
+                &two
+            ),
+            "[[work/Plan]]"
+        );
+        // A link that never led to the note is not touched.
+        let others = "[[Nothing]] [web](https://example.com/Ideas.md)";
+        assert_eq!(
+            after_move(others, "index.md", "work/Ideas.md", "x.md", &notes),
+            others
+        );
+    }
+
+    #[test]
+    fn a_note_that_moves_keeps_its_own_links_leading_where_they_did() {
+        let notes = ["index.md", "work/Plan.md", "work/Ideas.md"];
+        let text = "[ideas](Ideas.md), [[Ideas]], ![chart](pics/chart.png), ![logo](<../my assets/logo.png>),\n\
+                    [top](/index.md), [site](https://example.com) and [gone](missing/file.pdf)\n";
+        assert_eq!(
+            after_move(
+                text,
+                "work/Plan.md",
+                "work/Plan.md",
+                "archive/old/Plan.md",
+                &notes
+            ),
+            "[ideas](../../work/Ideas.md), [[Ideas]], ![chart](../../work/pics/chart.png), ![logo](<../../my assets/logo.png>),\n\
+             [top](/index.md), [site](https://example.com) and [gone](../../work/missing/file.pdf)\n"
+        );
+        // Renamed where it is, nothing in it needs to change.
+        assert_eq!(
+            after_move(
+                text,
+                "work/Plan.md",
+                "work/Plan.md",
+                "work/The plan.md",
+                &notes
+            ),
+            text
+        );
+        // A path with a space in it is written so that it stays one path.
+        assert_eq!(
+            after_move(
+                "[p](work/Plan.md)",
+                "index.md",
+                "work/Plan.md",
+                "work/The plan.md",
+                &notes
+            ),
+            "[p](work/The%20plan.md)"
+        );
     }
 }

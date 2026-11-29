@@ -10,6 +10,8 @@ use folio_app::{
     check::Problem,
     folders,
     markdown::{self, Block, LABEL_COLORS, LineKind, Tone, Typeset, label_color},
+    talk::{Entry, Status, Talk},
+    theme::Colours,
 };
 use folio_core::structure::Heading;
 use folio_editor::{Editor, Keymap, Mode, Rope, Scroll, line_end, line_start};
@@ -60,6 +62,13 @@ pub struct Theme {
     pub warning: Rgba,
     /// The mark under what will not run, or cannot be typeset.
     pub error: Rgba,
+    /// In code: the words of the language, values with names, what is
+    /// called, numbers and comments.
+    pub keyword: Rgba,
+    pub name: Rgba,
+    pub call: Rgba,
+    pub number: Rgba,
+    pub comment: Rgba,
     pub cursor: Rgba,
     pub selection: Rgba,
     pub search_match: Rgba,
@@ -94,6 +103,11 @@ impl Theme {
             rule: Rgba::rgb(58, 61, 70),
             warning: Rgba::rgb(232, 170, 110),
             error: Rgba::rgb(242, 92, 92),
+            keyword: Rgba::rgb(198, 150, 232),
+            name: Rgba::rgb(128, 214, 208),
+            call: Rgba::rgb(126, 178, 250),
+            number: Rgba::rgb(240, 190, 120),
+            comment: Rgba::rgb(118, 122, 130),
             // Solid rather than translucent: blending happens in linear
             // light, where a faint white wash comes out far too bright.
             cursor: Rgba::rgb(88, 96, 114),
@@ -121,6 +135,99 @@ impl Theme {
         }
     }
 
+    /// The colours for light surroundings: dark text on pale paper.
+    pub fn light() -> Self {
+        Theme {
+            background: Rgba::rgb(250, 249, 246),
+            text: Rgba::rgb(40, 42, 46),
+            dim: Rgba::rgb(138, 142, 150),
+            heading: Rgba::rgb(24, 52, 100),
+            accent: Rgba::rgb(36, 96, 200),
+            code: Rgba::rgb(28, 116, 60),
+            code_background: Rgba::rgb(238, 237, 232),
+            quote: Rgba::rgb(92, 96, 106),
+            rule: Rgba::rgb(210, 209, 203),
+            warning: Rgba::rgb(176, 98, 16),
+            error: Rgba::rgb(204, 44, 44),
+            keyword: Rgba::rgb(130, 60, 172),
+            name: Rgba::rgb(0, 118, 120),
+            call: Rgba::rgb(30, 90, 190),
+            number: Rgba::rgb(166, 98, 0),
+            comment: Rgba::rgb(138, 142, 150),
+            cursor: Rgba::rgb(172, 184, 206),
+            selection: Rgba::rgb(192, 212, 246),
+            search_match: Rgba::rgb(250, 226, 140),
+            current_line: Rgba::rgb(242, 241, 236),
+            status_background: Rgba::rgb(236, 235, 230),
+            status_text: Rgba::rgb(78, 82, 90),
+            panel: Rgba::rgb(226, 225, 220),
+            panel_border: Rgba::rgb(198, 197, 191),
+            panel_selected: Rgba::rgb(204, 216, 238),
+            mode_normal: Rgba::rgb(36, 96, 200),
+            mode_insert: Rgba::rgb(28, 128, 68),
+            mode_visual: Rgba::rgb(140, 68, 182),
+            paper: Rgba::rgb(255, 255, 255),
+            misspelled: Rgba::rgb(212, 60, 60),
+            labels: [
+                (Rgba::rgb(28, 78, 170), Rgba::rgb(214, 228, 250)),
+                (Rgba::rgb(36, 108, 48), Rgba::rgb(216, 238, 212)),
+                (Rgba::rgb(148, 88, 8), Rgba::rgb(250, 232, 198)),
+                (Rgba::rgb(118, 58, 160), Rgba::rgb(236, 222, 246)),
+                (Rgba::rgb(170, 48, 48), Rgba::rgb(250, 222, 222)),
+                (Rgba::rgb(16, 108, 104), Rgba::rgb(208, 238, 234)),
+            ],
+        }
+    }
+
+    /// The colours a vault has chosen: one of the sets that come with the
+    /// program, with whatever the vault's own theme says in place of it.
+    /// What is written for a colour and is not one is passed over.
+    pub fn of(colours: &Colours) -> Self {
+        let mut theme = match colours.light {
+            true => Theme::light(),
+            false => Theme::dark(),
+        };
+        for (name, written) in &colours.set {
+            let Some(colour) = colour(written) else {
+                continue;
+            };
+            let place = match name.as_str() {
+                "background" => &mut theme.background,
+                "text" => &mut theme.text,
+                "dim" => &mut theme.dim,
+                "heading" => &mut theme.heading,
+                "accent" => &mut theme.accent,
+                "code" => &mut theme.code,
+                "code_background" => &mut theme.code_background,
+                "quote" => &mut theme.quote,
+                "rule" => &mut theme.rule,
+                "warning" => &mut theme.warning,
+                "error" => &mut theme.error,
+                "keyword" => &mut theme.keyword,
+                "name" => &mut theme.name,
+                "call" => &mut theme.call,
+                "number" => &mut theme.number,
+                "comment" => &mut theme.comment,
+                "cursor" => &mut theme.cursor,
+                "selection" => &mut theme.selection,
+                "search_match" => &mut theme.search_match,
+                "current_line" => &mut theme.current_line,
+                "status_background" => &mut theme.status_background,
+                "status_text" => &mut theme.status_text,
+                "panel" => &mut theme.panel,
+                "panel_border" => &mut theme.panel_border,
+                "panel_selected" => &mut theme.panel_selected,
+                "mode_normal" => &mut theme.mode_normal,
+                "mode_insert" => &mut theme.mode_insert,
+                "mode_visual" => &mut theme.mode_visual,
+                "misspelled" => &mut theme.misspelled,
+                _ => continue,
+            };
+            *place = colour;
+        }
+        theme
+    }
+
     fn tone(&self, tone: Tone) -> Rgba {
         match tone {
             Tone::Text => self.text,
@@ -129,8 +236,29 @@ impl Theme {
             Tone::Marker | Tone::Link => self.accent,
             Tone::Code => self.code,
             Tone::Quote => self.quote,
+            Tone::Keyword => self.keyword,
+            Tone::Name => self.name,
+            Tone::Call => self.call,
+            Tone::Number => self.number,
+            Tone::Comment => self.comment,
             Tone::Label(color) => self.labels[color as usize % self.labels.len()].0,
         }
+    }
+}
+
+/// A colour as it is written in a theme: `#rrggbb`, or `#rgb`.
+fn colour(written: &str) -> Option<Rgba> {
+    let digits = written.trim().strip_prefix('#')?;
+    let part = |from: usize, len: usize| {
+        let part = digits.get(from..from + len)?;
+        let value = u8::from_str_radix(part, 16).ok()?;
+        // One digit stands for itself twice: `c` is `cc`.
+        Some(if len == 1 { value * 17 } else { value })
+    };
+    match digits.len() {
+        6 => Some(Rgba::rgb(part(0, 2)?, part(2, 2)?, part(4, 2)?)),
+        3 => Some(Rgba::rgb(part(0, 1)?, part(1, 1)?, part(2, 1)?)),
+        _ => None,
     }
 }
 
@@ -147,6 +275,11 @@ pub enum Target {
     Note(String),
     /// A folder in the side panel, to open out or close up.
     Folder(String),
+    /// The panel of the conversation with an agent: a click there gives it
+    /// the keys.
+    Agent,
+    /// One of the answers an agent offers, by its place among them.
+    AgentChoice(usize),
     /// A label in the side panel.
     Label(String),
     /// A button that does what a command does.
@@ -237,6 +370,8 @@ struct Placed {
 
 pub struct Ui {
     theme: Theme,
+    /// What the vault has said of the colours, which `theme` was made from.
+    colours: Colours,
     scale: f32,
     width: f32,
     height: f32,
@@ -309,6 +444,12 @@ pub struct Ui {
     /// The rows of the body that are not lines of the note, in order: the
     /// room, and what code printed that is shown without being in the note.
     extras: Vec<usize>,
+    /// The panel of the conversation with an agent: where it is across the
+    /// window, how far back its conversation is scrolled, and its text.
+    agent_left: f32,
+    agent_width: f32,
+    agent_scroll: f32,
+    agent_text: Vec<(Buffer, Placed)>,
     /// The last picture shown of a piece being edited, and which piece (the
     /// note, its first line, and where in the line it starts): shown until
     /// the picture of what it has become is made.
@@ -350,6 +491,7 @@ impl Ui {
         let small = Metrics::new(13.0, 18.0);
         let mut ui = Ui {
             theme: Theme::dark(),
+            colours: Colours::default(),
             scale,
             width: width as f32,
             height: height as f32,
@@ -389,6 +531,10 @@ impl Ui {
             edges: None,
             room: None,
             extras: Vec::new(),
+            agent_left: 0.0,
+            agent_width: 0.0,
+            agent_scroll: 0.0,
+            agent_text: Vec::new(),
             last_preview: None,
             float_quads: Vec::new(),
             float_images: Vec::new(),
@@ -564,7 +710,9 @@ impl Ui {
 
     /// The part of the window the note's text may draw into.
     fn body_clip(&self) -> [f32; 4] {
-        let right = if self.preview_width > 0.0 {
+        let right = if self.agent_width > 0.0 {
+            self.agent_left
+        } else if self.preview_width > 0.0 {
             self.preview_left
         } else {
             self.width
@@ -575,6 +723,20 @@ impl Ui {
             right,
             self.body_top + self.body_height,
         ]
+    }
+
+    /// Whether a point across the window is over the conversation with an
+    /// agent.
+    pub fn over_agent(&self, x: f32) -> bool {
+        self.agent_width > 0.0 && x >= self.agent_left
+    }
+
+    /// Scroll the conversation by lines of text: back to what was said
+    /// earlier, or on to the latest.
+    pub fn scroll_agent(&mut self, lines: isize) {
+        // Held within what there is at the next layout.
+        let by = lines as f32 * self.small_line_px();
+        self.agent_scroll = (self.agent_scroll - by).max(0.0);
     }
 
     /// Whether a point across the window is over the preview of a Typst
@@ -625,6 +787,12 @@ impl Ui {
         } else {
             view.font
         };
+        // The colours it is to be shown in.
+        if self.colours != *view.theme {
+            self.colours = view.theme.clone();
+            self.theme = Theme::of(&self.colours);
+            self.body_key = None;
+        }
         let size = view.font_size.clamp(8.0, 48.0);
         if self.font != font || self.font_size != size {
             self.font = font.to_owned();
@@ -646,10 +814,23 @@ impl Ui {
             None => 0.0,
         };
 
-        // A Typst note shares the window with its typeset pages.
+        // The conversation with an agent has the right-hand side of the
+        // window, where there is room for it beside the note.
+        let free = self.width - self.side_width;
+        self.agent_width = match view.agent {
+            Some(_) if free >= 520.0 * self.scale => (free * 0.4)
+                .clamp(300.0 * self.scale, 520.0 * self.scale)
+                .round(),
+            _ => 0.0,
+        };
+        self.agent_left = self.width - self.agent_width;
+
+        // A Typst note shares the window with its typeset pages, unless an
+        // agent has that side of it.
         let typst_note = view.path.ends_with(".typ");
-        let beside = self.width - self.side_width;
-        self.preview_width = if typst_note && view.preview && beside >= 480.0 * self.scale {
+        let beside = free - self.agent_width;
+        let pages = typst_note && view.preview && self.agent_width == 0.0;
+        self.preview_width = if pages && beside >= 480.0 * self.scale {
             (beside / 2.0).round()
         } else {
             0.0
@@ -760,6 +941,7 @@ impl Ui {
             self.mark_spelling(speller, typing);
         }
         self.mark_problems(view.problems, typst_note.then_some(view.path));
+        self.mark_others(&view.others);
         self.layout_preview(fonts, editor, view.path, status_height);
 
         let last_shown = self.top_line + self.lines.len().saturating_sub(1);
@@ -770,9 +952,11 @@ impl Ui {
             self.range_quads(editor.rope(), start, end, self.theme.selection, true);
         }
 
+        // (While the keys are an agent's, the note has no cursor to show.)
         if let Some(caret) = caret
             && editor.prompt().is_none()
             && matches!(view.overlay, Overlay::None)
+            && !view.agent.is_some_and(|talk| talk.focused)
         {
             let block = editor.mode() != Mode::Insert;
             let width = match (block, caret.glyph_width) {
@@ -812,6 +996,8 @@ impl Ui {
             pad,
             status_height,
         );
+
+        self.layout_agent(fonts, view.agent, status_height);
 
         self.overlay_quads.clear();
         self.overlay_images.clear();
@@ -1531,22 +1717,13 @@ impl Ui {
     /// or why it has none, on a panel that marks it as a look at the piece
     /// and not part of the note. `at` is where the room's row is.
     fn fill_room(&mut self, at: Option<(f32, f32)>) {
+        let clip = self.body_clip();
         let (Some(room), Some((row_top, row_height))) = (self.room.as_mut(), at) else {
             return;
         };
         let scale = self.scale;
         let inner = (8.0 * scale).round();
         let border = scale.round().max(1.0);
-        let clip = [
-            self.side_width,
-            self.body_top,
-            if self.preview_width > 0.0 {
-                self.preview_left
-            } else {
-                self.width
-            },
-            self.body_top + self.body_height,
-        ];
         let content = match (&room.picture, &room.message) {
             (Some(picture), _) => (picture.width as f32, picture.height as f32),
             (None, Some((buffer, _))) => {
@@ -1726,6 +1903,30 @@ impl Ui {
                         },
                     });
                 }
+            }
+        }
+    }
+
+    /// A bar in the margin beside the lines that another writer has lately
+    /// changed.
+    fn mark_others(&mut self, others: &[(usize, usize)]) {
+        let (left, top, scale) = (self.body_left, self.body_top, self.scale);
+        let x = (left - 16.0 * scale).round();
+        for run in self.body.layout_runs() {
+            let Some(line) = self.line_of(run.line_i) else {
+                continue;
+            };
+            if others
+                .iter()
+                .any(|(first, last)| (*first..=*last).contains(&line))
+            {
+                self.quads.push(Quad {
+                    x,
+                    y: top + run.line_top,
+                    w: (3.0 * scale).round(),
+                    h: run.line_height,
+                    color: self.theme.mode_visual,
+                });
             }
         }
     }
@@ -2655,6 +2856,269 @@ impl Ui {
         }
     }
 
+    /// The conversation with an agent, in a panel down the right-hand side:
+    /// what it is and whether it is busy, what it means to do, what was said
+    /// and done, what it is asking leave for, and what is being typed to it.
+    fn layout_agent(&mut self, fonts: &mut FontSystem, talk: Option<&Talk>, status_height: f32) {
+        self.agent_text.clear();
+        let Some(talk) = talk.filter(|_| self.agent_width > 0.0) else {
+            return;
+        };
+        let scale = self.scale;
+        let (left, width) = (self.agent_left, self.agent_width);
+        let top = self.tab_bar_height;
+        let height = self.height - top - status_height;
+        let border = scale.round().max(1.0);
+        let inner = (12.0 * scale).round();
+        let font_px = self.small_px();
+        let line_px = (self.small_line_px() + 2.0 * scale).round();
+        let metrics = Metrics::new(font_px, line_px);
+        let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
+        let bold = attrs.clone().weight(Weight::BOLD);
+        let (ink, dim, accent, warning) = (
+            self.theme.text,
+            self.theme.dim,
+            self.theme.accent,
+            self.theme.warning,
+        );
+        let (good, bad) = (self.theme.code, self.theme.error);
+        let text_left = left + inner;
+        let text_width = (width - 2.0 * inner).max(line_px);
+        let whole = [left + border, top, left + width, top + height];
+
+        self.quads.push(Quad {
+            x: left,
+            y: top,
+            w: width,
+            h: height,
+            color: self.theme.status_background,
+        });
+        self.quads.push(Quad {
+            x: left,
+            y: top,
+            w: border,
+            h: height,
+            color: self.theme.panel_border,
+        });
+        self.chrome_targets.push((whole, Target::Agent));
+
+        // Text laid out to the panel's width, with how tall it came out.
+        let lay = |fonts: &mut FontSystem, lines: Vec<BufferLine>| {
+            let mut buffer = Buffer::new(fonts, metrics);
+            let wrap = Wrap::WordOrGlyph;
+            set_lines(&mut buffer, fonts, metrics, Some(text_width), wrap, lines);
+            let tall: f32 = buffer.layout_runs().map(|run| run.line_height).sum();
+            (buffer, tall)
+        };
+
+        // Along the top: what it is, and whether it is busy.
+        let (state, state_ink) = match talk.status {
+            Status::Starting => ("starting\u{2026}", dim),
+            Status::Ready => ("ready", dim),
+            Status::Working => ("working\u{2026}", accent),
+            Status::Stopped => ("not running", warning),
+        };
+        let header = format!("{}   {state}", talk.agent);
+        let named = talk.agent.len();
+        let spans = [(0..named, ink), (named..header.len(), state_ink)];
+        let (buffer, tall) = lay(fonts, vec![styled_line(header, &bold, &spans)]);
+        let mut above = (top + inner * 0.8).round();
+        let placed = |y: f32, clip: [f32; 4]| Placed {
+            x: text_left,
+            y,
+            clip,
+        };
+        self.agent_text.push((buffer, placed(above, whole)));
+        above += tall + (inner * 0.5).round();
+
+        // Under that: what it means to do, a step at a time.
+        if !talk.plan.is_empty() {
+            let steps = talk.plan.iter().take(8).map(|(step, status)| {
+                let (mark, color) = match status.as_str() {
+                    "completed" => ("\u{25a3}", good),
+                    "in_progress" => ("\u{25b8}", accent),
+                    _ => ("\u{25a1}", dim),
+                };
+                let text = format!("{mark} {step}");
+                let spans = [(0..mark.len(), color), (mark.len()..text.len(), dim)];
+                styled_line(text, &attrs, &spans)
+            });
+            let (buffer, tall) = lay(fonts, steps.collect());
+            self.agent_text.push((buffer, placed(above, whole)));
+            above += tall + (inner * 0.5).round();
+        }
+
+        // Along the bottom: what is being typed to it.
+        let (typed, typed_ink) = match (talk.input.is_empty(), talk.focused) {
+            (true, true) => (
+                "Say something. Enter sends it; Esc goes back to the note.",
+                dim,
+            ),
+            (true, false) => ("Click here, or press Space A, to say something.", dim),
+            (false, _) => (talk.input.as_str(), ink),
+        };
+        let line = format!("> {typed}");
+        let spans = [(0..2, accent), (2..line.len(), typed_ink)];
+        let (buffer, tall) = lay(fonts, vec![styled_line(line, &attrs, &spans)]);
+        let mut below = (top + height - inner - tall).round();
+        self.quads.push(Quad {
+            x: left + border,
+            y: below - inner * 0.5,
+            w: width - border,
+            h: tall + inner * 1.5,
+            color: match talk.focused {
+                true => self.theme.panel_selected,
+                false => self.theme.panel,
+            },
+        });
+        if talk.focused && talk.asking.is_none() {
+            // A caret: after what is typed, or at the start of the hint.
+            let last = buffer.layout_runs().last();
+            let (x, y) = match (last, talk.input.is_empty()) {
+                (Some(run), false) => (run.line_w, run.line_top),
+                _ => (2.0 * ADVANCE_EM * font_px, 0.0),
+            };
+            self.quads.push(Quad {
+                x: text_left + x,
+                y: below + y + line_px * 0.1,
+                w: (2.0 * scale).round(),
+                h: line_px * 0.8,
+                color: accent,
+            });
+        }
+        self.agent_text.push((buffer, placed(below, whole)));
+        below -= inner;
+
+        // Above that, when it asks leave for something: what for, and the
+        // answers there are, each of which can be clicked.
+        if let Some(asking) = &talk.asking {
+            let mut lines = Vec::new();
+            let question = format!("{}?", asking.title);
+            let spans = [(0..question.len(), warning)];
+            lines.push(styled_line(question, &bold, &spans));
+            for (index, choice) in asking.choices.iter().enumerate() {
+                let text = format!("  {}  {}", index + 1, choice.name);
+                let numbered = text.len() - choice.name.len();
+                let spans = [(0..numbered, accent), (numbered..text.len(), ink)];
+                lines.push(styled_line(text, &attrs, &spans));
+            }
+            let hint = "y allows, n refuses, Esc leaves it".to_owned();
+            let spans = [(0..hint.len(), dim)];
+            lines.push(styled_line(hint, &attrs, &spans));
+            let (buffer, tall) = lay(fonts, lines);
+            let y = (below - tall - inner * 0.5).round();
+            self.quads.push(Quad {
+                x: left + border,
+                y: y - inner * 0.5,
+                w: width - border,
+                h: tall + inner,
+                color: self.theme.panel,
+            });
+            // Each answer is on a row of its own, under the question.
+            let rows: Vec<(usize, f32, f32)> = buffer
+                .layout_runs()
+                .map(|run| (run.line_i, run.line_top, run.line_height))
+                .collect();
+            for (index, _) in asking.choices.iter().enumerate() {
+                let of_it = rows.iter().filter(|(line, ..)| *line == index + 1);
+                let Some(first) = of_it
+                    .clone()
+                    .map(|(_, row_top, _)| y + row_top)
+                    .reduce(f32::min)
+                else {
+                    continue;
+                };
+                let last = of_it
+                    .map(|(_, row_top, tall)| y + row_top + tall)
+                    .fold(first, f32::max);
+                let rect = [left + border, first, left + width, last];
+                if self.pointed(&rect) {
+                    self.quads.push(Quad {
+                        x: rect[0],
+                        y: rect[1],
+                        w: rect[2] - rect[0],
+                        h: rect[3] - rect[1],
+                        color: self.theme.panel_selected,
+                    });
+                }
+                self.chrome_targets.push((rect, Target::AgentChoice(index)));
+            }
+            self.agent_text.push((buffer, placed(y, whole)));
+            below = y - inner;
+        }
+
+        // Between: what was said and done, the latest at the bottom.
+        let mut lines: Vec<BufferLine> = Vec::new();
+        let said = talk.entries.len().saturating_sub(200);
+        for entry in &talk.entries[said..] {
+            if !lines.is_empty() {
+                lines.push(styled_line(String::new(), &attrs, &[]));
+            }
+            let mut plain = |text: &str, color: Rgba, lead: &str| {
+                for (index, line) in text.trim_end().split('\n').enumerate() {
+                    let lead = if index == 0 { lead } else { "" };
+                    let text = format!("{lead}{}", line.trim_end_matches('\r'));
+                    let spans = [(0..lead.len(), accent), (lead.len()..text.len(), color)];
+                    lines.push(styled_line(text, &attrs, &spans));
+                }
+            };
+            match entry {
+                Entry::You(text) => plain(text, ink, "\u{203a} "),
+                Entry::Agent(text) => plain(text, ink, ""),
+                Entry::Thought(text) => plain(text, dim, ""),
+                Entry::Note(text) => plain(text, warning, ""),
+                Entry::Tool {
+                    title,
+                    status,
+                    paths,
+                    ..
+                } => {
+                    let (mark, color) = match status.as_str() {
+                        "completed" => ("\u{25a3}", good),
+                        "failed" => ("\u{25a3}", bad),
+                        "in_progress" => ("\u{25b8}", accent),
+                        _ => ("\u{25a1}", dim),
+                    };
+                    let files: Vec<&str> = paths
+                        .iter()
+                        .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path))
+                        .filter(|file| !title.contains(file))
+                        .collect();
+                    let mut text = format!("{mark} {title}");
+                    if !files.is_empty() {
+                        text.push_str(&format!("  ({})", files.join(", ")));
+                    }
+                    if status == "failed" {
+                        text.push_str("  failed");
+                    }
+                    let spans = [(0..mark.len(), color), (mark.len()..text.len(), dim)];
+                    lines.push(styled_line(text, &attrs, &spans));
+                }
+            }
+        }
+        if lines.is_empty() {
+            let text = match talk.status {
+                Status::Starting => "Starting the agent\u{2026}",
+                _ => "Nothing has been said yet.",
+            };
+            lines.push(styled_line(
+                text.to_owned(),
+                &attrs,
+                &[(0..text.len(), dim)],
+            ));
+        }
+        let (buffer, tall) = lay(fonts, lines);
+        let room = (below - above).max(line_px);
+        // Scrolled back by no more than there is to scroll back through.
+        self.agent_scroll = self.agent_scroll.clamp(0.0, (tall - room).max(0.0)).round();
+        let y = match tall <= room {
+            true => above,
+            false => below - tall + self.agent_scroll,
+        };
+        let clip = [left + border, above, left + width, below];
+        self.agent_text.push((buffer, placed(y.round(), clip)));
+    }
+
     /// The Space menu: a strip above the status line listing each quick
     /// action beside the key that runs it. Each can be clicked too.
     fn layout_menu(&mut self, fonts: &mut FontSystem, menu: &Menu, pad: f32, status_height: f32) {
@@ -3132,6 +3596,7 @@ impl Ui {
             clip: beside,
             color: self.theme.dim,
         }));
+        base.extend(placed(&self.agent_text));
         if let Some(Room {
             message: Some((buffer, placed)),
             ..
@@ -3574,6 +4039,9 @@ mod tests {
             running: None,
             spelling: None,
             completion: None,
+            agent: None,
+            theme: Box::leak(Box::default()),
+            others: Vec::new(),
             problems: &[],
             problem: None,
             outputs: &[],
@@ -4648,5 +5116,60 @@ mod tests {
         let run = ui.body.layout_runs().next().unwrap();
         let (_, _, down) = &ui.gutter[0];
         assert!(*down >= run.line_top - 1.0 && *down < run.line_top + run.line_height);
+    }
+
+    #[test]
+    fn the_colours_are_the_vaults_to_choose() {
+        let (dark, light) = (Theme::dark(), Theme::light());
+        assert_ne!(dark.background, light.background);
+        let written = [
+            ("background", "#fbf7ee"),
+            ("accent", "#B41"),
+            ("text", "not a colour"),
+            ("nothing_by_this_name", "#000000"),
+        ];
+        let colours = Colours {
+            name: "paper".to_owned(),
+            light: true,
+            set: written
+                .iter()
+                .map(|(name, colour)| ((*name).to_owned(), (*colour).to_owned()))
+                .collect(),
+        };
+        let theme = Theme::of(&colours);
+        assert_eq!(theme.background, Rgba::rgb(0xfb, 0xf7, 0xee));
+        assert_eq!(
+            theme.accent,
+            Rgba::rgb(0xbb, 0x44, 0x11),
+            "three digits stand for six"
+        );
+        assert_eq!(
+            theme.text, light.text,
+            "what is not a colour changes nothing"
+        );
+        assert_eq!(
+            theme.heading, light.heading,
+            "the rest is as the set it starts from"
+        );
+        assert_eq!(colour("#12345"), None);
+        assert_eq!(colour("123456"), None);
+
+        // The window is drawn in them, text and all.
+        let mut fonts = fonts();
+        let mut editor = editor_with("# Title\n\nsome words\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 800, 400, 1.0);
+        ui.layout_complete(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert_eq!(ui.scene().background, dark.background);
+        let mut chosen = View {
+            theme: &colours,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut chosen);
+        assert_eq!(ui.scene().background, Rgba::rgb(0xfb, 0xf7, 0xee));
+        assert_eq!(
+            ui.look(),
+            Look::new([40, 42, 46], MATH_PT, ui.font_px() * MATH_SCALE / MATH_PT)
+        );
     }
 }

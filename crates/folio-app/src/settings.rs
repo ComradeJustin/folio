@@ -80,6 +80,20 @@ pub struct Settings {
     pub run_on_open: bool,
     /// The folders shown closed in the side panel.
     pub folded: Vec<String>,
+    /// The colours of the window: `dark`, `light`, or the name of a theme
+    /// of the vault's own, kept in `.folio/themes`.
+    pub theme: String,
+    /// Commands of the vault's own: programs to run on the note, each with
+    /// what it is called and what is done with what it prints.
+    pub commands: Vec<crate::extend::Custom>,
+    /// Which key of the Space menu does what, where that is not as it
+    /// comes: `"x": "toggle-checkbox"`, `"W": "Count words"`.
+    pub keys: BTreeMap<String, String>,
+    /// The agent that is talked to, by its name among `agents`.
+    pub agent: String,
+    /// The agents there are to talk to: what each is called, and the
+    /// command that starts it speaking the Agent Client Protocol.
+    pub agents: Vec<crate::agent::Spec>,
     /// Commands to run code blocks with, by language, in place of the
     /// built-in ones: `"python": "python3.12"`. The code is passed as a file
     /// after the command.
@@ -103,6 +117,11 @@ impl Default for Settings {
             keep_output: true,
             run_on_open: false,
             folded: Vec::new(),
+            theme: "dark".to_owned(),
+            commands: Vec::new(),
+            keys: BTreeMap::new(),
+            agent: "Claude Code".to_owned(),
+            agents: crate::agent::Spec::known(),
             run: BTreeMap::new(),
         }
     }

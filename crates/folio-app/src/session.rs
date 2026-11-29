@@ -73,6 +73,37 @@ impl Session {
         self.client.is_connected()
     }
 
+    /// Find the vault's daemon again after the one this session was using
+    /// went away (the window, or the agent, that was running it closed): the
+    /// one that is there now, or this session's own if there is none. The
+    /// notes that are open stay open, and nothing typed meanwhile is lost.
+    /// Returns whether the session is connected.
+    pub fn reconnect(&mut self) -> bool {
+        if self.client.is_connected() {
+            return true;
+        }
+        let (root, client) = (self.root.clone(), self.client.clone());
+        let started = self.runtime.block_on(async {
+            match client.reconnect(&root).await {
+                Ok(()) => return Ok(None),
+                Err(IpcError::NotRunning(_)) => {}
+                Err(e) => return Err(anyhow::Error::from(e)),
+            }
+            // Nobody is running one: this session does, from now on. (The
+            // process that was may not have let go of the vault yet; the
+            // next try will find out.)
+            let daemon = Daemon::start(&root, DaemonOptions::default())?;
+            client.reconnect(&root).await?;
+            Ok(Some(daemon))
+        });
+        match started {
+            Ok(Some(daemon)) => self.daemon = Some(daemon),
+            Ok(None) => {}
+            Err(e) => tracing::debug!("not connected to the vault again yet: {e:#}"),
+        }
+        self.client.is_connected()
+    }
+
     /// Whether this session is the one running the vault's daemon: the
     /// first to have the vault open.
     pub fn is_host(&self) -> bool {
@@ -117,6 +148,22 @@ impl Session {
     /// Delete a note. The vault keeps it in its trash.
     pub fn delete(&self, id: DocId) -> anyhow::Result<()> {
         Ok(self.runtime.block_on(self.client.delete(id))?)
+    }
+
+    /// Move a folder, with everything in it, to another path. Returns how
+    /// many notes moved.
+    pub fn rename_folder(&self, from: &str, to: &str) -> anyhow::Result<u32> {
+        Ok(self.runtime.block_on(self.client.rename_folder(from, to))?)
+    }
+
+    /// The notes that have been deleted and can be brought back.
+    pub fn trash(&self) -> anyhow::Result<Vec<folio_core::Trashed>> {
+        Ok(self.runtime.block_on(self.client.trash())?)
+    }
+
+    /// Bring a deleted note back. Returns where it is.
+    pub fn restore(&self, id: DocId) -> anyhow::Result<String> {
+        Ok(self.runtime.block_on(self.client.restore(id))?)
     }
 
     /// Move a note to another path in the vault.

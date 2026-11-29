@@ -234,7 +234,9 @@ impl App {
         if let Some(scroll) = self.workspace.take_scroll() {
             screen.ui.scroll(scroll);
         }
-        let typing = self.workspace.tab().editor.wants_text()
+        let talking = (self.workspace.agent()).is_some_and(|talk| talk.focused && !talk.hidden);
+        let typing = talking
+            || self.workspace.tab().editor.wants_text()
             || matches!(
                 self.workspace.overlay(),
                 Overlay::Picker(_) | Overlay::Input(_)
@@ -478,6 +480,8 @@ impl ApplicationHandler<UserEvent> for App {
                             Some(Target::Heading(line)) => workspace.goto_line(line),
                             Some(Target::Note(path)) => workspace.open_path(&path, None),
                             Some(Target::Folder(folder)) => workspace.toggle_folder(&folder),
+                            Some(Target::Agent) => workspace.focus_agent(true),
+                            Some(Target::AgentChoice(choice)) => workspace.agent_choice(choice),
                             Some(Target::Label(label)) => workspace.find_by_label(&label),
                             Some(Target::Command(command)) => {
                                 return workspace.run_command(command);
@@ -529,6 +533,8 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 } else if screen.ui.over_side(self.mouse.0) {
                     screen.ui.scroll_side(lines);
+                } else if screen.ui.over_agent(self.mouse.0) {
+                    screen.ui.scroll_agent(lines);
                 } else if screen.ui.over_preview(self.mouse.0) {
                     screen.ui.scroll_preview(lines);
                 } else {

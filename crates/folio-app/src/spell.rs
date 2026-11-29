@@ -150,6 +150,7 @@ impl Speller {
                 | LineKind::ListItem
                 | LineKind::Task { .. }
                 | LineKind::Quote
+                | LineKind::Table
         );
         if !prose {
             return Vec::new();

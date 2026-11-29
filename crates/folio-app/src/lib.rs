@@ -11,11 +11,14 @@
 //! nothing here knows about pixels or terminals, all of it can be driven and
 //! checked from tests.
 
+pub mod agent;
 pub mod assist;
 pub mod attach;
 pub mod check;
 mod commands;
+pub mod extend;
 pub mod folders;
+pub mod highlight;
 pub mod markdown;
 mod picker;
 pub mod presets;
@@ -23,9 +26,11 @@ pub mod run;
 mod session;
 mod settings;
 pub mod spell;
+pub mod talk;
+pub mod theme;
 mod workspace;
 
-pub use commands::{COMMANDS, Command, CommandInfo, Menu, MenuEntry};
+pub use commands::{Bound, COMMANDS, Command, CommandInfo, Menu, MenuEntry};
 pub use picker::{Button, Item, Picker, PickerKind};
 pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};

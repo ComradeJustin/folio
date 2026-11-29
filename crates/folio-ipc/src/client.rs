@@ -36,7 +36,12 @@ pub struct Client {
 
 struct Inner {
     actor: String,
-    outgoing: mpsc::UnboundedSender<Bytes>,
+    /// Where frames for the daemon go: replaced when the client connects
+    /// again.
+    outgoing: Mutex<mpsc::UnboundedSender<Bytes>>,
+    /// Which connection this is, counting from nothing: a reader that
+    /// belonged to an earlier one has no say over this one.
+    generation: AtomicU64,
     pending: Mutex<HashMap<u64, Reply>>,
     next_id: AtomicU64,
     closed: AtomicBool,
@@ -48,7 +53,7 @@ struct Inner {
     /// as a UI thread.
     runtime: tokio::runtime::Handle,
     /// Dropping this stops the reader task.
-    _alive: oneshot::Sender<()>,
+    alive: Mutex<oneshot::Sender<()>>,
 }
 
 struct NoteState {
@@ -119,7 +124,8 @@ impl Client {
 
         let inner = Arc::new(Inner {
             actor: actor.to_owned(),
-            outgoing,
+            outgoing: Mutex::new(outgoing),
+            generation: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
@@ -127,7 +133,7 @@ impl Client {
             events,
             resync,
             runtime: tokio::runtime::Handle::current(),
-            _alive: alive,
+            alive: Mutex::new(alive),
         });
 
         tokio::spawn(write_loop(codec::writer(write_half), outgoing_rx));
@@ -135,24 +141,74 @@ impl Client {
             Arc::downgrade(&inner),
             codec::reader(read_half),
             alive_rx,
+            0,
         ));
         tokio::spawn(resync_loop(Arc::downgrade(&inner), resync_rx));
 
         let client = Client { inner };
-        match client
-            .request(Request::Hello {
-                client: actor.to_owned(),
-                protocol: PROTOCOL_VERSION,
-            })
-            .await?
-        {
-            Response::Hello { protocol } if protocol == PROTOCOL_VERSION => Ok(client),
+        client.hello().await?;
+        Ok(client)
+    }
+
+    /// Say who this is, and check that both ends speak the same protocol.
+    async fn hello(&self) -> Result<()> {
+        let hello = Request::Hello {
+            client: self.inner.actor.clone(),
+            protocol: PROTOCOL_VERSION,
+        };
+        match self.request(hello).await? {
+            Response::Hello { protocol } if protocol == PROTOCOL_VERSION => Ok(()),
             Response::Hello { protocol } => Err(IpcError::VersionMismatch {
                 ours: PROTOCOL_VERSION,
                 theirs: protocol,
             }),
             _ => Err(IpcError::UnexpectedResponse),
         }
+    }
+
+    /// Connect again, to whatever daemon the vault has now, after the one
+    /// this client was connected to went away. The notes that are open stay
+    /// open, with everything written in them meanwhile: each replica and
+    /// the daemon exchange what the other lacks.
+    pub async fn reconnect(&self, vault_root: &Path) -> Result<()> {
+        let root = std::path::absolute(vault_root)?;
+        let Some(endpoint) = Endpoint::read(&root)? else {
+            return Err(IpcError::NotRunning(root));
+        };
+        let stream = match endpoint.connect().await {
+            Ok(stream) => stream,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(IpcError::NotRunning(root));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let (read_half, write_half) = tokio::io::split(stream);
+        let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+        let (alive, alive_rx) = oneshot::channel();
+        let inner = &self.inner;
+        let generation = inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *inner.outgoing.lock().unwrap() = outgoing;
+        *inner.alive.lock().unwrap() = alive;
+        inner.pending.lock().unwrap().clear();
+        inner.closed.store(false, Ordering::SeqCst);
+        tokio::spawn(write_loop(codec::writer(write_half), outgoing_rx));
+        tokio::spawn(read_loop(
+            Arc::downgrade(inner),
+            codec::reader(read_half),
+            alive_rx,
+            generation,
+        ));
+        self.hello().await?;
+        let open: Vec<DocId> = inner.open.lock().unwrap().keys().copied().collect();
+        for id in open {
+            self.resync(id).await?;
+        }
+        Ok(())
     }
 
     pub fn actor(&self) -> &str {
@@ -225,11 +281,55 @@ impl Client {
             doc,
             to: to.to_owned(),
         })
-        .await
+        .await?;
+        // The daemon tells everyone a moment later; whoever asked knows
+        // already, and should not have to wait to see it.
+        if let Some(state) = self.inner.open.lock().unwrap().get(&doc) {
+            *state.path.lock().unwrap() = to.to_owned();
+        }
+        Ok(())
     }
 
     pub async fn delete(&self, doc: DocId) -> Result<()> {
         self.expect_done(Request::Delete { doc }).await
+    }
+
+    /// Move a folder, with everything in it, to another path. Returns how
+    /// many notes moved.
+    pub async fn rename_folder(&self, from: &str, to: &str) -> Result<u32> {
+        let request = Request::RenameFolder {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        };
+        let Response::Moved { notes } = self.request(request).await? else {
+            return Err(IpcError::UnexpectedResponse);
+        };
+        // As for one note: whoever asked knows where the open ones are now.
+        for state in self.inner.open.lock().unwrap().values() {
+            let mut path = state.path.lock().unwrap();
+            let inside = path.strip_prefix(from).filter(|rest| rest.starts_with('/'));
+            if let Some(rest) = inside {
+                *path = format!("{to}{rest}");
+            }
+        }
+        Ok(notes)
+    }
+
+    /// The notes that have been deleted and can be brought back, the last
+    /// deleted first.
+    pub async fn trash(&self) -> Result<Vec<folio_core::Trashed>> {
+        match self.request(Request::Trash).await? {
+            Response::Trash(notes) => Ok(notes),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Bring a deleted note back. Returns where it is.
+    pub async fn restore(&self, doc: DocId) -> Result<String> {
+        match self.request(Request::Restore { doc }).await? {
+            Response::Restored { path } => Ok(path),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
     }
 
     /// Ask the daemon to write pending changes to disk now.
@@ -291,7 +391,8 @@ impl Client {
 
         // The reader sets `closed` before it fails the pending requests, so
         // checking after registering cannot miss a disconnect.
-        if inner.closed.load(Ordering::SeqCst) || inner.outgoing.send(frame).is_err() {
+        let sent = || inner.outgoing.lock().unwrap().send(frame).is_ok();
+        if inner.closed.load(Ordering::SeqCst) || !sent() {
             inner.pending.lock().unwrap().remove(&id);
             return Err(IpcError::Disconnected);
         }
@@ -374,6 +475,8 @@ impl Inner {
             Event::Renamed { doc, to, .. } => {
                 if let Some(state) = self.open.lock().unwrap().get(doc) {
                     *state.path.lock().unwrap() = to.clone();
+                    // Whoever shows the note shows where it is.
+                    state.bump();
                 }
             }
             Event::Removed { doc, .. } => {
@@ -404,6 +507,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     client: Weak<Inner>,
     mut frames: codec::FrameReader<R>,
     mut client_dropped: oneshot::Receiver<()>,
+    generation: u64,
 ) {
     loop {
         let frame = tokio::select! {
@@ -431,9 +535,17 @@ async fn read_loop<R: AsyncRead + Unpin>(
             }
         }
     }
-    if let Some(inner) = client.upgrade() {
+    // The connection is over; unless the client has made another since, in
+    // which case this one's end is no news.
+    if let Some(inner) = client.upgrade()
+        && inner.generation.load(Ordering::SeqCst) == generation
+    {
         inner.closed.store(true, Ordering::SeqCst);
         inner.pending.lock().unwrap().clear();
+        // Whoever is watching a note hears that something has happened.
+        for state in inner.open.lock().unwrap().values() {
+            state.bump();
+        }
     }
 }
 
@@ -510,6 +622,12 @@ impl Note {
 
     pub async fn append(&self, text: &str) -> Result<()> {
         let update = self.state.doc.append(self.client.actor(), text)?;
+        self.push(update).await
+    }
+
+    /// Replace `len` characters at `pos` with `text`, as one change.
+    pub async fn splice(&self, pos: usize, len: usize, text: &str) -> Result<()> {
+        let update = (self.state.doc).splice(self.client.actor(), pos, len, text)?;
         self.push(update).await
     }
 

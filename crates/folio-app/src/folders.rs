@@ -131,34 +131,6 @@ pub fn create(root: &Path, folder: &str) -> io::Result<()> {
     std::fs::create_dir_all(on_disk(root, folder))
 }
 
-/// Move whatever is still in the folder `from` (pictures, and anything else
-/// that is not a note) to the same place in `to`, and take away what is left
-/// empty. The notes are moved first, by the vault.
-pub fn move_rest(root: &Path, from: &str, to: &str) -> io::Result<()> {
-    fn carry(from: &Path, to: &Path) -> io::Result<()> {
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let target = to.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                std::fs::create_dir_all(&target)?;
-                carry(&entry.path(), &target)?;
-                let _ = std::fs::remove_dir(entry.path());
-            } else if !target.exists() {
-                std::fs::rename(entry.path(), target)?;
-            }
-        }
-        Ok(())
-    }
-    let (source, target) = (on_disk(root, from), on_disk(root, to));
-    if !source.is_dir() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(&target)?;
-    carry(&source, &target)?;
-    remove_empty(root, from);
-    Ok(())
-}
-
 /// Take away a folder and the folders in it, as far as they are empty.
 /// Returns whether the folder itself is gone.
 pub fn remove_empty(root: &Path, folder: &str) -> bool {
@@ -238,24 +210,17 @@ mod tests {
     }
 
     #[test]
-    fn what_is_left_in_a_folder_moves_with_it() {
+    fn only_a_folder_with_nothing_in_it_is_taken_away() {
         let vault = tempfile::tempdir().unwrap();
         let root = vault.path();
-        create(root, "a/pics").unwrap();
-        std::fs::write(root.join("a/pics/one.png"), "1").unwrap();
-        std::fs::write(root.join("a/data.csv"), "2").unwrap();
-        create(root, "a/nothing").unwrap();
+        create(root, "kept/inside").unwrap();
+        std::fs::write(root.join("kept/inside/data.csv"), "1").unwrap();
+        assert!(!remove_empty(root, "kept"));
+        assert!(root.join("kept/inside/data.csv").exists());
 
-        move_rest(root, "a", "b/c").unwrap();
-        assert_eq!(std::fs::read(root.join("b/c/pics/one.png")).unwrap(), b"1");
-        assert_eq!(std::fs::read(root.join("b/c/data.csv")).unwrap(), b"2");
-        assert!(!root.join("a").exists(), "nothing is left behind");
-
-        // A folder with something in it is not taken away; an empty one is.
-        assert!(!remove_empty(root, "b"));
-        assert!(root.join("b/c/data.csv").exists());
         create(root, "gone/inside").unwrap();
         assert!(remove_empty(root, "gone"));
+        assert!(!root.join("gone").exists());
         assert!(!remove_empty(root, ""), "the vault itself stays");
     }
 }

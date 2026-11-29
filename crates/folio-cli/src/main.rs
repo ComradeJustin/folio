@@ -4,6 +4,11 @@
 //! its change, and lets the daemon merge it with whatever else is going on.
 //! That makes the CLI a convenient way for scripts and agents to edit notes
 //! without stepping on an open editor.
+//!
+//! `folio mcp` serves the same vault to agents that speak the Model Context
+//! Protocol.
+
+mod mcp;
 
 use std::{
     io::{IsTerminal, Read},
@@ -27,9 +32,11 @@ struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     vault: Option<PathBuf>,
 
-    /// Name recorded in note history for edits made by this command.
-    #[arg(long = "as", global = true, value_name = "NAME", default_value = "cli")]
-    actor: String,
+    /// Name recorded in note history for edits made by this command. If it
+    /// is not given, edits are recorded as made by `cli`; or, for `mcp`, by
+    /// whatever the agent that connects calls itself.
+    #[arg(long = "as", global = true, value_name = "NAME")]
+    actor: Option<String>,
 
     /// More logging (daemon only).
     #[arg(short, long, global = true)]
@@ -48,6 +55,10 @@ enum Cmd {
     },
     /// Run the vault's daemon in the foreground until Ctrl-C.
     Daemon,
+    /// Serve the vault to an agent over the Model Context Protocol, on
+    /// standard input and output. Runs the vault's daemon itself if nobody
+    /// else is.
+    Mcp,
     /// List notes.
     Ls,
     /// Create a note. Use `-` as the text to read it from standard input.
@@ -81,10 +92,15 @@ enum Cmd {
     },
     /// Replace a note's text with standard input, keeping concurrent edits.
     Write { note: String },
-    /// Move or rename a note.
+    /// Move or rename a note, or a folder with everything in it. Links
+    /// are kept working.
     Mv { note: String, to: String },
-    /// Delete a note.
+    /// Delete a note. It is kept in the trash.
     Rm { note: String },
+    /// List the deleted notes that can be brought back.
+    Trash,
+    /// Bring a deleted note back, by where it was.
+    Restore { note: String },
     /// Print a note every time it changes.
     Watch { note: String },
     /// Show who changed a note and when.
@@ -120,8 +136,10 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Cmd::Init { .. } => unreachable!("handled above"),
         Cmd::Daemon => run_daemon(&root, cli.verbose).await,
+        Cmd::Mcp => mcp::serve(root, cli.actor).await,
         command => {
-            let client = Client::connect(&root, &cli.actor).await?;
+            let actor = cli.actor.as_deref().unwrap_or("cli");
+            let client = Client::connect(&root, actor).await?;
             run_client(&client, command).await
         }
     }
@@ -164,7 +182,7 @@ async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
 
 async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
     match command {
-        Cmd::Init { .. } | Cmd::Daemon => unreachable!("handled by main"),
+        Cmd::Init { .. } | Cmd::Daemon | Cmd::Mcp => unreachable!("handled by main"),
         Cmd::Ls => {
             for note in client.list().await? {
                 println!("{}", note.path);
@@ -204,9 +222,30 @@ async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
             client.open(&note).await?.set_text(&text).await?;
             client.flush().await?;
         }
-        Cmd::Mv { note, to } => {
-            let id = client.open(&note).await?.id();
-            client.rename(id, &to).await?;
+        Cmd::Mv { note, to } => match folio_core::NotePath::parse(&note) {
+            Ok(_) => {
+                let id = client.open(&note).await?.id();
+                client.rename(id, &to).await?;
+            }
+            // Not a note's name: a folder's.
+            Err(_) => {
+                let (from, to) = (note.trim_matches('/'), to.trim_matches('/'));
+                let moved = client.rename_folder(from, to).await?;
+                println!("{moved} notes moved");
+            }
+        },
+        Cmd::Trash => {
+            for note in client.trash().await? {
+                let when = note.deleted.map_or("?".to_owned(), format_utc);
+                println!("{when}  {}", note.path);
+            }
+        }
+        Cmd::Restore { note } => {
+            let deleted = client.trash().await?;
+            let Some(found) = deleted.iter().find(|deleted| deleted.path == note) else {
+                bail!("nothing in the trash was at {note}");
+            };
+            println!("{}", client.restore(found.id).await?);
         }
         Cmd::Rm { note } => {
             let id = client.open(&note).await?.id();
