@@ -1,0 +1,292 @@
+//! `folio`: run a vault's daemon, and talk to it from the command line.
+//!
+//! Every editing command is an ordinary client: it holds a replica, applies
+//! its change, and lets the daemon merge it with whatever else is going on.
+//! That makes the CLI a convenient way for scripts and agents to edit notes
+//! without stepping on an open editor.
+
+use std::{
+    io::{IsTerminal, Read},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use folio_core::Vault;
+use folio_daemon::{Daemon, Options};
+use folio_ipc::{Client, Event, Note};
+
+#[derive(Parser)]
+#[command(
+    name = "folio",
+    version,
+    about = "Keyboard-first notes with conflict-free editing"
+)]
+struct Cli {
+    /// Vault directory. Defaults to the nearest enclosing vault.
+    #[arg(long, global = true, value_name = "DIR")]
+    vault: Option<PathBuf>,
+
+    /// Name recorded in note history for edits made by this command.
+    #[arg(long = "as", global = true, value_name = "NAME", default_value = "cli")]
+    actor: String,
+
+    /// More logging (daemon only).
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Turn a directory into a vault.
+    Init {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Run the vault's daemon in the foreground until Ctrl-C.
+    Daemon,
+    /// List notes.
+    Ls,
+    /// Create a note. Use `-` as the text to read it from standard input.
+    New {
+        note: String,
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Print a note.
+    Cat { note: String },
+    /// Add text to the end of a note.
+    Append {
+        note: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Insert text at a character position.
+    Insert {
+        note: String,
+        pos: usize,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Replace every occurrence of one string with another.
+    Replace {
+        note: String,
+        #[arg(allow_hyphen_values = true)]
+        from: String,
+        #[arg(allow_hyphen_values = true)]
+        to: String,
+    },
+    /// Replace a note's text with standard input, keeping concurrent edits.
+    Write { note: String },
+    /// Move or rename a note.
+    Mv { note: String, to: String },
+    /// Delete a note.
+    Rm { note: String },
+    /// Print a note every time it changes.
+    Watch { note: String },
+    /// Show who changed a note and when.
+    Log { note: String },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    if let Cmd::Init { dir } = &cli.command {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+        Vault::init(dir)?;
+        println!(
+            "Initialised vault in {}",
+            std::path::absolute(dir)?.display()
+        );
+        return Ok(());
+    }
+
+    let root = vault_root(cli.vault.as_deref())?;
+    match cli.command {
+        Cmd::Init { .. } => unreachable!("handled above"),
+        Cmd::Daemon => run_daemon(&root, cli.verbose).await,
+        command => {
+            let client = Client::connect(&root, &cli.actor).await?;
+            run_client(&client, command).await
+        }
+    }
+}
+
+fn vault_root(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
+    match explicit {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => {
+            let cwd = std::env::current_dir()?;
+            Vault::find_root(&cwd).with_context(|| {
+                format!(
+                    "{} is not inside a vault; run `folio init` or pass --vault",
+                    cwd.display()
+                )
+            })
+        }
+    }
+}
+
+async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
+    let level = if verbose {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::INFO
+    };
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .init();
+
+    let daemon = Daemon::start(root, Options::default())?;
+    tracing::info!(endpoint = %daemon.endpoint(), "listening; press Ctrl-C to stop");
+    tokio::signal::ctrl_c().await?;
+    tracing::info!("shutting down");
+    daemon.shutdown().await;
+    Ok(())
+}
+
+async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
+    match command {
+        Cmd::Init { .. } | Cmd::Daemon => unreachable!("handled by main"),
+        Cmd::Ls => {
+            for note in client.list().await? {
+                println!("{}", note.path);
+            }
+        }
+        Cmd::New { note, text } => {
+            let text = if text == "-" { read_stdin()? } else { text };
+            client.create(&note, &text).await?;
+        }
+        Cmd::Cat { note } => print!("{}", client.open(&note).await?.text()),
+        Cmd::Append { note, text } => {
+            client.open(&note).await?.append(&text).await?;
+            client.flush().await?;
+        }
+        Cmd::Insert { note, pos, text } => {
+            let note = client.open(&note).await?;
+            if pos > note.len_chars() {
+                bail!(
+                    "position {pos} is past the end of the note ({} characters)",
+                    note.len_chars()
+                );
+            }
+            note.insert(pos, &text).await?;
+            client.flush().await?;
+        }
+        Cmd::Replace { note, from, to } => {
+            let note = client.open(&note).await?;
+            let before = note.text();
+            if !before.contains(&from) {
+                bail!("{from:?} does not occur in {}", note.path());
+            }
+            note.set_text(&before.replace(&from, &to)).await?;
+            client.flush().await?;
+        }
+        Cmd::Write { note } => {
+            let text = read_stdin()?;
+            client.open(&note).await?.set_text(&text).await?;
+            client.flush().await?;
+        }
+        Cmd::Mv { note, to } => {
+            let id = client.open(&note).await?.id();
+            client.rename(id, &to).await?;
+        }
+        Cmd::Rm { note } => {
+            let id = client.open(&note).await?.id();
+            client.delete(id).await?;
+        }
+        Cmd::Watch { note } => watch(client, client.open(&note).await?).await?,
+        Cmd::Log { note } => {
+            for change in client.open(&note).await?.history()? {
+                println!(
+                    "{}  {:<16} {:>5} ops  replica {:016x}",
+                    format_utc(change.timestamp),
+                    change.actor.as_deref().unwrap_or("?"),
+                    change.ops,
+                    change.peer,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn watch(client: &Client, note: Note) -> anyhow::Result<()> {
+    let mut changes = note.changes();
+    let mut events = client.events();
+    let mut shown = None;
+    loop {
+        let text = note.text();
+        if shown.as_ref() != Some(&text) {
+            println!("--- {} ---", note.path());
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+            shown = Some(text);
+        }
+        tokio::select! {
+            changed = changes.changed() => changed?,
+            event = events.recv() => {
+                if let Ok(Event::Renamed { doc, to, .. }) = event
+                    && doc == note.id() {
+                        println!("--- moved to {to} ---");
+                    }
+            }
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
+        if note.is_removed() {
+            println!("--- deleted ---");
+            return Ok(());
+        }
+    }
+}
+
+fn read_stdin() -> anyhow::Result<String> {
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .context("standard input is not valid UTF-8 text")?;
+    Ok(text)
+}
+
+/// Seconds since the Unix epoch as `YYYY-MM-DD HH:MM:SSZ`.
+fn format_utc(timestamp: i64) -> String {
+    let days = timestamp.div_euclid(86_400);
+    let secs = timestamp.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_utc;
+
+    #[test]
+    fn formats_known_instants() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29 00:00:00Z");
+        assert_eq!(format_utc(1_795_904_103), "2026-11-28 22:15:03Z");
+    }
+}

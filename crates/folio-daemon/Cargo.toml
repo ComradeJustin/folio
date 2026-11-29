@@ -1,0 +1,18 @@
+[package]
+name = "folio-daemon"
+description = "The per-vault daemon: owns every document, serves clients, watches the filesystem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-core.workspace = true
+folio-ipc.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+notify.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

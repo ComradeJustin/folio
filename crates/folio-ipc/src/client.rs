@@ -1,0 +1,498 @@
+use std::{
+    collections::HashMap,
+    io,
+    path::Path,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use folio_core::{ChangeInfo, DocId, NoteDoc, NoteInfo};
+use futures::{SinkExt, StreamExt};
+use serde_bytes::ByteBuf;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{broadcast, mpsc, oneshot, watch},
+};
+use tokio_util::bytes::Bytes;
+
+use crate::{
+    IpcError, Result, codec,
+    proto::{
+        Event, NoteRef, PROTOCOL_VERSION, Request, RequestFrame, Response, ServerFrame, WireError,
+    },
+    transport::Endpoint,
+};
+
+type Reply = oneshot::Sender<Result<Response, WireError>>;
+
+/// A connection to a vault's daemon. Cheap to clone; the connection closes
+/// when the last clone and every [`Note`] made from it are dropped.
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    actor: String,
+    outgoing: mpsc::UnboundedSender<Bytes>,
+    pending: Mutex<HashMap<u64, Reply>>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+    open: Mutex<HashMap<DocId, Arc<NoteState>>>,
+    events: broadcast::Sender<Event>,
+    /// `Some(id)` resynchronises one note, `None` all of them.
+    resync: mpsc::UnboundedSender<Option<DocId>>,
+    /// Dropping this stops the reader task.
+    _alive: oneshot::Sender<()>,
+}
+
+struct NoteState {
+    id: DocId,
+    path: Mutex<String>,
+    doc: NoteDoc,
+    /// Bumped whenever the text may have changed, locally or remotely.
+    changed: watch::Sender<u64>,
+    removed: AtomicBool,
+}
+
+impl NoteState {
+    fn bump(&self) {
+        self.changed.send_modify(|n| *n += 1);
+    }
+}
+
+impl Client {
+    /// Connect to the daemon of the vault at `vault_root`. `actor` is the
+    /// name recorded in note history for edits made through this connection.
+    pub async fn connect(vault_root: &Path, actor: &str) -> Result<Client> {
+        let root = std::path::absolute(vault_root)?;
+        let Some(endpoint) = Endpoint::read(&root)? else {
+            return Err(IpcError::NotRunning(root));
+        };
+        let stream = match endpoint.connect().await {
+            Ok(stream) => stream,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(IpcError::NotRunning(root));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Self::over(stream, actor).await
+    }
+
+    /// Speak the protocol over an already-established byte stream.
+    pub async fn over<S>(stream: S, actor: &str) -> Result<Client>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (read_half, write_half) = tokio::io::split(stream);
+        let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+        let (resync, resync_rx) = mpsc::unbounded_channel();
+        let (alive, alive_rx) = oneshot::channel();
+        let (events, _) = broadcast::channel(256);
+
+        let inner = Arc::new(Inner {
+            actor: actor.to_owned(),
+            outgoing,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            open: Mutex::new(HashMap::new()),
+            events,
+            resync,
+            _alive: alive,
+        });
+
+        tokio::spawn(write_loop(codec::writer(write_half), outgoing_rx));
+        tokio::spawn(read_loop(
+            Arc::downgrade(&inner),
+            codec::reader(read_half),
+            alive_rx,
+        ));
+        tokio::spawn(resync_loop(Arc::downgrade(&inner), resync_rx));
+
+        let client = Client { inner };
+        match client
+            .request(Request::Hello {
+                client: actor.to_owned(),
+                protocol: PROTOCOL_VERSION,
+            })
+            .await?
+        {
+            Response::Hello { protocol } if protocol == PROTOCOL_VERSION => Ok(client),
+            Response::Hello { protocol } => Err(IpcError::VersionMismatch {
+                ours: PROTOCOL_VERSION,
+                theirs: protocol,
+            }),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.inner.actor
+    }
+
+    /// Notes being created, renamed and removed, by anyone.
+    pub fn events(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    pub async fn list(&self) -> Result<Vec<NoteInfo>> {
+        match self.request(Request::List).await? {
+            Response::Notes(notes) => Ok(notes),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn create(&self, path: &str, text: &str) -> Result<DocId> {
+        match self
+            .request(Request::Create {
+                path: path.to_owned(),
+                text: text.to_owned(),
+            })
+            .await?
+        {
+            Response::Created { doc } => Ok(doc),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Open a note by path and keep a live replica of it.
+    pub async fn open(&self, path: &str) -> Result<Note> {
+        self.open_ref(NoteRef::Path(path.to_owned())).await
+    }
+
+    pub async fn open_id(&self, id: DocId) -> Result<Note> {
+        self.open_ref(NoteRef::Id(id)).await
+    }
+
+    async fn open_ref(&self, note: NoteRef) -> Result<Note> {
+        // A fresh replica has seen nothing; if this note is already open the
+        // daemon just sends everything again, which is harmless.
+        let Response::Opened { doc, .. } = self
+            .request(Request::Open {
+                note,
+                version: ByteBuf::new(),
+            })
+            .await?
+        else {
+            return Err(IpcError::UnexpectedResponse);
+        };
+        // The reader task created the replica when it saw the response.
+        let state = self
+            .inner
+            .open
+            .lock()
+            .unwrap()
+            .get(&doc)
+            .cloned()
+            .ok_or(IpcError::Disconnected)?;
+        Ok(Note {
+            client: self.clone(),
+            state,
+        })
+    }
+
+    pub async fn rename(&self, doc: DocId, to: &str) -> Result<()> {
+        self.expect_done(Request::Rename {
+            doc,
+            to: to.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn delete(&self, doc: DocId) -> Result<()> {
+        self.expect_done(Request::Delete { doc }).await
+    }
+
+    /// Ask the daemon to write pending changes to disk now.
+    pub async fn flush(&self) -> Result<()> {
+        self.expect_done(Request::Flush).await
+    }
+
+    async fn expect_done(&self, request: Request) -> Result<()> {
+        match self.request(request).await? {
+            Response::Done => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    async fn request(&self, body: Request) -> Result<Response> {
+        let inner = &self.inner;
+        let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = codec::encode(&RequestFrame { id, body })?;
+        let (reply, response) = oneshot::channel();
+        inner.pending.lock().unwrap().insert(id, reply);
+
+        // The reader sets `closed` before it fails the pending requests, so
+        // checking after registering cannot miss a disconnect.
+        if inner.closed.load(Ordering::SeqCst) || inner.outgoing.send(frame).is_err() {
+            inner.pending.lock().unwrap().remove(&id);
+            return Err(IpcError::Disconnected);
+        }
+        match response.await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(IpcError::Disconnected),
+        }
+    }
+
+    /// Exchange whatever this replica and the daemon are missing from each
+    /// other. Used after dropped events and after a push the daemon could not
+    /// apply yet.
+    async fn resync(&self, id: DocId) -> Result<()> {
+        let Some(state) = self.inner.open.lock().unwrap().get(&id).cloned() else {
+            return Ok(());
+        };
+        let version = ByteBuf::from(state.doc.version());
+        let Response::Opened {
+            version: theirs, ..
+        } = self
+            .request(Request::Open {
+                note: NoteRef::Id(id),
+                version,
+            })
+            .await?
+        else {
+            return Err(IpcError::UnexpectedResponse);
+        };
+        // The reader task has already imported what we lacked.
+        if state.doc.is_ahead_of(&theirs)? {
+            let update = ByteBuf::from(state.doc.export_since(&theirs)?);
+            self.request(Request::Push { doc: id, update }).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// Runs on the reader task, in stream order, so that updates which follow
+    /// an `Opened` response always find the replica already registered.
+    fn on_opened(&self, id: DocId, path: &str, update: &[u8]) {
+        let state = self
+            .open
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| {
+                Arc::new(NoteState {
+                    id,
+                    path: Mutex::new(path.to_owned()),
+                    doc: NoteDoc::new(),
+                    changed: watch::channel(0).0,
+                    removed: AtomicBool::new(false),
+                })
+            })
+            .clone();
+        *state.path.lock().unwrap() = path.to_owned();
+        if !update.is_empty()
+            && let Err(e) = state.doc.import(update)
+        {
+            tracing::warn!(%id, error = %e, "could not apply the daemon's state");
+        }
+        state.bump();
+    }
+
+    fn on_event(&self, event: Event) {
+        match &event {
+            Event::Update { doc, update } => {
+                let state = self.open.lock().unwrap().get(doc).cloned();
+                if let Some(state) = state {
+                    match state.doc.import(update) {
+                        Ok(outcome) if !outcome.pending => {}
+                        // Something this update builds on never reached us.
+                        _ => drop(self.resync.send(Some(*doc))),
+                    }
+                    state.bump();
+                }
+                return;
+            }
+            Event::Renamed { doc, to, .. } => {
+                if let Some(state) = self.open.lock().unwrap().get(doc) {
+                    *state.path.lock().unwrap() = to.clone();
+                }
+            }
+            Event::Removed { doc, .. } => {
+                if let Some(state) = self.open.lock().unwrap().remove(doc) {
+                    state.removed.store(true, Ordering::SeqCst);
+                    state.bump();
+                }
+            }
+            Event::Resync => drop(self.resync.send(None)),
+            Event::Created { .. } => {}
+        }
+        let _ = self.events.send(event);
+    }
+}
+
+async fn write_loop<W: AsyncWrite + Unpin>(
+    mut frames: codec::FrameWriter<W>,
+    mut outgoing: mpsc::UnboundedReceiver<Bytes>,
+) {
+    while let Some(frame) = outgoing.recv().await {
+        if frames.send(frame).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn read_loop<R: AsyncRead + Unpin>(
+    client: Weak<Inner>,
+    mut frames: codec::FrameReader<R>,
+    mut client_dropped: oneshot::Receiver<()>,
+) {
+    loop {
+        let frame = tokio::select! {
+            _ = &mut client_dropped => break,
+            frame = frames.next() => frame,
+        };
+        let Some(Ok(bytes)) = frame else { break };
+        let Some(inner) = client.upgrade() else { break };
+        match codec::decode::<ServerFrame>(&bytes) {
+            Ok(ServerFrame::Response { id, result }) => {
+                if let Ok(Response::Opened {
+                    doc, path, update, ..
+                }) = &result
+                {
+                    inner.on_opened(*doc, path, update);
+                }
+                if let Some(reply) = inner.pending.lock().unwrap().remove(&id) {
+                    let _ = reply.send(result);
+                }
+            }
+            Ok(ServerFrame::Event(event)) => inner.on_event(event),
+            Err(e) => {
+                tracing::warn!(error = %e, "undecodable frame from the daemon; closing");
+                break;
+            }
+        }
+    }
+    if let Some(inner) = client.upgrade() {
+        inner.closed.store(true, Ordering::SeqCst);
+        inner.pending.lock().unwrap().clear();
+    }
+}
+
+async fn resync_loop(client: Weak<Inner>, mut requests: mpsc::UnboundedReceiver<Option<DocId>>) {
+    while let Some(target) = requests.recv().await {
+        let Some(inner) = client.upgrade() else { break };
+        let client = Client { inner };
+        let ids = match target {
+            Some(id) => vec![id],
+            None => client.inner.open.lock().unwrap().keys().copied().collect(),
+        };
+        for id in ids {
+            if let Err(e) = client.resync(id).await {
+                tracing::warn!(%id, error = %e, "resync failed");
+            }
+        }
+    }
+}
+
+/// A live replica of one note.
+///
+/// Reads are local and instant. Edits apply to the local replica first and
+/// are then sent to the daemon; edits made elsewhere arrive in the background
+/// and merge in. Watch [`Note::changes`] to learn when the text has changed.
+#[derive(Clone)]
+pub struct Note {
+    client: Client,
+    state: Arc<NoteState>,
+}
+
+impl Note {
+    pub fn id(&self) -> DocId {
+        self.state.id
+    }
+
+    /// The note's current path; follows renames.
+    pub fn path(&self) -> String {
+        self.state.path.lock().unwrap().clone()
+    }
+
+    pub fn text(&self) -> String {
+        self.state.doc.text()
+    }
+
+    /// Length in Unicode scalar values, the unit of edit positions.
+    pub fn len_chars(&self) -> usize {
+        self.state.doc.len_chars()
+    }
+
+    /// True once the note has been deleted from the vault.
+    pub fn is_removed(&self) -> bool {
+        self.state.removed.load(Ordering::SeqCst)
+    }
+
+    /// A counter that advances whenever the text may have changed.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.state.changed.subscribe()
+    }
+
+    /// Who changed the note and when, newest first.
+    pub fn history(&self) -> Result<Vec<ChangeInfo>> {
+        Ok(self.state.doc.history()?)
+    }
+
+    pub async fn insert(&self, pos: usize, text: &str) -> Result<()> {
+        let update = self.state.doc.insert(self.client.actor(), pos, text)?;
+        self.push(update).await
+    }
+
+    pub async fn delete(&self, pos: usize, len: usize) -> Result<()> {
+        let update = self.state.doc.delete(self.client.actor(), pos, len)?;
+        self.push(update).await
+    }
+
+    pub async fn append(&self, text: &str) -> Result<()> {
+        let update = self.state.doc.append(self.client.actor(), text)?;
+        self.push(update).await
+    }
+
+    /// Replace the whole text by applying the smallest diff from the current
+    /// text, so concurrent edits elsewhere in the note are kept.
+    pub async fn set_text(&self, text: &str) -> Result<()> {
+        let update = self.state.doc.set_text(self.client.actor(), text)?;
+        self.push(update).await
+    }
+
+    /// Exchange anything this replica and the daemon are missing from each
+    /// other, and wait until that is done.
+    pub async fn sync(&self) -> Result<()> {
+        self.client.resync(self.state.id).await
+    }
+
+    /// Stop receiving updates for this note.
+    pub async fn close(self) -> Result<()> {
+        self.client
+            .inner
+            .open
+            .lock()
+            .unwrap()
+            .remove(&self.state.id);
+        self.client
+            .expect_done(Request::Close { doc: self.state.id })
+            .await
+    }
+
+    async fn push(&self, update: Vec<u8>) -> Result<()> {
+        if update.is_empty() {
+            return Ok(());
+        }
+        self.state.bump();
+        let request = Request::Push {
+            doc: self.state.id,
+            update: ByteBuf::from(update),
+        };
+        match self.client.request(request).await? {
+            Response::Pushed { pending: false } => Ok(()),
+            Response::Pushed { pending: true } => self.client.resync(self.state.id).await,
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+}

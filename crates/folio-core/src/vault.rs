@@ -1,0 +1,878 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    DocId, Error, FS_ACTOR, Hash, ImportOutcome, NoteDoc, NotePath, Result,
+    error::IoContext,
+    fsutil::{atomic_write, from_hex, hash_bytes, to_hex},
+    manifest::Manifest,
+    note::ChangeInfo,
+    path::{is_hidden, relative_slash_path},
+};
+
+/// Name of the sidecar directory at the vault root.
+pub const SIDECAR_DIR: &str = ".folio";
+
+/// A note known to the vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteInfo {
+    pub id: DocId,
+    pub path: NotePath,
+}
+
+/// Something that happened to the vault that other replicas need to hear
+/// about. Collected by [`Vault`] and drained with [`Vault::take_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultEvent {
+    /// The filesystem changed a note; `update` carries the edit.
+    Updated {
+        id: DocId,
+        update: Vec<u8>,
+    },
+    Created {
+        id: DocId,
+        path: NotePath,
+    },
+    Renamed {
+        id: DocId,
+        from: NotePath,
+        to: NotePath,
+    },
+    Removed {
+        id: DocId,
+        path: NotePath,
+    },
+}
+
+/// What a note's file is known to contain: its hash, and the CRDT version that
+/// produced exactly that content. This is the merge base for anything that
+/// edits the file behind our back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Projection {
+    hash: Hash,
+    frontiers: Vec<u8>,
+}
+
+/// On-disk form of a [`Projection`], plus the note's path so that a trashed
+/// document can be recognised if its file comes back.
+#[derive(Serialize, Deserialize)]
+struct MetaFile {
+    path: String,
+    hash: String,
+    frontiers: String,
+}
+
+struct Loaded {
+    doc: NoteDoc,
+    /// `None` only when the file does not exist yet.
+    disk: Option<Projection>,
+    snapshot_stale: bool,
+    meta_stale: bool,
+}
+
+struct TrashEntry {
+    id: DocId,
+    path: String,
+    hash: Hash,
+}
+
+enum Flushed {
+    Done,
+    /// The file was there last time we looked and is gone now. It may have
+    /// been moved or deleted; a reconcile decides which.
+    FileVanished,
+}
+
+struct Sidecar {
+    docs: PathBuf,
+    tmp: PathBuf,
+    trash: PathBuf,
+    manifest: PathBuf,
+    lock: PathBuf,
+}
+
+impl Sidecar {
+    fn at(root: &Path) -> Self {
+        let dir = root.join(SIDECAR_DIR);
+        Sidecar {
+            docs: dir.join("docs"),
+            tmp: dir.join("tmp"),
+            trash: dir.join("trash"),
+            manifest: dir.join("manifest.loro"),
+            lock: dir.join("lock"),
+        }
+    }
+
+    fn snapshot(&self, id: DocId) -> PathBuf {
+        self.docs.join(format!("{id}.loro"))
+    }
+
+    fn meta(&self, id: DocId) -> PathBuf {
+        self.docs.join(format!("{id}.meta"))
+    }
+
+    fn trashed_snapshot(&self, id: DocId) -> PathBuf {
+        self.trash.join(format!("{id}.loro"))
+    }
+
+    fn trashed_meta(&self, id: DocId) -> PathBuf {
+        self.trash.join(format!("{id}.meta"))
+    }
+}
+
+/// The single owner of a vault directory.
+pub struct Vault {
+    root: PathBuf,
+    sidecar: Sidecar,
+    /// Held for the lifetime of the vault; the OS releases it if we crash.
+    _lock: File,
+    manifest: Manifest,
+    loaded: HashMap<DocId, Loaded>,
+    /// Loaded notes whose snapshot, file or meta is behind the CRDT.
+    dirty: BTreeSet<DocId>,
+    trash: Option<Vec<TrashEntry>>,
+    events: Vec<VaultEvent>,
+}
+
+impl Vault {
+    /// Turn `root` into a vault. Safe to call on an existing vault.
+    pub fn init(root: &Path) -> Result<()> {
+        let sidecar = Sidecar::at(root);
+        for dir in [&sidecar.docs, &sidecar.tmp, &sidecar.trash] {
+            fs::create_dir_all(dir).at(dir)?;
+        }
+        Ok(())
+    }
+
+    /// The nearest enclosing vault of `start`, like git finds its repository.
+    pub fn find_root(start: &Path) -> Option<PathBuf> {
+        let start = std::path::absolute(start).ok()?;
+        start
+            .ancestors()
+            .find(|dir| dir.join(SIDECAR_DIR).is_dir())
+            .map(Path::to_path_buf)
+    }
+
+    /// Open a vault and take exclusive ownership of it.
+    ///
+    /// This does not look at the note files; call [`Vault::reconcile_all`] to
+    /// pick up whatever changed while nothing was watching.
+    pub fn open(root: &Path) -> Result<Self> {
+        let root = std::path::absolute(root).at(root)?;
+        if !root.join(SIDECAR_DIR).is_dir() {
+            return Err(Error::NotAVault(root));
+        }
+        Self::init(&root)?;
+        let sidecar = Sidecar::at(&root);
+
+        let lock = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&sidecar.lock)
+            .at(&sidecar.lock)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(Error::VaultLocked(root)),
+            Err(fs::TryLockError::Error(e)) => return Err(e).at(&sidecar.lock),
+        }
+
+        // Leftovers from a crash mid-write.
+        if let Ok(entries) = fs::read_dir(&sidecar.tmp) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+
+        let manifest = Manifest::load(&sidecar.manifest)?;
+        Ok(Vault {
+            root,
+            sidecar,
+            _lock: lock,
+            manifest,
+            loaded: HashMap::new(),
+            dirty: BTreeSet::new(),
+            trash: None,
+            events: Vec::new(),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// All notes, ordered by path.
+    pub fn list(&self) -> Vec<NoteInfo> {
+        let mut notes: Vec<_> = self
+            .manifest
+            .iter()
+            .map(|(id, path)| NoteInfo {
+                id,
+                path: path.clone(),
+            })
+            .collect();
+        notes.sort_by(|a, b| a.path.cmp(&b.path));
+        notes
+    }
+
+    pub fn len(&self) -> usize {
+        self.manifest.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.manifest.len() == 0
+    }
+
+    pub fn resolve(&self, path: &NotePath) -> Option<DocId> {
+        self.manifest.id_of(path)
+    }
+
+    pub fn path_of(&self, id: DocId) -> Option<&NotePath> {
+        self.manifest.path_of(id)
+    }
+
+    /// True if some note has changes that have not reached disk yet.
+    pub fn has_unflushed(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
+    /// Drain the events produced since the last call.
+    pub fn take_events(&mut self) -> Vec<VaultEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    // ---- client-facing operations -------------------------------------
+
+    pub fn create(&mut self, path: NotePath, text: &str, actor: &str) -> Result<DocId> {
+        if self.manifest.id_of(&path).is_some() || path.to_fs(&self.root).exists() {
+            return Err(Error::AlreadyExists(path.to_string()));
+        }
+        let id = DocId::generate();
+        self.manifest.set(id, path.clone())?;
+        self.loaded.insert(
+            id,
+            Loaded {
+                doc: NoteDoc::with_text(text, actor),
+                disk: None,
+                snapshot_stale: true,
+                meta_stale: true,
+            },
+        );
+        self.dirty.insert(id);
+        self.flush_now(id)?;
+        self.save_manifest()?;
+        self.events.push(VaultEvent::Created { id, path });
+        Ok(id)
+    }
+
+    pub fn rename(&mut self, id: DocId, to: NotePath) -> Result<()> {
+        let from = self
+            .manifest
+            .path_of(id)
+            .ok_or(Error::UnknownDoc(id))?
+            .clone();
+        if from == to {
+            return Ok(());
+        }
+        let to_abs = to.to_fs(&self.root);
+        if self.manifest.id_of(&to).is_some() || to_abs.exists() {
+            return Err(Error::AlreadyExists(to.to_string()));
+        }
+        // The file must hold the latest text before it moves.
+        if self.dirty.contains(&id) {
+            self.flush_now(id)?;
+        }
+        if let Some(parent) = to_abs.parent() {
+            fs::create_dir_all(parent).at(parent)?;
+        }
+        match fs::rename(from.to_fs(&self.root), &to_abs) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Nothing to move; write the note out at its new path instead.
+                let loaded = self.load(id)?;
+                loaded.disk = None;
+                loaded.meta_stale = true;
+                self.dirty.insert(id);
+            }
+            Err(e) => return Err(e).at(&to_abs),
+        }
+        self.manifest.set(id, to.clone())?;
+        if let Some(projection) = self.read_meta(id) {
+            self.write_meta(id, &to, &projection)?;
+        }
+        if self.dirty.contains(&id) {
+            self.flush_now(id)?;
+        }
+        self.save_manifest()?;
+        self.events.push(VaultEvent::Renamed { id, from, to });
+        Ok(())
+    }
+
+    /// Delete a note's file. Its history is kept in the sidecar trash.
+    pub fn delete(&mut self, id: DocId) -> Result<()> {
+        let path = self
+            .manifest
+            .path_of(id)
+            .ok_or(Error::UnknownDoc(id))?
+            .clone();
+        let abs = path.to_fs(&self.root);
+        match fs::remove_file(&abs) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).at(&abs),
+        }
+        self.discard(id)?;
+        self.save_manifest()?;
+        self.events.push(VaultEvent::Removed { id, path });
+        Ok(())
+    }
+
+    pub fn text(&mut self, id: DocId) -> Result<String> {
+        Ok(self.load(id)?.doc.text())
+    }
+
+    pub fn version(&mut self, id: DocId) -> Result<Vec<u8>> {
+        Ok(self.load(id)?.doc.version())
+    }
+
+    pub fn history(&mut self, id: DocId) -> Result<Vec<ChangeInfo>> {
+        self.load(id)?.doc.history()
+    }
+
+    /// Everything the vault has for `id` that a replica at `version` lacks.
+    pub fn export_since(&mut self, id: DocId, version: &[u8]) -> Result<Vec<u8>> {
+        self.load(id)?.doc.export_since(version)
+    }
+
+    /// Apply an update from a client replica. The change reaches disk on the
+    /// next [`Vault::flush`].
+    pub fn import(&mut self, id: DocId, update: &[u8]) -> Result<ImportOutcome> {
+        let loaded = self.load(id)?;
+        let outcome = loaded.doc.import(update)?;
+        loaded.snapshot_stale = true;
+        self.dirty.insert(id);
+        Ok(outcome)
+    }
+
+    // ---- CRDT -> disk --------------------------------------------------
+
+    /// Write every pending change to disk: snapshot first, then the note
+    /// file, then the record of what the file holds.
+    ///
+    /// That order is what makes a crash at any point recoverable: the record
+    /// never claims the file holds something the saved CRDT does not contain.
+    pub fn flush(&mut self) -> Result<()> {
+        let mut first_error = None;
+        let mut vanished = false;
+        for id in self.dirty.clone() {
+            match self.flush_one(id) {
+                Ok(Flushed::Done) => {
+                    self.dirty.remove(&id);
+                }
+                Ok(Flushed::FileVanished) => vanished = true,
+                Err(e) => {
+                    tracing::warn!(%id, error = %e, "flush failed; will retry");
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if vanished {
+            self.reconcile_all()?;
+            for id in self.dirty.clone() {
+                if let Ok(Flushed::Done) = self.flush_one(id) {
+                    self.dirty.remove(&id);
+                }
+            }
+        }
+        self.save_manifest()?;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn flush_now(&mut self, id: DocId) -> Result<()> {
+        if let Flushed::Done = self.flush_one(id)? {
+            self.dirty.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn flush_one(&mut self, id: DocId) -> Result<Flushed> {
+        let Some(path) = self.manifest.path_of(id).cloned() else {
+            return Ok(Flushed::Done);
+        };
+        if !self.loaded.contains_key(&id) {
+            return Ok(Flushed::Done);
+        }
+        let abs = path.to_fs(&self.root);
+
+        // Look before overwriting: if the file is not what we last saw,
+        // something else wrote it and that edit has to be merged in first.
+        match fs::read(&abs) {
+            Ok(bytes) => {
+                let hash = hash_bytes(&bytes);
+                if let Some(update) = self.absorb(id, bytes, hash)? {
+                    self.events.push(VaultEvent::Updated { id, update });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if self.loaded[&id].disk.is_some() {
+                    return Ok(Flushed::FileVanished);
+                }
+            }
+            Err(e) => return Err(e).at(&abs),
+        }
+
+        let loaded = self.loaded.get_mut(&id).expect("checked above");
+        if loaded.snapshot_stale {
+            let file = self.sidecar.snapshot(id);
+            atomic_write(&self.sidecar.tmp, &file, &loaded.doc.snapshot()?).at(&file)?;
+            loaded.snapshot_stale = false;
+        }
+
+        let text = loaded.doc.text();
+        let hash = hash_bytes(text.as_bytes());
+        if loaded.disk.as_ref().map(|d| d.hash) != Some(hash) {
+            atomic_write(&self.sidecar.tmp, &abs, text.as_bytes()).at(&abs)?;
+            loaded.disk = Some(Projection {
+                hash,
+                frontiers: loaded.doc.frontiers(),
+            });
+            loaded.meta_stale = true;
+        }
+
+        if loaded.meta_stale {
+            if let Some(projection) = loaded.disk.clone() {
+                self.write_meta(id, &path, &projection)?;
+            }
+            self.loaded.get_mut(&id).expect("checked above").meta_stale = false;
+        }
+        Ok(Flushed::Done)
+    }
+
+    // ---- disk -> CRDT --------------------------------------------------
+
+    /// Compare the whole vault directory with what the vault knows.
+    pub fn reconcile_all(&mut self) -> Result<()> {
+        let root = self.root.clone();
+        self.reconcile_paths(&[root])
+    }
+
+    /// Compare the given files or directories with what the vault knows and
+    /// absorb the differences: edited files are merged, new files become
+    /// notes, moved files keep their identity, deleted files are trashed.
+    ///
+    /// This looks only at the current state of the disk, so it does not
+    /// matter which filesystem events were seen, in what order, or how often.
+    pub fn reconcile_paths(&mut self, paths: &[PathBuf]) -> Result<()> {
+        let mut on_disk = BTreeSet::new();
+        let mut prefixes = Vec::new();
+        for scope in paths {
+            // `None` means outside the vault or inside something hidden.
+            let Some(prefix) = relative_slash_path(&self.root, scope) else {
+                continue;
+            };
+            walk(&self.root, scope, &mut on_disk);
+            prefixes.push(prefix);
+        }
+        if prefixes.is_empty() {
+            return Ok(());
+        }
+
+        let known: Vec<(DocId, NotePath)> = self
+            .manifest
+            .iter()
+            .filter(|(_, path)| prefixes.iter().any(|prefix| path.is_at_or_under(prefix)))
+            .map(|(id, path)| (id, path.clone()))
+            .collect();
+
+        let mut missing = Vec::new();
+        for (id, path) in known {
+            if on_disk.remove(&path) || path.to_fs(&self.root).is_file() {
+                match self.sync_file(id) {
+                    Ok(Some(update)) => self.events.push(VaultEvent::Updated { id, update }),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(%path, error = %e, "could not read note; leaving it as it was")
+                    }
+                }
+            } else {
+                missing.push((id, path));
+            }
+        }
+
+        // Whatever is left on disk has no document yet.
+        for path in on_disk {
+            let abs = path.to_fs(&self.root);
+            let bytes = match fs::read(&abs) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::warn!(%path, error = %e, "could not read new file; skipping");
+                    continue;
+                }
+            };
+            let hash = hash_bytes(&bytes);
+
+            // Same content as a note that just went missing: it was moved.
+            let moved = missing
+                .iter()
+                .position(|(id, _)| self.last_seen_hash(*id) == Some(hash));
+            if let Some(index) = moved {
+                let (id, from) = missing.swap_remove(index);
+                self.manifest.set(id, path.clone())?;
+                if let Some(projection) = self.last_projection(id) {
+                    self.write_meta(id, &path, &projection)?;
+                }
+                self.events.push(VaultEvent::Renamed { id, from, to: path });
+                continue;
+            }
+
+            // A note we trashed earlier is back (an editor that saves by
+            // delete-and-recreate, or a move seen as two separate events).
+            if let Some(id) = self.find_in_trash(&path, hash) {
+                self.restore(id, &path)?;
+                if let Err(e) = self.sync_file(id) {
+                    tracing::warn!(%path, error = %e, "restored note could not be read");
+                }
+                self.events.push(VaultEvent::Created { id, path });
+                continue;
+            }
+
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let id = self.adopt(&path, &text, hash)?;
+                    self.events.push(VaultEvent::Created { id, path });
+                }
+                Err(_) => tracing::warn!(%path, "not valid UTF-8; skipping"),
+            }
+        }
+
+        for (id, path) in missing {
+            self.discard(id)?;
+            self.events.push(VaultEvent::Removed { id, path });
+        }
+
+        self.save_manifest()
+    }
+
+    /// Bring a known note's CRDT in line with its file. Returns the update to
+    /// broadcast, if the file held something new.
+    fn sync_file(&mut self, id: DocId) -> Result<Option<Vec<u8>>> {
+        let path = self
+            .manifest
+            .path_of(id)
+            .ok_or(Error::UnknownDoc(id))?
+            .clone();
+        let abs = path.to_fs(&self.root);
+        let bytes = match fs::read(&abs) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).at(&abs),
+        };
+        let hash = hash_bytes(&bytes);
+        // The common case, without loading the document at all.
+        if !self.loaded.contains_key(&id) && self.read_meta(id).is_some_and(|m| m.hash == hash) {
+            return Ok(None);
+        }
+        self.absorb(id, bytes, hash)
+    }
+
+    /// Merge file content into the CRDT unless it is what we last saw there.
+    fn absorb(&mut self, id: DocId, bytes: Vec<u8>, hash: Hash) -> Result<Option<Vec<u8>>> {
+        let path = self
+            .manifest
+            .path_of(id)
+            .ok_or(Error::UnknownDoc(id))?
+            .to_string();
+        let loaded = self.load(id)?;
+        if loaded.disk.as_ref().is_some_and(|d| d.hash == hash) {
+            return Ok(None);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8 { path })?;
+        if text == loaded.doc.text() {
+            // The file already holds exactly what the CRDT holds; only our
+            // record of it is out of date (a crash after writing the file but
+            // before recording it). Merging here would apply the same edit
+            // twice.
+            loaded.disk = Some(Projection {
+                hash,
+                frontiers: loaded.doc.frontiers(),
+            });
+            loaded.meta_stale = true;
+            self.dirty.insert(id);
+            return Ok(None);
+        }
+        let base = loaded.disk.as_ref().map(|d| d.frontiers.as_slice());
+        let merge = loaded.doc.merge_external(base, &text, FS_ACTOR)?;
+        loaded.disk = Some(Projection {
+            hash,
+            frontiers: merge.frontiers,
+        });
+        loaded.meta_stale = true;
+        loaded.snapshot_stale = true;
+        self.dirty.insert(id);
+        Ok((!merge.update.is_empty()).then_some(merge.update))
+    }
+
+    /// A file with no document: give it one whose history starts here.
+    fn adopt(&mut self, path: &NotePath, text: &str, hash: Hash) -> Result<DocId> {
+        let id = DocId::generate();
+        let doc = NoteDoc::with_text(text, FS_ACTOR);
+        let file = self.sidecar.snapshot(id);
+        atomic_write(&self.sidecar.tmp, &file, &doc.snapshot()?).at(&file)?;
+        self.write_meta(
+            id,
+            path,
+            &Projection {
+                hash,
+                frontiers: doc.frontiers(),
+            },
+        )?;
+        self.manifest.set(id, path.clone())?;
+        Ok(id)
+    }
+
+    // ---- loading -------------------------------------------------------
+
+    fn load(&mut self, id: DocId) -> Result<&mut Loaded> {
+        if !self.loaded.contains_key(&id) {
+            let (loaded, needs_flush) = self.read_from_sidecar(id)?;
+            if needs_flush {
+                self.dirty.insert(id);
+            }
+            self.loaded.insert(id, loaded);
+        }
+        Ok(self.loaded.get_mut(&id).expect("just inserted"))
+    }
+
+    fn read_from_sidecar(&self, id: DocId) -> Result<(Loaded, bool)> {
+        let path = self.manifest.path_of(id).ok_or(Error::UnknownDoc(id))?;
+        let abs = path.to_fs(&self.root);
+        let snapshot_file = self.sidecar.snapshot(id);
+
+        let saved = match fs::read(&snapshot_file) {
+            Ok(bytes) => match NoteDoc::from_bytes(&bytes) {
+                Ok(doc) => Some(doc),
+                Err(e) => {
+                    tracing::warn!(%path, error = %e, "snapshot unreadable; rebuilding history from the file");
+                    None
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).at(&snapshot_file),
+        };
+        let mut snapshot_stale = saved.is_none();
+        let doc = saved.unwrap_or_default();
+
+        // A projection record is only usable if the CRDT actually contains
+        // the version it names (it may not, if the sidecar was restored from
+        // an older backup than the files).
+        let mut meta_stale = false;
+        let mut disk = self.read_meta(id).filter(|m| doc.contains(&m.frontiers));
+        if disk.is_none() {
+            // No trustworthy record of what the file corresponds to, so the
+            // file wins: its content becomes the note's content.
+            match fs::read(&abs) {
+                Ok(bytes) => {
+                    let hash = hash_bytes(&bytes);
+                    let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8 {
+                        path: path.to_string(),
+                    })?;
+                    let merge = doc.merge_external(None, &text, FS_ACTOR)?;
+                    snapshot_stale |= !merge.update.is_empty();
+                    disk = Some(Projection {
+                        hash,
+                        frontiers: merge.frontiers,
+                    });
+                    meta_stale = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).at(&abs),
+            }
+        }
+
+        // After a crash between saving the snapshot and writing the file, the
+        // CRDT is ahead of the file; the next flush brings the file up to date.
+        let file_is_behind =
+            disk.as_ref().map(|d| d.hash) != Some(hash_bytes(doc.text().as_bytes()));
+        let needs_flush = snapshot_stale || meta_stale || file_is_behind;
+        Ok((
+            Loaded {
+                doc,
+                disk,
+                snapshot_stale,
+                meta_stale,
+            },
+            needs_flush,
+        ))
+    }
+
+    fn last_projection(&self, id: DocId) -> Option<Projection> {
+        match self.loaded.get(&id) {
+            Some(loaded) => loaded.disk.clone(),
+            None => self.read_meta(id),
+        }
+    }
+
+    fn last_seen_hash(&self, id: DocId) -> Option<Hash> {
+        self.last_projection(id).map(|p| p.hash)
+    }
+
+    // ---- sidecar files -------------------------------------------------
+
+    fn read_meta(&self, id: DocId) -> Option<Projection> {
+        parse_meta(&fs::read(self.sidecar.meta(id)).ok()?).map(|(_, projection)| projection)
+    }
+
+    fn write_meta(&self, id: DocId, path: &NotePath, projection: &Projection) -> Result<()> {
+        let meta = MetaFile {
+            path: path.to_string(),
+            hash: to_hex(&projection.hash),
+            frontiers: to_hex(&projection.frontiers),
+        };
+        let bytes = serde_json::to_vec(&meta).expect("meta is plain strings");
+        let file = self.sidecar.meta(id);
+        atomic_write(&self.sidecar.tmp, &file, &bytes).at(&file)
+    }
+
+    fn save_manifest(&mut self) -> Result<()> {
+        self.manifest
+            .save(&self.sidecar.tmp, &self.sidecar.manifest)
+    }
+
+    // ---- trash ---------------------------------------------------------
+
+    /// Forget a note whose file is gone, keeping its history in the trash.
+    fn discard(&mut self, id: DocId) -> Result<()> {
+        let Some(path) = self.manifest.remove(id)? else {
+            return Ok(());
+        };
+        self.dirty.remove(&id);
+
+        if let Some(loaded) = self.loaded.remove(&id) {
+            // Whatever is only in memory goes into the trash too.
+            if loaded.snapshot_stale {
+                let file = self.sidecar.snapshot(id);
+                atomic_write(&self.sidecar.tmp, &file, &loaded.doc.snapshot()?).at(&file)?;
+            }
+            if let (true, Some(projection)) = (loaded.meta_stale, &loaded.disk) {
+                self.write_meta(id, &path, projection)?;
+            }
+        }
+
+        let trashed = self.read_meta(id).map(|p| TrashEntry {
+            id,
+            path: path.to_string(),
+            hash: p.hash,
+        });
+        move_if_present(
+            &self.sidecar.snapshot(id),
+            &self.sidecar.trashed_snapshot(id),
+        )?;
+        move_if_present(&self.sidecar.meta(id), &self.sidecar.trashed_meta(id))?;
+        if let (Some(index), Some(entry)) = (self.trash.as_mut(), trashed) {
+            index.push(entry);
+        }
+        Ok(())
+    }
+
+    /// A trashed document that this file is a continuation of: one with the
+    /// same content, or failing that the one last seen at this path.
+    fn find_in_trash(&mut self, path: &NotePath, hash: Hash) -> Option<DocId> {
+        let sidecar = &self.sidecar;
+        let index = self.trash.get_or_insert_with(|| read_trash_index(sidecar));
+        index
+            .iter()
+            .rev()
+            .find(|entry| entry.hash == hash)
+            .or_else(|| index.iter().rev().find(|entry| entry.path == path.as_str()))
+            .map(|entry| entry.id)
+    }
+
+    fn restore(&mut self, id: DocId, path: &NotePath) -> Result<()> {
+        move_if_present(
+            &self.sidecar.trashed_snapshot(id),
+            &self.sidecar.snapshot(id),
+        )?;
+        move_if_present(&self.sidecar.trashed_meta(id), &self.sidecar.meta(id))?;
+        if let Some(index) = self.trash.as_mut() {
+            index.retain(|entry| entry.id != id);
+        }
+        self.manifest.set(id, path.clone())
+    }
+}
+
+fn parse_meta(bytes: &[u8]) -> Option<(String, Projection)> {
+    let meta: MetaFile = serde_json::from_slice(bytes).ok()?;
+    let hash: Hash = from_hex(&meta.hash)?.try_into().ok()?;
+    let frontiers = from_hex(&meta.frontiers)?;
+    Some((meta.path, Projection { hash, frontiers }))
+}
+
+fn read_trash_index(sidecar: &Sidecar) -> Vec<TrashEntry> {
+    let Ok(entries) = fs::read_dir(&sidecar.trash) else {
+        return Vec::new();
+    };
+    let mut index: Vec<TrashEntry> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.path();
+            if file.extension()? != "meta" {
+                return None;
+            }
+            let id: DocId = file.file_stem()?.to_str()?.parse().ok()?;
+            let (path, projection) = parse_meta(&fs::read(&file).ok()?)?;
+            Some(TrashEntry {
+                id,
+                path,
+                hash: projection.hash,
+            })
+        })
+        .collect();
+    // Ids sort by creation time; searching from the back prefers recent notes.
+    index.sort_by_key(|entry| entry.id);
+    index
+}
+
+fn move_if_present(from: &Path, to: &Path) -> Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).at(from),
+    }
+}
+
+/// Collect every note file at or below `start`, skipping hidden entries and
+/// symlinks.
+fn walk(root: &Path, start: &Path, out: &mut BTreeSet<NotePath>) {
+    let Ok(meta) = fs::symlink_metadata(start) else {
+        return;
+    };
+    if meta.is_file() {
+        out.extend(NotePath::from_fs(root, start));
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(start) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_none_or(is_hidden) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            walk(root, &entry.path(), out);
+        } else if kind.is_file() {
+            out.extend(NotePath::from_fs(root, &entry.path()));
+        }
+    }
+}

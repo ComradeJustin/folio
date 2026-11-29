@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+folio-core = { path = "crates/folio-core" }
+folio-ipc = { path = "crates/folio-ipc" }
+folio-daemon = { path = "crates/folio-daemon" }
+
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+interprocess = { version = "2.4", features = ["tokio"] }
+loro = "1.19"
+notify = "9"
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

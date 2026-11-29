@@ -1,0 +1,283 @@
+//! A real daemon on a real directory, real clients over the real socket.
+
+use std::{fs, future::Future, path::Path, time::Duration};
+
+use folio_core::Vault;
+use folio_daemon::{Daemon, Options};
+use folio_ipc::{Client, ErrorKind, IpcError};
+use tempfile::TempDir;
+
+/// Short filesystem waits, but a long flush delay: tests decide when the
+/// daemon writes to disk by calling `flush`, so nothing depends on timing.
+fn options() -> Options {
+    Options {
+        flush_delay: Duration::from_secs(30),
+        fs_quiet: Duration::from_millis(30),
+        fs_max_delay: Duration::from_millis(200),
+    }
+}
+
+fn vault_dir() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    Vault::init(dir.path()).unwrap();
+    dir
+}
+
+fn write(dir: &TempDir, path: &str, text: &str) {
+    let file = dir.path().join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+fn read(dir: &TempDir, path: &str) -> String {
+    fs::read_to_string(dir.path().join(path)).unwrap()
+}
+
+async fn connect(root: &Path, name: &str) -> Client {
+    Client::connect(root, name).await.unwrap()
+}
+
+/// Poll until `check` holds; panic with `what` if it does not within 10s.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..500 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clients_and_an_outside_editor_all_keep_their_edits() {
+    let dir = vault_dir();
+    write(&dir, "notes/a.md", "line one\nline two\n");
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+
+    let alice = connect(dir.path(), "alice").await;
+    let bob = connect(dir.path(), "bob").await;
+    let a = alice.open("notes/a.md").await.unwrap();
+    let b = bob.open("notes/a.md").await.unwrap();
+    assert_eq!(a.text(), "line one\nline two\n");
+
+    // Three writers at once. Alice and Bob edit their replicas; the daemon
+    // has both edits in memory, not yet on disk...
+    a.insert(0, "# Title\n").await.unwrap();
+    b.append("from bob\n").await.unwrap();
+    // ...when a program that knows nothing about any of this rewrites the
+    // file from the content it read earlier.
+    write(&dir, "notes/a.md", "line one\nline TWO\n");
+
+    let expected = "# Title\nline one\nline TWO\nfrom bob\n";
+    eventually("both replicas hold all three edits", || async {
+        a.text() == expected && b.text() == expected
+    })
+    .await;
+
+    alice.flush().await.unwrap();
+    assert_eq!(read(&dir, "notes/a.md"), expected);
+
+    let mut actors: Vec<_> = a
+        .history()
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| c.actor)
+        .collect();
+    actors.sort();
+    actors.dedup();
+    assert_eq!(actors, ["alice", "bob", "fs"]);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_clients_typing_at_once_lose_nothing() {
+    const CLIENTS: usize = 4;
+    const LINES: usize = 25;
+
+    let dir = vault_dir();
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    connect(dir.path(), "setup")
+        .await
+        .create("log.md", "")
+        .await
+        .unwrap();
+
+    let mut writers = Vec::new();
+    for c in 0..CLIENTS {
+        let root = dir.path().to_path_buf();
+        writers.push(tokio::spawn(async move {
+            let client = connect(&root, &format!("writer-{c}")).await;
+            let note = client.open("log.md").await.unwrap();
+            for i in 0..LINES {
+                note.append(&format!("writer {c} line {i}\n"))
+                    .await
+                    .unwrap();
+            }
+            note
+        }));
+    }
+    let mut notes = Vec::new();
+    for writer in writers {
+        notes.push(writer.await.unwrap());
+    }
+
+    let total = CLIENTS * LINES;
+    eventually("every replica has every line", || async {
+        notes.iter().all(|n| n.text().lines().count() == total)
+    })
+    .await;
+
+    let text = notes[0].text();
+    assert!(notes.iter().all(|n| n.text() == text), "replicas diverged");
+    for c in 0..CLIENTS {
+        for i in 0..LINES {
+            let line = format!("writer {c} line {i}");
+            assert_eq!(
+                text.lines().filter(|l| *l == line).count(),
+                1,
+                "{line:?} should appear exactly once"
+            );
+        }
+    }
+
+    daemon.shutdown().await;
+    assert_eq!(
+        read(&dir, "log.md"),
+        text,
+        "shutdown writes pending changes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renames_and_deletes_reach_clients_that_have_the_note_open() {
+    let dir = vault_dir();
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let alice = connect(dir.path(), "alice").await;
+    let bob = connect(dir.path(), "bob").await;
+
+    let id = alice.create("draft.md", "text").await.unwrap();
+    let note = alice.open("draft.md").await.unwrap();
+
+    // Bob renames it through the daemon.
+    bob.rename(id, "final.md").await.unwrap();
+    eventually("alice sees the new path", || async {
+        note.path() == "final.md"
+    })
+    .await;
+    assert_eq!(read(&dir, "final.md"), "text");
+    assert!(!dir.path().join("draft.md").exists());
+
+    // Something outside moves the file; the note keeps its identity.
+    fs::rename(dir.path().join("final.md"), dir.path().join("moved.md")).unwrap();
+    eventually("alice sees the outside move", || async {
+        note.path() == "moved.md"
+    })
+    .await;
+    assert_eq!(bob.list().await.unwrap()[0].id, id);
+
+    // Something outside deletes the file.
+    fs::remove_file(dir.path().join("moved.md")).unwrap();
+    eventually("alice sees the note is gone", || async {
+        note.is_removed()
+    })
+    .await;
+    assert!(bob.list().await.unwrap().is_empty());
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_dropped_into_the_vault_becomes_a_note() {
+    let dir = vault_dir();
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "client").await;
+    assert!(client.list().await.unwrap().is_empty());
+
+    write(&dir, "inbox/idea.md", "an idea\n");
+    eventually("the daemon lists the new file", || async {
+        client.list().await.unwrap().len() == 1
+    })
+    .await;
+
+    let note = client.open("inbox/idea.md").await.unwrap();
+    assert_eq!(note.text(), "an idea\n");
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarting_the_daemon_keeps_identity_and_history() {
+    let dir = vault_dir();
+
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "alice").await;
+    let id = client.create("a.md", "first\n").await.unwrap();
+    let note = client.open("a.md").await.unwrap();
+    note.append("second\n").await.unwrap();
+    drop((note, client));
+    daemon.shutdown().await;
+
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "bob").await;
+    let note = client.open("a.md").await.unwrap();
+    assert_eq!(note.id(), id);
+    assert_eq!(note.text(), "first\nsecond\n");
+    assert_eq!(note.history().unwrap().len(), 2);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_come_back_with_a_kind() {
+    let dir = vault_dir();
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "client").await;
+
+    client.create("a.md", "").await.unwrap();
+    let kind = |result: Result<_, IpcError>| match result {
+        Err(IpcError::Remote(e)) => e.kind,
+        other => panic!(
+            "expected a remote error, got {:?}",
+            other.map(|_: folio_core::DocId| ())
+        ),
+    };
+    assert_eq!(
+        kind(client.create("a.md", "").await),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        kind(client.create("../escape.md", "").await),
+        ErrorKind::InvalidPath
+    );
+    assert_eq!(
+        kind(client.open("missing.md").await.map(|n| n.id())),
+        ErrorKind::NotFound
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_daemon_per_vault_and_no_daemon_is_reported_clearly() {
+    let dir = vault_dir();
+    assert!(matches!(
+        Client::connect(dir.path(), "early").await,
+        Err(IpcError::NotRunning(_))
+    ));
+
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    assert!(
+        Daemon::start(dir.path(), options()).is_err(),
+        "a second daemon must be refused"
+    );
+    daemon.shutdown().await;
+
+    assert!(matches!(
+        Client::connect(dir.path(), "late").await,
+        Err(IpcError::NotRunning(_))
+    ));
+}

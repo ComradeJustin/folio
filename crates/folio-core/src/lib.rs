@@ -1,0 +1,31 @@
+//! The vault engine.
+//!
+//! A vault is a directory of plain note files plus a `.folio` sidecar. Every
+//! note is a text CRDT ([`NoteDoc`]) with an identity ([`DocId`]) that does not
+//! depend on its path. The file on disk is a *projection* of the CRDT: writes
+//! from clients go into the CRDT and are projected out, and edits made to the
+//! file by anything else are diffed back in as CRDT operations.
+//!
+//! Deleting the sidecar loses history and nothing else.
+//!
+//! This crate does no networking and no async. [`Vault`] expects exactly one
+//! owner per vault directory and enforces that with a lock file.
+
+mod error;
+mod fsutil;
+mod id;
+mod manifest;
+mod note;
+mod path;
+mod vault;
+
+pub use error::{Error, Result};
+pub use fsutil::{Hash, hash_bytes};
+pub use id::DocId;
+pub use note::{ChangeInfo, ImportOutcome, NoteDoc};
+pub use path::{NOTE_EXTENSIONS, NotePath};
+pub use vault::{NoteInfo, SIDECAR_DIR, Vault, VaultEvent};
+
+/// Actor name recorded on changes that came from the filesystem rather than
+/// from a connected client.
+pub const FS_ACTOR: &str = "fs";

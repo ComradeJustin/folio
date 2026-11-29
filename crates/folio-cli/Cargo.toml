@@ -1,0 +1,20 @@
+[package]
+name = "folio-cli"
+description = "Command-line client and daemon launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "folio"
+path = "src/main.rs"
+
+[dependencies]
+folio-core.workspace = true
+folio-ipc.workspace = true
+folio-daemon.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
