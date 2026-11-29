@@ -221,6 +221,10 @@ fn handle(
             vault.flush()?;
             Ok(Response::Backlinks(vault.backlinks(doc)?))
         }
+        Request::Overview => {
+            vault.flush()?;
+            Ok(Response::Overview(vault.overview()))
+        }
         Request::Search { .. } => Err(WireError::new(
             ErrorKind::Internal,
             "search is answered before requests reach this point",

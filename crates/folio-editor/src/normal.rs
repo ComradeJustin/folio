@@ -508,6 +508,8 @@ impl Editor {
                 self.mode = Mode::Insert;
                 self.cursor = line_end(&self.rope, self.line());
             }
+            'o' if self.list_open_below() => {}
+            'O' if self.list_open_above() => {}
             'o' => {
                 let line = self.line();
                 let at = line_end(&self.rope, line);

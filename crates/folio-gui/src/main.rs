@@ -130,12 +130,13 @@ fn init_logging() {
         .init();
 }
 
-/// System fonts for whatever the bundled face lacks, plus the bundled face.
+/// System fonts for whatever the bundled face lacks, plus the bundled face
+/// in upright and italic.
 fn load_fonts() -> FontSystem {
     let mut fonts = FontSystem::new();
-    fonts
-        .db_mut()
-        .load_font_data(epaint_default_fonts::HACK_REGULAR.to_vec());
+    for face in betamax_fonts::ALL {
+        fonts.db_mut().load_font_data(face.to_vec());
+    }
     fonts
 }
 
@@ -165,11 +166,13 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         };
         let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
         workspace.feed(&args.keys);
-        // Let a search that the keys started come back.
+        // Let a search that the keys started, or what the side panel asked
+        // the vault for, come back.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             workspace.pump();
-            let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading);
+            let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading)
+                || workspace.panel().is_some_and(|panel| panel.is_loading());
             if !waiting || Instant::now() > deadline {
                 break;
             }
@@ -206,6 +209,8 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             keymap,
         );
         editor.feed(&args.keys);
+        let labels = editor.labels();
+        let outline = folio_core::structure::headings(&editor.text(), path.ends_with(".typ"));
         let mut scroll_top = 0;
         let mut view = View {
             tabs: vec![path.clone()],
@@ -213,7 +218,11 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             path: &path,
             editor: &mut editor,
             scroll_top: &mut scroll_top,
+            labels: &labels,
+            outline: &outline,
             overlay: &NO_OVERLAY,
+            panel: None,
+            rendered: true,
             connected: true,
         };
         ui.layout(&mut fonts, &mut view);

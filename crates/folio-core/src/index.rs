@@ -1,20 +1,24 @@
-//! Which notes link where.
+//! What the vault knows about each note without opening it: where it links,
+//! how it is labelled, what it is called.
 //!
-//! One entry per note: the links found in its text, as written. Nothing here
-//! is saved; the index is rebuilt from the note files when a vault is opened,
-//! which reads them anyway to see what changed.
+//! One entry per note, built from its text. Links are kept as written.
+//! Nothing here is saved; the index is rebuilt from the note files when a
+//! vault is opened, which reads them anyway to see what changed.
 
 use std::collections::HashMap;
 
 use crate::{
     DocId, Hash, NotePath,
     links::{Backlink, LinkKind, Resolver, links_in_text},
+    structure::{NoteSummary, headings, labels_in_text},
 };
 
 struct Entry {
     /// Hash of the text this entry was built from.
     hash: Hash,
     links: Vec<IndexedLink>,
+    labels: Vec<String>,
+    title: Option<String>,
 }
 
 struct IndexedLink {
@@ -51,7 +55,37 @@ impl LinkIndex {
                     .map_or_else(String::new, |text| text.trim().to_owned()),
             })
             .collect();
-        self.entries.insert(id, Entry { hash, links });
+        // A note's title is its first heading, in whichever syntax it uses.
+        let title = [false, true]
+            .into_iter()
+            .find_map(|typst| headings(text, typst).into_iter().next())
+            .map(|heading| heading.text);
+        let labels = labels_in_text(text);
+        self.entries.insert(
+            id,
+            Entry {
+                hash,
+                links,
+                labels,
+                title,
+            },
+        );
+    }
+
+    /// Every note with its title and labels, in the order given.
+    pub fn overview(&self, notes: &[(DocId, NotePath)]) -> Vec<NoteSummary> {
+        notes
+            .iter()
+            .map(|(id, path)| {
+                let entry = self.entries.get(id);
+                NoteSummary {
+                    id: *id,
+                    path: path.clone(),
+                    title: entry.and_then(|entry| entry.title.clone()),
+                    labels: entry.map_or_else(Vec::new, |entry| entry.labels.clone()),
+                }
+            })
+            .collect()
     }
 
     /// True if `text` (by its hash) is what is indexed for this note.

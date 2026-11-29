@@ -16,6 +16,7 @@ use crate::{
     manifest::Manifest,
     note::ChangeInfo,
     path::{is_hidden, relative_slash_path},
+    structure::NoteSummary,
 };
 
 /// Name of the sidecar directory at the vault root.
@@ -257,6 +258,18 @@ impl Vault {
             .map(|(id, path)| (id, path.clone()))
             .collect();
         Ok(self.index.backlinks(id, &notes))
+    }
+
+    /// Every note with its title and labels, ordered by path. Like
+    /// [`Vault::backlinks`], this reflects what is on disk.
+    pub fn overview(&self) -> Vec<NoteSummary> {
+        let mut notes: Vec<(DocId, NotePath)> = self
+            .manifest
+            .iter()
+            .map(|(id, path)| (id, path.clone()))
+            .collect();
+        notes.sort_by(|a, b| a.1.cmp(&b.1));
+        self.index.overview(&notes)
     }
 
     /// True if some note has changes that have not reached disk yet.

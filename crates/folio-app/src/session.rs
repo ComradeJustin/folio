@@ -8,12 +8,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use folio_core::{Backlink, DocId, NoteInfo, NotePath, SearchHit, Vault};
+use folio_core::{Backlink, DocId, NotePath, NoteSummary, SearchHit, Vault};
 use folio_daemon::{Daemon, Options as DaemonOptions};
 use folio_ipc::{Client, ErrorKind, IpcError, Note};
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 pub struct Session {
+    root: PathBuf,
     runtime: Runtime,
     /// Present when this process is the one running the vault's daemon.
     daemon: Option<Daemon>,
@@ -22,26 +23,33 @@ pub struct Session {
 
 impl Session {
     pub fn connect(root: &Path, actor: &str) -> anyhow::Result<Session> {
+        let root = std::path::absolute(root)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?;
         let (daemon, client) = runtime.block_on(async {
-            match Client::connect(root, actor).await {
+            match Client::connect(&root, actor).await {
                 Ok(client) => anyhow::Ok((None, client)),
                 Err(IpcError::NotRunning(_)) => {
-                    let daemon = Daemon::start(root, DaemonOptions::default())?;
-                    let client = Client::connect(root, actor).await?;
+                    let daemon = Daemon::start(&root, DaemonOptions::default())?;
+                    let client = Client::connect(&root, actor).await?;
                     Ok((Some(daemon), client))
                 }
                 Err(e) => Err(e.into()),
             }
         })?;
         Ok(Session {
+            root,
             runtime,
             daemon,
             client,
         })
+    }
+
+    /// The vault's directory.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn runtime(&self) -> &Runtime {
@@ -52,15 +60,19 @@ impl Session {
         self.client.is_connected()
     }
 
-    /// Open a note for editing, creating it if it does not exist. The second
-    /// value says whether it was created. Updates from other writers are held
-    /// for the editor to apply itself.
-    pub fn open(&self, path: &str) -> anyhow::Result<(Note, bool)> {
+    /// Open a note for editing. If it does not exist it is created holding
+    /// what `initial` returns; the second value says whether that happened.
+    /// Updates from other writers are held for the editor to apply itself.
+    pub fn open(
+        &self,
+        path: &str,
+        initial: impl FnOnce() -> String,
+    ) -> anyhow::Result<(Note, bool)> {
         self.runtime.block_on(async {
             let (note, created) = match self.client.open(path).await {
                 Ok(note) => (note, false),
                 Err(IpcError::Remote(e)) if e.kind == ErrorKind::NotFound => {
-                    self.client.create(path, "").await?;
+                    self.client.create(path, &initial()).await?;
                     (self.client.open(path).await?, true)
                 }
                 Err(e) => return Err(e.into()),
@@ -83,8 +95,9 @@ impl Session {
         let _ = self.runtime.block_on(note.close());
     }
 
-    pub fn list(&self) -> anyhow::Result<Vec<NoteInfo>> {
-        Ok(self.runtime.block_on(self.client.list())?)
+    /// Every note with its title and labels.
+    pub fn overview(&self) -> anyhow::Result<Vec<NoteSummary>> {
+        Ok(self.runtime.block_on(self.client.overview())?)
     }
 
     pub fn backlinks(&self, id: DocId) -> anyhow::Result<Vec<Backlink>> {
@@ -102,6 +115,21 @@ impl Session {
         let client = self.client.clone();
         self.runtime.spawn(async move {
             done(client.search(&query, limit).await.unwrap_or_default());
+        });
+    }
+
+    /// Fetch what a side panel shows about a note (who links to it, and the
+    /// vault's notes) without waiting; `done` is called from another thread.
+    pub fn surroundings_in_background(
+        &self,
+        doc: DocId,
+        done: impl FnOnce(Vec<Backlink>, Vec<NoteSummary>) + Send + 'static,
+    ) {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            let backlinks = client.backlinks(doc).await.unwrap_or_default();
+            let notes = client.overview().await.unwrap_or_default();
+            done(backlinks, notes);
         });
     }
 

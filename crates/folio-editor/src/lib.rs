@@ -18,6 +18,8 @@
 mod editor;
 mod insert;
 mod key;
+mod labels;
+mod lists;
 mod normal;
 mod prompt;
 mod search;
@@ -25,5 +27,6 @@ mod text;
 
 pub use editor::{Clipboard, Editor, Keymap, Mode, Request, Scroll};
 pub use key::{Key, KeyPress, parse_keys};
+pub use labels::LabelChange;
 pub use ropey::Rope;
 pub use text::{line_end, line_of, line_start};

@@ -8,7 +8,7 @@ other programs, later other devices), with agents as first-class participants.
 
 ## Status
 
-Three milestones are done:
+Four milestones are done:
 
 1. **The vault layer**: engine, daemon and command-line client. Several
    writers can change the same note at once without losing anything.
@@ -17,6 +17,9 @@ Three milestones are done:
 3. **Notes as a graph**: links between notes and backlinks, search across the
    vault, tabs, a fuzzy picker, and a Space menu of quick actions. Splits are
    not done yet.
+4. **A notebook, not just an editor**: Markdown shown rendered while you
+   write, labels on notes, a side panel, lists and checkboxes that look after
+   themselves, today's note and quick capture.
 
 Built and tested on Windows only. Everything type-checks for Linux
 (`cargo check --target x86_64-unknown-linux-gnu`) but has not been run there.
@@ -39,6 +42,8 @@ echo "- added by another program" >> ~/notes/today.md      # straight to the fil
 folio log today.md                                         # who changed what
 folio grep "some text"                                     # search every note
 folio backlinks today.md                                   # notes that link to it
+folio labels                                               # every label, with counts
+folio labels project                                       # notes with that label
 ```
 
 `folio daemon` runs the daemon on its own, without a window. Other commands:
@@ -47,13 +52,20 @@ folio backlinks today.md                                   # notes that link to 
 ## Using the window
 
 **Press Space** (in Normal mode) for a menu of quick actions, each one key
-away: find a note, search all notes, backlinks, tabs, and so on. `Space p`
-lists every command with the other keys that reach it.
+away: find a note, search all notes, labels, today's note, and so on.
+`Space p` lists every command with the other keys that reach it.
 
 | | |
 |---|---|
 | Find or create a note | `Space f` or Ctrl-P, type a few letters, Enter |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
+| Go to a heading | `Space h` |
+| Labels on this note | `Space t`; Enter puts one on or takes it off, typing a new name makes it |
+| Today's note | `Space d` opens `daily/YYYY-MM-DD.md` for today, making it if need be |
+| Capture a thought | `Space c`, type, Enter: added to `inbox.md` without leaving where you are |
+| Tick a checkbox | `Space x`, or click it; on a line with no box it adds one |
+| Side panel | `Space e`: outline, labels, what links here, every note. Click to go there |
+| Rendered or source | `Space m` |
 | Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
 | Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
 | Backlinks | `Space b` |
@@ -64,6 +76,37 @@ to accept, Esc to leave.
 
 Links are written `[[Note name]]` (found anywhere in the vault, whatever its
 case or folder) or as ordinary Markdown `[label](relative/path.md)`.
+
+### What the window does for you
+
+**Markdown is shown rendered.** Headings are larger, `**bold**` is bold,
+links show only their text, tasks have boxes to tick, code and quotations are
+set apart, and the markup characters are out of sight. The line the cursor is
+on (or the lines of a selection) is shown exactly as written, so what you edit
+is always the real text. Nothing about the file changes; `Space m` shows the
+whole note as source.
+
+**Labels** are kept in the note's front matter, where other tools read them
+too, and shown as coloured chips at the top:
+
+```markdown
+---
+tags: [project, rust]
+---
+```
+
+A `#label` written anywhere in the text counts as well. A label always has the
+same colour.
+
+**Lists continue themselves.** Enter in a list item starts the next one, with
+a fresh checkbox if it was a task and the next number if it was numbered;
+Enter on an empty item ends the list. Tab and Shift-Tab indent and outdent an
+item, `o` and `O` open new items, and numbered lists renumber as they change.
+
+**New notes start from a template** if the vault has one: `templates/note.md`,
+and `templates/daily.md` for daily notes, with `{{title}}`, `{{date}}` and
+`{{time}}` filled in. Without one a note starts with its name as a heading. A
+new note opens ready to type in.
 
 ### Editing keys
 
@@ -89,6 +132,8 @@ Where it differs from Neovim on purpose:
 - Yanks and deletes go to the system clipboard, and `p` pastes from it.
 - Searches ignore case unless the pattern has an uppercase letter
   (`smartcase`); `\c` and `\C` force it either way.
+- In a list, Enter, `o`, `O`, Tab and Shift-Tab work on list items.
+- A note with front matter opens with the cursor on the line below it.
 
 Not there yet: block selection (Ctrl-V), macros, Replace mode, `gj`/`gk` on
 wrapped lines (they move by whole lines), and counts on insert commands.
@@ -97,7 +142,8 @@ wrapped lines (they move by whole lines), and counts on insert commands.
 undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
 for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab.
 
-Mouse: click to place the cursor, wheel to scroll.
+Mouse: click to place the cursor, tick a checkbox, or go to something in the
+side panel; wheel to scroll.
 
 ## How it works
 
@@ -139,16 +185,21 @@ Mouse: click to place the cursor, wheel to scroll.
   the note files when a vault is opened.
 - **Search reads the files.** No search index to keep in step; the daemon
   scans the notes on another thread so edits keep flowing.
+- **Rendering is a view, never a rewrite.** Each line of Markdown is turned
+  into what to show plus a map back to the characters it came from, so the
+  cursor, selections, search matches and clicks all land on the real text.
+  That logic knows nothing about pixels, so a terminal frontend can use it
+  unchanged.
 
 ### Crates
 
 | Crate | Role |
 |---|---|
-| `folio-core` | The vault engine: note CRDTs, file projection, reconciling disk changes, crash recovery, links, search. No async, no networking. |
+| `folio-core` | The vault engine: note CRDTs, file projection, reconciling disk changes, crash recovery, links, labels and headings, search. No async, no networking. |
 | `folio-ipc` | Wire protocol (length-prefixed MessagePack), local-socket transport, async client with live replicas. |
 | `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher. |
-| `folio-editor` | The editor core: modes, motions, operators, search, undo, on a note replica. No UI, so it is tested by feeding it keystrokes. |
-| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back. Also tested by keystrokes, against a real daemon. |
+| `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
+| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, and how each line of Markdown is shown. Also tested by keystrokes, against a real daemon. |
 | `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
 | `folio-cli` | The `folio` binary: runs the daemon and acts as a client. |
 
@@ -175,12 +226,22 @@ A terminal frontend would replace only `folio-gui`.
 - Renaming a note does not rewrite `[label](path.md)` links that point at it
   (`[[name]]` links keep working if only the folder changed).
 
+- The side panel is for looking and clicking; it cannot be moved through with
+  the keyboard (the pickers do that job), and it does not scroll.
+- Labels are added and removed one note at a time; there is no renaming a
+  label across the vault, and picking a label does not yet list its notes in
+  the window (`folio labels NAME` does).
+
 **Rendering**
 
-- One bundled face (Hack, regular weight), so no bold or italic. Characters it
-  lacks fall back to system fonts.
-- Markdown is only styled line by line: headings, lists, quotes, code fences,
-  links.
+- Markdown is read a line at a time. That covers headings, emphasis, code,
+  links, lists, tasks, quotations, rules, fenced code and front matter, but
+  not tables, images, footnotes, or emphasis that runs across a line break.
+- A list item or quotation that wraps continues at the left edge rather than
+  under its own text.
+- Code blocks are not syntax-highlighted.
+- One bundled monospace face (JetBrains Mono, with bold and italic); no
+  proportional font for prose. Characters it lacks fall back to system fonts.
 - One dark theme.
 
 **Vault**
@@ -201,19 +262,22 @@ A terminal frontend would replace only `folio-gui`.
 2. **Done** - window and modal editor.
 3. **Done, except splits** - links and backlinks, search across notes, tabs,
    picker, Space menu.
-4. **Typst.** Inline math and block previews rendered by the embedded Typst
-   compiler; LaTeX math converted to Typst; `.typ` notes as full documents.
-   Proper Markdown parsing (inline styles) goes with this.
-5. **Code blocks.** Run through Jupyter kernels, or a plain command where no
+4. **Done** - rendered Markdown, labels, side panel, smart lists, daily notes
+   and capture.
+5. **Typst.** Inline math and block previews rendered by the embedded Typst
+   compiler, drawn in place the way rendered Markdown is now; LaTeX math
+   converted to Typst; `.typ` notes as full documents. Splits come with this,
+   for source beside preview.
+6. **Code blocks.** Run through Jupyter kernels, or a plain command where no
    kernel exists; static output inline, interactive output in a webview.
    This starts with a spike that is still open: embedding a webview inside the
    GPU window on Linux (X11 and Wayland).
-6. **Agents.** Embedded terminal pane; the vault as an MCP server; an agent
+7. **Agents.** Embedded terminal pane; the vault as an MCP server; an agent
    panel over the Agent Client Protocol; per-writer undo ("revert what that
    agent just did").
-7. **Sync.** Self-hosted relay speaking the same update protocol, device
+8. **Sync.** Self-hosted relay speaking the same update protocol, device
    pairing, encryption.
-8. **Terminal frontend.** Same daemon, editor core and application layer,
+9. **Terminal frontend.** Same daemon, editor core and application layer,
    graphics degrading from kitty to sixel to half-blocks.
 
 ## Development

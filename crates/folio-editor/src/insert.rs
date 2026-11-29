@@ -43,7 +43,12 @@ impl Editor {
             (Key::Char('v'), true) => self.paste_from_clipboard(),
             (Key::Char(c), false) if !press.alt => self.type_text(c.encode_utf8(&mut [0; 4])),
             (Key::Enter, _) => self.newline(),
-            (Key::Tab, _) => self.type_text(INDENT),
+            // In a list, Tab and Shift-Tab move the item in and out.
+            (Key::Tab, _) => {
+                if !self.list_shift(!press.shift) {
+                    self.type_text(INDENT);
+                }
+            }
             (Key::Backspace, _) => self.backspace(),
             (Key::Delete, _) => self.delete_forward(),
             _ => self.navigation_key(press),
@@ -99,6 +104,9 @@ impl Editor {
     }
 
     fn newline(&mut self) {
+        if self.list_newline() {
+            return;
+        }
         // Carry the current line's indentation, as far as the cursor.
         let line = self.line();
         let indent_end = first_non_blank(&self.rope, line).min(self.cursor);

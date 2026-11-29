@@ -5,8 +5,14 @@
 pub enum Command {
     FindNote,
     SearchNotes,
+    Outline,
+    Labels,
     Backlinks,
-    AllCommands,
+    DailyNote,
+    Capture,
+    ToggleCheckbox,
+    TogglePanel,
+    ToggleRendered,
     FollowLink,
     Back,
     Forward,
@@ -15,6 +21,7 @@ pub enum Command {
     CloseTab,
     Save,
     ClearHighlight,
+    AllCommands,
     Quit,
 }
 
@@ -27,86 +34,62 @@ pub struct CommandInfo {
     pub menu_key: char,
 }
 
+const fn info(
+    command: Command,
+    menu_key: char,
+    name: &'static str,
+    keys: &'static str,
+) -> CommandInfo {
+    CommandInfo {
+        command,
+        name,
+        keys,
+        menu_key,
+    }
+}
+
 /// Every command, in the order the Space menu and the palette list them.
 pub const COMMANDS: &[CommandInfo] = &[
-    CommandInfo {
-        command: Command::FindNote,
-        name: "Find or create a note",
-        keys: "Ctrl-P",
-        menu_key: 'f',
-    },
-    CommandInfo {
-        command: Command::SearchNotes,
-        name: "Search in all notes",
-        keys: ":grep",
-        menu_key: 's',
-    },
-    CommandInfo {
-        command: Command::Backlinks,
-        name: "Notes that link here",
-        keys: "",
-        menu_key: 'b',
-    },
-    CommandInfo {
-        command: Command::FollowLink,
-        name: "Follow link under cursor",
-        keys: "Enter, gd",
-        menu_key: 'l',
-    },
-    CommandInfo {
-        command: Command::Back,
-        name: "Go back",
-        keys: "Ctrl-O",
-        menu_key: 'o',
-    },
-    CommandInfo {
-        command: Command::Forward,
-        name: "Go forward",
-        keys: "Ctrl-I",
-        menu_key: 'i',
-    },
-    CommandInfo {
-        command: Command::NextTab,
-        name: "Next tab",
-        keys: "gt, Ctrl-Tab",
-        menu_key: 'n',
-    },
-    CommandInfo {
-        command: Command::PrevTab,
-        name: "Previous tab",
-        keys: "gT, Ctrl-Shift-Tab",
-        menu_key: 'N',
-    },
-    CommandInfo {
-        command: Command::CloseTab,
-        name: "Close this tab",
-        keys: ":q",
-        menu_key: 'q',
-    },
-    CommandInfo {
-        command: Command::Save,
-        name: "Write to disk now",
-        keys: ":w",
-        menu_key: 'w',
-    },
-    CommandInfo {
-        command: Command::ClearHighlight,
-        name: "Clear search highlight",
-        keys: ":noh",
-        menu_key: 'h',
-    },
-    CommandInfo {
-        command: Command::AllCommands,
-        name: "All commands",
-        keys: "",
-        menu_key: 'p',
-    },
-    CommandInfo {
-        command: Command::Quit,
-        name: "Quit",
-        keys: ":qa",
-        menu_key: 'Q',
-    },
+    info(Command::FindNote, 'f', "Find or create a note", "Ctrl-P"),
+    info(Command::SearchNotes, 's', "Search in all notes", ""),
+    info(Command::Outline, 'h', "Go to a heading", ""),
+    info(Command::Labels, 't', "Labels on this note", ""),
+    info(Command::Backlinks, 'b', "Notes that link here", ""),
+    info(Command::DailyNote, 'd', "Open today's note", ""),
+    info(Command::Capture, 'c', "Capture a thought to the inbox", ""),
+    info(
+        Command::ToggleCheckbox,
+        'x',
+        "Tick or untick a checkbox",
+        "",
+    ),
+    info(Command::TogglePanel, 'e', "Show or hide the side panel", ""),
+    info(
+        Command::ToggleRendered,
+        'm',
+        "Rendered Markdown on or off",
+        "",
+    ),
+    info(
+        Command::FollowLink,
+        'l',
+        "Follow link under cursor",
+        "Enter, gd",
+    ),
+    info(Command::Back, 'o', "Go back", "Ctrl-O"),
+    info(Command::Forward, 'i', "Go forward", "Ctrl-I"),
+    info(Command::NextTab, 'n', "Next tab", "gt, Ctrl-Tab"),
+    info(Command::PrevTab, 'N', "Previous tab", "gT, Ctrl-Shift-Tab"),
+    info(Command::CloseTab, 'q', "Close this tab", ":q"),
+    info(Command::Save, 'w', "Write to disk now", ":w"),
+    info(
+        Command::ClearHighlight,
+        '/',
+        "Clear search highlight",
+        ":noh",
+    ),
+    info(Command::AllCommands, 'p', "All commands", ""),
+    info(Command::Quit, 'Q', "Quit", ":qa"),
 ];
 
 /// One line of the Space menu.

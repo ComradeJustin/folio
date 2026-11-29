@@ -17,7 +17,7 @@ use winit::{
 
 use crate::{
     gfx::{Gpu, Painter},
-    view::Ui,
+    view::{Target, Ui},
 };
 
 pub enum UserEvent {
@@ -199,7 +199,10 @@ impl App {
             screen.ui.scroll(scroll);
         }
         let typing = self.workspace.tab().editor.wants_text()
-            || matches!(self.workspace.overlay(), Overlay::Picker(_));
+            || matches!(
+                self.workspace.overlay(),
+                Overlay::Picker(_) | Overlay::Input(_)
+            );
         screen.window.set_ime_allowed(typing);
         screen.window.set_title(&title(&self.workspace.tab().path));
         screen.window.request_redraw();
@@ -358,11 +361,19 @@ impl ApplicationHandler<UserEvent> for App {
                         self.workspace.tab().editor.rope(),
                     )
                 });
-                // A click on the text places the cursor; any click dismisses
-                // a menu or picker.
+                // Any click dismisses a menu or picker. Otherwise a click on
+                // the text places the cursor, one on a checkbox ticks it, and
+                // one in the side panel goes to what was clicked.
                 if overlay_open || hit.is_some() {
                     self.input(event_loop, |workspace| {
-                        workspace.click(hit);
+                        match hit {
+                            _ if overlay_open => workspace.click(None),
+                            Some(Target::Text(pos)) => workspace.click(Some(pos)),
+                            Some(Target::Checkbox(pos)) => workspace.toggle_checkbox_at(pos),
+                            Some(Target::Heading(line)) => workspace.goto_line(line),
+                            Some(Target::Note(path)) => workspace.open_path(&path, None),
+                            None => {}
+                        }
                         Flow::Continue
                     });
                 }

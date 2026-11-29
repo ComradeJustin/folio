@@ -19,7 +19,7 @@ arboard = { version = "3", default-features = false }
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
-epaint_default_fonts = "0.37"
+betamax-fonts = "0.4"
 futures = "0.3"
 glyphon = "0.12"
 interprocess = { version = "2.4", features = ["tokio"] }

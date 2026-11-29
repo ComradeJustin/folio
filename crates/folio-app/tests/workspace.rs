@@ -157,7 +157,7 @@ fn space_opens_a_menu_of_quick_actions() {
 
     // Any other key just closes it, and is not typed into the note.
     let before = ws.tab().editor.text();
-    ws.feed("<Space>x");
+    ws.feed("<Space>z");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.tab().editor.text(), before);
 
@@ -193,15 +193,17 @@ fn the_note_picker_filters_opens_and_creates() {
     ws.feed("<Space>fnew thought<Down><Up><C-n><C-p><CR>");
     assert_eq!(ws.tab().path, "new thought.md");
     assert_eq!(ws.tab().editor.message(), Some("Created new thought.md"));
-    ws.feed("ihello<Esc>:w<CR>");
+    // A new note starts with its name as a heading, and is ready to type in.
+    assert_eq!(ws.tab().editor.mode(), Mode::Insert);
+    ws.feed("hello<Esc>:w<CR>");
     assert_eq!(
         fs::read_to_string(dir.path().join("new thought.md")).unwrap(),
-        "hello"
+        "# new thought\n\nhello"
     );
 
     // Typing into the picker never reaches the note.
     ws.feed("<Space>fzzz<Esc>");
-    assert_eq!(ws.tab().editor.text(), "hello");
+    assert_eq!(ws.tab().editor.text(), "# new thought\n\nhello");
     assert_eq!(ws.tab().editor.mode(), Mode::Normal);
     ws.shutdown();
 }
@@ -230,7 +232,7 @@ fn links_can_be_followed_and_retraced() {
     ws.feed("2j$F[gd");
     assert_eq!(ws.tab().path, "Ideas.md");
     assert_eq!(ws.tab().editor.message(), Some("Created Ideas.md"));
-    ws.feed(":w<CR>");
+    ws.feed("<Esc>:w<CR>");
     assert!(dir.path().join("Ideas.md").exists());
 
     ws.feed("gd");

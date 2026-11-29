@@ -1,13 +1,20 @@
-use std::sync::{
-    Arc,
-    mpsc::{Receiver, Sender, channel},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, channel},
+    },
+    time::{Duration, Instant},
 };
 
 use folio_core::{
-    DocId, NotePath, SearchHit,
+    Backlink, DocId, NotePath, NoteSummary, SearchHit,
     links::{Resolver, default_path},
+    structure::{Heading, headings},
 };
-use folio_editor::{Clipboard, Editor, Key, KeyPress, Keymap, Request, Scroll, parse_keys};
+use folio_editor::{
+    Clipboard, Editor, Key, KeyPress, Keymap, LabelChange, Request, Scroll, parse_keys,
+};
 use folio_ipc::Note;
 use tokio::task::JoinHandle;
 
@@ -19,6 +26,13 @@ use crate::{
 
 /// Most search results a picker asks for.
 const SEARCH_LIMIT: u32 = 200;
+
+/// Where quick captures go.
+const INBOX: &str = "inbox.md";
+
+/// How old the side panel's view of the vault may get before it is fetched
+/// again.
+const PANEL_REFRESH: Duration = Duration::from_secs(2);
 
 pub struct Options {
     /// Name recorded in note history for edits made here.
@@ -34,10 +48,6 @@ pub struct Options {
 /// Makes a clipboard handle; `None` if the system has none to offer.
 pub type ClipboardFactory = Box<dyn Fn() -> Option<Box<dyn Clipboard>>>;
 
-/// Search results on their way back from the daemon, tagged with the search
-/// they answer.
-type SearchResults = (u64, Vec<SearchHit>);
-
 /// Whether to keep running after an input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
@@ -51,6 +61,18 @@ pub enum Overlay {
     /// The Space menu.
     Menu(Menu),
     Picker(Picker),
+    /// A single line to type into.
+    Input(InputBox),
+}
+
+pub struct InputBox {
+    pub title: &'static str,
+    pub text: String,
+    purpose: Purpose,
+}
+
+enum Purpose {
+    Capture,
 }
 
 /// One open note.
@@ -63,6 +85,29 @@ pub struct Tab {
     note: Note,
     watcher: JoinHandle<()>,
     told_removed: bool,
+    /// Labels and headings read from the text, and the revision of the text
+    /// they were read from.
+    labels: Vec<String>,
+    outline: Vec<Heading>,
+    derived_at: Option<u64>,
+}
+
+/// What the side panel shows about the vault around the current note. The
+/// note's own outline and labels come with the [`View`].
+#[derive(Default)]
+pub struct Panel {
+    pub backlinks: Vec<Backlink>,
+    pub notes: Vec<NoteSummary>,
+    fetched_for: Option<DocId>,
+    fetched_at: Option<Instant>,
+    fetching: bool,
+}
+
+impl Panel {
+    /// Whether the vault has been asked and has yet to answer.
+    pub fn is_loading(&self) -> bool {
+        self.fetching
+    }
 }
 
 /// A place to come back to.
@@ -82,9 +127,25 @@ pub struct View<'a> {
     pub path: &'a str,
     pub editor: &'a mut Editor,
     pub scroll_top: &'a mut usize,
+    /// The active note's labels and headings.
+    pub labels: &'a [String],
+    pub outline: &'a [Heading],
     pub overlay: &'a Overlay,
+    /// The side panel, if it is showing.
+    pub panel: Option<&'a Panel>,
+    /// Whether Markdown is shown rendered, with its markup hidden, or as
+    /// source.
+    pub rendered: bool,
     pub connected: bool,
 }
+
+/// Search results on their way back from the daemon, tagged with the search
+/// they answer.
+type SearchResults = (u64, Vec<SearchHit>);
+
+/// What the side panel asked the daemon for, tagged with the note it was
+/// asked about.
+type Surroundings = (DocId, Vec<Backlink>, Vec<NoteSummary>);
 
 /// The application without a screen: open notes in tabs, and the menus and
 /// navigation around them.
@@ -94,12 +155,15 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
     overlay: Overlay,
+    panel: Option<Panel>,
+    rendered: bool,
     back: Vec<Location>,
     forward: Vec<Location>,
     /// A change of view the editor asked for, until the frontend takes it.
     scroll: Option<Scroll>,
     search_results: (Sender<SearchResults>, Receiver<SearchResults>),
     search_generation: u64,
+    surroundings: (Sender<Surroundings>, Receiver<Surroundings>),
 }
 
 impl Workspace {
@@ -111,14 +175,21 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             overlay: Overlay::None,
+            panel: None,
+            rendered: true,
             back: Vec::new(),
             forward: Vec::new(),
             scroll: None,
             search_results: channel(),
             search_generation: 0,
+            surroundings: channel(),
         };
-        let (note, _) = workspace.session.open(first_note)?;
-        let tab = workspace.new_tab(note);
+        let template = workspace.template_for(first_note);
+        let (note, created) = workspace.session.open(first_note, template)?;
+        let mut tab = workspace.new_tab(note);
+        if created {
+            tab.editor.start_typing_at_end();
+        }
         workspace.tabs.push(tab);
         Ok(workspace)
     }
@@ -147,8 +218,13 @@ impl Workspace {
         &self.overlay
     }
 
+    pub fn panel(&self) -> Option<&Panel> {
+        self.panel.as_ref()
+    }
+
     /// Everything a frontend needs to draw a frame.
     pub fn view(&mut self) -> View<'_> {
+        self.refresh_derived();
         let tabs = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
         let connected = self.session.is_connected();
         let tab = &mut self.tabs[self.active];
@@ -158,8 +234,24 @@ impl Workspace {
             path: &tab.path,
             editor: &mut tab.editor,
             scroll_top: &mut tab.scroll_top,
+            labels: &tab.labels,
+            outline: &tab.outline,
             overlay: &self.overlay,
+            panel: self.panel.as_ref(),
+            rendered: self.rendered,
             connected,
+        }
+    }
+
+    /// Read the active note's labels and headings again if its text changed.
+    fn refresh_derived(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        let revision = tab.editor.revision();
+        if tab.derived_at != Some(revision) {
+            let text = tab.editor.text();
+            tab.labels = tab.editor.labels();
+            tab.outline = headings(&text, tab.path.ends_with(".typ"));
+            tab.derived_at = Some(revision);
         }
     }
 
@@ -173,14 +265,17 @@ impl Workspace {
     pub fn key(&mut self, press: KeyPress) -> Flow {
         // Act on the latest text, not on what it was before others edited.
         self.pump();
-        match self.overlay {
+        let flow = match self.overlay {
             Overlay::Menu(_) => self.menu_key(press),
             Overlay::Picker(_) => self.picker_key(press),
+            Overlay::Input(_) => self.input_key(press),
             Overlay::None => {
                 let request = self.tab_mut().editor.key(press);
                 self.after_editor(request)
             }
-        }
+        };
+        self.refresh_panel();
+        flow
     }
 
     /// Type keys given in Vim notation; stops early if one of them quits.
@@ -196,13 +291,13 @@ impl Workspace {
     /// Text that arrives whole: an input method's committed text, or a paste.
     pub fn text_input(&mut self, text: &str) {
         self.pump();
+        let clean = || text.chars().filter(|c| !c.is_control());
         match &mut self.overlay {
             Overlay::Picker(picker) => {
-                picker
-                    .query
-                    .extend(text.chars().filter(|c| !c.is_control()));
+                picker.query.extend(clean());
                 self.picker_changed();
             }
+            Overlay::Input(input) => input.text.extend(clean()),
             Overlay::Menu(_) => {}
             Overlay::None => {
                 self.tab_mut().editor.insert_text(text);
@@ -222,8 +317,38 @@ impl Workspace {
         }
     }
 
+    /// Go to a line of the current note, as choosing a heading does.
+    pub fn goto_line(&mut self, line: usize) {
+        self.pump();
+        self.overlay = Overlay::None;
+        self.remember_here();
+        self.place_cursor(|editor| editor.jump_to(line, 0));
+        self.scroll = Some(Scroll::Top);
+    }
+
+    /// Show a note, as choosing it in a list does.
+    pub fn open_path(&mut self, path: &str, at: Option<(usize, usize)>) {
+        self.pump();
+        self.overlay = Overlay::None;
+        self.remember_here();
+        self.open_note(path, at);
+        self.refresh_panel();
+    }
+
+    /// Tick or untick the checkbox on a line, as clicking it does. The
+    /// cursor stays where it was: ticking a box is not a reason to start
+    /// editing its line.
+    pub fn toggle_checkbox_at(&mut self, pos: usize) {
+        self.pump();
+        let cursor = self.tab().editor.cursor();
+        self.tab_mut().editor.set_cursor(pos);
+        self.run(Command::ToggleCheckbox);
+        self.tab_mut().editor.set_cursor(cursor);
+    }
+
     /// Take in what has arrived since the last call: edits from other
-    /// writers, for every open note, and search results.
+    /// writers, for every open note; search results; and news of the vault
+    /// for the side panel.
     pub fn pump(&mut self) {
         for tab in &mut self.tabs {
             let updates = tab.note.take_remote_updates();
@@ -247,6 +372,19 @@ impl Workspace {
                 picker.set_items(hits.into_iter().map(search_item).collect());
             }
         }
+        let current = self.tab().note.id();
+        while let Ok((doc, backlinks, notes)) = self.surroundings.1.try_recv() {
+            if let Some(panel) = self.panel.as_mut() {
+                panel.fetching = false;
+                if doc == current {
+                    panel.backlinks = backlinks;
+                    panel.notes = notes;
+                    panel.fetched_for = Some(doc);
+                    panel.fetched_at = Some(Instant::now());
+                }
+            }
+        }
+        self.refresh_panel();
     }
 
     pub fn shutdown(self) {
@@ -321,8 +459,37 @@ impl Workspace {
             Command::Back => self.go_back(),
             Command::Forward => self.go_forward(),
             Command::ClearHighlight => self.tab_mut().editor.clear_highlight(),
+            Command::ToggleCheckbox => {
+                self.tab_mut().editor.toggle_checkbox();
+                self.after_editor(None);
+            }
+            Command::TogglePanel => {
+                self.panel = match self.panel.take() {
+                    Some(_) => None,
+                    None => Some(Panel::default()),
+                };
+            }
+            Command::ToggleRendered => {
+                self.rendered = !self.rendered;
+                let now = if self.rendered {
+                    "Showing Markdown rendered"
+                } else {
+                    "Showing Markdown source"
+                };
+                self.message(now);
+            }
+            Command::DailyNote => self.daily_note(),
+            Command::Capture => {
+                self.overlay = Overlay::Input(InputBox {
+                    title: "Capture to inbox",
+                    text: String::new(),
+                    purpose: Purpose::Capture,
+                });
+            }
             Command::FindNote => self.open_picker(PickerKind::Notes),
             Command::SearchNotes => self.open_picker(PickerKind::Search),
+            Command::Outline => self.open_picker(PickerKind::Outline),
+            Command::Labels => self.open_picker(PickerKind::Labels),
             Command::Backlinks => self.open_picker(PickerKind::Backlinks),
             Command::AllCommands => self.open_picker(PickerKind::Commands),
         }
@@ -340,6 +507,13 @@ impl Workspace {
         if let Some(clipboard) = self.options.clipboard.as_ref().and_then(|make| make()) {
             editor.set_clipboard(clipboard);
         }
+        // Start on the note's own first line, below any front matter, which
+        // is shown as labels rather than as something to edit.
+        let below = folio_core::structure::front_matter_line_count(&editor.text());
+        if below > 0 {
+            editor.jump_to(below, 0);
+            editor.take_jump();
+        }
         let waker = self.options.waker.clone();
         let watcher = self.session.watch(&note, move || waker());
         Tab {
@@ -349,6 +523,40 @@ impl Workspace {
             note,
             watcher,
             told_removed: false,
+            labels: Vec::new(),
+            outline: Vec::new(),
+            derived_at: None,
+        }
+    }
+
+    /// What a new note at `path` starts with: the vault's template for its
+    /// kind if there is one, and otherwise a heading with its name.
+    ///
+    /// Templates are ordinary notes, `templates/note.md` and
+    /// `templates/daily.md`, in which `{{title}}`, `{{date}}` and `{{time}}`
+    /// are filled in.
+    fn template_for(&self, path: &str) -> impl FnOnce() -> String + use<> {
+        let root: PathBuf = self.session.root().to_path_buf();
+        let parsed = NotePath::parse(path).ok();
+        let title = parsed
+            .as_ref()
+            .map_or_else(|| path.to_owned(), |p| p.stem().to_owned());
+        let kind = if parsed.as_ref().is_some_and(|p| p.parent() == "daily") {
+            "daily"
+        } else {
+            "note"
+        };
+        let typst = path.ends_with(".typ");
+        move || {
+            let now = chrono::Local::now();
+            match std::fs::read_to_string(root.join("templates").join(format!("{kind}.md"))) {
+                Ok(template) => template
+                    .replace("{{title}}", &title)
+                    .replace("{{date}}", &now.format("%Y-%m-%d").to_string())
+                    .replace("{{time}}", &now.format("%H:%M").to_string()),
+                Err(_) if typst => format!("= {title}\n\n"),
+                Err(_) => format!("# {title}\n\n"),
+            }
         }
     }
 
@@ -372,10 +580,13 @@ impl Workspace {
         };
         match self.tabs.iter().position(|tab| tab.path == path) {
             Some(index) => self.active = index,
-            None => match self.session.open(&path) {
+            None => match self.session.open(&path, self.template_for(&path)) {
                 Ok((note, created)) => {
                     let mut tab = self.new_tab(note);
                     if created {
+                        // A new note is for writing in: start below what the
+                        // template put there.
+                        tab.editor.start_typing_at_end();
                         tab.editor.set_message(format!("Created {path}"));
                     }
                     self.active = (self.active + 1).min(self.tabs.len());
@@ -507,7 +718,7 @@ impl Workspace {
         let Ok(from) = NotePath::parse(&self.tab().path) else {
             return;
         };
-        let notes = match self.session.list() {
+        let notes = match self.session.overview() {
             Ok(notes) => notes.into_iter().map(|note| note.path).collect::<Vec<_>>(),
             Err(e) => return self.message(format!("{e:#}")),
         };
@@ -522,6 +733,83 @@ impl Workspace {
             }
             None => self.message(format!("Cannot follow a link to {}", link.target)),
         }
+    }
+
+    /// Open the note for today, `daily/YYYY-MM-DD.md`, making it if this is
+    /// the first visit of the day.
+    fn daily_note(&mut self) {
+        let today = chrono::Local::now().format("%Y-%m-%d");
+        self.remember_here();
+        self.open_note(&format!("daily/{today}.md"), None);
+    }
+
+    /// Add a line to the inbox without leaving the current note.
+    fn capture(&mut self, thought: &str) {
+        let thought = thought.trim();
+        if thought.is_empty() {
+            return;
+        }
+        let line = format!("- {thought}");
+        match self.tabs.iter().position(|tab| tab.path == INBOX) {
+            // The inbox is open here: add to it through its editor, so that
+            // what is on screen stays true and the capture can be undone.
+            Some(index) => {
+                let tab = &mut self.tabs[index];
+                tab.editor.append_line(&line);
+                for update in tab.editor.take_updates() {
+                    tab.note.push_update(update);
+                }
+            }
+            None => {
+                let opened = self.session.open(INBOX, || "# Inbox\n\n".to_owned());
+                let (note, _) = match opened {
+                    Ok(opened) => opened,
+                    Err(e) => return self.message(format!("Could not capture: {e:#}")),
+                };
+                let doc = note.doc();
+                let text = doc.text();
+                let gap = if text.is_empty() || text.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                if let Ok(update) = doc.append(&self.options.actor, &format!("{gap}{line}\n")) {
+                    note.push_update(update);
+                }
+                self.session.close(note);
+            }
+        }
+        self.message(format!("Captured to {INBOX}"));
+    }
+
+    // ---- the side panel --------------------------------------------------
+
+    /// Ask the daemon again for what the panel shows, if the panel is up and
+    /// what it has is for another note or has gone stale.
+    fn refresh_panel(&mut self) {
+        let doc = self.tab().note.id();
+        let Some(panel) = self.panel.as_mut() else {
+            return;
+        };
+        let stale = panel.fetched_for != Some(doc)
+            || panel
+                .fetched_at
+                .is_none_or(|at| at.elapsed() > PANEL_REFRESH);
+        if !stale || panel.fetching {
+            return;
+        }
+        if panel.fetched_for != Some(doc) {
+            // Nothing is better than another note's backlinks.
+            panel.backlinks.clear();
+        }
+        panel.fetching = true;
+        let results = self.surroundings.0.clone();
+        let waker = self.options.waker.clone();
+        self.session
+            .surroundings_in_background(doc, move |backlinks, notes| {
+                let _ = results.send((doc, backlinks, notes));
+                waker();
+            });
     }
 
     // ---- the Space menu --------------------------------------------------
@@ -545,6 +833,41 @@ impl Workspace {
         Flow::Continue
     }
 
+    // ---- the input box ---------------------------------------------------
+
+    fn input_key(&mut self, press: KeyPress) -> Flow {
+        let Overlay::Input(input) = &mut self.overlay else {
+            return Flow::Continue;
+        };
+        match (press.key, press.ctrl) {
+            (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.overlay = Overlay::None,
+            (Key::Enter, _) => {
+                let Overlay::Input(input) = std::mem::replace(&mut self.overlay, Overlay::None)
+                else {
+                    return Flow::Continue;
+                };
+                match input.purpose {
+                    Purpose::Capture => self.capture(&input.text),
+                }
+            }
+            (Key::Backspace, _) | (Key::Char('h'), true) => {
+                input.text.pop();
+            }
+            (Key::Char('u'), true) => input.text.clear(),
+            (Key::Char('w'), true) => {
+                let kept = input
+                    .text
+                    .trim_end()
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |space| space + 1);
+                input.text.truncate(kept);
+            }
+            (Key::Char(c), false) if !press.alt => input.text.push(c),
+            _ => {}
+        }
+        Flow::Continue
+    }
+
     // ---- pickers ---------------------------------------------------------
 
     fn open_picker(&mut self, kind: PickerKind) {
@@ -554,14 +877,53 @@ impl Workspace {
                 .iter()
                 .map(|info| Item::new(info.name, info.keys, Action::Run(info.command)))
                 .collect(),
-            PickerKind::Notes => match self.session.list() {
+            PickerKind::Notes => match self.session.overview() {
                 Ok(notes) => notes
                     .into_iter()
                     .map(|note| {
                         let path = note.path.to_string();
-                        Item::new(path.clone(), "", Action::Open { path, at: None })
+                        let labels: Vec<String> = note
+                            .labels
+                            .iter()
+                            .map(|label| format!("#{label}"))
+                            .collect();
+                        Item::new(
+                            path.clone(),
+                            labels.join(" "),
+                            Action::Open { path, at: None },
+                        )
                     })
                     .collect(),
+                Err(e) => return self.message(format!("{e:#}")),
+            },
+            PickerKind::Outline => {
+                self.refresh_derived();
+                let tab = self.tab();
+                if tab.outline.is_empty() {
+                    return self.message("This note has no headings");
+                }
+                tab.outline
+                    .iter()
+                    .map(|heading| {
+                        let label = format!(
+                            "{}{}",
+                            "  ".repeat(heading.level as usize - 1),
+                            heading.text
+                        );
+                        let at = Some((heading.line, 0));
+                        Item::new(
+                            label,
+                            format!("line {}", heading.line + 1),
+                            Action::Open {
+                                path: tab.path.clone(),
+                                at,
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            PickerKind::Labels => match self.label_items() {
+                Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
             },
             PickerKind::Backlinks => match self.session.backlinks(self.tab().note.id()) {
@@ -585,6 +947,61 @@ impl Workspace {
             },
         };
         self.overlay = Overlay::Picker(Picker::new(kind, source));
+    }
+
+    /// Every label in the vault, those on the current note first and ticked,
+    /// then the most used.
+    fn label_items(&self) -> anyhow::Result<Vec<Item>> {
+        let mine = self.tab().editor.labels();
+        let on_note = |label: &str| {
+            mine.iter()
+                .any(|own| own.to_lowercase() == label.to_lowercase())
+        };
+
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for label in self
+            .session
+            .overview()?
+            .iter()
+            .flat_map(|note| &note.labels)
+        {
+            match counts
+                .iter_mut()
+                .find(|(known, _)| known.to_lowercase() == label.to_lowercase())
+            {
+                Some((_, count)) => *count += 1,
+                None => counts.push((label.clone(), 1)),
+            }
+        }
+        // The daemon may be a moment behind what was just typed here.
+        for label in &mine {
+            if !counts
+                .iter()
+                .any(|(known, _)| known.to_lowercase() == label.to_lowercase())
+            {
+                counts.push((label.clone(), 1));
+            }
+        }
+        counts.sort_by(|a, b| {
+            (!on_note(&a.0), std::cmp::Reverse(a.1), &a.0).cmp(&(
+                !on_note(&b.0),
+                std::cmp::Reverse(b.1),
+                &b.0,
+            ))
+        });
+
+        Ok(counts
+            .into_iter()
+            .map(|(label, count)| {
+                let used = if count == 1 {
+                    "1 note".to_owned()
+                } else {
+                    format!("{count} notes")
+                };
+                let ticked = on_note(&label);
+                Item::new(label.clone(), used, Action::ToggleLabel(label)).checked(ticked)
+            })
+            .collect())
     }
 
     fn picker_key(&mut self, press: KeyPress) -> Flow {
@@ -652,7 +1069,8 @@ impl Workspace {
     }
 
     fn accept_picker(&mut self) -> Flow {
-        let Overlay::Picker(picker) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+        let Overlay::Picker(mut picker) = std::mem::replace(&mut self.overlay, Overlay::None)
+        else {
             return Flow::Continue;
         };
         let Some(action) = picker.selected_action().cloned() else {
@@ -670,6 +1088,23 @@ impl Workspace {
                     // Carry the search into the note: matches are highlighted
                     // and `n` goes on to the next.
                     self.tab_mut().editor.set_search_text(picker.query.trim());
+                }
+                if picker.kind == PickerKind::Outline {
+                    self.scroll = Some(Scroll::Top);
+                }
+            }
+            Action::ToggleLabel(label) => {
+                let change = self.tab_mut().editor.toggle_label(&label);
+                self.after_editor(None);
+                if change == LabelChange::WrittenInline {
+                    self.message(format!("#{label} is written in the text; remove it there"));
+                }
+                // Labels are often set several at a time: stay open, showing
+                // the note's labels as they now are.
+                if let Ok(items) = self.label_items() {
+                    picker.query.clear();
+                    picker.replace_source(items);
+                    self.overlay = Overlay::Picker(picker);
                 }
             }
         }

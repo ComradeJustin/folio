@@ -96,6 +96,9 @@ enum Cmd {
     },
     /// List the notes that link to a note.
     Backlinks { note: String },
+    /// List every label with how many notes carry it, or the notes that
+    /// carry one label.
+    Labels { label: Option<String> },
 }
 
 #[tokio::main]
@@ -224,6 +227,29 @@ async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
         Cmd::Grep { query } => {
             for hit in client.search(&query, 1000).await? {
                 println!("{}:{}: {}", hit.path, hit.line + 1, hit.context);
+            }
+        }
+        Cmd::Labels { label } => {
+            let notes = client.overview().await?;
+            match label {
+                Some(wanted) => {
+                    let wanted = wanted.trim_start_matches('#').to_lowercase();
+                    for note in notes
+                        .iter()
+                        .filter(|n| n.labels.iter().any(|l| l.to_lowercase() == wanted))
+                    {
+                        println!("{}", note.path);
+                    }
+                }
+                None => {
+                    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+                    for label in notes.iter().flat_map(|note| &note.labels) {
+                        *counts.entry(label.to_lowercase()).or_default() += 1;
+                    }
+                    for (label, count) in counts {
+                        println!("{count:>4}  #{label}");
+                    }
+                }
             }
         }
         Cmd::Backlinks { note } => {

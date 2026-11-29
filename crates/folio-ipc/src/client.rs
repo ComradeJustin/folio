@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use folio_core::{Backlink, ChangeInfo, DocId, NoteDoc, NoteInfo, SearchHit};
+use folio_core::{Backlink, ChangeInfo, DocId, NoteDoc, NoteInfo, NoteSummary, SearchHit};
 use futures::{SinkExt, StreamExt};
 use serde_bytes::ByteBuf;
 use tokio::{
@@ -235,6 +235,14 @@ impl Client {
     /// Ask the daemon to write pending changes to disk now.
     pub async fn flush(&self) -> Result<()> {
         self.expect_done(Request::Flush).await
+    }
+
+    /// Every note with its title and labels, ordered by path.
+    pub async fn overview(&self) -> Result<Vec<NoteSummary>> {
+        match self.request(Request::Overview).await? {
+            Response::Overview(notes) => Ok(notes),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
     }
 
     /// The notes that link to `doc`, with the line each link is on.

@@ -1,8 +1,8 @@
 //! The picker: type a few characters, choose from what matches.
 //!
-//! One mechanism serves notes, search results, backlinks and commands. Notes,
-//! backlinks and commands are filtered here with a fuzzy match; search results
-//! come from the daemon as the query changes.
+//! One mechanism serves notes, headings, labels, search results, backlinks
+//! and commands. Search results come from the daemon as the query changes;
+//! everything else is filtered here with a fuzzy match.
 
 use crate::commands::Command;
 
@@ -10,6 +10,8 @@ use crate::commands::Command;
 pub enum PickerKind {
     Notes,
     Search,
+    Outline,
+    Labels,
     Backlinks,
     Commands,
 }
@@ -25,16 +27,20 @@ pub(crate) enum Action {
     Create {
         path: String,
     },
+    /// Put a label on the current note, or take it off.
+    ToggleLabel(String),
     Run(Command),
 }
 
 #[derive(Debug, Clone)]
 pub struct Item {
     pub label: String,
-    /// Secondary text: a line of context, or a key hint.
+    /// Secondary text: a line of context, a count, or a key hint.
     pub detail: String,
     /// Characters of `label` that matched the query, for emphasis.
     pub matched: Vec<usize>,
+    /// For things that are on or off: which it is.
+    pub checked: Option<bool>,
     pub(crate) action: Action,
 }
 
@@ -44,8 +50,14 @@ impl Item {
             label: label.into(),
             detail: detail.into(),
             matched: Vec::new(),
+            checked: None,
             action,
         }
+    }
+
+    pub(crate) fn checked(mut self, checked: bool) -> Self {
+        self.checked = Some(checked);
+        self
     }
 }
 
@@ -82,6 +94,8 @@ impl Picker {
         match self.kind {
             PickerKind::Notes => "Notes",
             PickerKind::Search => "Search in notes",
+            PickerKind::Outline => "Headings",
+            PickerKind::Labels => "Labels on this note",
             PickerKind::Backlinks => "Links to this note",
             PickerKind::Commands => "Commands",
         }
@@ -92,6 +106,7 @@ impl Picker {
         match (self.kind, self.loading, self.query.trim().chars().count()) {
             (PickerKind::Search, true, _) => "Searching...",
             (PickerKind::Search, _, 0..=1) => "Type at least two characters",
+            (PickerKind::Labels, _, 0) => "No labels yet. Type a name to make one.",
             _ => "No matches",
         }
     }
@@ -113,6 +128,15 @@ impl Picker {
         self.selected = 0;
     }
 
+    /// Swap in a new list to choose from, keeping what was typed and, as far
+    /// as possible, which row was selected.
+    pub(crate) fn replace_source(&mut self, source: Vec<Item>) {
+        let selected = self.selected;
+        self.source = source;
+        self.refilter();
+        self.selected = selected.min(self.items.len().saturating_sub(1));
+    }
+
     /// Recompute the list from the query. Search results are not filtered
     /// here; they are replaced when the daemon answers.
     pub(crate) fn refilter(&mut self) {
@@ -125,8 +149,8 @@ impl Picker {
             .iter()
             .filter_map(|item| {
                 let (score, matched) = fuzzy(query, &item.label).or_else(|| {
-                    // Context lines and key hints can be matched too, but
-                    // count for less and are not emphasised.
+                    // Context lines, labels and key hints can be matched too,
+                    // but count for less and are not emphasised.
                     fuzzy(query, &item.detail).map(|(score, _)| (score - 50, Vec::new()))
                 })?;
                 Some((
@@ -138,31 +162,62 @@ impl Picker {
                 ))
             })
             .collect();
-        // Best first; equal scores keep their original order.
-        ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        // Best first; equal scores keep their original order. With nothing
+        // typed, that is simply the order they were given in.
+        ranked
+            .sort_by_key(|(score, _)| std::cmp::Reverse(if query.is_empty() { 0 } else { *score }));
         self.items = ranked.into_iter().map(|(_, item)| item).collect();
 
-        // Offer to create a note that does not exist yet.
-        if self.kind == PickerKind::Notes && !query.is_empty() {
-            let path = if query.contains('.') {
-                query.to_owned()
-            } else {
-                format!("{query}.md")
-            };
-            if !self
-                .source
-                .iter()
-                .any(|item| item.label.eq_ignore_ascii_case(&path))
-            {
-                self.items.push(Item::new(
-                    format!("Create {path}"),
-                    "new note",
-                    Action::Create { path },
-                ));
+        // Offer to make what was typed, if it does not exist yet.
+        if !query.is_empty() {
+            match self.kind {
+                // (Not when looking notes up by `#label`.)
+                PickerKind::Notes if !query.starts_with('#') => {
+                    let path = if query.contains('.') {
+                        query.to_owned()
+                    } else {
+                        format!("{query}.md")
+                    };
+                    if !self
+                        .source
+                        .iter()
+                        .any(|item| item.label.eq_ignore_ascii_case(&path))
+                    {
+                        self.items.push(Item::new(
+                            format!("Create {path}"),
+                            "new note",
+                            Action::Create { path },
+                        ));
+                    }
+                }
+                PickerKind::Labels => {
+                    let name = label_name(query);
+                    if !name.is_empty()
+                        && !self
+                            .source
+                            .iter()
+                            .any(|item| item.label.eq_ignore_ascii_case(&name))
+                    {
+                        let offer =
+                            Item::new(format!("New label: {name}"), "", Action::ToggleLabel(name));
+                        self.items.push(offer);
+                    }
+                }
+                _ => {}
             }
         }
         self.selected = 0;
     }
+}
+
+/// What was typed, as a label: no `#`, no spaces.
+pub(crate) fn label_name(typed: &str) -> String {
+    typed
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Match `query` against `candidate` as a sequence of characters that appear
@@ -209,11 +264,9 @@ fn match_word(
     let mut from = 0;
     for &c in wanted {
         let candidates = || (from..lowered.len()).filter(|&i| lowered[i] == c);
-        let at = if prefer_starts
-            && positions
-                .last()
-                .is_none_or(|&last| last + 1 != from || lowered.get(from) != Some(&c))
-        {
+        let continues =
+            positions.last().is_some_and(|&last| last + 1 == from) && lowered.get(from) == Some(&c);
+        let at = if prefer_starts && !continues {
             candidates()
                 .find(|&i| is_word_start(text, i))
                 .or_else(|| candidates().next())?
@@ -246,6 +299,17 @@ mod tests {
             .collect();
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         scored.into_iter().map(|(_, c)| c.to_owned()).collect()
+    }
+
+    fn note(path: &str, labels: &str) -> Item {
+        Item::new(
+            path,
+            labels,
+            Action::Open {
+                path: path.into(),
+                at: None,
+            },
+        )
     }
 
     #[test]
@@ -289,25 +353,10 @@ mod tests {
 
     #[test]
     fn the_notes_picker_offers_to_create() {
-        let source = vec![
-            Item::new(
-                "inbox.md",
-                "",
-                Action::Open {
-                    path: "inbox.md".into(),
-                    at: None,
-                },
-            ),
-            Item::new(
-                "work/plan.md",
-                "",
-                Action::Open {
-                    path: "work/plan.md".into(),
-                    at: None,
-                },
-            ),
-        ];
-        let mut picker = Picker::new(PickerKind::Notes, source);
+        let mut picker = Picker::new(
+            PickerKind::Notes,
+            vec![note("inbox.md", ""), note("work/plan.md", "#q4")],
+        );
         assert_eq!(picker.items.len(), 2, "everything is listed before typing");
 
         picker.query = "pl".into();
@@ -329,5 +378,40 @@ mod tests {
 
         picker.move_selection(-1);
         assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn notes_can_be_found_by_label() {
+        let mut picker = Picker::new(
+            PickerKind::Notes,
+            vec![note("a.md", "#idea"), note("b.md", "#work #q4")],
+        );
+        picker.query = "#q4".into();
+        picker.refilter();
+        assert_eq!(picker.items[0].label, "b.md");
+        assert!(picker.items.iter().all(|item| item.label != "a.md"));
+    }
+
+    #[test]
+    fn the_label_picker_offers_a_new_label() {
+        let existing =
+            Item::new("work", "3 notes", Action::ToggleLabel("work".into())).checked(true);
+        let mut picker = Picker::new(PickerKind::Labels, vec![existing]);
+        picker.query = "#side project".into();
+        picker.refilter();
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(
+            picker.selected_action(),
+            Some(&Action::ToggleLabel("side-project".into()))
+        );
+
+        picker.query = "Work".into();
+        picker.refilter();
+        assert_eq!(
+            picker.items.len(),
+            1,
+            "an existing label is not offered again"
+        );
+        assert_eq!(picker.items[0].checked, Some(true));
     }
 }
