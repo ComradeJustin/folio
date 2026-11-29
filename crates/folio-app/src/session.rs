@@ -1,15 +1,15 @@
-//! The window's connection to a vault.
+//! A frontend's connection to a vault.
 //!
-//! The window is an ordinary client of the vault's daemon. If no daemon is
-//! running for the vault, the window runs one itself for as long as it is
+//! A frontend is an ordinary client of the vault's daemon. If no daemon is
+//! running for the vault, the session runs one itself for as long as it is
 //! open, so a single window "just works" and a second window, a CLI command
 //! or an agent can still join in.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use folio_core::{NotePath, Vault};
-use folio_daemon::{Daemon, Options};
+use folio_core::{Backlink, DocId, NoteInfo, NotePath, SearchHit, Vault};
+use folio_daemon::{Daemon, Options as DaemonOptions};
 use folio_ipc::{Client, ErrorKind, IpcError, Note};
 use tokio::{runtime::Runtime, task::JoinHandle};
 
@@ -30,7 +30,7 @@ impl Session {
             match Client::connect(root, actor).await {
                 Ok(client) => anyhow::Ok((None, client)),
                 Err(IpcError::NotRunning(_)) => {
-                    let daemon = Daemon::start(root, Options::default())?;
+                    let daemon = Daemon::start(root, DaemonOptions::default())?;
                     let client = Client::connect(root, actor).await?;
                     Ok((Some(daemon), client))
                 }
@@ -52,21 +52,57 @@ impl Session {
         self.client.is_connected()
     }
 
-    /// Open a note for editing, creating it if it does not exist. Updates
-    /// from other writers are held for the editor to apply itself.
-    pub fn open(&self, path: &str) -> anyhow::Result<Note> {
+    /// Open a note for editing, creating it if it does not exist. The second
+    /// value says whether it was created. Updates from other writers are held
+    /// for the editor to apply itself.
+    pub fn open(&self, path: &str) -> anyhow::Result<(Note, bool)> {
         self.runtime.block_on(async {
-            let note = match self.client.open(path).await {
-                Ok(note) => note,
+            let (note, created) = match self.client.open(path).await {
+                Ok(note) => (note, false),
                 Err(IpcError::Remote(e)) if e.kind == ErrorKind::NotFound => {
                     self.client.create(path, "").await?;
-                    self.client.open(path).await?
+                    (self.client.open(path).await?, true)
                 }
                 Err(e) => return Err(e.into()),
             };
             note.hold_remote_updates();
+            Ok((note, created))
+        })
+    }
+
+    /// Open a note that is known to exist, by its identity.
+    pub fn open_id(&self, id: DocId) -> anyhow::Result<Note> {
+        self.runtime.block_on(async {
+            let note = self.client.open_id(id).await?;
+            note.hold_remote_updates();
             Ok(note)
         })
+    }
+
+    pub fn close(&self, note: Note) {
+        let _ = self.runtime.block_on(note.close());
+    }
+
+    pub fn list(&self) -> anyhow::Result<Vec<NoteInfo>> {
+        Ok(self.runtime.block_on(self.client.list())?)
+    }
+
+    pub fn backlinks(&self, id: DocId) -> anyhow::Result<Vec<Backlink>> {
+        Ok(self.runtime.block_on(self.client.backlinks(id))?)
+    }
+
+    /// Search every note without waiting for the answer; `done` is called
+    /// with it from another thread.
+    pub fn search_in_background(
+        &self,
+        query: String,
+        limit: u32,
+        done: impl FnOnce(Vec<SearchHit>) + Send + 'static,
+    ) {
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            done(client.search(&query, limit).await.unwrap_or_default());
+        });
     }
 
     /// Call `wake` whenever something arrives for `note`.

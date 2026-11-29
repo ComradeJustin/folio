@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use folio_core::{DocId, Error, NotePath, Vault, VaultEvent};
+use folio_core::{DocId, Error, NotePath, Vault, VaultEvent, search_files};
 use folio_ipc::{
     ErrorKind, Event, NoteRef, WireError,
     codec::{self, Bytes},
@@ -87,9 +87,23 @@ pub(crate) fn run(
                 request,
                 reply,
             }) => {
-                let result = handle(&mut vault, &events, conn, &actor, request);
-                publish(&mut vault, &events);
-                let _ = reply.send(result);
+                if let Request::Search { query, limit } = request {
+                    // Searching reads every note file, which takes a while in
+                    // a large vault. It needs nothing from the vault but the
+                    // list of notes, so it runs on a thread of its own and
+                    // edits keep flowing meanwhile.
+                    let _ = vault.flush();
+                    publish(&mut vault, &events);
+                    let (root, notes) = (vault.root().to_path_buf(), vault.list());
+                    std::thread::spawn(move || {
+                        let hits = search_files(&root, &notes, &query, limit as usize);
+                        let _ = reply.send(Ok(Response::Hits(hits)));
+                    });
+                } else {
+                    let result = handle(&mut vault, &events, conn, &actor, request);
+                    publish(&mut vault, &events);
+                    let _ = reply.send(result);
+                }
             }
             Some(Command::FsChanged(paths)) => {
                 fs_pending.extend(paths);
@@ -201,6 +215,16 @@ fn handle(
             vault.flush()?;
             Ok(Response::Done)
         }
+        Request::Backlinks { doc } => {
+            // Links are indexed as notes reach disk; make sure what clients
+            // have just typed is counted.
+            vault.flush()?;
+            Ok(Response::Backlinks(vault.backlinks(doc)?))
+        }
+        Request::Search { .. } => Err(WireError::new(
+            ErrorKind::Internal,
+            "search is answered before requests reach this point",
+        )),
         Request::Hello { .. } | Request::Close { .. } => Err(WireError::new(
             ErrorKind::Protocol,
             "this request is handled by the connection",

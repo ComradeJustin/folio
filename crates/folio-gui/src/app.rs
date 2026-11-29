@@ -1,12 +1,11 @@
-//! The window: input in, frames out.
+//! The window: input in, frames out. Everything in between is the workspace.
 
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
-use folio_editor::{Clipboard, Editor, Key, KeyPress, Keymap, Request, parse_keys};
-use folio_ipc::Note;
+use folio_app::{Flow, Overlay, Workspace};
+use folio_editor::{Clipboard, Key, KeyPress, parse_keys};
 use glyphon::FontSystem;
-use tokio::task::JoinHandle;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -18,24 +17,23 @@ use winit::{
 
 use crate::{
     gfx::{Gpu, Painter},
-    session::Session,
-    view::{Status, Ui},
+    view::Ui,
 };
 
 pub enum UserEvent {
-    /// Another writer changed the open note.
-    Remote,
+    /// Something arrived for the workspace: an edit from another writer, or
+    /// search results.
+    Wake,
     Quit,
 }
 
 pub struct Options {
-    pub actor: String,
-    pub keymap: Keymap,
     /// Keys to type as soon as the window is up, in Vim notation.
     pub keys: String,
     /// Close the window by itself after this long. For automated checks.
     pub exit_after: Option<Duration>,
-    /// Print the note's text when the window closes. For automated checks.
+    /// Print the active note's text when the window closes. For automated
+    /// checks.
     pub dump_text: bool,
     /// Open the window without giving it keyboard focus, so that an
     /// automated run does not swallow what the user is typing elsewhere.
@@ -53,11 +51,7 @@ struct Screen {
 }
 
 struct App {
-    session: Session,
-    note: Note,
-    path: String,
-    watcher: JoinHandle<()>,
-    editor: Editor,
+    workspace: Workspace,
     fonts: FontSystem,
     screen: Option<Screen>,
     modifiers: ModifiersState,
@@ -67,75 +61,64 @@ struct App {
     failure: Option<anyhow::Error>,
 }
 
-/// Open the window on `path` and run until it is closed.
+/// Something that wakes the event loop from another thread.
+pub fn waker(proxy: &EventLoopProxy<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
+    let proxy = proxy.clone();
+    Arc::new(move || {
+        let _ = proxy.send_event(UserEvent::Wake);
+    })
+}
+
+pub fn event_loop() -> anyhow::Result<EventLoop<UserEvent>> {
+    Ok(EventLoop::<UserEvent>::with_user_event().build()?)
+}
+
+/// Show the workspace in a window and run until it is closed.
 pub fn run(
-    session: Session,
-    path: String,
+    event_loop: EventLoop<UserEvent>,
+    workspace: Workspace,
     fonts: FontSystem,
     options: Options,
 ) -> anyhow::Result<()> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    let proxy = event_loop.create_proxy();
-
-    let note = session.open(&path)?;
-    let watcher = watch(&session, &note, &proxy);
-    let editor = new_editor(&note, &options);
-
     let mut app = App {
-        session,
-        note,
-        path,
-        watcher,
-        editor,
+        workspace,
         fonts,
         screen: None,
         modifiers: ModifiersState::empty(),
         mouse: (0.0, 0.0),
-        proxy,
+        proxy: event_loop.create_proxy(),
         options,
         failure: None,
     };
     event_loop.run_app(&mut app)?;
 
-    app.watcher.abort();
     if app.options.dump_text {
-        print!("{}", app.editor.text());
+        print!("{}", app.workspace.tab().editor.text());
     }
-    app.session.shutdown();
+    app.workspace.shutdown();
     app.failure.map_or(Ok(()), Err)
 }
 
-fn watch(session: &Session, note: &Note, proxy: &EventLoopProxy<UserEvent>) -> JoinHandle<()> {
-    let proxy = proxy.clone();
-    session.watch(note, move || {
-        let _ = proxy.send_event(UserEvent::Remote);
-    })
-}
-
-fn new_editor(note: &Note, options: &Options) -> Editor {
-    let mut editor = Editor::new(note.doc(), &options.actor, options.keymap);
-    if let Ok(clipboard) = arboard::Clipboard::new() {
-        editor.set_clipboard(Box::new(SystemClipboard(clipboard)));
+/// The system clipboard, for editors to yank to and paste from.
+pub fn system_clipboard() -> Option<Box<dyn Clipboard>> {
+    struct System(arboard::Clipboard);
+    impl Clipboard for System {
+        fn get(&mut self) -> Option<String> {
+            self.0.get_text().ok()
+        }
+        fn set(&mut self, text: &str) {
+            let _ = self.0.set_text(text.to_owned());
+        }
     }
-    editor
-}
-
-struct SystemClipboard(arboard::Clipboard);
-
-impl Clipboard for SystemClipboard {
-    fn get(&mut self) -> Option<String> {
-        self.0.get_text().ok()
-    }
-
-    fn set(&mut self, text: &str) {
-        let _ = self.0.set_text(text.to_owned());
-    }
+    arboard::Clipboard::new()
+        .ok()
+        .map(|clipboard| Box::new(System(clipboard)) as Box<dyn Clipboard>)
 }
 
 impl App {
     fn create_screen(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Screen> {
         let attributes = Window::default_attributes()
-            .with_title(title(&self.path))
+            .with_title(title(&self.workspace.tab().path))
             .with_inner_size(LogicalSize::new(1040.0, 760.0))
             .with_active(!self.options.no_focus);
         let window = Arc::new(event_loop.create_window(attributes)?);
@@ -147,7 +130,8 @@ impl App {
             .create_surface(window.clone())
             .context("could not create a drawing surface")?;
         let gpu = self
-            .session
+            .workspace
+            .session()
             .runtime()
             .block_on(Gpu::new(instance, Some(&surface)))?;
 
@@ -199,72 +183,29 @@ impl App {
         event_loop.exit();
     }
 
-    fn status(&self) -> (String, bool) {
-        (self.path.clone(), self.session.is_connected())
+    /// Give the workspace some input, then bring the window up to date.
+    fn input(&mut self, event_loop: &ActiveEventLoop, act: impl FnOnce(&mut Workspace) -> Flow) {
+        if act(&mut self.workspace) == Flow::Quit {
+            return event_loop.exit();
+        }
+        self.refresh();
     }
 
-    /// Merge whatever other writers have sent since we last looked. Done
-    /// before every local action so that it acts on the latest text.
-    fn apply_remote(&mut self) {
-        let updates = self.note.take_remote_updates();
-        if updates.is_empty() {
+    fn refresh(&mut self) {
+        let Some(screen) = &mut self.screen else {
             return;
+        };
+        if let Some(scroll) = self.workspace.take_scroll() {
+            screen.ui.scroll(scroll);
         }
-        self.editor.apply_remote(&updates);
-        if self.note.is_removed() {
-            self.editor.set_message("This note was deleted");
-        }
-        let path = self.note.path();
-        if path != self.path {
-            self.path = path;
-            if let Some(screen) = &self.screen {
-                screen.window.set_title(&title(&self.path));
-            }
-        }
-    }
-
-    /// Send out what the editor produced and act on what it asked for.
-    fn after_input(&mut self, event_loop: &ActiveEventLoop, request: Option<Request>) {
-        for update in self.editor.take_updates() {
-            self.note.push_update(update);
-        }
-        if self.editor.take_needs_sync() {
-            self.note.request_sync();
-        }
-        match request {
-            Some(Request::Quit) => event_loop.exit(),
-            Some(Request::Save) => match self.session.flush() {
-                Ok(()) => self.editor.set_message("Written to disk"),
-                Err(e) => self.editor.set_message(format!("Could not write: {e}")),
-            },
-            Some(Request::Open(path)) => self.open(&path),
-            None => {}
-        }
-        if let Some(screen) = &self.screen {
-            screen.window.set_ime_allowed(self.editor.wants_text());
-            screen.window.request_redraw();
-        }
-    }
-
-    /// Switch the window to another note.
-    fn open(&mut self, path: &str) {
-        match self.session.open(path) {
-            Ok(note) => {
-                self.watcher.abort();
-                self.watcher = watch(&self.session, &note, &self.proxy);
-                self.editor = new_editor(&note, &self.options);
-                self.path = note.path();
-                self.note = note;
-                if let Some(screen) = &self.screen {
-                    screen.window.set_title(&title(&self.path));
-                }
-            }
-            Err(e) => self.editor.set_message(format!("{e:#}")),
-        }
+        let typing = self.workspace.tab().editor.wants_text()
+            || matches!(self.workspace.overlay(), Overlay::Picker(_));
+        screen.window.set_ime_allowed(typing);
+        screen.window.set_title(&title(&self.workspace.tab().path));
+        screen.window.request_redraw();
     }
 
     fn redraw(&mut self) -> anyhow::Result<()> {
-        let (path, connected) = self.status();
         let Some(screen) = &mut self.screen else {
             return Ok(());
         };
@@ -298,14 +239,7 @@ impl App {
             }
         };
 
-        ui.layout(
-            &mut self.fonts,
-            &mut self.editor,
-            &Status {
-                path: &path,
-                connected,
-            },
-        );
+        ui.layout(&mut self.fonts, &mut self.workspace.view());
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -327,23 +261,18 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         match self.create_screen(event_loop) {
-            Ok(screen) => {
-                screen.window.set_ime_allowed(self.editor.wants_text());
-                screen.window.request_redraw();
-                self.screen = Some(screen);
-            }
+            Ok(screen) => self.screen = Some(screen),
             Err(e) => return self.fail(event_loop, e),
         }
         // Scripted keys take the same path as typed ones.
         let keys = std::mem::take(&mut self.options.keys);
-        self.apply_remote();
         for press in parse_keys(&keys) {
-            let request = self.editor.key(press);
-            self.after_input(event_loop, request);
+            self.input(event_loop, |workspace| workspace.key(press));
         }
+        self.refresh();
         if let Some(delay) = self.options.exit_after {
             let proxy = self.proxy.clone();
-            self.session.runtime().spawn(async move {
+            self.workspace.session().runtime().spawn(async move {
                 tokio::time::sleep(delay).await;
                 let _ = proxy.send_event(UserEvent::Quit);
             });
@@ -353,9 +282,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Quit => event_loop.exit(),
-            UserEvent::Remote => {
-                self.apply_remote();
-                self.after_input(event_loop, None);
+            UserEvent::Wake => {
+                self.workspace.pump();
+                self.refresh();
             }
         }
     }
@@ -403,16 +332,15 @@ impl ApplicationHandler<UserEvent> for App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
-                self.apply_remote();
                 for press in translate(&event, self.modifiers) {
-                    let request = self.editor.key(press);
-                    self.after_input(event_loop, request);
+                    self.input(event_loop, |workspace| workspace.key(press));
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                self.apply_remote();
-                self.editor.insert_text(&text);
-                self.after_input(event_loop, None);
+                self.input(event_loop, |workspace| {
+                    workspace.text_input(&text);
+                    Flow::Continue
+                });
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = (position.x as f32, position.y as f32)
@@ -422,14 +350,21 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.apply_remote();
-                let hit = self
-                    .screen
-                    .as_ref()
-                    .and_then(|s| s.ui.hit(self.mouse.0, self.mouse.1, self.editor.rope()));
-                if let Some(pos) = hit {
-                    self.editor.set_cursor(pos);
-                    self.after_input(event_loop, None);
+                let overlay_open = !matches!(self.workspace.overlay(), Overlay::None);
+                let hit = self.screen.as_ref().and_then(|s| {
+                    s.ui.hit(
+                        self.mouse.0,
+                        self.mouse.1,
+                        self.workspace.tab().editor.rope(),
+                    )
+                });
+                // A click on the text places the cursor; any click dismisses
+                // a menu or picker.
+                if overlay_open || hit.is_some() {
+                    self.input(event_loop, |workspace| {
+                        workspace.click(hit);
+                        Flow::Continue
+                    });
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -437,15 +372,12 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => -(y * 3.0).round() as isize,
                     MouseScrollDelta::PixelDelta(position) => -(position.y / 24.0).round() as isize,
                 };
-                let (path, connected) = self.status();
-                if let Some(screen) = &mut self.screen {
-                    let status = Status {
-                        path: &path,
-                        connected,
-                    };
+                if let Some(screen) = &mut self.screen
+                    && matches!(self.workspace.overlay(), Overlay::None)
+                {
                     screen
                         .ui
-                        .scroll_lines(&mut self.fonts, &mut self.editor, lines, &status);
+                        .scroll_lines(&mut self.fonts, &mut self.workspace.view(), lines);
                     screen.window.request_redraw();
                 }
             }
@@ -460,7 +392,11 @@ fn title(path: &str) -> String {
 
 /// Turn a key event into editor key presses.
 fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
-    let (ctrl, alt) = (modifiers.control_key(), modifiers.alt_key());
+    let (ctrl, alt, shift) = (
+        modifiers.control_key(),
+        modifiers.alt_key(),
+        modifiers.shift_key(),
+    );
     match &event.logical_key {
         WinitKey::Named(named) => {
             let key = match named {
@@ -480,7 +416,12 @@ fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
                 NamedKey::Space => Key::Char(' '),
                 _ => return Vec::new(),
             };
-            vec![KeyPress { key, ctrl, alt }]
+            vec![KeyPress {
+                key,
+                ctrl,
+                alt,
+                shift,
+            }]
         }
         // Ctrl with a letter is a command. (Ctrl and Alt together is how
         // AltGr arrives on Windows, and that produces ordinary text.)
@@ -491,6 +432,7 @@ fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
                 key: Key::Char(c),
                 ctrl: true,
                 alt: false,
+                shift: false,
             })
             .into_iter()
             .collect(),

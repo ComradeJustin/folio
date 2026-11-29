@@ -4,19 +4,25 @@
 //! running for the note's vault, the window runs one while it is open.
 //!
 //! `--screenshot out.png` draws a single frame off-screen instead of opening a
-//! window, optionally after typing `--keys`. It needs no vault and no daemon,
-//! which makes it useful for checking rendering.
+//! window, optionally after typing `--keys`. By default it works on a copy of
+//! the note held in memory, needing no vault and changing nothing. With
+//! `--live` it opens the real vault session first, so tabs, pickers and the
+//! menu can be drawn too, and the keys are really typed into the vault.
 
 mod app;
 mod gfx;
 mod scene;
-mod session;
 mod view;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use clap::Parser;
+use folio_app::{Options, Overlay, Session, View, Workspace, locate};
 use folio_core::NoteDoc;
 use folio_editor::{Editor, Keymap};
 use glyphon::FontSystem;
@@ -42,6 +48,10 @@ struct Args {
     /// Draw one frame to this PNG file instead of opening a window.
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
+
+    /// With --screenshot: use the real vault instead of a copy of the note.
+    #[arg(long, requires = "screenshot")]
+    live: bool,
 
     /// Keys to type on startup, in Vim notation (`ihello<Esc>`).
     #[arg(
@@ -86,17 +96,22 @@ fn main() -> anyhow::Result<()> {
         return screenshot(&args, keymap, file);
     }
 
-    let (root, path) = session::locate(args.note.as_deref(), args.vault.as_deref())?;
-    let session = session::Session::connect(&root, &args.actor)?;
-    let options = app::Options {
-        actor: args.actor,
+    let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
+    let event_loop = app::event_loop()?;
+    let options = Options {
+        actor: args.actor.clone(),
         keymap,
+        waker: app::waker(&event_loop.create_proxy()),
+        clipboard: Some(Box::new(app::system_clipboard)),
+    };
+    let workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
+    let window = app::Options {
         keys: args.keys,
         exit_after: args.exit_after_ms.map(Duration::from_millis),
         dump_text: args.dump_text,
         no_focus: args.no_focus,
     };
-    app::run(session, path, load_fonts(), options)
+    app::run(event_loop, workspace, load_fonts(), window)
 }
 
 /// Warnings and errors go to stderr. The graphics stack reports every quirk
@@ -124,7 +139,7 @@ fn load_fonts() -> FontSystem {
     fonts
 }
 
-fn screenshot(args: &Args, keymap: Keymap, file: &std::path::Path) -> anyhow::Result<()> {
+fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
     let (width, height) = args
         .size
         .split_once('x')
@@ -132,45 +147,85 @@ fn screenshot(args: &Args, keymap: Keymap, file: &std::path::Path) -> anyhow::Re
         .filter(|(w, h)| (64..=8192).contains(w) && (64..=8192).contains(h))
         .context("--size must look like 1040x760")?;
 
-    let (text, path) = match &args.note {
-        Some(note) => (
-            std::fs::read_to_string(note).unwrap_or_default(),
-            note.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        ),
-        None => (String::new(), "untitled.md".to_owned()),
-    };
-    let mut editor = Editor::new(
-        Arc::new(NoteDoc::with_text(&text, "file")),
-        &args.actor,
-        keymap,
-    );
-    editor.feed(&args.keys);
-
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let gpu = runtime.block_on(gfx::Gpu::new(instance, None))?;
-
     let mut fonts = load_fonts();
     let mut ui = view::Ui::new(&mut fonts, width, height, args.scale);
-    ui.layout(
-        &mut fonts,
-        &mut editor,
-        &view::Status {
-            path: &path,
-            connected: true,
-        },
-    );
     let mut painter = gfx::Painter::new(&gpu, gfx::OFFSCREEN_FORMAT);
-    gfx::render_to_png(
-        &gpu,
-        &mut painter,
-        &mut fonts,
-        (width, height),
-        &ui.scene(),
-        file,
-    )?;
+
+    if args.live {
+        // The real thing, minus the window.
+        let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
+        let options = Options {
+            actor: args.actor.clone(),
+            keymap,
+            waker: Arc::new(|| {}),
+            clipboard: None,
+        };
+        let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
+        workspace.feed(&args.keys);
+        // Let a search that the keys started come back.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            workspace.pump();
+            let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading);
+            if !waiting || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(scroll) = workspace.take_scroll() {
+            ui.scroll(scroll);
+        }
+        ui.layout(&mut fonts, &mut workspace.view());
+        let drawn = gfx::render_to_png(
+            &gpu,
+            &mut painter,
+            &mut fonts,
+            (width, height),
+            &ui.scene(),
+            file,
+        );
+        workspace.shutdown();
+        drawn?;
+    } else {
+        static NO_OVERLAY: Overlay = Overlay::None;
+        let (text, path) = match &args.note {
+            Some(note) => (
+                std::fs::read_to_string(note).unwrap_or_default(),
+                note.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+            None => (String::new(), "untitled.md".to_owned()),
+        };
+        let mut editor = Editor::new(
+            Arc::new(NoteDoc::with_text(&text, "file")),
+            &args.actor,
+            keymap,
+        );
+        editor.feed(&args.keys);
+        let mut scroll_top = 0;
+        let mut view = View {
+            tabs: vec![path.clone()],
+            active: 0,
+            path: &path,
+            editor: &mut editor,
+            scroll_top: &mut scroll_top,
+            overlay: &NO_OVERLAY,
+            connected: true,
+        };
+        ui.layout(&mut fonts, &mut view);
+        gfx::render_to_png(
+            &gpu,
+            &mut painter,
+            &mut fonts,
+            (width, height),
+            &ui.scene(),
+            file,
+        )?;
+    }
     println!("wrote {}", file.display());
     Ok(())
 }

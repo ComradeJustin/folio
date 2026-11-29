@@ -224,20 +224,21 @@ fn searching() {
 
     let mut e = editor(text);
     e.feed("/nope<CR>");
-    assert_eq!(e.message(), Some("Not found: nope"));
+    assert_eq!(e.message(), Some("E486: Pattern not found: nope"));
 }
 
 #[test]
 fn the_command_line() {
     let mut e = editor("a");
-    assert_eq!(e.feed(":q<CR>"), [Request::Quit]);
+    assert_eq!(e.feed(":q<CR>"), [Request::Close]);
+    assert_eq!(e.feed(":qa<CR>"), [Request::Quit]);
     assert_eq!(e.feed(":w<CR>"), [Request::Save]);
     assert_eq!(
         e.feed(":e ideas/next.md<CR>"),
         [Request::Open("ideas/next.md".into())]
     );
     assert_eq!(e.feed(":bogus<CR>"), []);
-    assert_eq!(e.message(), Some("Not a command: bogus"));
+    assert_eq!(e.message(), Some("E492: Not an editor command: bogus"));
 
     e.feed(":wq");
     assert_eq!(e.prompt(), Some((':', "wq")));

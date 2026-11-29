@@ -14,16 +14,21 @@
 mod error;
 mod fsutil;
 mod id;
+mod index;
+pub mod links;
 mod manifest;
 mod note;
 mod path;
+mod search;
 mod vault;
 
 pub use error::{Error, Result};
 pub use fsutil::{Hash, hash_bytes};
 pub use id::DocId;
+pub use links::Backlink;
 pub use note::{Anchor, ChangeInfo, ImportOutcome, NoteDoc};
 pub use path::{NOTE_EXTENSIONS, NotePath};
+pub use search::{SearchHit, search_files};
 pub use vault::{NoteInfo, SIDECAR_DIR, Vault, VaultEvent};
 
 /// Actor name recorded on changes that came from the filesystem rather than

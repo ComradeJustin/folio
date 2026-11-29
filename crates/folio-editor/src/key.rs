@@ -22,6 +22,9 @@ pub struct KeyPress {
     pub key: Key,
     pub ctrl: bool,
     pub alt: bool,
+    /// Only meaningful for keys that are not characters; for characters
+    /// Shift is already part of which character it is.
+    pub shift: bool,
 }
 
 impl KeyPress {
@@ -30,6 +33,7 @@ impl KeyPress {
             key,
             ctrl: false,
             alt: false,
+            shift: false,
         }
     }
 
@@ -38,14 +42,16 @@ impl KeyPress {
             key: Key::Char(c),
             ctrl: true,
             alt: false,
+            shift: false,
         }
     }
 }
 
 /// Parse Vim-style key notation: plain characters stand for themselves, and
 /// `<Esc>`, `<CR>`, `<BS>`, `<Del>`, `<Tab>`, `<Left>`, `<Right>`, `<Up>`,
-/// `<Down>`, `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<Space>`, `<lt>`
-/// and `<C-x>` name the rest. Anything else in angle brackets is typed as is.
+/// `<Down>`, `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<Space>` and `<lt>`
+/// name the rest. `C-`, `S-` and `A-` (or `M-`) prefixes add modifiers, as in
+/// `<C-r>` or `<C-S-Tab>`. Anything else in angle brackets is typed as is.
 pub fn parse_keys(notation: &str) -> Vec<KeyPress> {
     let mut out = Vec::new();
     let mut rest = notation;
@@ -65,18 +71,23 @@ pub fn parse_keys(notation: &str) -> Vec<KeyPress> {
 }
 
 fn named(name: &str) -> Option<KeyPress> {
-    if let Some(rest) = name.strip_prefix("C-").or_else(|| name.strip_prefix("c-")) {
-        let mut chars = rest.chars();
-        return match (chars.next(), chars.next()) {
-            (Some(c), None) => Some(KeyPress::ctrl(c)),
-            // `<C-Left>` and friends: Ctrl with a named key.
-            _ => named(rest).map(|press| KeyPress {
-                ctrl: true,
-                ..press
-            }),
-        };
+    // Modifier prefixes, in any order.
+    let mut press = KeyPress::plain(Key::Esc);
+    let mut rest = name;
+    while rest.len() > 2
+        && let Some((prefix, after)) = rest.split_at_checked(2)
+    {
+        match prefix.to_ascii_lowercase().as_str() {
+            "c-" => press.ctrl = true,
+            "s-" => press.shift = true,
+            "a-" | "m-" => press.alt = true,
+            _ => break,
+        }
+        rest = after;
     }
-    let key = match name.to_ascii_lowercase().as_str() {
+    let modified = rest.len() != name.len();
+
+    press.key = match rest.to_ascii_lowercase().as_str() {
         "esc" => Key::Esc,
         "cr" | "enter" | "return" => Key::Enter,
         "bs" => Key::Backspace,
@@ -92,9 +103,16 @@ fn named(name: &str) -> Option<KeyPress> {
         "pagedown" => Key::PageDown,
         "space" => Key::Char(' '),
         "lt" => Key::Char('<'),
-        _ => return None,
+        _ => {
+            // `<C-r>`: a modifier with a single character.
+            let mut chars = rest.chars();
+            match (modified, chars.next(), chars.next()) {
+                (true, Some(c), None) => Key::Char(c),
+                _ => return None,
+            }
+        }
     };
-    Some(KeyPress::plain(key))
+    Some(press)
 }
 
 #[cfg(test)]
@@ -103,21 +121,22 @@ mod tests {
 
     #[test]
     fn parses_notation() {
+        let plain = |c| KeyPress::plain(Key::Char(c));
         assert_eq!(
             parse_keys("i<<lt>a<Esc><C-r><nope>"),
             [
-                KeyPress::plain(Key::Char('i')),
-                KeyPress::plain(Key::Char('<')),
-                KeyPress::plain(Key::Char('<')),
-                KeyPress::plain(Key::Char('a')),
+                plain('i'),
+                plain('<'),
+                plain('<'),
+                plain('a'),
                 KeyPress::plain(Key::Esc),
                 KeyPress::ctrl('r'),
-                KeyPress::plain(Key::Char('<')),
-                KeyPress::plain(Key::Char('n')),
-                KeyPress::plain(Key::Char('o')),
-                KeyPress::plain(Key::Char('p')),
-                KeyPress::plain(Key::Char('e')),
-                KeyPress::plain(Key::Char('>')),
+                plain('<'),
+                plain('n'),
+                plain('o'),
+                plain('p'),
+                plain('e'),
+                plain('>'),
             ]
         );
         assert_eq!(
@@ -125,8 +144,29 @@ mod tests {
             [KeyPress {
                 key: Key::Left,
                 ctrl: true,
-                alt: false
+                alt: false,
+                shift: false
             }]
         );
+        assert_eq!(
+            parse_keys("<C-S-Tab>"),
+            [KeyPress {
+                key: Key::Tab,
+                ctrl: true,
+                alt: false,
+                shift: true
+            }]
+        );
+        assert_eq!(
+            parse_keys("<A-Left>"),
+            [KeyPress {
+                key: Key::Left,
+                ctrl: false,
+                alt: true,
+                shift: false
+            }]
+        );
+        assert_eq!(parse_keys("<C-[>"), [KeyPress::ctrl('[')]);
+        assert_eq!(parse_keys("<Space>"), [plain(' ')]);
     }
 }

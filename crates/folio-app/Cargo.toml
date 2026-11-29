@@ -1,0 +1,18 @@
+[package]
+name = "folio-app"
+description = "The application without a screen: tabs, pickers, navigation, on a vault session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-core.workspace = true
+folio-daemon.workspace = true
+folio-editor.workspace = true
+folio-ipc.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

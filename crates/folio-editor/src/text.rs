@@ -219,6 +219,104 @@ pub fn first_difference(a: &Rope, b: &Rope) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
 
+/// End of the previous word (`ge`).
+pub fn word_end_backward(rope: &Rope, pos: usize, big: bool) -> usize {
+    let len = rope.len_chars();
+    let mut i = pos.min(len);
+    if i < len && class(rope.char(i), big) != Class::Space {
+        // Leave the word the cursor is in.
+        let here = class(rope.char(i), big);
+        while i > 0 && class(rope.char(i - 1), big) == here {
+            i -= 1;
+        }
+        if i == 0 {
+            return 0;
+        }
+        i -= 1;
+    }
+    while i > 0 && (i >= len || class(rope.char(i), big) == Class::Space) {
+        i -= 1;
+    }
+    i
+}
+
+/// Start of the last non-blank character of a line (`g_`).
+pub fn last_non_blank(rope: &Rope, line: usize) -> usize {
+    let start = line_start(rope, line);
+    let mut end = line_end(rope, line);
+    while end > start && rope.char(end - 1).is_whitespace() {
+        end -= 1;
+    }
+    prev_grapheme(rope, end).max(start)
+}
+
+/// The bracket that matches the first bracket at or after `pos` on its line
+/// (`%`).
+pub fn matching_bracket(rope: &Rope, pos: usize) -> Option<usize> {
+    const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+    let end = line_end(rope, line_of(rope, pos));
+    let (at, bracket) = (pos..end)
+        .map(|i| (i, rope.char(i)))
+        .find(|(_, c)| "()[]{}".contains(*c))?;
+    let (open, close) = *PAIRS
+        .iter()
+        .find(|(open, close)| bracket == *open || bracket == *close)?;
+
+    let mut depth = 0usize;
+    if bracket == open {
+        (at + 1..rope.len_chars()).find(|&i| {
+            let c = rope.char(i);
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            false
+        })
+    } else {
+        (0..at).rev().find(|&i| {
+            let c = rope.char(i);
+            if c == close {
+                depth += 1;
+            } else if c == open {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            false
+        })
+    }
+}
+
+/// How a case-changing command treats each letter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    Lower,
+    Upper,
+    Toggle,
+}
+
+pub fn change_case(text: &str, case: Case) -> String {
+    match case {
+        Case::Lower => text.to_lowercase(),
+        Case::Upper => text.to_uppercase(),
+        Case::Toggle => text
+            .chars()
+            .flat_map(|c| {
+                if c.is_uppercase() {
+                    c.to_lowercase().collect::<Vec<_>>()
+                } else {
+                    c.to_uppercase().collect()
+                }
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

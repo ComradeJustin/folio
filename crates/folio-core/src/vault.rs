@@ -11,6 +11,8 @@ use crate::{
     DocId, Error, FS_ACTOR, Hash, ImportOutcome, NoteDoc, NotePath, Result,
     error::IoContext,
     fsutil::{atomic_write, from_hex, hash_bytes, to_hex},
+    index::LinkIndex,
+    links::Backlink,
     manifest::Manifest,
     note::ChangeInfo,
     path::{is_hidden, relative_slash_path},
@@ -137,6 +139,9 @@ pub struct Vault {
     /// Loaded notes whose snapshot, file or meta is behind the CRDT.
     dirty: BTreeSet<DocId>,
     trash: Option<Vec<TrashEntry>>,
+    /// The links in every note, as of the text last written to or read from
+    /// its file.
+    index: LinkIndex,
     events: Vec<VaultEvent>,
 }
 
@@ -199,6 +204,7 @@ impl Vault {
             loaded: HashMap::new(),
             dirty: BTreeSet::new(),
             trash: None,
+            index: LinkIndex::default(),
             events: Vec::new(),
         })
     }
@@ -235,6 +241,22 @@ impl Vault {
 
     pub fn path_of(&self, id: DocId) -> Option<&NotePath> {
         self.manifest.path_of(id)
+    }
+
+    /// The notes that link to `id`, with the line each link is on.
+    ///
+    /// Reflects what is on disk, so an edit shows up here once it has been
+    /// flushed. The index is filled by [`Vault::reconcile_all`].
+    pub fn backlinks(&self, id: DocId) -> Result<Vec<Backlink>> {
+        if self.manifest.path_of(id).is_none() {
+            return Err(Error::UnknownDoc(id));
+        }
+        let notes: Vec<(DocId, NotePath)> = self
+            .manifest
+            .iter()
+            .map(|(id, path)| (id, path.clone()))
+            .collect();
+        Ok(self.index.backlinks(id, &notes))
     }
 
     /// True if some note has changes that have not reached disk yet.
@@ -436,6 +458,7 @@ impl Vault {
 
         let text = loaded.doc.text();
         let hash = hash_bytes(text.as_bytes());
+        self.index.update(id, hash, &text);
         if loaded.disk.as_ref().map(|d| d.hash) != Some(hash) {
             atomic_write(&self.sidecar.tmp, &abs, text.as_bytes()).at(&abs)?;
             loaded.disk = Some(Projection {
@@ -574,6 +597,11 @@ impl Vault {
             Err(e) => return Err(e).at(&abs),
         };
         let hash = hash_bytes(&bytes);
+        if !self.index.is_current(id, hash)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            self.index.update(id, hash, text);
+        }
         // The common case, without loading the document at all.
         if !self.loaded.contains_key(&id) && self.read_meta(id).is_some_and(|m| m.hash == hash) {
             return Ok(None);
@@ -633,6 +661,7 @@ impl Vault {
             },
         )?;
         self.manifest.set(id, path.clone())?;
+        self.index.update(id, hash, text);
         Ok(id)
     }
 
@@ -752,6 +781,7 @@ impl Vault {
             return Ok(());
         };
         self.dirty.remove(&id);
+        self.index.remove(id);
 
         if let Some(loaded) = self.loaded.remove(&id) {
             // Whatever is only in memory goes into the trash too.

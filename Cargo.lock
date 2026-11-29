@@ -854,6 +854,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "folio-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "folio-core",
+ "folio-daemon",
+ "folio-editor",
+ "folio-ipc",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "folio-cli"
 version = "0.1.0"
 dependencies = [
@@ -900,6 +914,7 @@ name = "folio-editor"
 version = "0.1.0"
 dependencies = [
  "folio-core",
+ "regex",
  "ropey",
  "unicode-segmentation",
 ]
@@ -913,10 +928,9 @@ dependencies = [
  "bytemuck",
  "clap",
  "epaint_default_fonts",
+ "folio-app",
  "folio-core",
- "folio-daemon",
  "folio-editor",
- "folio-ipc",
  "glyphon",
  "png",
  "tokio",
@@ -2760,6 +2774,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

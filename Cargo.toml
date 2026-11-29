@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 folio-core = { path = "crates/folio-core" }
 folio-ipc = { path = "crates/folio-ipc" }
+folio-app = { path = "crates/folio-app" }
 folio-daemon = { path = "crates/folio-daemon" }
 folio-editor = { path = "crates/folio-editor" }
 
@@ -25,6 +26,7 @@ interprocess = { version = "2.4", features = ["tokio"] }
 loro = "1.19"
 notify = "9"
 png = "0.18"
+regex = "1"
 rmp-serde = "1"
 ropey = { version = "1.6", default-features = false, features = ["simd"] }
 serde = { version = "1", features = ["derive"] }

@@ -8,12 +8,15 @@ other programs, later other devices), with agents as first-class participants.
 
 ## Status
 
-Two milestones are done:
+Three milestones are done:
 
 1. **The vault layer**: engine, daemon and command-line client. Several
    writers can change the same note at once without losing anything.
-2. **The window**: a GPU-rendered editor with Vim-style modal editing (and a
-   plain, non-modal keymap), working on a live replica of the note.
+2. **The window**: a GPU-rendered editor with Neovim-style modal editing (and
+   a plain, non-modal keymap), working on a live replica of the note.
+3. **Notes as a graph**: links between notes and backlinks, search across the
+   vault, tabs, a fuzzy picker, and a Space menu of quick actions. Splits are
+   not done yet.
 
 Built and tested on Windows only. Everything type-checks for Linux
 (`cargo check --target x86_64-unknown-linux-gnu`) but has not been run there.
@@ -34,27 +37,65 @@ change appears in the window, merged:
 folio --as claude append today.md "- added by an agent"   # through the daemon
 echo "- added by another program" >> ~/notes/today.md      # straight to the file
 folio log today.md                                         # who changed what
+folio grep "some text"                                     # search every note
+folio backlinks today.md                                   # notes that link to it
 ```
 
 `folio daemon` runs the daemon on its own, without a window. Other commands:
 `ls`, `new`, `cat`, `insert`, `replace`, `write`, `mv`, `rm`, `watch`.
 
-### Keys
+## Using the window
 
-The default keymap is modal. `folio-gui --plain` types directly instead, with
-Ctrl-Z / Ctrl-Y to undo and redo, Ctrl-S to write to disk, Ctrl-Q to quit.
+**Press Space** (in Normal mode) for a menu of quick actions, each one key
+away: find a note, search all notes, backlinks, tabs, and so on. `Space p`
+lists every command with the other keys that reach it.
 
 | | |
 |---|---|
-| Move | `h j k l`, `w b e` (`W B E`), `0 ^ $`, `gg G`, `{ }`, `f F t T`, counts, Ctrl-D/U/F/B |
-| Insert | `i a I A o O`, then Esc |
-| Change | `d c y` with any motion or object, doubled for lines (`dd`), `x X D C s S r J`, `>` `<` |
+| Find or create a note | `Space f` or Ctrl-P, type a few letters, Enter |
+| Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
+| Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
+| Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
+| Backlinks | `Space b` |
+| Tabs | `gt` `gT`, `3gt`, Ctrl-Tab, `Space 1`-`9`; `:q` closes one |
+
+In a picker: type to filter, Up/Down (or Ctrl-N/Ctrl-P, Tab) to choose, Enter
+to accept, Esc to leave.
+
+Links are written `[[Note name]]` (found anywhere in the vault, whatever its
+case or folder) or as ordinary Markdown `[label](relative/path.md)`.
+
+### Editing keys
+
+The modal keymap follows Neovim.
+
+| | |
+|---|---|
+| Move | `h j k l`, `w b e ge` (`W B E`), `0 ^ $ g_`, `gg G`, `H M L`, `{ }`, `%`, `f F t T ; ,`, `+ -`, marks (`ma`, `'a`, `` `a ``, `''`), counts |
+| Scroll | Ctrl-D/U/F/B, Ctrl-E/Y, `zz zt zb` |
+| Insert | `i a I A o O`; Esc, Ctrl-[ or Ctrl-C to leave. Ctrl-W, Ctrl-U, Ctrl-T/D, Ctrl-R *register* |
+| Change | `d c y > < gu gU g~` with any motion or object, doubled for lines; `x X D C Y s S r J gJ ~`; `.` repeats |
 | Objects | `iw aw`, `ip ap`, quotes and brackets (`ci"`, `da(`) |
-| Select | `v`, `V`, then an operator; `o` swaps ends |
-| Paste | `p P` (shares the system clipboard) |
+| Select | `v`, `V`, then an operator; `o` swaps ends, `gv` reselects |
+| Registers | `"a`-`"z`, `"A` appends, `"0` last yank, `"_` discards, `"+` clipboard |
 | Undo | `u`, Ctrl-R. Undoes only your own edits, never another writer's |
-| Search | `/text`, `n N` |
-| Commands | `:e <note>`, `:w`, `:q`, `:<line>` |
+| Search | `/` and `?` with live preview and highlighting, `n N`, `*` `#`, `:noh` |
+| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>` |
+
+Where it differs from Neovim on purpose:
+
+- Space opens the quick-action menu instead of moving right.
+- Enter on a link follows it.
+- Yanks and deletes go to the system clipboard, and `p` pastes from it.
+- Searches ignore case unless the pattern has an uppercase letter
+  (`smartcase`); `\c` and `\C` force it either way.
+
+Not there yet: block selection (Ctrl-V), macros, Replace mode, `gj`/`gk` on
+wrapped lines (they move by whole lines), and counts on insert commands.
+
+`folio-gui --plain` types directly instead of using modes: Ctrl-Z / Ctrl-Y to
+undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
+for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab.
 
 Mouse: click to place the cursor, wheel to scroll.
 
@@ -92,17 +133,26 @@ Mouse: click to place the cursor, wheel to scroll.
   merged between keystrokes, never during one, so the text on screen and the
   text being edited are always the same text. The cursor is anchored to the
   characters around it and stays put when others edit elsewhere.
+- **Links are resolved when asked, not stored resolved.** A link is kept as
+  written and looked up against the notes that exist at that moment, so moving
+  or renaming a note never leaves a stale entry. The link index is rebuilt from
+  the note files when a vault is opened.
+- **Search reads the files.** No search index to keep in step; the daemon
+  scans the notes on another thread so edits keep flowing.
 
 ### Crates
 
 | Crate | Role |
 |---|---|
-| `folio-core` | The vault engine: note CRDTs, file projection, reconciling disk changes, crash recovery. No async, no networking. |
+| `folio-core` | The vault engine: note CRDTs, file projection, reconciling disk changes, crash recovery, links, search. No async, no networking. |
 | `folio-ipc` | Wire protocol (length-prefixed MessagePack), local-socket transport, async client with live replicas. |
 | `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher. |
-| `folio-editor` | The editor core: modes, motions, operators, undo, on a note replica. No UI, so it is tested by feeding it keystrokes. |
-| `folio-gui` | The window: winit, wgpu and glyphon. Lays out text, draws it, turns input into key presses for the editor. |
+| `folio-editor` | The editor core: modes, motions, operators, search, undo, on a note replica. No UI, so it is tested by feeding it keystrokes. |
+| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back. Also tested by keystrokes, against a real daemon. |
+| `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
 | `folio-cli` | The `folio` binary: runs the daemon and acts as a client. |
+
+A terminal frontend would replace only `folio-gui`.
 
 ## Known limits
 
@@ -117,27 +167,31 @@ Mouse: click to place the cursor, wheel to scroll.
 - A CRDT guarantees nothing is lost and replicas agree. It does not guarantee
   the result reads well when two writers edit the same spot at once.
 
-**Editor**
+**Editor and window**
 
-- One note per window; no tabs or splits yet.
-- No `.` repeat, named registers, marks or macros. Search is literal text, and
-  matches are not highlighted.
-- The plain keymap has no selection yet.
-- Mouse: no drag selection.
+- No splits: one note is visible at a time.
+- The plain keymap has no selection yet, and the mouse cannot drag-select.
+- Links to headings (`[[Note#Heading]]`) open the note, not the heading.
+- Renaming a note does not rewrite `[label](path.md)` links that point at it
+  (`[[name]]` links keep working if only the folder changed).
 
 **Rendering**
 
 - One bundled face (Hack, regular weight), so no bold or italic. Characters it
   lacks fall back to system fonts.
-- Markdown is only styled line by line: headings, lists, quotes, code fences.
-- No dark/light switch; one dark theme.
+- Markdown is only styled line by line: headings, lists, quotes, code fences,
+  links.
+- One dark theme.
 
 **Vault**
 
+- Search is literal text, one hit per line, and reads every file each time.
+  Fine for thousands of notes; a real index comes later.
+- Backlinks and search see a note's text as of its last write to disk, which
+  is at most a moment behind (asking for them forces a write first).
 - Every client session is a new replica id, so a note's version vector grows
   over time. Needs a reuse or compaction scheme before heavy use.
 - Open notes stay in memory, and startup reads every note file to check it.
-  Fine for thousands of notes; needs an mtime shortcut beyond that.
 - Clients do not reconnect if the daemon restarts.
 - Other writers' cursors are not shown.
 
@@ -145,10 +199,11 @@ Mouse: click to place the cursor, wheel to scroll.
 
 1. **Done** - vault engine, daemon, CLI.
 2. **Done** - window and modal editor.
-3. **Notes as a graph.** Markdown parsing, links and backlinks, search across
-   notes, tabs and splits, command palette, note picker.
+3. **Done, except splits** - links and backlinks, search across notes, tabs,
+   picker, Space menu.
 4. **Typst.** Inline math and block previews rendered by the embedded Typst
    compiler; LaTeX math converted to Typst; `.typ` notes as full documents.
+   Proper Markdown parsing (inline styles) goes with this.
 5. **Code blocks.** Run through Jupyter kernels, or a plain command where no
    kernel exists; static output inline, interactive output in a webview.
    This starts with a spike that is still open: embedding a webview inside the
@@ -158,8 +213,8 @@ Mouse: click to place the cursor, wheel to scroll.
    agent just did").
 7. **Sync.** Self-hosted relay speaking the same update protocol, device
    pairing, encryption.
-8. **Terminal frontend.** Same daemon and editor core, graphics degrading from
-   kitty to sixel to half-blocks.
+8. **Terminal frontend.** Same daemon, editor core and application layer,
+   graphics degrading from kitty to sixel to half-blocks.
 
 ## Development
 
@@ -173,7 +228,12 @@ typing some keys if you like:
 
 ```sh
 folio-gui --screenshot out.png --keys "3jvee" some-note.md
+folio-gui --screenshot out.png --live --keys "<Space>" vault/some-note.md
 ```
+
+The first works on a copy of the note in memory. `--live` opens the real vault
+session, so tabs, pickers and the menu can be drawn, and the keys are really
+typed into the vault: use a scratch vault.
 
 If a build dies with no error message, the machine ran out of memory compiling
 dependencies in parallel; add `-j 3`.

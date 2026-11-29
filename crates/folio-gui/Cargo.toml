@@ -6,10 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+folio-app.workspace = true
 folio-core.workspace = true
-folio-daemon.workspace = true
 folio-editor.workspace = true
-folio-ipc.workspace = true
 anyhow.workspace = true
 arboard.workspace = true
 bytemuck.workspace = true

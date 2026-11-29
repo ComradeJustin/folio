@@ -1,0 +1,98 @@
+//! Which notes link where.
+//!
+//! One entry per note: the links found in its text, as written. Nothing here
+//! is saved; the index is rebuilt from the note files when a vault is opened,
+//! which reads them anyway to see what changed.
+
+use std::collections::HashMap;
+
+use crate::{
+    DocId, Hash, NotePath,
+    links::{Backlink, LinkKind, Resolver, links_in_text},
+};
+
+struct Entry {
+    /// Hash of the text this entry was built from.
+    hash: Hash,
+    links: Vec<IndexedLink>,
+}
+
+struct IndexedLink {
+    kind: LinkKind,
+    target: String,
+    line: usize,
+    context: String,
+}
+
+#[derive(Default)]
+pub(crate) struct LinkIndex {
+    entries: HashMap<DocId, Entry>,
+}
+
+impl LinkIndex {
+    /// Record a note's links, unless the text is the one already indexed.
+    pub fn update(&mut self, id: DocId, hash: Hash, text: &str) {
+        if self
+            .entries
+            .get(&id)
+            .is_some_and(|entry| entry.hash == hash)
+        {
+            return;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let links = links_in_text(text)
+            .into_iter()
+            .map(|(line, link)| IndexedLink {
+                kind: link.kind,
+                target: link.target,
+                line,
+                context: lines
+                    .get(line)
+                    .map_or_else(String::new, |text| text.trim().to_owned()),
+            })
+            .collect();
+        self.entries.insert(id, Entry { hash, links });
+    }
+
+    /// True if `text` (by its hash) is what is indexed for this note.
+    pub fn is_current(&self, id: DocId, hash: Hash) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.hash == hash)
+    }
+
+    pub fn remove(&mut self, id: DocId) {
+        self.entries.remove(&id);
+    }
+
+    /// Every link that resolves to `target`, given the notes that exist now.
+    pub fn backlinks(&self, target: DocId, notes: &[(DocId, NotePath)]) -> Vec<Backlink> {
+        let Some((_, target_path)) = notes.iter().find(|(id, _)| *id == target) else {
+            return Vec::new();
+        };
+        let paths: Vec<NotePath> = notes.iter().map(|(_, path)| path.clone()).collect();
+        let resolver = Resolver::new(&paths);
+
+        let mut found = Vec::new();
+        for (source, source_path) in notes {
+            if *source == target {
+                continue;
+            }
+            let Some(entry) = self.entries.get(source) else {
+                continue;
+            };
+            for link in &entry.links {
+                if resolver.resolve(link.kind, &link.target, source_path) == Some(target_path) {
+                    found.push(Backlink {
+                        doc: *source,
+                        path: source_path.clone(),
+                        line: link.line,
+                        context: link.context.clone(),
+                    });
+                }
+            }
+        }
+        found.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        found
+    }
+}

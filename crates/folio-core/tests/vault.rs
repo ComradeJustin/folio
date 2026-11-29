@@ -325,3 +325,108 @@ fn a_plain_directory_is_not_a_vault() {
     let dir = TempDir::new().unwrap();
     assert!(matches!(Vault::open(dir.path()), Err(Error::NotAVault(_))));
 }
+
+/// The notes linking to `path`, as (linking note, line) pairs.
+fn backlinks(vault: &Vault, path: &str) -> Vec<(String, usize)> {
+    let id = vault.resolve(&note(path)).unwrap();
+    vault
+        .backlinks(id)
+        .unwrap()
+        .into_iter()
+        .map(|link| (link.path.to_string(), link.line))
+        .collect()
+}
+
+fn from(path: &str, line: usize) -> (String, usize) {
+    (path.to_owned(), line)
+}
+
+#[test]
+fn backlinks_keep_up_with_edits_moves_and_restarts() {
+    let (dir, mut vault) = new_vault();
+    write(
+        &dir,
+        "index.md",
+        "# Index\n\nSee [[Plan]] and [the log](journal/log.md).\n",
+    );
+    write(&dir, "work/plan.md", "back to [[index]]\n");
+    write(&dir, "journal/log.md", "nothing here\n");
+    vault.reconcile_all().unwrap();
+
+    assert_eq!(backlinks(&vault, "work/plan.md"), [from("index.md", 2)]);
+    assert_eq!(backlinks(&vault, "journal/log.md"), [from("index.md", 2)]);
+    assert_eq!(backlinks(&vault, "index.md"), [from("work/plan.md", 0)]);
+
+    // A client adds a link; it counts once it has reached disk.
+    let log = vault.resolve(&note("journal/log.md")).unwrap();
+    let client = replica(&mut vault, log);
+    vault
+        .import(log, &client.append("client", "now see [[plan]]\n").unwrap())
+        .unwrap();
+    vault.flush().unwrap();
+    assert_eq!(
+        backlinks(&vault, "work/plan.md"),
+        [from("index.md", 2), from("journal/log.md", 1)]
+    );
+
+    // Moving the target does not break links made by name.
+    fs::rename(dir.path().join("work/plan.md"), dir.path().join("plan.md")).unwrap();
+    vault.reconcile_all().unwrap();
+    assert_eq!(
+        backlinks(&vault, "plan.md"),
+        [from("index.md", 2), from("journal/log.md", 1)]
+    );
+
+    // Another program removes a link.
+    write(&dir, "index.md", "# Index\n");
+    vault.reconcile_all().unwrap();
+    assert_eq!(backlinks(&vault, "plan.md"), [from("journal/log.md", 1)]);
+
+    // Deleting a linking note removes its links.
+    fs::remove_file(dir.path().join("journal/log.md")).unwrap();
+    vault.reconcile_all().unwrap();
+    assert_eq!(backlinks(&vault, "plan.md"), []);
+
+    // The index is rebuilt when the vault is opened again.
+    drop(vault);
+    let vault = reopen(dir.path());
+    assert_eq!(backlinks(&vault, "index.md"), [from("plan.md", 0)]);
+}
+
+#[test]
+fn search_reads_every_note() {
+    let (dir, mut vault) = new_vault();
+    write(&dir, "a.md", "first line\nthe Needle is here\n");
+    write(
+        &dir,
+        "sub/b.typ",
+        "= Title\n   indented needle\nneedle again\n",
+    );
+    write(&dir, "c.md", "nothing\n");
+    vault.reconcile_all().unwrap();
+    let search = |query: &str, limit: usize| -> Vec<(String, usize, usize)> {
+        folio_core::search_files(vault.root(), &vault.list(), query, limit)
+            .into_iter()
+            .map(|hit| (hit.path.to_string(), hit.line, hit.column))
+            .collect()
+    };
+    let hit = |path: &str, line: usize, column: usize| (path.to_owned(), line, column);
+
+    // Lowercase ignores case; one hit per matching line, in path order.
+    assert_eq!(
+        search("needle", 10),
+        [
+            hit("a.md", 1, 4),
+            hit("sub/b.typ", 1, 12),
+            hit("sub/b.typ", 2, 0)
+        ]
+    );
+    // An uppercase letter makes the search exact.
+    assert_eq!(search("Needle", 10), [hit("a.md", 1, 4)]);
+    assert_eq!(search("needle", 2).len(), 2);
+    assert_eq!(search("absent", 10), []);
+    assert_eq!(search("   ", 10), []);
+
+    let hits = folio_core::search_files(vault.root(), &vault.list(), "indented", 10);
+    assert_eq!(hits[0].context, "indented needle");
+}

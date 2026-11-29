@@ -50,6 +50,25 @@ impl NotePath {
         &self.0
     }
 
+    /// The directory part, without a trailing `/`; empty for a note at the
+    /// vault root.
+    pub fn parent(&self) -> &str {
+        self.0
+            .rsplit_once('/')
+            .map_or("", |(directory, _)| directory)
+    }
+
+    /// The file name, extension included.
+    pub fn file_name(&self) -> &str {
+        self.0.rsplit_once('/').map_or(&self.0, |(_, name)| name)
+    }
+
+    /// The file name without its extension: the note's name.
+    pub fn stem(&self) -> &str {
+        let name = self.file_name();
+        name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+    }
+
     /// True if this path is `prefix` itself or lies below it. An empty prefix
     /// means the vault root and matches everything.
     pub fn is_at_or_under(&self, prefix: &str) -> bool {
@@ -160,6 +179,20 @@ mod tests {
         ] {
             assert!(NotePath::parse(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn splits_into_directory_and_name() {
+        let nested = NotePath::parse("work/2026/plan.v2.md").unwrap();
+        assert_eq!(
+            (nested.parent(), nested.file_name(), nested.stem()),
+            ("work/2026", "plan.v2.md", "plan.v2")
+        );
+        let top = NotePath::parse("inbox.md").unwrap();
+        assert_eq!(
+            (top.parent(), top.file_name(), top.stem()),
+            ("", "inbox.md", "inbox")
+        );
     }
 
     #[test]

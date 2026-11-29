@@ -1,5 +1,8 @@
-//! What a frame consists of, independent of how it is drawn: filled
-//! rectangles first, then blocks of laid-out text on top.
+//! What a frame consists of, independent of how it is drawn.
+//!
+//! A frame is a stack of layers. Each layer is filled rectangles with text on
+//! top of them, and a later layer covers the ones before it, which is how a
+//! picker sits over the note it was opened from.
 
 /// An sRGB colour with straight alpha.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +35,13 @@ pub struct TextBlock<'a> {
     pub color: Rgba,
 }
 
-pub struct Scene<'a> {
-    pub background: Rgba,
+pub struct Layer<'a> {
     pub quads: &'a [Quad],
     pub texts: Vec<TextBlock<'a>>,
+}
+
+pub struct Scene<'a> {
+    pub background: Rgba,
+    /// Bottom first.
+    pub layers: Vec<Layer<'a>>,
 }

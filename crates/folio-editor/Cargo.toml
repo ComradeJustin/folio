@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 folio-core.workspace = true
+regex.workspace = true
 ropey.workspace = true
 unicode-segmentation.workspace = true

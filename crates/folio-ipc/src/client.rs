@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use folio_core::{ChangeInfo, DocId, NoteDoc, NoteInfo};
+use folio_core::{Backlink, ChangeInfo, DocId, NoteDoc, NoteInfo, SearchHit};
 use futures::{SinkExt, StreamExt};
 use serde_bytes::ByteBuf;
 use tokio::{
@@ -235,6 +235,27 @@ impl Client {
     /// Ask the daemon to write pending changes to disk now.
     pub async fn flush(&self) -> Result<()> {
         self.expect_done(Request::Flush).await
+    }
+
+    /// The notes that link to `doc`, with the line each link is on.
+    pub async fn backlinks(&self, doc: DocId) -> Result<Vec<Backlink>> {
+        match self.request(Request::Backlinks { doc }).await? {
+            Response::Backlinks(links) => Ok(links),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Search the text of every note. Letter case is ignored unless the
+    /// query contains an uppercase letter.
+    pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>> {
+        let request = Request::Search {
+            query: query.to_owned(),
+            limit,
+        };
+        match self.request(request).await? {
+            Response::Hits(hits) => Ok(hits),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
     }
 
     async fn expect_done(&self, request: Request) -> Result<()> {

@@ -2,7 +2,7 @@
 //! glyphon for text. The same code draws to a window surface and to an
 //! off-screen texture (used for screenshots).
 
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 use anyhow::{Context, anyhow};
 use glyphon::{
@@ -78,12 +78,15 @@ pub struct Painter {
     format: wgpu::TextureFormat,
     quad_pipeline: wgpu::RenderPipeline,
     quad_buffer: wgpu::Buffer,
+    /// How many vertices `quad_buffer` holds.
     quad_capacity: usize,
     vertices: Vec<Vertex>,
     swash: SwashCache,
     atlas: TextAtlas,
     viewport: Viewport,
-    text: TextRenderer,
+    /// One text renderer per layer, since each holds the glyphs of exactly
+    /// one batch of text.
+    text: Vec<TextRenderer>,
 }
 
 impl Painter {
@@ -124,13 +127,12 @@ impl Painter {
             multiview_mask: None,
         });
 
-        let quad_capacity = 256;
+        let quad_capacity = 6 * 512;
         let quad_buffer = Self::quad_buffer(device, quad_capacity);
 
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
-        let mut atlas = TextAtlas::new(device, &gpu.queue, &cache, format);
-        let text = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let atlas = TextAtlas::new(device, &gpu.queue, &cache, format);
 
         Painter {
             format,
@@ -141,14 +143,14 @@ impl Painter {
             swash: SwashCache::new(),
             atlas,
             viewport,
-            text,
+            text: Vec::new(),
         }
     }
 
-    fn quad_buffer(device: &wgpu::Device, quads: usize) -> wgpu::Buffer {
+    fn quad_buffer(device: &wgpu::Device, vertices: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quads"),
-            size: (quads * 6 * size_of::<Vertex>()) as wgpu::BufferAddress,
+            size: (vertices * size_of::<Vertex>()) as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -179,66 +181,82 @@ impl Painter {
         (width, height): (u32, u32),
         scene: &Scene<'_>,
     ) -> anyhow::Result<()> {
-        // Rectangles: two triangles each, already in clip space.
+        // Rectangles of every layer go into one vertex buffer: two triangles
+        // each, already in clip space.
         self.vertices.clear();
         let (w, h) = (width.max(1) as f32, height.max(1) as f32);
-        for quad in scene.quads {
-            let color = self.color(quad.color);
-            let left = quad.x / w * 2.0 - 1.0;
-            let right = (quad.x + quad.w) / w * 2.0 - 1.0;
-            let top = 1.0 - quad.y / h * 2.0;
-            let bottom = 1.0 - (quad.y + quad.h) / h * 2.0;
-            for position in [
-                [left, top],
-                [right, top],
-                [left, bottom],
-                [left, bottom],
-                [right, top],
-                [right, bottom],
-            ] {
-                self.vertices.push(Vertex { position, color });
+        let mut quad_ranges: Vec<Range<u32>> = Vec::with_capacity(scene.layers.len());
+        for layer in &scene.layers {
+            let start = self.vertices.len() as u32;
+            for quad in layer.quads {
+                let color = self.color(quad.color);
+                let left = quad.x / w * 2.0 - 1.0;
+                let right = (quad.x + quad.w) / w * 2.0 - 1.0;
+                let top = 1.0 - quad.y / h * 2.0;
+                let bottom = 1.0 - (quad.y + quad.h) / h * 2.0;
+                for position in [
+                    [left, top],
+                    [right, top],
+                    [left, bottom],
+                    [left, bottom],
+                    [right, top],
+                    [right, bottom],
+                ] {
+                    self.vertices.push(Vertex { position, color });
+                }
             }
+            quad_ranges.push(start..self.vertices.len() as u32);
         }
-        if scene.quads.len() > self.quad_capacity {
-            self.quad_capacity = scene.quads.len().next_power_of_two();
+        if self.vertices.len() > self.quad_capacity {
+            self.quad_capacity = self.vertices.len().next_power_of_two();
             self.quad_buffer = Self::quad_buffer(&gpu.device, self.quad_capacity);
         }
         gpu.queue
             .write_buffer(&self.quad_buffer, 0, bytemuck::cast_slice(&self.vertices));
 
-        // Text.
+        // Text, one batch per layer.
         self.viewport
             .update(&gpu.queue, Resolution { width, height });
-        let areas = scene.texts.iter().map(|block| TextArea {
-            buffer: block.buffer,
-            left: block.x,
-            top: block.y,
-            scale: 1.0,
-            bounds: TextBounds {
-                left: block.clip[0].floor() as i32,
-                top: block.clip[1].floor() as i32,
-                right: block.clip[2].ceil() as i32,
-                bottom: block.clip[3].ceil() as i32,
-            },
-            default_color: glyphon::Color::rgba(
-                block.color.0,
-                block.color.1,
-                block.color.2,
-                block.color.3,
-            ),
-            custom_glyphs: &[],
-        });
-        self.text
-            .prepare(
-                &gpu.device,
-                &gpu.queue,
-                fonts,
+        while self.text.len() < scene.layers.len() {
+            self.text.push(TextRenderer::new(
                 &mut self.atlas,
-                &self.viewport,
-                areas,
-                &mut self.swash,
-            )
-            .map_err(|e| anyhow!("could not prepare text: {e:?}"))?;
+                &gpu.device,
+                wgpu::MultisampleState::default(),
+                None,
+            ));
+        }
+        for (layer, renderer) in scene.layers.iter().zip(&mut self.text) {
+            let areas = layer.texts.iter().map(|block| TextArea {
+                buffer: block.buffer,
+                left: block.x,
+                top: block.y,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: block.clip[0].floor() as i32,
+                    top: block.clip[1].floor() as i32,
+                    right: block.clip[2].ceil() as i32,
+                    bottom: block.clip[3].ceil() as i32,
+                },
+                default_color: glyphon::Color::rgba(
+                    block.color.0,
+                    block.color.1,
+                    block.color.2,
+                    block.color.3,
+                ),
+                custom_glyphs: &[],
+            });
+            renderer
+                .prepare(
+                    &gpu.device,
+                    &gpu.queue,
+                    fonts,
+                    &mut self.atlas,
+                    &self.viewport,
+                    areas,
+                    &mut self.swash,
+                )
+                .map_err(|e| anyhow!("could not prepare text: {e:?}"))?;
+        }
 
         let background = self.color(scene.background);
         let mut encoder = gpu
@@ -266,14 +284,17 @@ impl Painter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if !self.vertices.is_empty() {
-                pass.set_pipeline(&self.quad_pipeline);
-                pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
-                pass.draw(0..self.vertices.len() as u32, 0..1);
+            // Bottom layer first: its rectangles, then its text.
+            for (range, renderer) in quad_ranges.into_iter().zip(&self.text) {
+                if !range.is_empty() {
+                    pass.set_pipeline(&self.quad_pipeline);
+                    pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
+                    pass.draw(range, 0..1);
+                }
+                renderer
+                    .render(&self.atlas, &self.viewport, &mut pass)
+                    .map_err(|e| anyhow!("could not draw text: {e:?}"))?;
             }
-            self.text
-                .render(&self.atlas, &self.viewport, &mut pass)
-                .map_err(|e| anyhow!("could not draw text: {e:?}"))?;
         }
         gpu.queue.submit(Some(encoder.finish()));
         self.atlas.trim();

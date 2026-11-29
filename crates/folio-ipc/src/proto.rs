@@ -7,12 +7,12 @@
 
 use std::fmt;
 
-use folio_core::{DocId, NoteInfo};
+use folio_core::{Backlink, DocId, NoteInfo, SearchHit};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 /// Bumped on incompatible changes.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest accepted frame. A note's full history travels in one frame.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -76,6 +76,15 @@ pub enum Request {
     },
     /// Write all pending changes to disk now instead of after the usual delay.
     Flush,
+    /// The notes that link to this one.
+    Backlinks {
+        doc: DocId,
+    },
+    /// Literal text search across every note. At most `limit` hits.
+    Search {
+        query: String,
+        limit: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -101,6 +110,8 @@ pub enum Response {
         pending: bool,
     },
     Done,
+    Backlinks(Vec<Backlink>),
+    Hits(Vec<SearchHit>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

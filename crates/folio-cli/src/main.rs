@@ -89,6 +89,13 @@ enum Cmd {
     Watch { note: String },
     /// Show who changed a note and when.
     Log { note: String },
+    /// Search the text of every note.
+    Grep {
+        #[arg(allow_hyphen_values = true)]
+        query: String,
+    },
+    /// List the notes that link to a note.
+    Backlinks { note: String },
 }
 
 #[tokio::main]
@@ -212,6 +219,17 @@ async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
                     change.ops,
                     change.peer,
                 );
+            }
+        }
+        Cmd::Grep { query } => {
+            for hit in client.search(&query, 1000).await? {
+                println!("{}:{}: {}", hit.path, hit.line + 1, hit.context);
+            }
+        }
+        Cmd::Backlinks { note } => {
+            let id = client.open(&note).await?.id();
+            for link in client.backlinks(id).await? {
+                println!("{}:{}: {}", link.path, link.line + 1, link.context);
             }
         }
     }

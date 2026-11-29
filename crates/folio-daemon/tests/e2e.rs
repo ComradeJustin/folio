@@ -325,3 +325,50 @@ async fn an_editor_can_own_its_replica_and_apply_remote_edits_when_it_chooses() 
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backlinks_and_search_see_what_clients_just_typed() {
+    let dir = vault_dir();
+    write(&dir, "index.md", "# Index\n\n- [[Plan]]\n");
+    write(&dir, "work/plan.md", "The plan mentions a zebra.\n");
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "client").await;
+
+    let plan = client.open("work/plan.md").await.unwrap();
+    let index = client.open("index.md").await.unwrap();
+    let linking: Vec<_> = client
+        .backlinks(plan.id())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.path.to_string(), l.line))
+        .collect();
+    assert_eq!(linking, [("index.md".to_owned(), 2)]);
+    assert!(client.backlinks(index.id()).await.unwrap().is_empty());
+
+    // Typed a moment ago and not yet written to disk by the usual timer.
+    plan.append("Back to [[index]], past the Okapi.\n")
+        .await
+        .unwrap();
+    let linking = client.backlinks(index.id()).await.unwrap();
+    assert_eq!(linking.len(), 1);
+    assert_eq!(
+        (linking[0].path.as_str(), linking[0].line),
+        ("work/plan.md", 1)
+    );
+    assert_eq!(linking[0].context, "Back to [[index]], past the Okapi.");
+
+    let hits = client.search("okapi", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        (hits[0].path.as_str(), hits[0].line, hits[0].column),
+        ("work/plan.md", 1, 28)
+    );
+    assert_eq!(client.search("zebra", 10).await.unwrap().len(), 1);
+    assert!(
+        client.search("Zebra", 10).await.unwrap().is_empty(),
+        "uppercase makes it exact"
+    );
+
+    daemon.shutdown().await;
+}
