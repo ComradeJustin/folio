@@ -349,7 +349,7 @@ impl Link {
                 if result["protocolVersion"].as_u64() != Some(PROTOCOL) {
                     let theirs = &result["protocolVersion"];
                     return self.emit(Event::Failed(format!(
-                        "The agent speaks version {theirs} of the protocol, and folio version {PROTOCOL}"
+                        "Protocol version {theirs}; folio speaks {PROTOCOL}"
                     )));
                 }
                 let info = &result["agentInfo"];
@@ -375,7 +375,7 @@ impl Link {
                     true => "If it wants signing in, do that with its own program in a \
                              terminal (Claude Code: `claude`, then `/login`)"
                         .to_owned(),
-                    false => format!("Sign in with its own program, in a terminal: {ways}"),
+                    false => format!("Sign in: {ways}"),
                 };
                 self.emit(Event::Failed(format!("No session: {why}. {how}.")))
             }
@@ -386,9 +386,7 @@ impl Link {
                     let name = self.name.lock().unwrap().clone();
                     self.emit(Event::Ready(name));
                 }
-                None => self.emit(Event::Failed(
-                    "The agent opened a session without saying which".to_owned(),
-                )),
+                None => self.emit(Event::Failed("The session has no id".to_owned())),
             },
             (Asked::Prompt, Some(why)) => self.emit(Event::Failed(why)),
             (Asked::Prompt, None) => {
@@ -624,6 +622,9 @@ fn tool(update: &Value) -> ToolUpdate {
 pub struct Agent {
     link: Arc<Link>,
     child: Arc<Mutex<Option<Child>>>,
+    /// Something standing by to end the agent's programs if this program
+    /// is killed, and so never gets to end them itself.
+    guard: Mutex<Option<Child>>,
     events: Receiver<Event>,
 }
 
@@ -662,6 +663,7 @@ impl Agent {
         let agent = Agent {
             link: link.clone(),
             child: child.clone(),
+            guard: Mutex::new(None),
             events: taken,
         };
 
@@ -706,6 +708,18 @@ impl Agent {
         };
         *link.stdin.lock().unwrap() = process.stdin.take();
         let (stdout, stderr) = (process.stdout.take(), process.stderr.take());
+        // folio's own program stands guard over it: it is told the agent's
+        // number and holds a pipe from here, which closes when this
+        // program goes, however it goes.
+        if let Some(folio) = tools.as_ref().map(|tools| tools.command.as_str()) {
+            let guard = crate::run::quiet(folio)
+                .args(["guard", &process.id().to_string()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            *agent.guard.lock().unwrap() = guard.ok();
+        }
         *child.lock().unwrap() = Some(process);
 
         // What it writes for the log is kept, a little of it.
@@ -837,6 +851,12 @@ impl Agent {
 
     /// End it, and everything it started.
     pub fn stop(&self) {
+        // (The guard is stood down first: there is nothing left for it to
+        // do, and it should not do it to whatever has the number next.)
+        if let Some(mut guard) = self.guard.lock().unwrap().take() {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        }
         // All of it first, while what started the rest is still there to
         // be found by: told that nobody is listening, it may go by itself,
         // and leave the rest with nothing to find them from.

@@ -55,6 +55,15 @@ enum Cmd {
     },
     /// Run the vault's daemon in the foreground until Ctrl-C.
     Daemon,
+    /// Stand by until whoever started this goes (its standard input
+    /// closes), then end a program and everything that program started. A
+    /// window keeps one of these for an agent, so that the agent's programs
+    /// do not outlive a window that was killed.
+    #[command(hide = true)]
+    Guard {
+        /// The program to end, by its number.
+        pid: u32,
+    },
     /// Serve the vault to an agent over the Model Context Protocol, on
     /// standard input and output. Runs the vault's daemon itself if nobody
     /// else is.
@@ -117,6 +126,37 @@ enum Cmd {
     Labels { label: Option<String> },
 }
 
+/// Wait for standard input to close, which it does when whoever holds the
+/// other end goes, however they go; then end the program numbered `pid`
+/// and what it started.
+fn guard(pid: u32) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut held = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut held);
+    let id = pid.to_string();
+    let mut end = match cfg!(windows) {
+        // The program, and the tree of what it started.
+        true => {
+            let mut end = Command::new("taskkill");
+            end.args(["/PID", &id, "/T", "/F"]);
+            end
+        }
+        // The group it was started as the first of.
+        false => {
+            let mut end = Command::new("kill");
+            end.args(["-TERM", "--", &format!("-{id}")]);
+            end
+        }
+    };
+    let _ = end
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -132,9 +172,14 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Cmd::Guard { pid } = &cli.command {
+        guard(*pid);
+        return Ok(());
+    }
+
     let root = vault_root(cli.vault.as_deref())?;
     match cli.command {
-        Cmd::Init { .. } => unreachable!("handled above"),
+        Cmd::Init { .. } | Cmd::Guard { .. } => unreachable!("handled above"),
         Cmd::Daemon => run_daemon(&root, cli.verbose).await,
         Cmd::Mcp => mcp::serve(root, cli.actor).await,
         command => {
@@ -182,7 +227,9 @@ async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
 
 async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
     match command {
-        Cmd::Init { .. } | Cmd::Daemon | Cmd::Mcp => unreachable!("handled by main"),
+        Cmd::Init { .. } | Cmd::Daemon | Cmd::Mcp | Cmd::Guard { .. } => {
+            unreachable!("handled by main")
+        }
         Cmd::Ls => {
             for note in client.list().await? {
                 println!("{}", note.path);

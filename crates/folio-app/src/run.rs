@@ -359,6 +359,10 @@ pub fn tidy(raw: &[u8]) -> String {
 pub enum Runner {
     /// In a Python session; the programs to try, in order.
     Python(Vec<String>),
+    /// In a session of Node, which keeps what blocks of JavaScript define.
+    Node(Vec<String>),
+    /// In a shell that stays running: what one block sets, the next has.
+    Shell(Vec<String>),
     /// By a command, given the code in a file with this extension after its
     /// other arguments.
     Command {
@@ -402,9 +406,9 @@ pub fn runner_for(language: &str, overrides: &BTreeMap<String, String>) -> Optio
         ));
     }
     match language {
-        "javascript" | "js" | "node" => command("node", &[], "js"),
+        "javascript" | "js" | "node" => Some(Runner::Node(vec!["node".to_owned()])),
         "typescript" | "ts" => command("deno", &["run"], "ts"),
-        "bash" | "sh" | "shell" => command("bash", &[], "sh"),
+        "bash" | "sh" | "shell" => Some(Runner::Shell(vec!["bash".to_owned()])),
         "zsh" => command("zsh", &[], "sh"),
         "fish" => command("fish", &[], "fish"),
         "powershell" | "ps1" | "pwsh" => {
@@ -446,15 +450,33 @@ impl Handle {
     }
 }
 
-/// A Python that stays running between blocks, so that they share what they
-/// define.
-pub struct Python {
+/// What stays running between a note's blocks, so that they share what
+/// they define: one of each kind of thing that can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kept {
+    Python,
+    Node,
+    Shell,
+}
+
+impl Kept {
+    fn name(self) -> &'static str {
+        match self {
+            Kept::Python => "Python",
+            Kept::Node => "Node",
+            Kept::Shell => "shell",
+        }
+    }
+}
+
+/// A program that stays running between blocks.
+pub struct Running {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     child: Handle,
 }
 
-impl Drop for Python {
+impl Drop for Running {
     fn drop(&mut self) {
         if let Some(child) = self.child.lock().as_mut() {
             let _ = child.kill();
@@ -463,9 +485,42 @@ impl Drop for Python {
     }
 }
 
-/// The session of one note: started by the first block run, gone once it is
-/// stopped or dies.
-pub type Session = Arc<Mutex<Option<Python>>>;
+/// The sessions of one note, by what they are of: each started by the
+/// first block of its kind that is run, and gone once it is stopped or dies.
+pub type Session = Arc<Mutex<std::collections::HashMap<Kept, Running>>>;
+
+/// What a session of Node runs: it reads a block of code a line at a time
+/// (as JSON), runs it where the last one ran, and marks the end of what it
+/// printed as the Python session does. A name declared at the top of a
+/// block can be declared again, so that a block can be run twice.
+const NODE_SESSION: &str = r#"
+const vm = require('vm'), util = require('util'), readline = require('readline');
+const out = process.stdout;
+globalThis.console = new console.Console(out, out);
+Object.assign(globalThis, { require, module, exports, __dirname: process.cwd(), __filename: 'block' });
+const again = (code) => code
+  .replace(/^(const|let)\s/gm, 'var ')
+  .replace(/^class\s+([A-Za-z_$][\w$]*)/gm, 'var $1 = class $1');
+async function run(job) {
+  let ok = true;
+  process.env.FOLIO_OUT = job.out;
+  try {
+    let value = vm.runInThisContext(again(job.code), { filename: 'block' });
+    if (value && typeof value.then === 'function') value = await value;
+    if (value !== undefined) console.log(util.inspect(value));
+  } catch (error) {
+    ok = false;
+    const said = String((error && error.stack) || error).split('\n');
+    console.log(said.filter((line) => !/^\s+at /.test(line) || line.includes('block:')).join('\n'));
+  }
+  await new Promise((done) => setImmediate(done));
+  out.write('\x1e' + JSON.stringify({ ok }) + '\n');
+}
+let last = Promise.resolve();
+const lines = readline.createInterface({ input: process.stdin, terminal: false });
+lines.on('line', (line) => { last = last.then(() => run(JSON.parse(line))); });
+lines.on('close', () => last.then(() => process.exit(0)));
+"#;
 
 /// What the session runs: it reads a block of code a line at a time (as
 /// JSON), runs it in one namespace, and marks the end of what the block
@@ -600,7 +655,9 @@ pub fn execute(job: &Job, session: &Session, handle: &Handle) -> Outcome {
         }
     };
     let result = match &job.runner {
-        Runner::Python(programs) => python(job, programs, session, handle, &out),
+        Runner::Python(programs) => kept(job, Kept::Python, programs, session, handle, &out),
+        Runner::Node(programs) => kept(job, Kept::Node, programs, session, handle, &out),
+        Runner::Shell(programs) => kept(job, Kept::Shell, programs, session, handle, &out),
         Runner::Command {
             program,
             args,
@@ -683,25 +740,41 @@ fn command(
     Ok((raw, status.is_some_and(|status| status.success())))
 }
 
-/// Run a block in the note's Python, starting one if there is none.
-fn python(
+/// A path as a shell takes it, in single quotes: with the strokes leaning
+/// the way a shell reads them on any system.
+fn quoted(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Run a block in the note's session of its kind, starting one if there is
+/// none. What the block defines is there for the next block of the kind.
+fn kept(
     job: &Job,
+    kind: Kept,
     programs: &[String],
     session: &Session,
     handle: &Handle,
     out: &Path,
 ) -> Result<(Vec<u8>, bool), String> {
-    let mut session = session
+    let mut sessions = session
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if session.is_none() {
-        let mut problem = String::from("no Python to run");
+    if !sessions.contains_key(&kind) {
+        let mut problem = format!("no {} to run", kind.name());
         for program in programs {
-            let spawned = quiet(program)
-                .args(["-u", "-c", PYTHON_SESSION])
+            let mut start = quiet(program);
+            match kind {
+                Kept::Python => start
+                    .args(["-u", "-c", PYTHON_SESSION])
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUTF8", "1"),
+                Kept::Node => start.args(["-e", NODE_SESSION]),
+                // It reads what to do a line at a time, as it is sent.
+                Kept::Shell => start.args(["--noprofile", "--norc", "-s"]),
+            };
+            let spawned = start
                 .current_dir(&job.folder)
-                .env("PYTHONIOENCODING", "utf-8")
-                .env("PYTHONUTF8", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -713,46 +786,64 @@ fn python(
                         continue;
                     };
                     let child = Handle(Arc::new(Mutex::new(Some(child))));
-                    *session = Some(Python {
-                        stdin,
-                        stdout: BufReader::new(stdout),
-                        child,
-                    });
+                    sessions.insert(
+                        kind,
+                        Running {
+                            stdin,
+                            stdout: BufReader::new(stdout),
+                            child,
+                        },
+                    );
                     break;
                 }
                 Err(e) => problem = not_found(program, &e),
             }
         }
-        if session.is_none() {
+        if !sessions.contains_key(&kind) {
             return Err(problem);
         }
     }
-    let Some(python) = session.as_mut() else {
-        return Err("no Python to run".to_owned());
+    let Some(running) = sessions.get_mut(&kind) else {
+        return Err(format!("no {} to run", kind.name()));
     };
     // Stopping the run stops the session: it is the same process.
-    *handle.lock() = python.child.lock().take();
-    let give_back = |python: &mut Python| *python.child.lock() = handle.lock().take();
+    *handle.lock() = running.child.lock().take();
+    let give_back = |running: &mut Running| *running.child.lock() = handle.lock().take();
 
-    let request = serde_json::json!({ "code": job.code, "out": out.to_string_lossy() }).to_string();
-    let sent = writeln!(python.stdin, "{request}").and_then(|()| python.stdin.flush());
+    let request = match kind {
+        // The shell is told to read the block from a file, with nothing to
+        // read from but that, and then to say how it went.
+        Kept::Shell => {
+            let file = out.join("block.sh");
+            std::fs::write(&file, &job.code)
+                .map_err(|e| format!("could not write the code to a file: {e}"))?;
+            format!(
+                "export FOLIO_OUT={}; . {} < /dev/null 2>&1; \
+                 printf '\\036{{\"ok\": %s}}\\n' $([ $? -eq 0 ] && echo true || echo false)",
+                quoted(out),
+                quoted(&file)
+            )
+        }
+        _ => serde_json::json!({ "code": job.code, "out": out.to_string_lossy() }).to_string(),
+    };
+    let sent = writeln!(running.stdin, "{request}").and_then(|()| running.stdin.flush());
     let mut printed = Vec::new();
     let mut verdict = Vec::new();
     let ended = sent.is_ok()
-        && python.stdout.read_until(0x1e, &mut printed).is_ok()
+        && running.stdout.read_until(0x1e, &mut printed).is_ok()
         && printed.pop() == Some(0x1e)
-        && python.stdout.read_until(b'\n', &mut verdict).is_ok();
+        && running.stdout.read_until(b'\n', &mut verdict).is_ok();
     if !ended {
         // It died or was stopped; the next block starts another.
         if let Some(child) = handle.lock().as_mut() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        *session = None;
-        printed.extend_from_slice(b"\n(the Python session ended)");
+        sessions.remove(&kind);
+        printed.extend_from_slice(format!("\n(the {} session ended)", kind.name()).as_bytes());
         return Ok((printed, false));
     }
-    give_back(python);
+    give_back(running);
     let ok = serde_json::from_slice::<serde_json::Value>(&verdict)
         .ok()
         .and_then(|verdict| verdict["ok"].as_bool())
@@ -916,8 +1007,16 @@ mod tests {
             runner_for("python", &none),
             Some(Runner::Python(_))
         ));
+        assert_eq!(
+            runner_for("js", &none),
+            Some(Runner::Node(vec!["node".into()]))
+        );
+        assert_eq!(
+            runner_for("bash", &none),
+            Some(Runner::Shell(vec!["bash".into()]))
+        );
         assert!(
-            matches!(runner_for("js", &none), Some(Runner::Command { program, .. }) if program == "node")
+            matches!(runner_for("ruby", &none), Some(Runner::Command { program, .. }) if program == "ruby")
         );
         assert_eq!(runner_for("output", &none), None);
         assert_eq!(runner_for("typst", &none), None);

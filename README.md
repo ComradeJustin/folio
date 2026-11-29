@@ -105,6 +105,7 @@ the menu rather than said beside everything it could be pressed on.
 | All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-T) or delete (Delete); Right goes into a folder, Left back out; typing finds a note anywhere |
 | Move this note | `Space n m`: choose the folder it goes in |
 | Another vault | `Space v`: the vaults there are; open another, or make one |
+| What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
 | Settings | `Space ,`: everything that can be switched, the font and its size |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
@@ -382,6 +383,13 @@ they left it; that is then a change of your own, which `u` undoes. Your own
 them back from: to where they were, with their history, or beside there
 under another name if something else is there now.
 
+**A note can be made what it was.** Every change to a note is kept, with who
+made it and when. `Space n h` lists what the note has been: a row for each
+stretch of one writer's work, the latest first, with how many lines it added
+and took away. Enter makes the note what it was just after that stretch.
+That is a change like any other: whoever else has the note sees it, it is in
+the history itself, and `u` undoes it.
+
 **Links follow what they lead to.** When a note is renamed or moved, in the
 window or by an agent or from the command line, every link to it is written
 again to find it: `[[Old name]]` becomes `[[New name]]`, a path becomes the
@@ -394,6 +402,13 @@ goes to the heading.
 `|`, the second ruling off the head) is shown with its columns aligned and
 its head bold, left, right or centred as its rule says. The row the cursor
 is on is shown as it is written.
+
+While a table is being typed it keeps itself in order. Tab goes on to the
+next cell and Shift-Tab back to the one before, and the table is written
+again with its columns in line; Tab in the last cell starts another row. A
+row typed by itself (`| Name | Age |`) becomes a table the first time Tab is
+pressed at its end: the rule is put under it. Leaving off typing in a table
+puts its columns in line too.
 
 **Code is in colour**: the words of the language, text, numbers, comments
 and what is called, for Python, JavaScript and TypeScript, Rust, Go, the
@@ -439,7 +454,8 @@ shows that one, at the note it was left at. "Open a folder as a vault" asks
 for a folder's path (Tab carries what is typed on as far as the folders
 there allow, and `~` is your own folder): any folder of Markdown notes will
 do, and its notes are left exactly as they are, with a `.folio` folder put
-beside them. "New vault" makes the folder too. A folder dropped on the
+beside them. "New vault" makes the folder too, and "Browse" asks with the
+system's own dialog for choosing a folder. A folder dropped on the
 window is offered the same way. Delete takes a vault off the list and
 leaves its folder alone. The list is kept with your other settings for
 programs (`%APPDATA%\folio` on Windows, `~/.config/folio` on Linux), which
@@ -451,6 +467,14 @@ the list.
 line of a note's front matter, or in the list under it, a label is written
 without its `#`; the labels the vault has that the note has not are listed
 as soon as there is somewhere to put one, and narrow as you type.
+
+**Text is sharp, and names have pictures.** Every character is a whole
+number of pixels wide, at any text size and any scaling of the display: the
+size asked for is taken to the nearest at which that is so, since letters
+set between pixels look soft. Where a Nerd Font is installed (any typeface
+with "Nerd Font" in its name), commands, notes, folders and the rest have a
+small picture beside their names in the Space menu, in lists and in the side
+panel; where none is, they have their names alone.
 
 **The view glides.** When the cursor goes out of sight the view follows it
 by just as much as it needs, to the pixel: a line with a picture in it can
@@ -661,8 +685,13 @@ A terminal frontend would replace only `folio-gui`.
 
 - There is no sandbox: a block runs as you, with everything you can reach.
   It only ever runs when you ask it to.
-- No Jupyter kernels yet, so only Python keeps its state between blocks, and
-  output is text and still pictures: nothing interactive.
+- Python, JavaScript (Node) and the shell (bash) keep what one block defines
+  for the next; every other language starts afresh with each block. There
+  are no Jupyter kernels, and output is text and still pictures: nothing
+  interactive.
+- In JavaScript a name declared at the top of a block (`const`, `let`,
+  `class`, at the start of a line) can be declared again, so that a block
+  can be run twice; `await` at the top of a block is not understood.
 - Output appears when the block has finished, not as it is printed, and one
   block runs at a time in a note. More than 200 lines are cut down to the
   first and last hundred.
@@ -715,8 +744,12 @@ A terminal frontend would replace only `folio-gui`.
   picture) leaves it where it was.
 - One vault at a time in a window. Going to another closes this one's
   tabs, ends its agent's session, and stops any code it was running.
-- A folder is opened as a vault by typing its path or dropping it on the
-  window: there is no dialog for choosing one.
+- The dialog for choosing a vault's folder is the system's, asked for
+  through a program the system has for it (PowerShell on Windows, `zenity`
+  or `kdialog` on Linux, `osascript` on a Mac): where there is none,
+  nothing happens, and the path can be typed.
+- Pictures beside names in menus and lists are characters of a Nerd Font,
+  and are shown only where one is installed. folio does not come with one.
 
 **Typst**
 
@@ -740,10 +773,11 @@ A terminal frontend would replace only `folio-gui`.
 - The agent panel has been run against a stand-in agent that speaks the
   protocol, not yet against Claude Code or Gemini themselves.
 - The programs an agent started are ended with it when its session is
-  ended, the window is closed, or another vault is gone to. If folio itself
-  is killed, they are left running.
-- An agent has no terminal through folio, and is shown no pictures. Of
-  the Markdown it writes, tables and math are shown as written.
+  ended, the window is closed, or another vault is gone to; and by a guard
+  that stands by for it (`folio guard`) if the window is killed. Where the
+  `folio` program is not beside the window's, there is no guard.
+- An agent has no terminal through folio, and is shown no pictures. Math
+  in what it says is taken to be LaTeX.
 - An agent's models and options are those it says it has, in the way the
   protocol has for saying so (or the way it had before); one that says
   nothing has nothing to choose.

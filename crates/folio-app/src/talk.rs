@@ -178,12 +178,10 @@ impl Talk {
                 let why = match stop.as_str() {
                     "end_turn" => None,
                     "cancelled" => Some("Stopped.".to_owned()),
-                    "max_tokens" => Some("It ran out of room to answer in.".to_owned()),
-                    "max_turn_requests" => {
-                        Some("It stopped after as many steps as it may take.".to_owned())
-                    }
-                    "refusal" => Some("It would not go on.".to_owned()),
-                    other => Some(format!("It stopped: {other}.")),
+                    "max_tokens" => Some("Out of room to answer.".to_owned()),
+                    "max_turn_requests" => Some("Step limit reached.".to_owned()),
+                    "refusal" => Some("Refused.".to_owned()),
+                    other => Some(format!("Stopped: {other}.")),
                 };
                 if let Some(why) = why {
                     self.entries.push(Entry::Note(why));

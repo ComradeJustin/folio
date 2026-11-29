@@ -6,7 +6,7 @@
 
 use folio_core::DocId;
 
-use crate::commands::Command;
+use crate::commands::{Command, Icon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
@@ -42,6 +42,8 @@ pub enum PickerKind {
     Themes,
     /// The vaults there are, to go to another or to make one.
     Vaults,
+    /// What the note was before, a version to a row.
+    History,
     /// What an agent lets be chosen about a session.
     AgentSettings,
     /// The values one of those can have: its models, say.
@@ -144,6 +146,14 @@ pub(crate) enum Action {
     AskVault {
         new: bool,
     },
+    /// Ask for a vault's folder with the system's dialog for choosing one.
+    BrowseVault,
+    /// Make the note what it was just after one of its changes: the
+    /// replica that made the change, and the last of its operations.
+    RestoreVersion {
+        peer: u64,
+        counter: i32,
+    },
     /// List the values one of an agent's settings can have.
     AgentSetting(String),
     /// Have one of an agent's settings be a value.
@@ -197,6 +207,45 @@ impl Item {
             buttons: Vec::new(),
             action,
             when: When::Always,
+        }
+    }
+
+    /// What the row is a picture of, going by what choosing it does.
+    pub fn icon(&self) -> Icon {
+        match &self.action {
+            Action::Open { .. } => Icon::Note,
+            Action::Create { .. } | Action::NewNote { .. } | Action::NewNoteHere => Icon::New,
+            Action::ToggleLabel(_) => Icon::Tag,
+            Action::Run(command) => command.icon(),
+            Action::Replace { .. } | Action::AcceptWord(_) => Icon::Spell,
+            Action::Insert { .. } => Icon::Book,
+            Action::OpenPicker(kind) => match kind {
+                PickerKind::Themes => Icon::Theme,
+                PickerKind::Agents => Icon::Agent,
+                PickerKind::Fonts => Icon::Font,
+                PickerKind::Presets => Icon::Note,
+                PickerKind::Trash => Icon::Trash,
+                PickerKind::Manage => Icon::Folder,
+                _ => Icon::List,
+            },
+            Action::EditPreset(_) | Action::SetPreset(_) => Icon::Note,
+            Action::RenameNote { .. } | Action::MoveNote { .. } => Icon::Move,
+            Action::DeleteNote { .. }
+            | Action::ConfirmDelete { .. }
+            | Action::DeleteFolder { .. }
+            | Action::ConfirmDeleteFolder { .. } => Icon::Trash,
+            Action::SetFont(_) => Icon::Font,
+            Action::Resize(_) => Icon::Size,
+            Action::Browse(_) | Action::MoveTo { .. } | Action::RenameFolder { .. } => Icon::Folder,
+            Action::NewFolder | Action::AskVault { .. } | Action::BrowseVault => Icon::FolderOpen,
+            Action::Restore(_) => Icon::Trash,
+            Action::RestoreVersion { .. } => Icon::Clock,
+            Action::SetAgent(_) => Icon::Agent,
+            Action::SetTheme(_) => Icon::Theme,
+            Action::Custom(_) => Icon::Terminal,
+            Action::OpenVault(_) | Action::ForgetVault(_) => Icon::Vault,
+            Action::AgentSetting(_) => Icon::Options,
+            Action::SetAgentValue { .. } => Icon::Model,
         }
     }
 
@@ -273,6 +322,7 @@ impl Picker {
             PickerKind::Agents => "Agent",
             PickerKind::Themes => "Theme",
             PickerKind::Vaults => "Vaults",
+            PickerKind::History => "History",
             PickerKind::AgentSettings => "Agent options",
             PickerKind::AgentValues => "Agent option",
         }
@@ -292,6 +342,7 @@ impl Picker {
         match self.kind {
             PickerKind::Manage => "Ctrl-R rename   Ctrl-T move   Del delete",
             PickerKind::Presets => "Ctrl-E edit",
+            PickerKind::History => "Enter restore   u undoes it",
             PickerKind::Vaults => "Del forget",
             _ => "",
         }

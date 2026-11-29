@@ -389,6 +389,8 @@ pub struct Workspace {
     /// Whether the list of agents was come to from the settings, to go
     /// back to them.
     agents_from_settings: bool,
+    /// Folders chosen in the system's dialog, on their way back from it.
+    browsed: (Sender<PathBuf>, Receiver<PathBuf>),
 }
 
 /// One of the vault's own commands, run: the note it was run on, what is to
@@ -440,6 +442,7 @@ impl Workspace {
             registry: None,
             vault_changed: false,
             agents_from_settings: false,
+            browsed: channel(),
         };
         // What was switched on and off the last time this vault was open.
         workspace.settings = Settings::load(workspace.session.root());
@@ -2088,7 +2091,7 @@ impl Workspace {
                 self.open_note(&path, None);
                 self.refresh_panel();
             }
-            None => self.message("Only pictures, and notes of this vault, can be dropped here"),
+            None => self.message("Only pictures and this vault's notes can be dropped"),
         }
     }
 
@@ -2115,6 +2118,11 @@ impl Workspace {
     /// writers, for every open note; search results; and news of the vault
     /// for the side panel.
     pub fn pump(&mut self) {
+        // A folder chosen in the system's dialog is a vault to go to.
+        if let Ok(folder) = self.browsed.1.try_recv() {
+            self.overlay = Overlay::None;
+            self.switch_vault(&folder);
+        }
         self.stay_connected();
         self.pump_agent();
         for tab in &mut self.tabs {
@@ -2314,6 +2322,7 @@ impl Workspace {
                     .button("forget", Action::ForgetVault(vault.path.clone())),
             );
         }
+        items.push(Item::new("Browse\u{2026}", "", Action::BrowseVault));
         items.push(Item::new(
             "Open folder\u{2026}",
             "",
@@ -2456,6 +2465,7 @@ impl Workspace {
             Command::ToggleBlockOutput => self.toggle_block_output(),
             Command::Problems => self.open_picker(PickerKind::Problems),
             Command::Trash => self.open_picker(PickerKind::Trash),
+            Command::History => self.open_picker(PickerKind::History),
             Command::Agent => self.open_agent(),
             Command::UndoOthers => self.undo_others(),
             Command::HideAgent => match self.talk.as_mut() {
@@ -2466,17 +2476,11 @@ impl Workspace {
                     let hidden = talk.hidden;
                     match hidden {
                         // It goes on with what it is doing, out of sight.
-                        true => {
-                            let keys = self.agent_keys();
-                            self.message(format!("Agent hidden ({} shows it)", keys.hide));
-                        }
+                        true => self.message("Agent hidden"),
                         false => self.leave_typing(),
                     }
                 }
-                None => {
-                    let keys = self.agent_keys();
-                    self.message(format!("No agent running ({} starts one)", keys.talk));
-                }
+                None => self.message("No agent running"),
             },
             Command::ChooseAgent => {
                 self.agents_from_settings = false;
@@ -3126,6 +3130,10 @@ impl Workspace {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
             },
+            PickerKind::History => match self.history_items() {
+                Ok(items) => items,
+                Err(e) => return self.message(format!("{e:#}")),
+            },
             PickerKind::Manage => match self.manage_items() {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
@@ -3580,6 +3588,18 @@ impl Workspace {
                 self.agents_from_settings = picker.kind == PickerKind::Settings;
                 self.open_picker(kind);
             }
+            Action::BrowseVault => {
+                // The dialog is the system's, and is waited for off to one
+                // side: the window goes on working meanwhile.
+                let (chosen, waker) = (self.browsed.0.clone(), self.options.waker.clone());
+                std::thread::spawn(move || {
+                    if let Some(folder) = vaults::browse()
+                        && chosen.send(folder).is_ok()
+                    {
+                        waker();
+                    }
+                });
+            }
             Action::AgentSetting(id) => self.choose_agent_value(&id),
             Action::SetAgentValue { id, value } => self.set_agent_value(id, value),
             Action::OpenVault(root) => self.switch_vault(&root),
@@ -3760,6 +3780,7 @@ impl Workspace {
                     false => self.open_agent(),
                 }
             }
+            Action::RestoreVersion { peer, counter } => self.restore_version(peer, counter),
             Action::Restore(id) => match self.session.restore(id) {
                 Ok(path) => {
                     self.remember_here();
@@ -3783,6 +3804,103 @@ impl Workspace {
             Item::new(note.path, when, Action::Restore(note.id))
         });
         Ok(listed.collect())
+    }
+
+    /// What the note being shown was before: a row for each stretch of
+    /// work on it, the latest first, with who did it, when, and how much it
+    /// changed. A stretch is what one writer did without stopping for long.
+    fn history_items(&self) -> anyhow::Result<Vec<Item>> {
+        /// How long a writer may stop and still be at the same work.
+        const PAUSE: i64 = 5 * 60;
+        /// How many of the latest versions are read, to say what changed.
+        const READ: usize = 40;
+
+        let doc = self.tab().note.doc();
+        let mut versions: Vec<folio_core::ChangeInfo> = Vec::new();
+        let mut earliest = i64::MAX;
+        for change in doc.history()? {
+            // (Newest first: a change goes with the one after it if the
+            // same hand made both, not long apart.)
+            let same = versions.last().is_some_and(|version| {
+                version.actor == change.actor && earliest - change.timestamp <= PAUSE
+            });
+            earliest = change.timestamp;
+            if !same {
+                versions.push(change);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        // What each version changed: the lines it has that the one before
+        // had not, and the other way about.
+        let text = |version: &folio_core::ChangeInfo| doc.text_at(version.peer, version.counter);
+        let texts: Vec<String> = versions
+            .iter()
+            .take(READ + 1)
+            .map(text)
+            .collect::<Result<_, _>>()?;
+        let changed = |at: usize| -> String {
+            let Some(after) = texts.get(at) else {
+                return String::new();
+            };
+            let before = texts.get(at + 1).map_or("", String::as_str);
+            let only = |these: &str, those: &str| {
+                let mut those: Vec<&str> = those.lines().collect();
+                let mut count = 0;
+                for line in these.lines() {
+                    match those.iter().position(|other| *other == line) {
+                        Some(found) => {
+                            those.swap_remove(found);
+                        }
+                        None => count += 1,
+                    }
+                }
+                count
+            };
+            match (only(after, before), only(before, after)) {
+                (0, 0) => String::new(),
+                (added, 0) => format!("+{added}"),
+                (0, gone) => format!("\u{2212}{gone}"),
+                (added, gone) => format!("+{added} \u{2212}{gone}"),
+            }
+        };
+        let rows = versions.iter().enumerate().map(|(at, version)| {
+            let who = version.actor.as_deref().unwrap_or("someone");
+            let when = ago(now - version.timestamp);
+            let action = Action::RestoreVersion {
+                peer: version.peer,
+                counter: version.counter,
+            };
+            Item::new(format!("{when}  {who}"), changed(at), action)
+        });
+        Ok(rows.collect())
+    }
+
+    /// Make the note what it was just after one of its changes. That is a
+    /// change of one's own, made to the part that differs, which `u`
+    /// undoes like any other.
+    fn restore_version(&mut self, peer: u64, counter: i32) {
+        let then = match self.tab().note.doc().text_at(peer, counter) {
+            Ok(then) => then,
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        let editor = &mut self.tab_mut().editor;
+        let now: Vec<char> = editor.text().chars().collect();
+        let then: Vec<char> = then.chars().collect();
+        if now == then {
+            return self.message("The note is as it was then");
+        }
+        let same = |pair: &(&char, &char)| pair.0 == pair.1;
+        let front = now.iter().zip(&then).take_while(same).count();
+        let room = now.len().min(then.len()) - front;
+        let back = (now.iter().rev().zip(then.iter().rev()).take(room))
+            .take_while(same)
+            .count();
+        let put: String = then[front..then.len() - back].iter().collect();
+        editor.replace_range(front, now.len() - back, &put);
+        self.after_editor(None);
+        self.message("Restored");
     }
 
     /// Put the cursor on a heading of the note being shown, as a link that
@@ -3890,8 +4008,8 @@ impl Workspace {
         let here = self.browsing.as_str();
         let all = folders::all(self.session.root(), notes.iter().map(|note| &note.path));
         let mut items = vec![
-            Item::new("+ New note", "", Action::NewNoteHere).when(When::Browsing),
-            Item::new("+ New folder", "", Action::NewFolder).when(When::Browsing),
+            Item::new("New note", "", Action::NewNoteHere).when(When::Browsing),
+            Item::new("New folder", "", Action::NewFolder).when(When::Browsing),
         ];
         // What has been deleted is a place to look in too, from the top.
         let deleted = self.session.trash().map_or(0, |notes| notes.len());
@@ -4178,7 +4296,7 @@ impl Workspace {
         self.message(match gone {
             true => format!("Deleted {folder}{notes}"),
             false => {
-                format!("Deleted the notes in {folder}; other files are left")
+                format!("Deleted the notes in {folder}")
             }
         });
     }

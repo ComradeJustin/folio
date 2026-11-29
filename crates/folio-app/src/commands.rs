@@ -44,6 +44,8 @@ pub enum Command {
     MoveNote,
     /// The notes that have been deleted, to bring one back.
     Trash,
+    /// What the note being shown was before, to bring that back.
+    History,
     /// Talk to an agent, in a panel beside the note.
     Agent,
     /// Say which agent is talked to.
@@ -69,6 +71,138 @@ pub enum Command {
     AllCommands,
     Settings,
     Quit,
+}
+
+/// What a thing is a picture of: a frontend that has small pictures for
+/// things (a typeface of icons, say) shows one beside the name, so that a
+/// list can be read at a glance. What picture, and whether any, is the
+/// frontend's affair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Icon {
+    None,
+    Note,
+    Folder,
+    FolderOpen,
+    Search,
+    Heading,
+    Link,
+    Back,
+    Forward,
+    Calendar,
+    Inbox,
+    Check,
+    Panel,
+    Vault,
+    Close,
+    Eraser,
+    Book,
+    List,
+    Gear,
+    Agent,
+    Hide,
+    Stop,
+    Undo,
+    Model,
+    Options,
+    New,
+    Move,
+    Tag,
+    History,
+    Trash,
+    Play,
+    PlayAll,
+    Keep,
+    Problem,
+    Toggle,
+    Markdown,
+    Eye,
+    Numbers,
+    Spell,
+    Suggest,
+    Code,
+    Magic,
+    Open,
+    Scroll,
+    Window,
+    Next,
+    Previous,
+    Save,
+    Quit,
+    Tabs,
+    Theme,
+    Font,
+    Size,
+    Terminal,
+    Clock,
+    Menu,
+}
+
+impl Command {
+    /// What the command is a picture of.
+    pub fn icon(self) -> Icon {
+        match self {
+            Command::FindNote => Icon::Note,
+            Command::ManageNotes => Icon::Folder,
+            Command::NewNote => Icon::New,
+            Command::SearchNotes => Icon::Search,
+            Command::Outline => Icon::Heading,
+            Command::Labels => Icon::Tag,
+            Command::Backlinks => Icon::Link,
+            Command::DailyNote => Icon::Calendar,
+            Command::Capture => Icon::Inbox,
+            Command::ToggleCheckbox => Icon::Check,
+            Command::RunBlock => Icon::Play,
+            Command::RunAll => Icon::PlayAll,
+            Command::StopRun => Icon::Stop,
+            Command::TogglePanel => Icon::Panel,
+            Command::ToggleRendered => Icon::Markdown,
+            Command::TogglePreview => Icon::Eye,
+            Command::ToggleNumbers => Icon::Numbers,
+            Command::ToggleSpelling => Icon::Spell,
+            Command::ToggleSuggestions => Icon::Suggest,
+            Command::Reference => Icon::Book,
+            Command::Problems => Icon::Problem,
+            Command::ToggleChecking => Icon::Code,
+            Command::ToggleAutocorrect => Icon::Magic,
+            Command::ToggleKeepOutput | Command::ToggleBlockOutput => Icon::Keep,
+            Command::ToggleRunOnOpen => Icon::Open,
+            Command::ToggleSmoothScroll => Icon::Scroll,
+            Command::Vaults => Icon::Vault,
+            Command::MoveNote => Icon::Move,
+            Command::Trash => Icon::Trash,
+            Command::History => Icon::History,
+            Command::Agent => Icon::Agent,
+            Command::ChooseAgent => Icon::Agent,
+            Command::ChooseModel => Icon::Model,
+            Command::AgentOptions => Icon::Options,
+            Command::UndoOthers => Icon::Undo,
+            Command::HideAgent => Icon::Hide,
+            Command::StopAgent => Icon::Stop,
+            Command::FollowLink => Icon::Link,
+            Command::Back => Icon::Back,
+            Command::Forward => Icon::Forward,
+            Command::NextTab => Icon::Next,
+            Command::PrevTab => Icon::Previous,
+            Command::CloseTab => Icon::Close,
+            Command::Save => Icon::Save,
+            Command::ClearHighlight => Icon::Eraser,
+            Command::AllCommands => Icon::List,
+            Command::Settings => Icon::Gear,
+            Command::Quit => Icon::Quit,
+        }
+    }
+}
+
+/// What a group of the Space menu is a picture of.
+fn group_icon(group: char) -> Icon {
+    match group {
+        'a' => Icon::Agent,
+        'n' => Icon::Note,
+        'r' => Icon::Play,
+        't' => Icon::Toggle,
+        'w' => Icon::Window,
+        _ => Icon::None,
+    }
 }
 
 pub struct CommandInfo {
@@ -156,6 +290,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::NewNote, "nn", "Note: new", ""),
     info(Command::MoveNote, "nm", "Note: move", ""),
     info(Command::Labels, "nl", "Note: labels", ""),
+    info(Command::History, "nh", "Note: history", ""),
     info(Command::Trash, "nt", "Note: trash", ""),
     // Code.
     info(Command::RunBlock, "rr", "Run: block", ""),
@@ -242,6 +377,7 @@ pub struct MenuEntry {
     pub label: String,
     /// Whether it opens a group rather than doing something.
     pub group: bool,
+    pub icon: Icon,
 }
 
 /// What pressing a key of the menu came to.
@@ -365,17 +501,19 @@ impl Menu {
             has.filter_map(|(keys, _)| here(keys))
                 .collect::<Vec<char>>()
         };
-        let entry = |key: char, label: &str| MenuEntry {
+        let entry = |key: char, label: &str, icon: Icon| MenuEntry {
             key: key.to_string(),
             label: label.to_owned(),
             group: false,
+            icon,
         };
         let mut entries = Vec::new();
         for info in COMMANDS {
             for key in keys_of(Bound::Command(info.command)) {
+                let icon = info.command.icon();
                 match group {
-                    Some(_) => entries.push(entry(key, &short(info.name))),
-                    None => entries.push(entry(key, info.name)),
+                    Some(_) => entries.push(entry(key, &short(info.name), icon)),
+                    None => entries.push(entry(key, info.name, icon)),
                 }
             }
         }
@@ -389,13 +527,14 @@ impl Menu {
                         key: key.to_string(),
                         label: format!("{name} \u{2026}"),
                         group: true,
+                        icon: group_icon(*key),
                     });
                 }
             }
         }
         for (index, name) in self.custom.iter().enumerate() {
             for key in keys_of(Bound::Custom(index)) {
-                entries.push(entry(key, name));
+                entries.push(entry(key, name, Icon::Terminal));
             }
         }
         if group.is_none() {
@@ -403,6 +542,7 @@ impl Menu {
                 key: "1-9".to_owned(),
                 label: "Go to tab".to_owned(),
                 group: false,
+                icon: Icon::Tabs,
             });
         }
         self.title = match group {

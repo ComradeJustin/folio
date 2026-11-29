@@ -78,7 +78,7 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     // that are in no folder.
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "work/", "index.md", "old.md"]
+        ["New note", "New folder", "work/", "index.md", "old.md"]
     );
     let Overlay::Picker(picker) = ws.overlay() else {
         unreachable!()
@@ -106,7 +106,7 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     ws.feed("<Down><Down><Down><Down><Del><Up><CR>");
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "Trash", "work/", "index.md"]
+        ["New note", "New folder", "Trash", "work/", "index.md"]
     );
     assert!(!dir.path().join("old.md").exists());
 
@@ -127,7 +127,7 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     ws.feed("<Space>gold<Del><Up><CR>");
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "Trash", "work/", "index.md"]
+        ["New note", "New folder", "Trash", "work/", "index.md"]
     );
 
     // Typing finds a note wherever it is, by its path.
@@ -152,8 +152,8 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     assert_eq!(
         rows(&ws),
         [
-            "+ New note",
-            "+ New folder",
+            "New note",
+            "New folder",
             "Trash",
             "projects/",
             "work/",
@@ -211,21 +211,11 @@ fn folders_are_made_looked_round_moved_and_deleted() {
 
     // Into a folder and back out of it.
     ws.feed("<Space>g<Down><Down>");
-    assert_eq!(
-        rows(&ws),
-        ["+ New note", "+ New folder", "work/", "index.md"]
-    );
+    assert_eq!(rows(&ws), ["New note", "New folder", "work/", "index.md"]);
     ws.feed("<Right>");
     assert_eq!(
         rows(&ws),
-        [
-            "+ New note",
-            "+ New folder",
-            "..",
-            "2026/",
-            "pics/",
-            "plan.md"
-        ]
+        ["New note", "New folder", "..", "2026/", "pics/", "plan.md"]
     );
     assert_eq!(heading(&ws), "All notes  in work/");
     ws.feed("<Left>");
@@ -240,7 +230,7 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     ws.feed("ideas/later<CR>");
     assert!(dir.path().join("ideas/later").is_dir());
     assert_eq!(heading(&ws), "All notes  in ideas/later/");
-    assert_eq!(rows(&ws), ["+ New note", "+ New folder", ".."]);
+    assert_eq!(rows(&ws), ["New note", "New folder", ".."]);
     ws.feed("<CR>plain<CR>");
     let Overlay::Input(input) = ws.overlay() else {
         panic!("not asked for a name")
@@ -254,7 +244,7 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     ws.feed("<Space>g<BS><BS>");
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "ideas/", "work/", "index.md"]
+        ["New note", "New folder", "ideas/", "work/", "index.md"]
     );
     ws.feed("<Down><Down><Down><C-r>");
     let Overlay::Input(input) = ws.overlay() else {
@@ -274,13 +264,7 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     assert!(!dir.path().join("work").exists());
     assert_eq!(
         rows(&ws),
-        [
-            "+ New note",
-            "+ New folder",
-            "ideas/",
-            "projects/",
-            "index.md"
-        ]
+        ["New note", "New folder", "ideas/", "projects/", "index.md"]
     );
     ws.open_path("index.md", None);
     reads(
@@ -317,13 +301,7 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     assert!(!dir.path().join("ideas").exists());
     assert_eq!(
         rows(&ws),
-        [
-            "+ New note",
-            "+ New folder",
-            "Trash",
-            "projects/",
-            "index.md"
-        ]
+        ["New note", "New folder", "Trash", "projects/", "index.md"]
     );
     assert!(!showing(&ws).contains(&"ideas/later/Someday.md".to_owned()));
 
@@ -540,11 +518,11 @@ fn a_pointer_can_do_what_keys_do() {
     ws.picker_click(0, None);
     assert_eq!(
         rows(&ws),
-        ["+ New note", "+ New folder", "Trash", "work/", "index.md"]
+        ["New note", "New folder", "Trash", "work/", "index.md"]
     );
     // A folder is gone into by clicking it, and a note opened.
     ws.picker_click(3, None);
-    assert_eq!(rows(&ws), ["+ New note", "+ New folder", "..", "plan.md"]);
+    assert_eq!(rows(&ws), ["New note", "New folder", "..", "plan.md"]);
     ws.picker_click(3, None);
     assert_eq!(ws.tab().path, "work/plan.md");
 

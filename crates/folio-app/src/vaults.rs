@@ -259,6 +259,53 @@ pub fn complete(text: &str) -> Option<String> {
     (shared.chars().count() > started.chars().count()).then(|| format!("{before}{shared}"))
 }
 
+/// Ask for a folder with the system's own dialog for choosing one. Waits
+/// for the answer, so it is for a thread of its own. Nothing if none was
+/// chosen, or if this system has no such dialog to ask with.
+pub fn browse() -> Option<PathBuf> {
+    let asked = if cfg!(windows) {
+        // A form of its own, on top, for the dialog to belong to: without
+        // one it can open behind the window that asked.
+        let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+            Add-Type -AssemblyName System.Windows.Forms; \
+            $over = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }; \
+            $ask = New-Object System.Windows.Forms.FolderBrowserDialog; \
+            $ask.Description = 'A folder of notes'; \
+            $ask.ShowNewFolderButton = $true; \
+            if ($ask.ShowDialog($over) -eq 'OK') { [Console]::Out.Write($ask.SelectedPath) }";
+        let mut ask = crate::run::quiet("powershell");
+        ask.args(["-NoProfile", "-STA", "-Command", script]);
+        vec![ask]
+    } else if cfg!(target_os = "macos") {
+        let mut ask = crate::run::quiet("osascript");
+        ask.args([
+            "-e",
+            "POSIX path of (choose folder with prompt \"A folder of notes\")",
+        ]);
+        vec![ask]
+    } else {
+        // Whichever of the usual two there is.
+        let mut zenity = crate::run::quiet("zenity");
+        zenity.args([
+            "--file-selection",
+            "--directory",
+            "--title=A folder of notes",
+        ]);
+        let mut kdialog = crate::run::quiet("kdialog");
+        kdialog.args(["--getexistingdirectory", "."]);
+        vec![zenity, kdialog]
+    };
+    for mut ask in asked {
+        let Ok(answer) = ask.stdin(std::process::Stdio::null()).output() else {
+            continue;
+        };
+        let chosen = String::from_utf8_lossy(&answer.stdout).trim().to_owned();
+        // (Asked and answered, even if the answer was no.)
+        return (answer.status.success() && !chosen.is_empty()).then(|| PathBuf::from(chosen));
+    }
+    None
+}
+
 /// Make a folder a vault, if it is not one: the folder is made if it is not
 /// there, and folio's own folder is put in it. The notes in it, if it has
 /// any, are left exactly as they are. Returns the vault's folder in full.

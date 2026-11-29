@@ -132,7 +132,9 @@ def turn(ident, params):
         say(session, "model %s, effort %s" % (chosen["model"], chosen["effort"]))
     elif text == "markdown":
         say(session, "## What I found\n\nSome **bold** words, some `code`, and a list:\n\n")
-        say(session, "- one\n- two\n\n```python\nprint(\"hello\")  # said\n```\n\n---\nThe end.\n")
+        say(session, "- one\n- two\n\n```python\nprint(\"hello\")  # said\n```\n\n")
+        say(session, "| item | cost |\n|:--|--:|\n| tea | 2 |\n| coffee | 30 |\n\n")
+        say(session, "With $e^{i\\pi} = -1$ in a line, and on its own:\n\n$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n$$\n\n---\nThe end.\n")
     else:
         say(session, "You said: " + text)
         say(session, " (about " + ", ".join(links) + ")")

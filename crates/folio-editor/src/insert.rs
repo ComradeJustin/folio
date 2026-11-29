@@ -28,7 +28,12 @@ impl Editor {
             return None;
         }
         match (press.key, press.ctrl) {
-            (Key::Esc, _) => self.leave_insert(),
+            (Key::Esc, _) => {
+                // (A table that was being typed in is left with its
+                // columns in line.)
+                self.table_tidy();
+                self.leave_insert();
+            }
             (Key::Char('w'), true) => self.delete_word_back(),
             (Key::Char('u'), true) => {
                 let start = line_start(&self.rope, self.line());
@@ -43,9 +48,10 @@ impl Editor {
             (Key::Char('v'), true) => self.paste_from_clipboard(),
             (Key::Char(c), false) if !press.alt => self.type_text(c.encode_utf8(&mut [0; 4])),
             (Key::Enter, _) => self.newline(),
-            // In a list, Tab and Shift-Tab move the item in and out.
+            // In a table, Tab and Shift-Tab go from cell to cell; in a
+            // list, they move the item in and out.
             (Key::Tab, _) => {
-                if !self.list_shift(!press.shift) {
+                if !self.table_tab(!press.shift) && !self.list_shift(!press.shift) {
                     self.type_text(INDENT);
                 }
             }

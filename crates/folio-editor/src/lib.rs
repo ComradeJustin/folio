@@ -23,6 +23,7 @@ mod lists;
 mod normal;
 mod prompt;
 mod search;
+mod tables;
 mod text;
 
 pub use editor::{Clipboard, Editor, Keymap, Mode, Request, Scroll};

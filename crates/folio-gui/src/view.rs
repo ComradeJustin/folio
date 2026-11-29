@@ -6,12 +6,13 @@
 use std::{
     collections::HashMap,
     ops::Range,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use folio_app::{
-    Command, Completion, InputBox, Menu, Numbers, Output, Overlay, Panel, Picker, Speller, View,
+    Command, Completion, Icon, InputBox, Menu, Numbers, Output, Overlay, Panel, Picker, Speller,
+    View,
     check::Problem,
     folders,
     markdown::{self, Block, LABEL_COLORS, LineKind, Tone, Typeset, label_color},
@@ -22,8 +23,9 @@ use folio_core::structure::Heading;
 use folio_editor::{Editor, Keymap, Mode, Rope, Scroll, line_end, line_start};
 use folio_typst::{Look, MathSyntax, Outcome, Picture, Piece, Renderer};
 use glyphon::{
-    Attrs, AttrsList, Buffer, BufferLine, Cursor, Family, FontSystem, Metrics, Shaping, Style,
-    Weight, Wrap, cosmic_text::LineEnding,
+    Attrs, AttrsList, AttrsOwned, Buffer, BufferLine, Cursor, Family, FontSystem, Metrics, Shaping,
+    Style, Weight, Wrap,
+    cosmic_text::{Hinting, LineEnding},
 };
 
 use crate::scene::{Image, Layer, Quad, Rgba, Scene, TextBlock};
@@ -34,6 +36,122 @@ pub const FONT_FAMILY: &str = betamax_fonts::JETBRAINS_MONO_FAMILY;
 
 /// Width of one character of the bundled font, as a fraction of its size.
 const ADVANCE_EM: f32 = 0.6;
+
+/// The typeface that pictures are characters of, if one is installed: a
+/// Nerd Font, which has a few thousand of them at agreed places.
+static ICONS: OnceLock<Option<String>> = OnceLock::new();
+
+/// Look among the typefaces there are for one that has pictures in it: one
+/// made to fit a cell before one that is not, and one that is nothing but
+/// pictures before one that is letters too.
+fn icon_family(fonts: &FontSystem) -> Option<String> {
+    // (What a test sees does not depend on what the machine has installed.)
+    if cfg!(test) {
+        return None;
+    }
+    let faces = fonts.db().faces();
+    let mut found: Vec<&str> = faces
+        .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+        .filter(|name| name.contains("Nerd Font"))
+        .collect();
+    found.sort_by_key(|name| {
+        (
+            !name.ends_with("Nerd Font Mono"),
+            !name.starts_with("Symbols"),
+            name.len(),
+        )
+    });
+    found.first().map(|name| (*name).to_owned())
+}
+
+/// The typeface of pictures, if there is one.
+fn icon_font() -> Option<&'static str> {
+    ICONS.get().and_then(|family| family.as_deref())
+}
+
+/// Whether a character is one of a typeface's own, which is where pictures
+/// are kept: it means nothing in any other typeface.
+fn is_icon(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD)
+}
+
+/// The picture of something, as a character of a Nerd Font.
+fn glyph(icon: Icon) -> &'static str {
+    match icon {
+        Icon::None => "",
+        Icon::Note => "\u{f0f6}",
+        Icon::Folder => "\u{f07b}",
+        Icon::FolderOpen => "\u{f07c}",
+        Icon::Search => "\u{f002}",
+        Icon::Heading => "\u{f1dc}",
+        Icon::Link => "\u{f0c1}",
+        Icon::Back => "\u{f060}",
+        Icon::Forward => "\u{f061}",
+        Icon::Calendar => "\u{f073}",
+        Icon::Inbox => "\u{f01c}",
+        Icon::Check => "\u{f046}",
+        Icon::Panel => "\u{f0db}",
+        Icon::Vault => "\u{f1c0}",
+        Icon::Close => "\u{f00d}",
+        Icon::Eraser => "\u{f12d}",
+        Icon::Book => "\u{f02d}",
+        Icon::List => "\u{f03a}",
+        Icon::Gear => "\u{f013}",
+        Icon::Agent => "\u{f086}",
+        Icon::Hide => "\u{f070}",
+        Icon::Stop => "\u{f04d}",
+        Icon::Undo => "\u{f0e2}",
+        Icon::Model => "\u{f2db}",
+        Icon::Options => "\u{f1de}",
+        Icon::New => "\u{f067}",
+        Icon::Move => "\u{f047}",
+        Icon::Tag => "\u{f02b}",
+        Icon::History => "\u{f1da}",
+        Icon::Trash => "\u{f1f8}",
+        Icon::Play => "\u{f04b}",
+        Icon::PlayAll => "\u{f050}",
+        Icon::Keep => "\u{f0c7}",
+        Icon::Problem => "\u{f071}",
+        Icon::Toggle => "\u{f205}",
+        Icon::Markdown => "\u{f1c9}",
+        Icon::Eye => "\u{f06e}",
+        Icon::Numbers => "\u{f0cb}",
+        Icon::Spell => "\u{f031}",
+        Icon::Suggest => "\u{f0eb}",
+        Icon::Code => "\u{f121}",
+        Icon::Magic => "\u{f0d0}",
+        Icon::Open => "\u{f08e}",
+        Icon::Scroll => "\u{f07d}",
+        Icon::Window => "\u{f2d0}",
+        Icon::Next => "\u{f054}",
+        Icon::Previous => "\u{f053}",
+        Icon::Save => "\u{f0c7}",
+        Icon::Quit => "\u{f08b}",
+        Icon::Tabs => "\u{f24d}",
+        Icon::Theme => "\u{f1fc}",
+        Icon::Font => "\u{f031}",
+        Icon::Size => "\u{f034}",
+        Icon::Terminal => "\u{f120}",
+        Icon::Clock => "\u{f017}",
+        Icon::Menu => "\u{f0c9}",
+    }
+}
+
+/// The picture of something and the space after it, to go before its name:
+/// nothing where there are no pictures to be had.
+fn iconed(icon: Icon) -> String {
+    match (icon_font(), glyph(icon)) {
+        (Some(_), picture) if !picture.is_empty() => format!("{picture} "),
+        _ => String::new(),
+    }
+}
+
+/// The size nearest `px` at which a character of text is a whole number of
+/// pixels wide, `advance_em` being its width as a part of its size. Set at
+/// any other size its letters fall at parts of a pixel, and look soft.
+fn snapped(px: f32, advance_em: f32) -> f32 {
+    (px * advance_em).round().max(1.0) / advance_em
+}
 
 /// Longest line before wrapping, in characters. Prose reads badly wider.
 const MAX_COLUMNS: f32 = 88.0;
@@ -269,12 +387,16 @@ fn colour(written: &str) -> Option<Rgba> {
 
 /// What has been said in a conversation with an agent, laid out.
 struct Said {
-    /// What it was laid out from: how much had been said, and the room.
-    key: (u64, u32, u32),
+    /// What it was laid out from: how much had been said, the room, and
+    /// how many pictures had been made.
+    key: (u64, u32, u32, u64),
     buffer: Buffer,
     tall: f32,
     /// What is drawn behind each line.
     marks: Vec<Mark>,
+    /// The typeset pieces in it: the line each is on, the bytes of the line
+    /// left for it (none for one with a line to itself), and its picture.
+    pictures: Vec<(usize, Option<Range<usize>>, Arc<Picture>)>,
     placed: Placed,
 }
 
@@ -535,6 +657,7 @@ impl Ui {
         height: u32,
         scale: f32,
     ) -> Self {
+        ICONS.get_or_init(|| icon_family(fonts));
         let small = Metrics::new(13.0, 18.0);
         let mut ui = Ui {
             theme: Theme::dark(),
@@ -681,7 +804,7 @@ impl Ui {
     }
 
     fn font_px(&self) -> f32 {
-        (self.font_size * self.scale).round()
+        snapped(self.font_size * self.scale, self.advance_em)
     }
 
     fn line_px(&self) -> f32 {
@@ -689,7 +812,7 @@ impl Ui {
     }
 
     fn small_px(&self) -> f32 {
-        (13.0 * self.scale).round()
+        snapped(13.0 * self.scale, ADVANCE_EM)
     }
 
     fn small_line_px(&self) -> f32 {
@@ -703,7 +826,7 @@ impl Ui {
     /// The size of line numbers: a little smaller than the text they number,
     /// whatever size that is set to.
     fn number_px(&self) -> f32 {
-        (self.font_px() * 13.0 / 15.0).round().max(6.0)
+        snapped((self.font_px() * 13.0 / 15.0).max(6.0), ADVANCE_EM)
     }
 
     /// How typeset pieces should look to sit well in the text.
@@ -773,7 +896,7 @@ impl Ui {
         let metrics = Metrics::new(font_px, font_px * 2.0);
         let mut probe = Buffer::new(fonts, metrics);
         let line = styled_line("x\u{a0}".to_owned(), &attrs, &[]);
-        set_lines(&mut probe, fonts, metrics, None, Wrap::None, vec![line]);
+        set_body_lines(&mut probe, fonts, metrics, None, Wrap::None, vec![line]);
         let measured = probe.line_layout(fonts, 0).and_then(|rows| {
             let row = rows.first()?;
             let space = row
@@ -1504,7 +1627,7 @@ impl Ui {
             let mut metrics = match (squeezed, scale > 1.0) {
                 (true, _) => Some(Metrics::new(2.0, (line_px * 0.3).round())),
                 (false, true) => Some(Metrics::new(
-                    (font_px * scale).round(),
+                    snapped(font_px * scale, advance),
                     (font_px * scale * 1.5).round(),
                 )),
                 (false, false) => None,
@@ -1538,7 +1661,7 @@ impl Ui {
                     let natural = metrics.map_or(line_px, |metrics| metrics.line_height);
                     let needed = (above + below + 2.0 * over + 2.0 * self.scale).ceil();
                     if needed > natural {
-                        metrics = Some(Metrics::new((font_px * scale).round(), needed));
+                        metrics = Some(Metrics::new(snapped(font_px * scale, advance), needed));
                     }
                 }
             }
@@ -1745,7 +1868,7 @@ impl Ui {
         self.lines = lines;
 
         let metrics = Metrics::new(font_px, line_px);
-        set_lines(
+        set_body_lines(
             &mut self.body,
             fonts,
             metrics,
@@ -1802,9 +1925,16 @@ impl Ui {
                 Numbers::Relative if !here => line.abs_diff(cursor_line).to_string(),
                 _ => (line + 1).to_string(),
             };
+            // A line with nothing on it has no letters to say where its
+            // baseline is, and is given it half-way down: its number goes
+            // where the baseline of text on the line would be.
+            let line_y = match run.glyphs.is_empty() {
+                true => run.line_top + (run.line_height - (edges.0 + edges.1)) / 2.0 + edges.0,
+                false => run.line_y,
+            };
             let top = match shown.kind {
                 LineKind::Picture { .. } => run.line_top + (self.line_px() - small_line) / 2.0,
-                _ => run.line_y - baseline,
+                _ => line_y - baseline,
             };
             numbers.push((text, here, top));
         }
@@ -2790,8 +2920,9 @@ impl Ui {
         });
 
         // Along the top, what is done most: one click each.
+        let pictures = icon_font().is_some();
         let buttons = [
-            ("+ New", Command::NewNote),
+            (if pictures { "New" } else { "+ New" }, Command::NewNote),
             ("Notes", Command::ManageNotes),
             ("Settings", Command::Settings),
         ];
@@ -2800,10 +2931,14 @@ impl Ui {
         let mut spans = Vec::new();
         let mut across = inner;
         for (label, command) in buttons {
+            let picture = iconed(command.icon());
+            let label = format!("{picture}{label}");
             let start = text.len();
             text.push_str(&format!(" {label}  "));
             spans.push((start..text.len(), self.theme.text));
-            let w = (label.chars().count() as f32 + 2.0) * cell;
+            // (A picture is two characters wide.)
+            let wide = label.chars().count() + usize::from(!picture.is_empty());
+            let w = (wide as f32 + 2.0) * cell;
             let rect = [
                 across,
                 tools_top - 3.0 * scale,
@@ -3113,8 +3248,11 @@ impl Ui {
             &mut right,
         );
         // At the far end, the way into everything for a pointer.
-        let menu = "   \u{2261} Menu";
-        push(menu, theme.status_text, &mut right);
+        let menu = match icon_font() {
+            Some(_) => format!("   {}Menu", iconed(Icon::Menu)),
+            None => "   \u{2261} Menu".to_owned(),
+        };
+        push(&menu, theme.status_text, &mut right);
         set_lines(
             &mut self.status_right,
             fonts,
@@ -3432,9 +3570,15 @@ impl Ui {
 
         // Between: what was said and done, the latest at the bottom. Laid
         // out when it changes, not for every frame.
-        let key = (talk.version, text_width as u32, (scale * 100.0) as u32);
+        let made = self.renderer.generation();
+        let key = (
+            talk.version,
+            text_width as u32,
+            (scale * 100.0) as u32,
+            made,
+        );
         if !(self.agent_said.as_ref()).is_some_and(|said| said.key == key) {
-            let (lines, marks) = self.said_lines(talk);
+            let (lines, marks, pictures) = self.said_lines(talk, line_px);
             let mut buffer = Buffer::new(fonts, metrics);
             let wrap = Wrap::WordOrGlyph;
             set_lines(&mut buffer, fonts, metrics, Some(text_width), wrap, lines);
@@ -3444,6 +3588,7 @@ impl Ui {
                 buffer,
                 tall,
                 marks,
+                pictures,
                 placed: placed(0.0, whole),
             });
         }
@@ -3462,6 +3607,40 @@ impl Ui {
         .round();
         let clip = [left + border, above, left + width, below];
         said.placed = placed(y, clip);
+        // Math, where it has been typeset: on a line of its own, in the
+        // middle of it; within a line, where room was left for it.
+        for (line, room, picture) in &said.pictures {
+            let (wide, tall) = (picture.width as f32, picture.height as f32);
+            let mut runs = said.buffer.layout_runs().filter(|run| run.line_i == *line);
+            let place = match room {
+                None => runs.next().map(|run| {
+                    let across = ((text_width - wide) / 2.0).max(0.0);
+                    (across, run.line_top + (run.line_height - tall) / 2.0)
+                }),
+                Some(room) => runs.find_map(|run| {
+                    let inside = |glyph: &&glyphon::LayoutGlyph| {
+                        glyph.start >= room.start && glyph.end <= room.end
+                    };
+                    let mut glyphs = run.glyphs.iter().filter(inside);
+                    let first = glyphs.next()?;
+                    let end =
+                        glyphs.fold(first.x + first.w, |end, glyph| end.max(glyph.x + glyph.w));
+                    let baseline = picture.baseline.unwrap_or(tall * 0.75);
+                    Some((
+                        first.x + (end - first.x - wide) / 2.0,
+                        run.line_y - baseline,
+                    ))
+                }),
+            };
+            if let Some((across, down)) = place {
+                self.images.push(Image {
+                    picture: picture.clone(),
+                    x: (text_left + across).round(),
+                    y: (y + down).round(),
+                    clip,
+                });
+            }
+        }
         // Behind code, a panel of its own; and a rule where one is drawn.
         let (code, rule) = (self.theme.panel, self.theme.panel_border);
         for run in said.buffer.layout_runs() {
@@ -3491,12 +3670,43 @@ impl Ui {
         }
     }
 
+    /// The picture of a piece of math in what an agent said, at the size of
+    /// the panel's text, once it has been made. Agents write math as LaTeX.
+    fn said_picture(&self, typeset: &Typeset) -> Option<Arc<Picture>> {
+        let (source, display) = match typeset {
+            Typeset::Math(source) => (source, false),
+            Typeset::Display(source) => (source, true),
+            // (Anything else is shown as it was written.)
+            _ => return None,
+        };
+        let piece = Piece::Math {
+            source: source.clone(),
+            syntax: MathSyntax::Latex,
+            display,
+        };
+        let Rgba(r, g, b, _) = self.theme.text;
+        let look = Look::new([r, g, b], MATH_PT, self.small_px() * MATH_SCALE / MATH_PT);
+        match self.renderer.piece(&piece, &look)? {
+            Outcome::Picture(picture) => Some(picture),
+            Outcome::Failed(_) => None,
+        }
+    }
+
     /// The lines of a conversation, ready to lay out, each with what is
-    /// drawn behind it. What the agent said is Markdown, and is shown as
-    /// Markdown is in a note: headings, emphasis, lists, quotations, code in
-    /// its colours. What was said to it, and what it thought, are as
-    /// written.
-    fn said_lines(&self, talk: &Talk) -> (Vec<BufferLine>, Vec<Mark>) {
+    /// drawn behind it, and the pictures in it. What the agent said is
+    /// Markdown, and is shown as Markdown is in a note: headings, emphasis,
+    /// lists, quotations, tables in columns, math typeset, code in its
+    /// colours. What was said to it, and what it thought, are as written.
+    #[allow(clippy::type_complexity)]
+    fn said_lines(
+        &self,
+        talk: &Talk,
+        line_px: f32,
+    ) -> (
+        Vec<BufferLine>,
+        Vec<Mark>,
+        Vec<(usize, Option<Range<usize>>, Arc<Picture>)>,
+    ) {
         let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
         let (ink, dim, accent, warning) = (
             self.theme.text,
@@ -3507,6 +3717,9 @@ impl Ui {
         let (good, bad) = (self.theme.code, self.theme.error);
         let mut lines: Vec<BufferLine> = Vec::new();
         let mut marks: Vec<Mark> = Vec::new();
+        let mut pictures = Vec::new();
+        let font_px = self.small_px();
+        let cell = ADVANCE_EM * font_px;
         let said = talk.entries.len().saturating_sub(200);
         for entry in &talk.entries[said..] {
             if !lines.is_empty() {
@@ -3527,10 +3740,29 @@ impl Ui {
                 Entry::Thought(text) => plain(text, dim, ""),
                 Entry::Note(text) => plain(text, warning, ""),
                 Entry::Agent(text) => {
-                    let mut block = Block::default();
-                    for source in text.trim_end().split('\n') {
-                        let source = source.trim_end_matches('\r');
-                        let shown = markdown::render_line(source, &mut block, true);
+                    let source: Vec<&str> = text
+                        .trim_end()
+                        .split('\n')
+                        .map(|line| line.trim_end_matches('\r'))
+                        .collect();
+                    // A piece of math takes as many characters as its
+                    // picture is wide, once there is one.
+                    let room = |typeset: &Typeset| {
+                        let picture = self.said_picture(typeset)?;
+                        Some((picture.width as f32 / cell).ceil().max(1.0) as usize)
+                    };
+                    let rendered = markdown::render(&markdown::Request {
+                        line: &|line| source[line].to_owned(),
+                        total: source.len(),
+                        lines: 0..source.len(),
+                        block: Block::default(),
+                        rendered: true,
+                        // (Nobody is editing it: nothing is shown as written.)
+                        editing: (usize::MAX, usize::MAX),
+                        cursor: (usize::MAX, 0),
+                        pictures: &room,
+                    });
+                    for shown in rendered.lines {
                         // The lines that open and close a block of code
                         // are its edges, not something to read.
                         let fence = shown.kind == LineKind::Fence;
@@ -3540,10 +3772,49 @@ impl Ui {
                             _ => Mark::None,
                         };
                         let heading = matches!(shown.kind, LineKind::Heading(_));
-                        let base = match heading {
+                        let mut base = match heading {
                             true => attrs.clone().weight(Weight::BOLD),
                             false => attrs.clone(),
                         };
+                        // Room for what is typeset: a line to itself as
+                        // tall as its picture, a line with math in it tall
+                        // enough for the math, a line folded away none.
+                        let drawn = |embed: &markdown::Embed| {
+                            let picture = self.said_picture(&embed.piece)?;
+                            Some((embed.shown.clone(), picture))
+                        };
+                        let here: Vec<_> = shown.embeds.iter().filter_map(drawn).collect();
+                        match shown.kind {
+                            LineKind::Collapsed => {
+                                base = base.metrics(Metrics::new(1.0, 1.0));
+                            }
+                            LineKind::Picture { collapsed } => {
+                                let tall = here.first().map_or(line_px, |(_, picture)| {
+                                    picture.height as f32 + (line_px * 0.5).round()
+                                });
+                                let tall = (tall - collapsed as f32).max(1.0);
+                                base = base.metrics(Metrics::new(font_px, tall));
+                                if let Some((_, picture)) = here.first() {
+                                    pictures.push((lines.len(), None, picture.clone()));
+                                }
+                            }
+                            _ => {
+                                let tallest = here
+                                    .iter()
+                                    .filter(|(room, _)| room.is_some())
+                                    .map(|(_, picture)| picture.height as f32 + 4.0)
+                                    .fold(line_px, f32::max);
+                                if tallest > line_px {
+                                    base = base.metrics(Metrics::new(font_px, tallest.ceil()));
+                                }
+                                for (room, picture) in &here {
+                                    if let Some(room) = room {
+                                        let room = Some(room.clone());
+                                        pictures.push((lines.len(), room, picture.clone()));
+                                    }
+                                }
+                            }
+                        }
                         let mut styles = AttrsList::new(&base.clone().color(to_color(ink)));
                         for span in shown.spans.iter().filter(|_| !fence) {
                             let mut style = base
@@ -3598,7 +3869,7 @@ impl Ui {
                 }
             }
         }
-        (lines, marks)
+        (lines, marks, pictures)
     }
 
     /// The Space menu: a strip above the status line listing each quick
@@ -3609,7 +3880,9 @@ impl Ui {
         let inner = (14.0 * self.scale).round();
         // As wide as the longest of what is listed, within reason.
         let longest = menu.entries.iter().map(|entry| entry.label.chars().count());
-        let across = (longest.max().unwrap_or(0) + 8).clamp(30, 60) as f32;
+        // (A picture is two characters wide, and has a space after it.)
+        let lead = if icon_font().is_some() { 11 } else { 8 };
+        let across = (longest.max().unwrap_or(0) + lead).clamp(30, 60) as f32;
         let column_width = across * ADVANCE_EM * font_px;
         let columns = (((self.width - 2.0 * inner) / column_width).floor() as usize).clamp(1, 4);
         let rows = menu.entries.len().div_ceil(columns);
@@ -3670,9 +3943,15 @@ impl Ui {
                 .take(rows);
             let mut lines = Vec::with_capacity(rows);
             for (at, (index, entry)) in entries.enumerate() {
-                let text = format!("{:<5}{}", entry.key, entry.label);
+                let picture = iconed(entry.icon);
+                let lead = match picture.is_empty() {
+                    true => format!("{:<5}", entry.key),
+                    false => format!("{:<4}{picture}", entry.key),
+                };
+                let text = format!("{lead}{}", entry.label);
                 let spans = [
                     (0..text.len(), self.theme.text),
+                    (entry.key.len()..lead.len(), self.theme.dim),
                     (0..entry.key.len(), self.theme.accent),
                 ];
                 lines.push(styled_line(text, &attrs, &spans));
@@ -3859,10 +4138,17 @@ impl Ui {
             };
             let detail: String = item.detail.chars().take(140).collect();
             let gap = if detail.is_empty() { "" } else { "   " };
-            let text = format!("{mark}{}{gap}{detail}", item.label);
-            let label = mark.len()..mark.len() + item.label.len();
+            // (A row that is marked on or off has its mark for a picture.)
+            let picture = match item.checked {
+                Some(_) => String::new(),
+                None => iconed(item.icon()),
+            };
+            let lead = mark.len() + picture.len();
+            let text = format!("{mark}{picture}{}{gap}{detail}", item.label);
+            let label = lead..lead + item.label.len();
             let mut spans = vec![
                 (0..mark.len(), self.theme.accent),
+                (mark.len()..lead, self.theme.dim),
                 (label.clone(), self.theme.text),
                 (label.end..text.len(), self.theme.dim),
             ];
@@ -4334,12 +4620,18 @@ fn folder_rows(
     for inner in folders::children(&panel.folders, folder) {
         let closed = panel.folded.iter().any(|folded| folded == inner);
         // Closed up, it says how much is in it.
+        // A folder is a picture of one, open or shut, where there are
+        // pictures; and an arrow that points along or down where not.
+        let (shut, open) = match icon_font() {
+            Some(_) => (iconed(Icon::Folder), iconed(Icon::FolderOpen)),
+            None => ("\u{25b8} ".to_owned(), "\u{25be} ".to_owned()),
+        };
         let text = if closed {
             let notes = panel.notes.iter();
             let count = notes.filter(|note| note.path.is_at_or_under(inner)).count();
-            format!("{indent}\u{25b8} {}  {count}", folders::name(inner))
+            format!("{indent}{shut}{}  {count}", folders::name(inner))
         } else {
-            format!("{indent}\u{25be} {}", folders::name(inner))
+            format!("{indent}{open}{}", folders::name(inner))
         };
         rows.push(SideRow::Item {
             text,
@@ -4358,7 +4650,7 @@ fn folder_rows(
         .filter(|note| note.path.parent() == folder)
     {
         rows.push(SideRow::Item {
-            text: format!("{indent}{}", note.path.stem()),
+            text: format!("{indent}{}{}", iconed(Icon::Note), note.path.stem()),
             color: theme.text,
             target: Some(Target::Note(note.path.to_string())),
             current: note.path.as_str() == showing,
@@ -4447,12 +4739,63 @@ fn styled_line(text: String, attrs: &Attrs, spans: &[(Range<usize>, Rgba)]) -> B
     BufferLine::new(text, LineEnding::Lf, styles, Shaping::Advanced)
 }
 
+/// Have the pictures in a line drawn as pictures. A picture is a character
+/// of the typeface of pictures, whatever the text round it is set in: left
+/// to itself it would be looked for in any typeface that has something at
+/// that place, and found wrong. And it is set half as large again as the
+/// text, which is two cells wide: one the size of a letter is hard to make
+/// out.
+fn pictures_in(line: &mut BufferLine, family: &'static str, metrics: Metrics) {
+    let places: Vec<(usize, usize)> = (line.text().char_indices())
+        .filter(|(_, c)| is_icon(*c))
+        .map(|(at, c)| (at, c.len_utf8()))
+        .collect();
+    if places.is_empty() {
+        return;
+    }
+    let mut styles = line.attrs_list().clone();
+    let larger = Metrics::new(metrics.font_size * 1.5, metrics.line_height);
+    for (at, len) in places {
+        let as_it_is = AttrsOwned::new(&styles.get_span(at));
+        let picture = as_it_is
+            .as_attrs()
+            .family(Family::Name(family))
+            .metrics(larger);
+        styles.add_span(at..at + len, &picture);
+    }
+    line.set_attrs_list(styles);
+}
+
 /// Replace a buffer's lines and lay them out.
 ///
 /// Replacing the lines directly does not mark the buffer as needing layout,
 /// so any change of size or metrics is settled on an empty buffer first, and
 /// then each new line is laid out explicitly.
+///
+/// This is for the interface, which is set on a grid: every character a
+/// whole number of pixels wide, and one that comes from another typeface (a
+/// picture, a letter this one lacks) made to fit a cell or two.
 fn set_lines(
+    buffer: &mut Buffer,
+    fonts: &mut FontSystem,
+    metrics: Metrics,
+    width: Option<f32>,
+    wrap: Wrap,
+    mut lines: Vec<BufferLine>,
+) {
+    let cell = (ADVANCE_EM * metrics.font_size).round().max(1.0);
+    buffer.set_monospace_width(Some(cell));
+    if let Some(family) = icon_font() {
+        for line in &mut lines {
+            pictures_in(line, family, metrics);
+        }
+    }
+    lay_lines(buffer, fonts, metrics, width, wrap, lines);
+}
+
+/// The same for a note's text, which is in whatever typeface was chosen
+/// for it, and in more than one size.
+fn set_body_lines(
     buffer: &mut Buffer,
     fonts: &mut FontSystem,
     metrics: Metrics,
@@ -4460,6 +4803,20 @@ fn set_lines(
     wrap: Wrap,
     lines: Vec<BufferLine>,
 ) {
+    buffer.set_monospace_width(None);
+    lay_lines(buffer, fonts, metrics, width, wrap, lines);
+}
+
+fn lay_lines(
+    buffer: &mut Buffer,
+    fonts: &mut FontSystem,
+    metrics: Metrics,
+    width: Option<f32>,
+    wrap: Wrap,
+    lines: Vec<BufferLine>,
+) {
+    // Letters start on whole pixels: between them they look soft.
+    buffer.set_hinting(Hinting::Enabled);
     buffer.lines.clear();
     buffer.set_metrics(metrics);
     buffer.set_wrap(wrap);
@@ -5730,14 +6087,58 @@ mod tests {
         };
         let (small, left, apart) = size(&mut ui, 15.0);
         let (large, left_large, apart_large) = size(&mut ui, 30.0);
-        assert_eq!(small, 13.0, "as it has always been, at the usual size");
-        assert_eq!(large, 26.0, "twice the text, twice the numbers");
+        // (At the sizes nearest those at which a character is a whole
+        // number of pixels wide: text set between pixels looks soft.)
+        let cell = |size: f32| size * ADVANCE_EM;
+        assert!((cell(small) - 8.0).abs() < 0.01, "{small}");
+        assert!((cell(large) - 16.0).abs() < 0.01, "twice the text: {large}");
         assert!(apart_large > apart * 1.8, "and each beside its own line");
         assert!(left_large >= left, "with room made for them");
         // Each number sits on the baseline of the line it numbers.
         let run = ui.body.layout_runs().next().unwrap();
         let (_, _, down) = &ui.gutter[0];
         assert!(*down >= run.line_top - 1.0 && *down < run.line_top + run.line_height);
+    }
+
+    #[test]
+    fn text_is_set_on_whole_pixels_and_numbers_stay_in_line() {
+        let mut fonts = fonts();
+        // Lines with something on them, and lines with nothing.
+        let mut editor = editor_with("one\n\nthree\n\n\nsix\n");
+        let mut top = 0;
+        for (scale, font_size) in [(1.0, 15.0), (1.25, 15.0), (1.5, 13.0), (1.0, 18.0)] {
+            let mut ui = window(&mut fonts, 900, 500, scale);
+            let mut numbered = View {
+                numbers: Numbers::On,
+                font_size,
+                ..view(&mut editor, &mut top, false)
+            };
+            ui.layout_complete(&mut fonts, &mut numbered);
+            let at = format!("at {scale}x, size {font_size}");
+
+            // Every letter of the note starts on a whole pixel, as does
+            // every letter of the status line: neither is soft.
+            let whole = |buffer: &Buffer| {
+                let mut glyphs = buffer.layout_runs().flat_map(|run| run.glyphs.iter());
+                glyphs.all(|glyph| glyph.x.fract() == 0.0 && glyph.w.fract() == 0.0)
+            };
+            assert!(whole(&ui.body), "the note, {at}");
+            assert!(
+                whole(&ui.status_left) && whole(&ui.status_right),
+                "the status, {at}"
+            );
+
+            // The numbers are a line apart, every one: a line with nothing
+            // on it has its number where a line of text has its.
+            let downs: Vec<f32> = ui.gutter.iter().map(|(_, _, down)| *down).collect();
+            assert_eq!(downs.len(), 6, "{at}");
+            let apart: Vec<f32> = downs.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert!(
+                apart.iter().all(|gap| (gap - ui.line_px()).abs() <= 1.0),
+                "{at}: {apart:?}, a line being {}",
+                ui.line_px()
+            );
+        }
     }
 
     #[test]

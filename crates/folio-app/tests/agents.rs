@@ -603,3 +603,53 @@ fn another_agent_is_another_conversation() {
     assert!(!said(&ws).is_empty(), "the conversation is as it was");
     ws.shutdown();
 }
+
+#[test]
+fn a_note_can_be_made_what_it_was() {
+    let dir = vault(&[("note.md", "one\n")]);
+    let mut ws = open(&dir, "note.md");
+    ws.feed("Gotwo<Esc>");
+    // Someone else adds to it, and then it is written in here again.
+    let other = Session::connect(dir.path(), "ana").unwrap();
+    let (theirs, _) = other.open("note.md", String::new).unwrap();
+    wait(&mut ws, "they have what was typed", |_| {
+        theirs.doc().text() == "one\ntwo\n"
+    });
+    other.runtime().block_on(theirs.append("three\n")).unwrap();
+    wait(&mut ws, "their line arrives", |ws| {
+        ws.tab().editor.text().ends_with("three\n")
+    });
+    ws.feed("Gofour<Esc>");
+    assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\nfour\n");
+
+    // Space n h lists what the note has been: a row for each stretch of
+    // one writer's work, the latest first, with how much it changed.
+    ws.feed("<Space>nh");
+    assert_eq!(heading(&ws), "History");
+    let listed = rows(&ws);
+    let who: Vec<&str> = listed
+        .iter()
+        .map(|(row, ..)| row.rsplit("  ").next().unwrap_or(""))
+        .collect();
+    assert_eq!(who[..3], ["me", "ana", "me"], "{listed:?}");
+    assert!(listed.iter().all(|(row, ..)| row.starts_with("just now")));
+    assert_eq!(listed[0].1, "+1", "the latest added a line");
+    assert_eq!(listed[1].1, "+1");
+
+    // Choosing one makes the note what it was then,
+    ws.feed("ana<CR>");
+    assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\n");
+    assert_eq!(message(&ws), "Restored");
+    // which the others see, like any change; and which u undoes.
+    wait(&mut ws, "they see it", |_| {
+        theirs.doc().text() == "one\ntwo\nthree\n"
+    });
+    ws.feed("u");
+    assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\nfour\n");
+    // The version that is the note as it is changes nothing.
+    ws.feed("<Space>nh<CR>");
+    assert_eq!(message(&ws), "The note is as it was then");
+    other.close(theirs);
+    other.shutdown();
+    ws.shutdown();
+}

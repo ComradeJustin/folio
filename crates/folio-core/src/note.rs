@@ -58,6 +58,10 @@ pub struct ChangeInfo {
     pub lamport: u32,
     /// Number of operations in the change.
     pub ops: usize,
+    /// The last of its operations, by its number in its replica. With
+    /// `peer` this names the note as it was just after the change, for
+    /// [`NoteDoc::text_at`].
+    pub counter: i32,
 }
 
 /// What [`NoteDoc::merge_external`] did.
@@ -343,11 +347,23 @@ impl NoteDoc {
                     timestamp: change.timestamp,
                     lamport: change.lamport,
                     ops: change.len,
+                    counter: change.id.counter + change.len as i32 - 1,
                 });
                 ControlFlow::Continue(())
             })
             .map_err(Error::crdt)?;
         Ok(out)
+    }
+
+    /// The note's text as it was just after one of its changes, named as
+    /// [`ChangeInfo`] names it: with that change and all that led to it,
+    /// and nothing since.
+    pub fn text_at(&self, peer: u64, counter: i32) -> Result<String> {
+        let _gate = self.gate.lock().unwrap();
+        self.doc.commit();
+        let then = Frontiers::from_id(ID::new(peer, counter));
+        let fork = self.doc.fork_at(&then).map_err(Error::crdt)?;
+        Ok(fork.get_text(TEXT).to_string())
     }
 
     fn commit_as(&self, doc: &LoroDoc, actor: &str) {

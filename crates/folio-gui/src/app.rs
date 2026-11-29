@@ -345,6 +345,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Quit => event_loop.exit(),
             UserEvent::Wake => {
                 self.workspace.pump();
+                // (What arrived may have been a folder to open as a vault.)
+                if self.workspace.take_vault_changed() {
+                    self.enter_vault();
+                }
                 self.refresh();
             }
         }

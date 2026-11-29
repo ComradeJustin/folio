@@ -31,7 +31,7 @@ pub mod theme;
 pub mod vaults;
 mod workspace;
 
-pub use commands::{Bound, COMMANDS, Command, CommandInfo, GROUPS, Menu, MenuEntry, Pressed};
+pub use commands::{Bound, COMMANDS, Command, CommandInfo, GROUPS, Icon, Menu, MenuEntry, Pressed};
 pub use picker::{Button, Item, Picker, PickerKind};
 pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};

@@ -223,3 +223,73 @@ fn other_languages_run_a_block_at_a_time() {
     assert_eq!(ws.tab().editor.message(), Some("Nothing here runs cobol"));
     assert_eq!(ws.tab().editor.text(), before);
 }
+
+/// Whether a program can be run at all here.
+fn have(program: &str, arg: &str) -> bool {
+    let ran = std::process::Command::new(program).arg(arg).output();
+    ran.is_ok_and(|ran| ran.status.success())
+}
+
+#[test]
+fn blocks_of_javascript_share_what_they_define() {
+    if !have("node", "--version") {
+        return;
+    }
+    let note = "```js\nconst rate = 3;\nfunction twice(n) { return n * 2 }\n```\n\ntext\n\n```js\nconsole.log(twice(rate))\nrate + 1\n```\n";
+    let (_dir, mut ws) = workspace(note);
+    let text = run(&mut ws, "gg<Space>rr");
+    assert!(!missing(&text), "{text}");
+    // What the first block defined is there for the second; and the value
+    // of a block's last line is shown, as at a prompt.
+    let text = run(&mut ws, "G<Space>rr");
+    assert!(text.ends_with("```\n```output\n6\n4\n```\n"), "{text}");
+    // A block can be run again without tripping over what it declared.
+    let text = run(&mut ws, "gg<Space>rr");
+    assert!(!text.contains("already been declared"), "{text}");
+
+    // An error is output, without the lines of what ran it, and the
+    // session lives on past it.
+    ws.feed("Go<CR>```js<CR>nothing.here<CR>```<Esc>");
+    let text = run(&mut ws, "k<Space>rr");
+    assert!(
+        text.contains("ReferenceError: nothing is not defined"),
+        "{text}"
+    );
+    assert!(!text.contains("node:"), "{text}");
+    ws.feed("Go<CR>```js<CR>rate * 10<CR>```<Esc>");
+    let text = run(&mut ws, "k<Space>rr");
+    assert!(text.ends_with("```output\n30\n```\n"), "{text}");
+    ws.shutdown();
+}
+
+#[test]
+fn blocks_of_shell_share_what_they_set() {
+    // (A `bash` that is only the way into a Linux that is not installed
+    // answers `--version` with an error, and is no shell to run.)
+    if !have("bash", "--version") {
+        return;
+    }
+    let note = "```bash\nname=folio\ngreet() { echo \"hello $1\"; }\n```\n\ntext\n\n```bash\ngreet $name\n```\n";
+    let (_dir, mut ws) = workspace(note);
+    let text = run(&mut ws, "gg<Space>rr");
+    assert!(!missing(&text), "{text}");
+    let text = run(&mut ws, "G<Space>rr");
+    assert!(
+        text.ends_with("```\n```output\nhello folio\n```\n"),
+        "{text}"
+    );
+    // A command that fails says so, and the shell is still there after.
+    ws.feed("Go<CR>```bash<CR>ls /no/such/place<CR>```<Esc>");
+    let text = run(&mut ws, "k<Space>rr");
+    assert!(
+        ws.tab()
+            .editor
+            .message()
+            .is_some_and(|message| message.contains("did not finish cleanly")),
+        "{text}"
+    );
+    ws.feed("Go<CR>```bash<CR>echo $name again<CR>```<Esc>");
+    let text = run(&mut ws, "k<Space>rr");
+    assert!(text.ends_with("```output\nfolio again\n```\n"), "{text}");
+    ws.shutdown();
+}

@@ -99,7 +99,13 @@ fn another_vault_is_gone_to_and_come_back_to() {
     assert_eq!(kind(&ws), Some(PickerKind::Vaults));
     assert_eq!(
         labels(&ws),
-        ["Work", "Home", "Open folder\u{2026}", "New vault\u{2026}"]
+        [
+            "Work",
+            "Home",
+            "Browse\u{2026}",
+            "Open folder\u{2026}",
+            "New vault\u{2026}"
+        ]
     );
     assert!(rows(&ws)[0].1.ends_with("Work"), "where it is");
 
@@ -354,7 +360,7 @@ fn leaving_an_agents_panel_is_coming_back_to_normal_mode() {
     // the same again shows it, with the keys.
     ws.feed("<Space>ah");
     assert!(ws.view().agent.is_none() && ws.agent().is_some());
-    assert_eq!(said(&ws), "Agent hidden (Space a h shows it)");
+    assert_eq!(said(&ws), "Agent hidden");
     ws.feed("ix");
     assert_eq!(ws.tab().editor.mode(), Mode::Insert);
     ws.run_command(folio_app::Command::HideAgent);

@@ -860,9 +860,9 @@ pub const REFERENCE: &[(&str, &str, &str, usize)] = &[
     ),
     (
         "Table",
-        "a Typst block with #table(columns: 2, [a], [b])",
-        "```typst\n#table(columns: 2, [], [])\n```",
-        12,
+        "| a | b |  then Tab from cell to cell",
+        "|   |   |\n| --- | --- |\n|   |   |",
+        31,
     ),
     ("Math in a line", "$x^2$", "$$", 1),
     (

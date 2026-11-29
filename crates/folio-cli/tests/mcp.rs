@@ -258,3 +258,59 @@ fn an_agent_reads_and_writes_the_vault() {
     assert_eq!(notes, "archive/Roadmap.md  \u{2014} The plan  #work");
     agent.leave();
 }
+
+/// Whether a program is still running, by its number.
+fn running(id: u32) -> bool {
+    let (program, args) = match cfg!(windows) {
+        true => (
+            "tasklist",
+            vec!["/NH".to_owned(), "/FI".to_owned(), format!("PID eq {id}")],
+        ),
+        false => ("kill", vec!["-0".to_owned(), id.to_string()]),
+    };
+    let Ok(ran) = std::process::Command::new(program).args(args).output() else {
+        return false;
+    };
+    match cfg!(windows) {
+        true => String::from_utf8_lossy(&ran.stdout).contains(&format!(" {id} ")),
+        false => ran.status.success(),
+    }
+}
+
+#[test]
+fn a_guard_ends_what_it_guards_when_whoever_started_it_goes() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    folio_core::Vault::init(dir.path()).unwrap();
+    let folio = env!("CARGO_BIN_EXE_folio");
+    // Something that would otherwise run for as long as it is left to: a
+    // vault's daemon, in a group of its own as an agent is.
+    let mut daemon = Command::new(folio);
+    daemon.arg("--vault").arg(dir.path()).arg("daemon");
+    daemon
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut daemon, 0);
+    let mut daemon = daemon.spawn().unwrap();
+
+    let mut guard = Command::new(folio)
+        .args(["guard", &daemon.id().to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(running(daemon.id()), "it stands by while it is held");
+    assert!(guard.try_wait().unwrap().is_none());
+
+    // Whoever held the guard goes, without a word: its end of the pipe
+    // closes, as it does when a program is killed.
+    drop(guard.stdin.take());
+    assert!(guard.wait().unwrap().success());
+    let _ = daemon.wait();
+    assert!(!running(daemon.id()), "what it guarded was ended");
+}

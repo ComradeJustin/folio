@@ -122,3 +122,46 @@ fn list_edits_repeat_and_undo_as_one_step() {
     assert_eq!(run("- a", "A<CR>b<Esc>."), "- a\n- b\n- b");
     assert_eq!(run("1. a\n2. b", "A<CR>new<Esc>u"), "1. a\n2. b");
 }
+
+#[test]
+fn tab_goes_from_cell_to_cell_and_keeps_a_table_in_line() {
+    // A row typed by itself becomes a table at its end: the rule is put
+    // under it, and a row to go on in.
+    assert_eq!(
+        run("", "i| Name | Age |<Tab>Ada<Tab>36<Esc>"),
+        "| Name | Age |\n| ---- | --- |\n| Ada  | 36  |"
+    );
+    // Tab in the last cell starts another row; the columns widen to what
+    // is put in them.
+    assert_eq!(
+        run(
+            "| a | b |\n|---|---|\n| 1 | 2 |",
+            "GA<Tab>a longer one<Tab>x<Esc>"
+        ),
+        "| a            | b   |\n| ------------ | --- |\n| 1            | 2   |\n| a longer one | x   |"
+    );
+    // Shift-Tab goes back, over the rule to the row above it.
+    assert_eq!(
+        run("| a | b |\n|---|---|\n| 1 | 2 |", "Gi<S-Tab>!<Esc>"),
+        "| a   | b!  |\n| --- | --- |\n| 1   | 2   |"
+    );
+    // How the rule says a column is set is kept, and kept to.
+    assert_eq!(
+        run(
+            "| item | cost |\n|:--|--:|\n| tea | 2 |",
+            "GA<Tab>coffee<Tab>30<Esc>"
+        ),
+        "| item   | cost |\n| :----- | ---: |\n| tea    |    2 |\n| coffee |   30 |"
+    );
+    // A bar that is text is not the end of a cell; a row short of cells is
+    // filled out.
+    assert_eq!(
+        run("| a \\| b | c |\n|---|---|\n| 1 |", "ggA<Esc>"),
+        "| a \\| b | c   |\n| ------ | --- |\n| 1      |     |"
+    );
+    // A line that only starts with a bar is not made a table by leaving it.
+    assert_eq!(run("", "i| not a table<Esc>"), "| not a table");
+    // Outside a table Tab is as it was.
+    assert_eq!(run("plain", "A<Tab>x<Esc>"), "plain    x");
+    assert_eq!(run("- item", "A<Tab><Esc>"), "    - item");
+}
