@@ -128,6 +128,10 @@ impl Editor {
             Key::Char(c @ '1'..='9') => self.push_count(c),
             Key::Char('0') if self.pending.count.is_some() => self.push_count('0'),
             Key::Char(c) => return self.normal_char(c),
+            // With something selected, the keys that delete, delete it.
+            Key::Backspace | Key::Delete if self.is_visual() => {
+                self.operate_on_selection(Op::Delete, false)
+            }
             Key::Left => self.run_motion(Motion::Left),
             Key::Backspace => self.run_motion(Motion::WrapLeft),
             Key::Right => self.run_motion(Motion::Right),
@@ -181,6 +185,15 @@ impl Editor {
                     Key::Char('z' | '.') => Some(Request::Scroll(Scroll::Center)),
                     Key::Char('t') | Key::Enter => Some(Request::Scroll(Scroll::Top)),
                     Key::Char('b' | '-') => Some(Request::Scroll(Scroll::Bottom)),
+                    Key::Char('=') => Some(Request::Spelling),
+                    Key::Char('g') => Some(Request::GoodWord),
+                    _ => None,
+                };
+            }
+            (Wait::Bracket { forward }, key) => {
+                self.pending = Pending::default();
+                return match key {
+                    Key::Char('s') => Some(Request::Misspelling { forward }),
                     _ => None,
                 };
             }
@@ -434,6 +447,8 @@ impl Editor {
             '`' => Some(Wait::Mark { exact: true }),
             '"' => Some(Wait::Register),
             'z' if self.pending.op.is_none() => Some(Wait::Z),
+            ']' if self.pending.op.is_none() => Some(Wait::Bracket { forward: true }),
+            '[' if self.pending.op.is_none() => Some(Wait::Bracket { forward: false }),
             'm' if self.pending.op.is_none() => Some(Wait::SetMark),
             'r' if self.pending.op.is_none() => Some(Wait::Replace),
             'Z' if self.pending.op.is_none() && !visual => Some(Wait::CapitalZ),
@@ -826,7 +841,7 @@ impl Editor {
         (line_of(&self.rope, lo), line_of(&self.rope, hi))
     }
 
-    fn operate_on_selection(&mut self, op: Op, whole_lines: bool) {
+    pub(crate) fn operate_on_selection(&mut self, op: Op, whole_lines: bool) {
         let (lo, hi) = (
             self.cursor.min(self.visual_start),
             self.cursor.max(self.visual_start),

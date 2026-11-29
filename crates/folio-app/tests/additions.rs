@@ -185,10 +185,14 @@ fn todays_note_is_one_key_away() {
     let today = today();
     ws.feed("<Space>d");
     assert_eq!(ws.tab().path, format!("daily/{today}.md"));
-    assert_eq!(ws.tab().editor.text(), format!("# {today}\n\n"));
+    assert_eq!(
+        ws.tab().editor.text(),
+        format!("---\ntags: [daily]\n---\n# {today}\n\n"),
+        "it starts from the preset for a day's note, labelled as one"
+    );
     assert_eq!(
         ws.tab().editor.line_col().0,
-        2,
+        5,
         "ready to type under the heading"
     );
 

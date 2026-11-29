@@ -105,14 +105,16 @@ fn main() -> anyhow::Result<()> {
         waker: app::waker(&event_loop.create_proxy()),
         clipboard: Some(Box::new(app::system_clipboard)),
     };
-    let workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
+    let fonts = load_fonts();
+    let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
+    workspace.set_fonts(font_names(&fonts));
     let window = app::Options {
         keys: args.keys,
         exit_after: args.exit_after_ms.map(Duration::from_millis),
         dump_text: args.dump_text,
         no_focus: args.no_focus,
     };
-    app::run(event_loop, workspace, load_fonts(), window)
+    app::run(event_loop, workspace, fonts, window)
 }
 
 /// Warnings and errors go to stderr. The graphics stack reports every quirk
@@ -129,6 +131,19 @@ fn init_logging() {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .with(filter)
         .init();
+}
+
+/// The typefaces a note can be shown in: those installed whose characters
+/// are all one width, which is what the layout of a note counts on.
+fn font_names(fonts: &FontSystem) -> Vec<String> {
+    let faces = fonts.db().faces().filter(|face| face.monospaced);
+    let mut names: Vec<String> = faces
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .filter(|name| name != view::FONT_FAMILY)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// System fonts for whatever the bundled face lacks, plus the bundled face
@@ -167,14 +182,17 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             clipboard: None,
         };
         let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
+        workspace.set_fonts(font_names(&fonts));
         workspace.feed(&args.keys);
-        // Let a search that the keys started, or what the side panel asked
-        // the vault for, come back.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Let a search that the keys started, what the side panel asked the
+        // vault for, or code that was set running, come back.
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             workspace.pump();
             let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading)
-                || workspace.panel().is_some_and(|panel| panel.is_loading());
+                || workspace.panel().is_some_and(|panel| panel.is_loading())
+                || workspace.is_running()
+                || (workspace.settings().spelling && workspace.view().spelling.is_none());
             if !waiting || Instant::now() > deadline {
                 break;
             }
@@ -233,6 +251,12 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             rendered: true,
             typst_math,
             preview: true,
+            numbers: folio_app::Numbers::Off,
+            running: None,
+            spelling: None,
+            completion: None,
+            font: "",
+            font_size: 15.0,
             connected: true,
         };
         ui.layout_complete(&mut fonts, &mut view);

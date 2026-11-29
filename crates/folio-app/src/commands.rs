@@ -4,6 +4,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     FindNote,
+    ManageNotes,
+    NewNote,
     SearchNotes,
     Outline,
     Labels,
@@ -11,9 +13,16 @@ pub enum Command {
     DailyNote,
     Capture,
     ToggleCheckbox,
+    RunBlock,
+    RunAll,
+    StopRun,
     TogglePanel,
     ToggleRendered,
     TogglePreview,
+    ToggleNumbers,
+    ToggleSpelling,
+    ToggleSuggestions,
+    Reference,
     FollowLink,
     Back,
     Forward,
@@ -23,6 +32,7 @@ pub enum Command {
     Save,
     ClearHighlight,
     AllCommands,
+    Settings,
     Quit,
 }
 
@@ -52,6 +62,13 @@ const fn info(
 /// Every command, in the order the Space menu and the palette list them.
 pub const COMMANDS: &[CommandInfo] = &[
     info(Command::FindNote, 'f', "Find or create a note", "Ctrl-P"),
+    info(Command::NewNote, '+', "New note from a preset", ""),
+    info(
+        Command::ManageNotes,
+        'g',
+        "All notes: add, rename, delete",
+        "",
+    ),
     info(Command::SearchNotes, 's', "Search in all notes", ""),
     info(Command::Outline, 'h', "Go to a heading", ""),
     info(Command::Labels, 't', "Labels on this note", ""),
@@ -64,6 +81,9 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Tick or untick a checkbox",
         "",
     ),
+    info(Command::RunBlock, 'r', "Run the code block here", ""),
+    info(Command::RunAll, 'R', "Run every code block in the note", ""),
+    info(Command::StopRun, 'k', "Stop the code that is running", ""),
     info(Command::TogglePanel, 'e', "Show or hide the side panel", ""),
     info(
         Command::ToggleRendered,
@@ -72,6 +92,30 @@ pub const COMMANDS: &[CommandInfo] = &[
         "",
     ),
     info(Command::TogglePreview, 'v', "Typst preview on or off", ""),
+    info(
+        Command::ToggleNumbers,
+        '#',
+        "Line numbers on, relative or off",
+        "",
+    ),
+    info(
+        Command::ToggleSpelling,
+        'z',
+        "Spell check on or off",
+        "z= ]s zg",
+    ),
+    info(
+        Command::ToggleSuggestions,
+        'a',
+        "Typing suggestions on or off",
+        "",
+    ),
+    info(
+        Command::Reference,
+        '?',
+        "How to write formatting and math",
+        "",
+    ),
     info(
         Command::FollowLink,
         'l',
@@ -91,6 +135,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         ":noh",
     ),
     info(Command::AllCommands, 'p', "All commands", ""),
+    info(Command::Settings, ',', "Settings", ""),
     info(Command::Quit, 'Q', "Quit", ":qa"),
 ];
 

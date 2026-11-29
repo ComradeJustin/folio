@@ -14,6 +14,20 @@ pub enum PickerKind {
     Labels,
     Backlinks,
     Commands,
+    /// Other spellings of a word.
+    Spelling,
+    /// How things are written.
+    Reference,
+    /// Every note, to open, add to, rename or delete.
+    Manage,
+    /// What a new note can start from.
+    Presets,
+    Settings,
+    /// The typefaces there are to show notes in.
+    Fonts,
+    /// A question to answer before something that cannot be taken back with
+    /// undo.
+    Confirm,
 }
 
 /// What choosing an item does.
@@ -30,6 +44,51 @@ pub(crate) enum Action {
     /// Put a label on the current note, or take it off.
     ToggleLabel(String),
     Run(Command),
+    /// Put text in place of a stretch of the current note, given in
+    /// characters.
+    Replace {
+        start: usize,
+        end: usize,
+        text: String,
+    },
+    /// Put text in at the cursor, and leave the cursor this far before its
+    /// end.
+    Insert {
+        text: &'static str,
+        back: usize,
+    },
+    /// Show another list.
+    OpenPicker(PickerKind),
+    /// Ask what to call a new note that starts from this preset.
+    NewNote {
+        preset: String,
+    },
+    /// Open a preset to change it.
+    EditPreset(String),
+    /// Make a preset the one new notes usually start from.
+    SetPreset(String),
+    /// Ask where a note should move to.
+    RenameNote {
+        path: String,
+    },
+    /// Ask whether a note should really be deleted.
+    DeleteNote {
+        path: String,
+    },
+    /// Delete it.
+    ConfirmDelete {
+        path: String,
+    },
+    SetFont(String),
+    /// Make text larger or smaller by this much.
+    Resize(i32),
+}
+
+/// Something more that can be done with a row than choosing it.
+#[derive(Debug, Clone)]
+pub struct Button {
+    pub label: &'static str,
+    pub(crate) action: Action,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +100,8 @@ pub struct Item {
     pub matched: Vec<usize>,
     /// For things that are on or off: which it is.
     pub checked: Option<bool>,
+    /// What else can be done with it, for a pointer to press.
+    pub buttons: Vec<Button>,
     pub(crate) action: Action,
 }
 
@@ -51,8 +112,14 @@ impl Item {
             detail: detail.into(),
             matched: Vec::new(),
             checked: None,
+            buttons: Vec::new(),
             action,
         }
+    }
+
+    pub(crate) fn button(mut self, label: &'static str, action: Action) -> Self {
+        self.buttons.push(Button { label, action });
+        self
     }
 
     pub(crate) fn checked(mut self, checked: bool) -> Self {
@@ -98,6 +165,23 @@ impl Picker {
             PickerKind::Labels => "Labels on this note",
             PickerKind::Backlinks => "Links to this note",
             PickerKind::Commands => "Commands",
+            PickerKind::Spelling => "Spelling",
+            PickerKind::Reference => "How to write it",
+            PickerKind::Manage => "All notes",
+            PickerKind::Presets => "A new note, starting from",
+            PickerKind::Settings => "Settings",
+            PickerKind::Fonts => "Font",
+            PickerKind::Confirm => "Are you sure?",
+        }
+    }
+
+    /// What can be done here beyond choosing a row, to say under the list.
+    pub fn hint(&self) -> &'static str {
+        match self.kind {
+            PickerKind::Manage => "Enter opens    Ctrl-R renames    Delete deletes",
+            PickerKind::Presets => "Enter names the new note    Ctrl-E edits the preset",
+            PickerKind::Settings => "Enter changes    Left and Right make text smaller and larger",
+            _ => "",
         }
     }
 

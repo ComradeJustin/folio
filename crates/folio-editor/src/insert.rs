@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    editor::{Editor, INDENT, Mode, Request},
+    editor::{Editor, INDENT, Mode, Op, Request},
     key::{Key, KeyPress},
     normal::Motion,
     text::{
@@ -177,6 +177,41 @@ impl Editor {
     // ---- the plain keymap ------------------------------------------------
 
     pub(crate) fn plain_key(&mut self, press: KeyPress) -> Option<Request> {
+        // Text selected with the mouse: typing replaces it, the keys that
+        // delete remove it, and it can be copied or cut. Anything else lets
+        // go of it.
+        if self.is_visual() {
+            let typed = !press.ctrl
+                && !press.alt
+                && matches!(press.key, Key::Char(_) | Key::Enter | Key::Tab);
+            let removes = matches!(press.key, Key::Backspace | Key::Delete);
+            let pastes = press.ctrl && press.key == Key::Char('v');
+            if press.ctrl && matches!(press.key, Key::Char('c' | 'x')) {
+                self.undo_checkpoint();
+                let op = if press.key == Key::Char('x') {
+                    Op::Delete
+                } else {
+                    Op::Yank
+                };
+                self.operate_on_selection(op, false);
+                self.mode = Mode::Insert;
+                return None;
+            }
+            if typed || removes || pastes {
+                self.undo_checkpoint();
+                // What is typed over is not what the next paste should be.
+                self.register_name = Some('_');
+                self.operate_on_selection(Op::Delete, false);
+                self.register_name = None;
+                self.mode = Mode::Insert;
+                if removes {
+                    return None;
+                }
+            } else {
+                self.leave_visual();
+                self.mode = Mode::Insert;
+            }
+        }
         if press.alt {
             return match press.key {
                 Key::Left => Some(Request::Back),

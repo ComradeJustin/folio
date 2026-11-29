@@ -1,9 +1,13 @@
 //! The window: input in, frames out. Everything in between is the workspace.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
-use folio_app::{Flow, Overlay, Workspace};
+use folio_app::{Flow, Overlay, Workspace, attach};
 use folio_editor::{Clipboard, Key, KeyPress, parse_keys};
 use folio_typst::Renderer;
 use glyphon::FontSystem;
@@ -57,6 +61,13 @@ struct App {
     screen: Option<Screen>,
     modifiers: ModifiersState,
     mouse: (f32, f32),
+    /// Where in the text the left button went down, while it is still down:
+    /// moving the mouse from there selects.
+    pressed: Option<usize>,
+    /// The last click on the text: when, where, and how many in a row.
+    clicked: Option<(Instant, usize, u32)>,
+    /// What the pointer was over when it last moved.
+    hovered: Option<Target>,
     proxy: EventLoopProxy<UserEvent>,
     options: Options,
     failure: Option<anyhow::Error>,
@@ -87,6 +98,9 @@ pub fn run(
         screen: None,
         modifiers: ModifiersState::empty(),
         mouse: (0.0, 0.0),
+        pressed: None,
+        clicked: None,
+        hovered: None,
         proxy: event_loop.create_proxy(),
         options,
         failure: None,
@@ -100,20 +114,36 @@ pub fn run(
     app.failure.map_or(Ok(()), Err)
 }
 
-/// The system clipboard, for editors to yank to and paste from.
-pub fn system_clipboard() -> Option<Box<dyn Clipboard>> {
-    struct System(arboard::Clipboard);
+/// The system clipboard, for the editor of a note to yank to and paste from.
+/// A picture on it is pasted as a link to a copy saved in the vault.
+pub fn system_clipboard(root: &Path, note: &str) -> Option<Box<dyn Clipboard>> {
+    struct System {
+        clipboard: arboard::Clipboard,
+        root: PathBuf,
+        note: String,
+    }
     impl Clipboard for System {
         fn get(&mut self) -> Option<String> {
-            self.0.get_text().ok()
+            if let Ok(text) = self.clipboard.get_text()
+                && !text.is_empty()
+            {
+                return Some(text);
+            }
+            let image = self.clipboard.get_image().ok()?;
+            let (width, height) = (image.width as u32, image.height as u32);
+            let saved = attach::save_pixels(&self.root, width, height, &image.bytes).ok()?;
+            Some(attach::image_link(&self.note, &saved, ""))
         }
         fn set(&mut self, text: &str) {
-            let _ = self.0.set_text(text.to_owned());
+            let _ = self.clipboard.set_text(text.to_owned());
         }
     }
-    arboard::Clipboard::new()
-        .ok()
-        .map(|clipboard| Box::new(System(clipboard)) as Box<dyn Clipboard>)
+    let clipboard = arboard::Clipboard::new().ok()?;
+    Some(Box::new(System {
+        clipboard,
+        root: root.to_path_buf(),
+        note: note.to_owned(),
+    }))
 }
 
 impl App {
@@ -306,6 +336,12 @@ impl ApplicationHandler<UserEvent> for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::DroppedFile(file) => {
+                self.input(event_loop, |workspace| {
+                    workspace.drop_file(&file);
+                    Flow::Continue
+                });
+            }
             WindowEvent::Resized(size) => {
                 if let Some(screen) = &mut self.screen {
                     screen.config.width = size.width.max(1);
@@ -352,8 +388,45 @@ impl ApplicationHandler<UserEvent> for App {
                 });
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = (position.x as f32, position.y as f32)
+                self.mouse = (position.x as f32, position.y as f32);
+                // With the button down, the text from where it went down to
+                // here is selected.
+                if let Some(from) = self.pressed {
+                    let to = self.screen.as_ref().and_then(|s| {
+                        let rope = self.workspace.tab().editor.rope();
+                        s.ui.hit_text(self.mouse.0, self.mouse.1, rope)
+                    });
+                    if let Some(to) = to {
+                        self.input(event_loop, |workspace| {
+                            workspace.drag(from, to);
+                            Flow::Continue
+                        });
+                    }
+                    return;
+                }
+                // What the pointer is over is shown as such: drawn again
+                // only when that changes.
+                let Some(screen) = &mut self.screen else {
+                    return;
+                };
+                let rope = self.workspace.tab().editor.rope();
+                let over = screen.ui.point(self.mouse.0, self.mouse.1, rope);
+                // In the text there is nothing to show for it.
+                let over =
+                    over.filter(|target| !matches!(target, Target::Text(_) | Target::Checkbox(_)));
+                if over != self.hovered {
+                    if let Some(Target::Row(row) | Target::RowButton(row, _)) = over {
+                        self.workspace.picker_point(row);
+                    }
+                    self.hovered = over;
+                    screen.window.request_redraw();
+                }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.pressed = None,
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -367,21 +440,55 @@ impl ApplicationHandler<UserEvent> for App {
                         self.workspace.tab().editor.rope(),
                     )
                 });
-                // Any click dismisses a menu or picker. Otherwise a click on
-                // the text places the cursor, one on a checkbox ticks it, and
-                // one in the side panel goes to what was clicked.
+                // Clicks in quick succession on one place count up: the
+                // second selects a word, the third a line.
+                let shift = self.modifiers.shift_key();
+                let mut clicks = 1;
+                self.pressed = None;
+                if let (Some(Target::Text(pos)), false) = (&hit, overlay_open) {
+                    let quick = |(when, at, _): &(Instant, usize, u32)| {
+                        when.elapsed() < Duration::from_millis(450) && at.abs_diff(*pos) <= 1
+                    };
+                    clicks = match self.clicked.filter(quick) {
+                        Some((_, _, count)) => count % 3 + 1,
+                        None => 1,
+                    };
+                    self.clicked = Some((Instant::now(), *pos, clicks));
+                    self.pressed = Some(*pos);
+                }
+                // A click on something does that thing; a click away from a
+                // menu or list that is up puts it away.
                 if overlay_open || hit.is_some() {
                     self.input(event_loop, |workspace| {
                         match hit {
+                            Some(Target::Row(row)) => return workspace.picker_click(row, None),
+                            Some(Target::RowButton(row, button)) => {
+                                return workspace.picker_click(row, Some(button));
+                            }
+                            Some(Target::MenuEntry(entry)) => return workspace.menu_click(entry),
+                            Some(Target::Inside) => {}
                             _ if overlay_open => workspace.click(None),
-                            Some(Target::Text(pos)) => workspace.click(Some(pos)),
+                            Some(Target::Text(pos)) => match clicks {
+                                // With Shift, from the cursor to the click.
+                                1 if shift => workspace.drag(workspace.tab().editor.cursor(), pos),
+                                1 => workspace.click(Some(pos)),
+                                again => workspace.click_again(pos, again),
+                            },
                             Some(Target::Checkbox(pos)) => workspace.toggle_checkbox_at(pos),
                             Some(Target::Heading(line)) => workspace.goto_line(line),
                             Some(Target::Note(path)) => workspace.open_path(&path, None),
+                            Some(Target::Label(label)) => workspace.find_by_label(&label),
+                            Some(Target::Command(command)) => {
+                                return workspace.run_command(command);
+                            }
+                            Some(Target::Menu) => workspace.open_menu(),
+                            Some(Target::Tab(tab)) => workspace.show_tab(tab),
                             None => {}
                         }
                         Flow::Continue
                     });
+                    // What is under the pointer may be something else now.
+                    self.hovered = None;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -389,20 +496,25 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => -(y * 3.0).round() as isize,
                     MouseScrollDelta::PixelDelta(position) => -(position.y / 24.0).round() as isize,
                 };
-                if let Some(screen) = &mut self.screen
-                    && matches!(self.workspace.overlay(), Overlay::None)
-                {
-                    // Over the preview of a Typst note, the wheel moves the
-                    // pages; anywhere else, the note.
-                    if screen.ui.over_preview(self.mouse.0) {
-                        screen.ui.scroll_preview(lines);
-                    } else {
-                        screen
-                            .ui
-                            .scroll_lines(&mut self.fonts, &mut self.workspace.view(), lines);
-                    }
-                    screen.window.request_redraw();
+                let Some(screen) = &mut self.screen else {
+                    return;
+                };
+                // The wheel moves what the pointer is over: a list that is
+                // up, the side panel, the pages of a Typst note, the note.
+                if matches!(self.workspace.overlay(), Overlay::Picker(_)) {
+                    self.workspace.picker_scroll(lines.signum());
+                } else if !matches!(self.workspace.overlay(), Overlay::None) {
+                    return;
+                } else if screen.ui.over_side(self.mouse.0) {
+                    screen.ui.scroll_side(lines);
+                } else if screen.ui.over_preview(self.mouse.0) {
+                    screen.ui.scroll_preview(lines);
+                } else {
+                    screen
+                        .ui
+                        .scroll_lines(&mut self.fonts, &mut self.workspace.view(), lines);
                 }
+                screen.window.request_redraw();
             }
             _ => {}
         }

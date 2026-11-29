@@ -224,6 +224,69 @@ fn files_come_from_the_vault_and_nowhere_else() {
 }
 
 #[test]
+fn a_picture_in_the_vault_is_shown_at_its_own_size_or_smaller() {
+    // A picture of 40 by 20 pixels, in a folder of a vault.
+    let vault = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(vault.path().join("notes/pics")).unwrap();
+    let file = std::fs::File::create(vault.path().join("notes/pics/dot.png")).unwrap();
+    let mut encoder = png::Encoder::new(file, 40, 20);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&[200u8, 30, 30, 255].repeat(40 * 20))
+        .unwrap();
+    writer.finish().unwrap();
+
+    let engine = Engine::new(Some(vault.path()));
+    let image = |path: &str, widest_pt, tallest_pt| Piece::Image {
+        path: path.to_owned(),
+        folder: "notes".to_owned(),
+        // At two pixels to the point, half size is one pixel for one.
+        scale: 500,
+        widest_pt,
+        tallest_pt,
+    };
+    let own = engine
+        .picture(&image("pics/dot.png", 400, 400), &look())
+        .unwrap();
+    assert_eq!((own.width, own.height, own.baseline), (40, 20, None));
+    assert_eq!(&own.rgba[..4], &[200, 30, 30, 255]);
+
+    // Held to a width, and to a height, keeping its shape.
+    let narrow = engine
+        .picture(&image("pics/dot.png", 10, 400), &look())
+        .unwrap();
+    assert_eq!((narrow.width, narrow.height), (20, 10));
+    let short = engine
+        .picture(&image("pics/dot.png", 400, 5), &look())
+        .unwrap();
+    assert_eq!((short.width, short.height), (20, 10));
+
+    // Found from the top of the vault too, and not at all outside it.
+    assert!(
+        engine
+            .picture(&image("/notes/pics/dot.png", 400, 400), &look())
+            .is_ok()
+    );
+    assert!(
+        engine
+            .picture(&image("missing.png", 400, 400), &look())
+            .is_err()
+    );
+    assert!(
+        engine
+            .picture(&image("../../elsewhere.png", 400, 400), &look())
+            .is_err()
+    );
+    assert!(
+        engine
+            .picture(&image("https://example.com/a.png", 400, 400), &look())
+            .is_err()
+    );
+}
+
+#[test]
 fn the_renderer_works_in_the_background_and_remembers() {
     let (woken, wakes) = std::sync::mpsc::channel();
     let renderer = Renderer::new(None, move || {

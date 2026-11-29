@@ -79,6 +79,16 @@ pub enum Piece {
         width_pt: u32,
         folder: String,
     },
+    /// A picture in a file, at a path as written in a note in `folder`. It is
+    /// shown at its own size times `scale` (in thousandths), but no larger
+    /// than `widest_pt` by `tallest_pt`.
+    Image {
+        path: String,
+        folder: String,
+        scale: u32,
+        widest_pt: u32,
+        tallest_pt: u32,
+    },
 }
 
 /// The compiler and what it needs, ready to use. Making one reads the fonts
@@ -132,6 +142,29 @@ impl Engine {
             } => {
                 let page = format!("width: {width_pt}pt, height: auto, margin: 1pt");
                 (look.preamble(&page) + source, folder.as_str())
+            }
+            Piece::Image {
+                path,
+                folder,
+                scale,
+                widest_pt,
+                tallest_pt,
+            } => {
+                if path.contains("://") {
+                    return Err("pictures are not fetched from the web".to_owned());
+                }
+                // As a Typst string: forward slashes, and quotes escaped.
+                let quoted = path.replace('\\', "/").replace('"', "\\\"");
+                let scale = *scale as f32 / 1000.0;
+                let body = format!(
+                    "#context {{\n\
+                     let natural = measure(image(\"{quoted}\"))\n\
+                     let fit = calc.min({scale}, {widest_pt}pt / natural.width, {tallest_pt}pt / natural.height)\n\
+                     image(\"{quoted}\", width: natural.width * fit)\n\
+                     }}"
+                );
+                let page = "width: auto, height: auto, margin: 0pt";
+                (look.preamble(page) + &body, folder.as_str())
             }
         };
         let path = format!("/{folder}/.folio-piece.typ").replace("//", "/");

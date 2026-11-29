@@ -8,7 +8,7 @@ other programs, later other devices), with agents as first-class participants.
 
 ## Status
 
-Five milestones are done:
+Five milestones are done, and the sixth is under way:
 
 1. **The vault layer**: engine, daemon and command-line client. Several
    writers can change the same note at once without losing anything.
@@ -23,6 +23,13 @@ Five milestones are done:
 5. **Typst**: math in notes typeset in place (written as LaTeX or as Typst),
    blocks of Typst in a note, and `.typ` notes with their pages beside them,
    all by the Typst compiler built in.
+6. **Code and help with writing** (in progress): code blocks that run where
+   they stand, with their output and pictures written into the note;
+   pictures pasted, dropped and shown; line numbers, spell check, and
+   suggestions and a reference for how things are written; a page of all
+   the notes, presets for new ones, a settings page, and a pointer that can
+   do what the keys do. Still to come: Jupyter kernels and interactive
+   output.
 
 Built and tested on Windows only, and not yet run on Linux. The vault, the
 daemon, the editor, the application layer and the command line type-check for
@@ -66,15 +73,23 @@ away: find a note, search all notes, labels, today's note, and so on.
 | | |
 |---|---|
 | Find or create a note | `Space f` or Ctrl-P, type a few letters, Enter |
+| New note from a preset | `Space +`: choose what it starts from, then name it |
+| All notes | `Space g`: open, add, rename (Ctrl-R) or delete (Delete) |
+| Settings | `Space ,`: everything that can be switched, the font and its size |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Go to a heading | `Space h` |
 | Labels on this note | `Space t`; Enter puts one on or takes it off, typing a new name makes it |
 | Today's note | `Space d` opens `daily/YYYY-MM-DD.md` for today, making it if need be |
 | Capture a thought | `Space c`, type, Enter: added to `inbox.md` without leaving where you are |
 | Tick a checkbox | `Space x`, or click it; on a line with no box it adds one |
-| Side panel | `Space e`: outline, labels, what links here, every note. Click to go there |
+| Side panel | `Space e`: buttons for new note, notes and settings; the outline, labels, what links here and every note. All of it can be clicked |
 | Rendered or source | `Space m` |
 | Typst preview | `Space v` shows or hides the pages beside a `.typ` note |
+| Run code | `Space r` runs the code block the cursor is in, `Space R` every block in the note, `Space k` stops it |
+| Line numbers | `Space #` goes round: on, relative to the cursor, off |
+| Spell check | `Space z` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings, `zg` it is a word |
+| Suggestions | `Space a` on or off. While typing: Tab takes one, Down/Up (Ctrl-N/Ctrl-P) choose, Esc waves them away |
+| How to write it | `Space ?`: formatting and math, searchable; Enter puts the thing in |
 | Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
 | Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
 | Backlinks | `Space b` |
@@ -149,10 +164,83 @@ Files it includes or imports are found in the vault, relative to the note.
 Packages (`@preview/...`) work if the Typst command line has already fetched
 them on this machine.
 
-**New notes start from a template** if the vault has one: `templates/note.md`,
-and `templates/daily.md` for daily notes, with `{{title}}`, `{{date}}` and
-`{{time}}` filled in. Without one a note starts with its name as a heading. A
-new note opens ready to type in.
+**Code runs where it stands.** With the cursor in a code block, `Space r`
+runs it. What it prints is written into the note, in a block marked `output`
+right under the code, and pictures it makes are saved in the vault and linked
+under that:
+
+````markdown
+```python
+import matplotlib.pyplot as plt
+plt.plot([1, 4, 9])
+print("done")
+```
+```output
+done
+```
+![output](assets/run-5d1c0a9e3b.png)
+````
+
+The output is ordinary text in the note: it is there next time, other tools
+and other writers see it, and running the block again replaces it. Python
+runs in a session that lasts while the note is open, so a block can use what
+an earlier one defined; the value of a block's last line is shown, as at a
+prompt; and figures drawn with matplotlib are picked up without being saved
+by hand. JavaScript, shell, PowerShell, Ruby, Lua, Perl, PHP, R, Julia and Go
+run a block at a time, each on its own, if the program for them is installed;
+a picture such a block writes into the folder named by `FOLIO_OUT` is shown
+too. Code runs in the note's folder, and only when you ask.
+
+**Pictures** are written the Markdown way, `![what it shows](path.png)`, and
+shown in place: on a line of their own, or within a sentence. Paste one from
+the clipboard (`p`, or Ctrl-V while typing) or drop a file on the window, and
+it is saved under `assets/` in the vault and linked from where the cursor is.
+PNG, JPEG, GIF, WebP and SVG are shown, at their own size or as large as fits.
+
+**Spelling** is checked as you write, with a dotted line under what is not a
+word. Only prose is checked: code, math, links, labels and names in capitals
+are left alone, and so is the word you are still typing. The dictionary is
+English and built in; words you accept with `zg` are kept with the vault.
+
+**Help with what to type.** In a piece of math, a backslash lists the LaTeX
+commands that fit what you have typed, each with what it gives, and Tab puts
+one in with the cursor between its braces. `[[` lists the vault's notes, `#`
+its labels, and three backticks the languages a code block can hold. `Space ?`
+is a reference of how formatting and math are written, to look up or to
+insert from.
+
+**What is switched on stays on.** Line numbers, spell check, suggestions, the
+rendered view, the side panel and the Typst preview are each remembered for
+the vault, in `.folio/settings.json`. That file can also name the command to
+run a language with: `"run": {"python": "python3.12"}`.
+
+**New notes start from a preset**: a note to copy, with the labels and
+headings its kind of note always begins with. `Space +` lists them. Those
+that come with folio are `note` (a title and an empty `tags:` to fill),
+`meeting`, `project`, `reading`, `lab`, `daily` and `plain`, each already
+labelled as what it is. One of them is the usual one, which a note made any
+other way starts from; "make usual" on the list, or the settings, changes
+which. A vault changes them and adds its own by keeping notes in a
+`templates` folder (`templates/meeting.md` is the preset `meeting`); "edit"
+on the list opens one there. `{{title}}`, `{{date}}` and `{{time}}` in a
+preset are filled in. A new note opens ready to type in.
+
+**All the notes are on one page**, `Space g`: every note with its labels, to
+open, rename or move, or delete; and a way to make a new one. Deleting asks
+first, and what is deleted is kept in the vault's trash.
+
+**The pointer can do what the keys do.** Drag to select text, double-click
+for a word, triple-click for a line, Shift-click to select up to there; then
+Delete or Backspace removes it, and `d`, `c` and `y` work as on any
+selection. Every list and the quick-action menu can be clicked, rows show
+what else can be done with them as buttons, and the wheel scrolls whatever
+it is over. Tabs can be clicked, and `Menu` at the end of the status line
+opens the quick actions without a key.
+
+**Settings have a page**, `Space ,`: line numbers, spell check, suggestions,
+the rendered view, the side panel and the Typst preview; the typeface the
+note is set in (any installed one whose characters are all one width) and
+the size of its text; and the preset new notes start from.
 
 ### Editing keys
 
@@ -180,6 +268,10 @@ Where it differs from Neovim on purpose:
   (`smartcase`); `\c` and `\C` force it either way.
 - In a list, Enter, `o`, `O`, Tab and Shift-Tab work on list items.
 - A note with front matter opens with the cursor on the line below it.
+- While suggestions are showing, Tab takes one and Down/Up choose among them.
+- With something selected, Backspace deletes it, as Delete does.
+- Only the cursor's line is shown as written; the rest of a selection stays
+  as it reads.
 
 Not there yet: block selection (Ctrl-V), macros, Replace mode, `gj`/`gk` on
 wrapped lines (they move by whole lines), and counts on insert commands.
@@ -188,8 +280,9 @@ wrapped lines (they move by whole lines), and counts on insert commands.
 undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
 for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab.
 
-Mouse: click to place the cursor, tick a checkbox, or go to something in the
-side panel; wheel to scroll.
+Mouse: click to place the cursor, drag to select, tick a checkbox, click
+anything in the side panel, a list or the menu; wheel to scroll; drop a
+picture to put it in the note.
 
 ## How it works
 
@@ -252,7 +345,7 @@ side panel; wheel to scroll.
 | `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher. |
 | `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
 | `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
-| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, and how each line of Markdown is shown. Also tested by keystrokes, against a real daemon. |
+| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, and the settings. Also tested by keystrokes, against a real daemon. |
 | `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
 | `folio-cli` | The `folio` binary: runs the daemon and acts as a client. |
 
@@ -274,16 +367,43 @@ A terminal frontend would replace only `folio-gui`.
 **Editor and window**
 
 - No splits: one note is visible at a time.
-- The plain keymap has no selection yet, and the mouse cannot drag-select.
+- In the plain keymap text is selected with the mouse only, not with Shift
+  and the arrow keys. Dragging past the edge of the window does not scroll.
 - Links to headings (`[[Note#Heading]]`) open the note, not the heading.
 - Renaming a note does not rewrite `[label](path.md)` links that point at it
   (`[[name]]` links keep working if only the folder changed).
 
-- The side panel is for looking and clicking; it cannot be moved through with
-  the keyboard (the pickers do that job), and it does not scroll.
+- The side panel is for the pointer; it cannot be moved through with the
+  keyboard (the lists do that job), and its sections cannot be folded.
 - Labels are added and removed one note at a time; there is no renaming a
-  label across the vault, and picking a label does not yet list its notes in
-  the window (`folio labels NAME` does).
+  label across the vault.
+- Icons are plain characters; no icon font is bundled.
+- The interface itself (panel, lists, status line) stays in the built-in
+  typeface and one dark theme; only the note's text follows the font
+  settings.
+- While the cursor is in a piece of math, a picture or a Typst block, its
+  picture is shown in a row of its own under it, so the lines below move
+  down while it is being edited and back up after.
+
+**Code**
+
+- There is no sandbox: a block runs as you, with everything you can reach.
+  It only ever runs when you ask it to.
+- No Jupyter kernels yet, so only Python keeps its state between blocks, and
+  output is text and still pictures: nothing interactive.
+- Output appears when the block has finished, not as it is printed, and one
+  block runs at a time in a note. More than 200 lines are cut down to the
+  first and last hundred.
+- Compiled languages (C, Rust, Java) are not run.
+
+**Writing help**
+
+- Spell check is English only, with no grammar checking, and does not check
+  `.typ` notes.
+- Suggestions cover LaTeX commands, note names, labels and code languages;
+  not Typst's own math names, and not words.
+- A picture is saved as it is pasted; there is no resizing or cropping, and
+  pictures on the web are not fetched.
 
 **Rendering**
 
@@ -338,10 +458,13 @@ A terminal frontend would replace only `folio-gui`.
    converted, `.typ` notes with a live preview beside them. Still owed:
    fetching packages, PDF export, click-to-source in the preview, and splits
    for two notes side by side.
-6. **Code blocks.** Run through Jupyter kernels, or a plain command where no
-   kernel exists; static output inline, interactive output in a webview.
-   This starts with a spike that is still open: embedding a webview inside the
-   GPU window on Linux (X11 and Wayland).
+6. **Code blocks, in progress.** Done: running blocks by a Python session
+   or a plain command, output and pictures written into the note; pictures
+   in notes; line numbers, spell check, suggestions. Still to come: Jupyter
+   kernels (state and rich output for every language), output as it is
+   printed, and interactive output in a webview, which starts with a spike
+   that is still open: embedding a webview inside the GPU window on Linux
+   (X11 and Wayland).
 7. **Agents.** Embedded terminal pane; the vault as an MCP server; an agent
    panel over the Agent Client Protocol; per-writer undo ("revert what that
    agent just did").

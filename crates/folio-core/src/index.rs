@@ -82,7 +82,10 @@ impl LinkIndex {
                     id: *id,
                     path: path.clone(),
                     title: entry.and_then(|entry| entry.title.clone()),
-                    labels: entry.map_or_else(Vec::new, |entry| entry.labels.clone()),
+                    // In a Typst note a `#word` is code, not a label.
+                    labels: entry
+                        .filter(|_| !path.as_str().ends_with(".typ"))
+                        .map_or_else(Vec::new, |entry| entry.labels.clone()),
                 }
             })
             .collect()

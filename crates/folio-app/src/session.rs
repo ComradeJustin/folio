@@ -32,7 +32,20 @@ impl Session {
             match Client::connect(&root, actor).await {
                 Ok(client) => anyhow::Ok((None, client)),
                 Err(IpcError::NotRunning(_)) => {
-                    let daemon = Daemon::start(&root, DaemonOptions::default())?;
+                    // A daemon that has only just stopped (a window closed a
+                    // moment ago) may not have let go of the vault yet. Give
+                    // it a little while before saying it cannot be had.
+                    let mut tries = 0;
+                    let daemon = loop {
+                        match Daemon::start(&root, DaemonOptions::default()) {
+                            Ok(daemon) => break daemon,
+                            Err(_) if tries < 40 => {
+                                tries += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
                     let client = Client::connect(&root, actor).await?;
                     Ok((Some(daemon), client))
                 }
@@ -93,6 +106,16 @@ impl Session {
 
     pub fn close(&self, note: Note) {
         let _ = self.runtime.block_on(note.close());
+    }
+
+    /// Delete a note. The vault keeps it in its trash.
+    pub fn delete(&self, id: DocId) -> anyhow::Result<()> {
+        Ok(self.runtime.block_on(self.client.delete(id))?)
+    }
+
+    /// Move a note to another path in the vault.
+    pub fn rename(&self, id: DocId, to: &str) -> anyhow::Result<()> {
+        Ok(self.runtime.block_on(self.client.rename(id, to))?)
     }
 
     /// Every note with its title and labels.

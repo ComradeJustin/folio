@@ -1,0 +1,317 @@
+//! The pages for looking after a vault: all its notes, what new notes start
+//! from, and the settings. Driven by keys, and by clicks as a pointer makes
+//! them, on a real vault with no screen.
+
+use std::{fs, sync::Arc};
+
+use folio_app::{Command, Flow, Options, Overlay, PickerKind, Session, Workspace};
+use folio_core::Vault;
+use folio_editor::{Keymap, Mode};
+use tempfile::TempDir;
+
+fn vault(notes: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    Vault::init(dir.path()).unwrap();
+    for (path, text) in notes {
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+fn open(dir: &TempDir, note: &str) -> Workspace {
+    let session = Session::connect(dir.path(), "test").unwrap();
+    let options = Options {
+        actor: "test".into(),
+        keymap: Keymap::Modal,
+        waker: Arc::new(|| {}),
+        clipboard: None,
+    };
+    Workspace::open(session, note, options).unwrap()
+}
+
+/// The rows of the list that is up, by what they say.
+fn rows(ws: &Workspace) -> Vec<String> {
+    match ws.overlay() {
+        Overlay::Picker(picker) => picker.items.iter().map(|item| item.label.clone()).collect(),
+        _ => panic!("no list is up"),
+    }
+}
+
+fn kind(ws: &Workspace) -> Option<PickerKind> {
+    match ws.overlay() {
+        Overlay::Picker(picker) => Some(picker.kind),
+        _ => None,
+    }
+}
+
+const NOTES: &[(&str, &str)] = &[
+    ("index.md", "# Index\n"),
+    ("work/plan.md", "---\ntags: [work]\n---\n# Plan\n"),
+    ("old.md", "# Old\n"),
+];
+
+#[test]
+fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "index.md");
+    ws.feed("<Space>g");
+    assert_eq!(kind(&ws), Some(PickerKind::Manage));
+    assert_eq!(
+        rows(&ws),
+        ["+ New note", "index.md", "old.md", "work/plan.md"]
+    );
+    let Overlay::Picker(picker) = ws.overlay() else {
+        unreachable!()
+    };
+    assert_eq!(picker.items[3].detail, "#work");
+    let buttons: Vec<&str> = picker.items[2]
+        .buttons
+        .iter()
+        .map(|button| button.label)
+        .collect();
+    assert_eq!(buttons, ["rename", "delete"]);
+
+    // Deleting asks first, and the answer a stray Enter gives is no.
+    ws.feed("<Down><Down><Del>");
+    assert_eq!(kind(&ws), Some(PickerKind::Confirm));
+    assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
+    ws.feed("<CR>");
+    assert_eq!(
+        rows(&ws).len(),
+        4,
+        "still there, and back on the page of notes"
+    );
+    assert!(dir.path().join("old.md").exists());
+
+    ws.feed("<Down><Down><Del><Up><CR>");
+    assert_eq!(rows(&ws), ["+ New note", "index.md", "work/plan.md"]);
+    assert!(!dir.path().join("old.md").exists());
+
+    // Renaming asks where to, with where it is now filled in.
+    ws.feed("<Down><Down><C-r>");
+    let Overlay::Input(input) = ws.overlay() else {
+        panic!("not asked where to")
+    };
+    assert_eq!(
+        (input.title.as_str(), input.text.as_str()),
+        ("Move work/plan.md to", "work/plan.md")
+    );
+    ws.feed("<C-u>projects/roadmap<CR>");
+    assert_eq!(rows(&ws), ["+ New note", "index.md", "projects/roadmap.md"]);
+    assert!(
+        dir.path().join("projects/roadmap.md").exists()
+            && !dir.path().join("work/plan.md").exists()
+    );
+
+    // Enter on a note opens it.
+    ws.feed("<Down><Down><CR>");
+    assert!(matches!(ws.overlay(), Overlay::None));
+    assert_eq!(ws.tab().path, "projects/roadmap.md");
+    ws.shutdown();
+}
+
+#[test]
+fn deleting_the_note_being_shown_leaves_something_to_show() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "old.md");
+    ws.feed("<Space>g<Down><Down><Del><Up><CR><Esc>");
+    assert_eq!(ws.tabs().len(), 1);
+    assert_eq!(ws.tab().path, "inbox.md", "the last tab turns to the inbox");
+    // (The inbox is new, and a new note opens ready to type in.)
+    ws.feed("<Esc>");
+
+    // With other tabs open, the deleted note's tab just goes.
+    ws.feed(":e index<CR>:e work/plan<CR>");
+    assert_eq!(ws.tabs().len(), 3);
+    ws.feed("<Space>g<Down><Down><Down><Del><Up><CR><Esc>");
+    let open: Vec<&str> = ws.tabs().iter().map(|tab| tab.path.as_str()).collect();
+    assert_eq!(open, ["inbox.md", "index.md"]);
+    ws.shutdown();
+}
+
+#[test]
+fn a_new_note_starts_from_a_preset_with_its_labels() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "index.md");
+    ws.feed("<Space>+");
+    assert_eq!(kind(&ws), Some(PickerKind::Presets));
+    assert_eq!(
+        rows(&ws),
+        [
+            "note", "meeting", "project", "reading", "lab", "daily", "plain"
+        ]
+    );
+
+    ws.feed("meet<CR>");
+    let Overlay::Input(input) = ws.overlay() else {
+        panic!("not asked for a name")
+    };
+    assert_eq!(
+        input.title,
+        "Name the new note (it starts from \"meeting\")"
+    );
+    ws.feed("work/Weekly sync<CR>");
+    assert_eq!(ws.tab().path, "work/Weekly sync.md");
+    let text = ws.tab().editor.text();
+    assert!(
+        text.starts_with("---\ntags: [meeting]\n---\n# Weekly sync\n\n"),
+        "{text}"
+    );
+    assert!(text.contains("## To do\n\n- [ ] \n"));
+    assert_eq!(ws.tab().editor.mode(), Mode::Insert, "ready to write in");
+    assert_eq!(ws.view().labels, ["meeting"]);
+
+    // A note made any other way starts from the usual preset, which can be
+    // another one.
+    ws.feed("<Esc><Space>+<Down><Down>");
+    ws.picker_click(2, Some(1));
+    assert_eq!(ws.settings().preset, "project");
+    ws.feed("<Esc><C-p>Garden<CR>");
+    assert_eq!(ws.tab().path, "Garden.md");
+    assert!(
+        ws.tab()
+            .editor
+            .text()
+            .starts_with("---\ntags: [project]\n---\n# Garden\n\n## Goal\n")
+    );
+    ws.shutdown();
+
+    // And it is still the usual one next time.
+    let ws = open(&dir, "index.md");
+    assert_eq!(ws.settings().preset, "project");
+    ws.shutdown();
+}
+
+#[test]
+fn a_vault_can_change_its_presets_and_add_its_own() {
+    let dir = vault(&[
+        ("index.md", "# Index\n"),
+        (
+            "templates/recipe.md",
+            "---\ntags: [food]\n---\n# {{title}}\n\nServes \n",
+        ),
+    ]);
+    let mut ws = open(&dir, "index.md");
+    ws.feed("<Space>+");
+    assert_eq!(rows(&ws)[0], "recipe", "the vault's own come first");
+    ws.feed("<CR>Soup<CR>");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "---\ntags: [food]\n---\n# Soup\n\nServes \n"
+    );
+
+    // Editing one that comes with the program makes it the vault's own.
+    ws.feed("<Esc><Space>+meeting<C-e>");
+    assert_eq!(ws.tab().path, "templates/meeting.md");
+    assert!(ws.tab().editor.text().contains("tags: [meeting]"));
+    ws.feed(":%s/meeting/standup/<CR>:w<CR>");
+    ws.feed("<Space>+meeting<CR>Monday<CR>");
+    assert!(
+        ws.tab()
+            .editor
+            .text()
+            .starts_with("---\ntags: [standup]\n---\n# Monday\n"),
+        "{}",
+        ws.tab().editor.text()
+    );
+    ws.shutdown();
+}
+
+#[test]
+fn settings_are_changed_from_one_page() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "index.md");
+    ws.set_fonts(vec!["Cascadia Mono".to_owned(), "Consolas".to_owned()]);
+    ws.feed("<Space>,");
+    assert_eq!(kind(&ws), Some(PickerKind::Settings));
+    let state = |ws: &Workspace, name: &str| -> (String, Option<bool>) {
+        let Overlay::Picker(picker) = ws.overlay() else {
+            panic!("the settings went away")
+        };
+        let item = picker
+            .items
+            .iter()
+            .find(|item| item.label == name)
+            .unwrap_or_else(|| panic!("no {name}"));
+        (item.detail.clone(), item.checked)
+    };
+    assert_eq!(state(&ws, "Spell check"), ("on".to_owned(), Some(true)));
+    assert_eq!(state(&ws, "Text size").0, "15");
+    assert_eq!(state(&ws, "Font").0, "the one that comes with folio");
+
+    // Choosing a switch flips it, and the page stays up to change more.
+    ws.feed("<Down><CR>");
+    assert_eq!(state(&ws, "Spell check"), ("off".to_owned(), Some(false)));
+    assert!(!ws.settings().spelling);
+
+    // Text size goes up and down with the arrows, or its buttons.
+    ws.feed("size<Right><Right><Left>");
+    assert_eq!(
+        (state(&ws, "Text size").0.as_str(), ws.view().font_size),
+        ("16", 16.0)
+    );
+    ws.picker_click(0, Some(0));
+    assert_eq!(ws.settings().font_size, 15);
+
+    // The font is chosen from those there are, and the page comes back.
+    ws.feed("<C-u>font<CR>");
+    assert_eq!(kind(&ws), Some(PickerKind::Fonts));
+    assert_eq!(
+        rows(&ws),
+        ["The one that comes with folio", "Cascadia Mono", "Consolas"]
+    );
+    ws.feed("cons<CR>");
+    assert_eq!(kind(&ws), Some(PickerKind::Settings));
+    assert_eq!(ws.view().font, "Consolas");
+    ws.shutdown();
+
+    let ws = open(&dir, "index.md");
+    assert_eq!(
+        (ws.settings().font.as_str(), ws.settings().spelling),
+        ("Consolas", false)
+    );
+    ws.shutdown();
+}
+
+#[test]
+fn a_pointer_can_do_what_keys_do() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "index.md");
+
+    // The menu's entries can be clicked.
+    ws.feed("<Space>");
+    let Overlay::Menu(menu) = ws.overlay() else {
+        panic!("no menu")
+    };
+    let notes = menu
+        .entries
+        .iter()
+        .position(|entry| entry.key == "g")
+        .unwrap();
+    assert_eq!(ws.menu_click(notes), Flow::Continue);
+    assert_eq!(kind(&ws), Some(PickerKind::Manage));
+
+    // Pointing at a row selects it; the wheel moves the selection; a click
+    // chooses the row, or presses one of its buttons.
+    ws.picker_point(2);
+    ws.picker_scroll(1);
+    let Overlay::Picker(picker) = ws.overlay() else {
+        unreachable!()
+    };
+    assert_eq!(picker.selected, 3);
+    ws.picker_click(2, Some(1));
+    assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
+    ws.picker_click(0, None);
+    assert_eq!(rows(&ws), ["+ New note", "index.md", "work/plan.md"]);
+    ws.picker_click(2, None);
+    assert_eq!(ws.tab().path, "work/plan.md");
+
+    // A command can be asked for outright, and a label's notes listed.
+    ws.run_command(Command::Settings);
+    assert_eq!(kind(&ws), Some(PickerKind::Settings));
+    ws.find_by_label("work");
+    assert_eq!(rows(&ws), ["work/plan.md"]);
+    ws.shutdown();
+}

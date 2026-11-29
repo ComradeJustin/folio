@@ -62,6 +62,14 @@ pub enum Request {
     Backlinks,
     Commands,
     Scroll(Scroll),
+    /// `z=`: offer other spellings of the word under the cursor.
+    Spelling,
+    /// `zg`: take the word under the cursor as spelled correctly from now on.
+    GoodWord,
+    /// `]s` and `[s`: go to the next misspelled word, or the one before.
+    Misspelling {
+        forward: bool,
+    },
 }
 
 /// Moving the view without moving the cursor.
@@ -113,6 +121,10 @@ pub(crate) enum Wait {
     },
     G,
     Z,
+    /// `[` or `]`: a place to go to, which the next key names.
+    Bracket {
+        forward: bool,
+    },
     /// `"`: which register the next command uses.
     Register,
     /// `m`: set a mark.

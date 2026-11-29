@@ -16,13 +16,14 @@ folio-editor = { path = "crates/folio-editor" }
 folio-typst = { path = "crates/folio-typst" }
 
 anyhow = "1"
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 betamax-fonts = "0.4"
 futures = "0.3"
 glyphon = "0.12"
+harper-core = { version = "3", default-features = false }
 interprocess = { version = "2.4", features = ["tokio"] }
 loro = "1.19"
 notify = "9"

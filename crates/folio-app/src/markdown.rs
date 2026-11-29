@@ -89,6 +89,20 @@ pub enum Typeset {
     Display(String),
     /// Typst markup: a code block marked `typst`.
     Typst(String),
+    /// A picture, `![](path)`: where it is, as written.
+    Image(String),
+}
+
+impl Typeset {
+    /// What it is written as, without what marks it off.
+    pub fn source(&self) -> &str {
+        match self {
+            Typeset::Math(source)
+            | Typeset::Display(source)
+            | Typeset::Typst(source)
+            | Typeset::Image(source) => source,
+        }
+    }
 }
 
 /// A typeset piece found in a line.
@@ -121,6 +135,9 @@ pub enum LineKind {
     /// The line that opens or closes a code block.
     Fence,
     Code,
+    /// A line of what running a code block printed, or of the fences round
+    /// it.
+    Printed,
     /// A horizontal rule.
     Rule,
     /// Front matter: its `---` lines, its labels line, anything else in it.
@@ -208,6 +225,8 @@ pub struct Block {
     pub in_fence: bool,
     /// Whether the code block being read is Typst to typeset.
     typst: bool,
+    /// Whether the code block being read is what a run printed.
+    output: bool,
     /// Inside a `$$` block.
     math: bool,
     front: Front,
@@ -218,10 +237,21 @@ pub struct Block {
 }
 
 impl Block {
+    /// Whether the next line is inside a `$$` block.
+    pub fn in_math(&self) -> bool {
+        self.math
+    }
+
+    /// Whether the next line is inside a code block.
+    pub fn in_code(&self) -> bool {
+        self.in_fence
+    }
+
     /// Read a line that opens or closes a code block.
     fn fence(&mut self, source: &str) {
         self.in_fence = !self.in_fence;
         self.typst = self.in_fence && fence_language(source) == "typst";
+        self.output = self.in_fence && fence_language(source) == "output";
         if self.in_fence {
             self.opened = self.seen - 1;
         }
@@ -343,7 +373,30 @@ impl Out<'_> {
             1 => Typeset::Math(body),
             _ => Typeset::Display(body.trim().to_owned()),
         };
-        let source = base + start..base + end;
+        let inside = start + fence..end - fence;
+        let tone = |at: usize| {
+            if inside.contains(&at) {
+                Tone::Code
+            } else {
+                Tone::Dim
+            }
+        };
+        self.piece(src, base, start..end, piece, style, tone);
+    }
+
+    /// A piece written from `written.start` to `written.end`: room for its
+    /// picture if there is one to show, and otherwise the piece as written,
+    /// each character in the tone `tone` gives it.
+    fn piece(
+        &mut self,
+        src: &[char],
+        base: usize,
+        written: Range<usize>,
+        piece: Typeset,
+        style: Style,
+        tone: impl Fn(usize) -> Tone,
+    ) {
+        let source = base + written.start..base + written.end;
         let columns = if self.hide {
             (self.pictures)(&piece)
         } else {
@@ -353,14 +406,16 @@ impl Out<'_> {
             Some(columns) => {
                 // Spaces that no line is broken at, as wide as the picture.
                 let from = self.text.len();
-                self.insert(&"\u{a0}".repeat(columns.max(1)), base + start, style);
+                self.insert(
+                    &"\u{a0}".repeat(columns.max(1)),
+                    base + written.start,
+                    style,
+                );
                 Some(from..self.text.len())
             }
             None => {
-                for (offset, &c) in src[start..end].iter().enumerate() {
-                    let inside = (fence..end - start - fence).contains(&offset);
-                    let tone = if inside { Tone::Code } else { Tone::Dim };
-                    self.push(c, base + start + offset, Style::tone(tone));
+                for at in written {
+                    self.push(src[at], base + at, Style::tone(tone(at)));
                 }
                 None
             }
@@ -371,6 +426,63 @@ impl Out<'_> {
             shown,
         });
     }
+
+    /// A picture written as `![alt](path)` from `start`.
+    fn image(&mut self, src: &[char], base: usize, start: usize, image: Image, style: Style) {
+        let alt = start + 2..image.alt_end;
+        let tone = |at: usize| {
+            if alt.contains(&at) {
+                Tone::Link
+            } else {
+                Tone::Dim
+            }
+        };
+        self.piece(
+            src,
+            base,
+            start..image.end,
+            Typeset::Image(image.path),
+            style,
+            tone,
+        );
+    }
+}
+
+/// A picture as written: `![alt](path)`.
+struct Image {
+    /// Where the `]` that closes the alternative text is.
+    alt_end: usize,
+    path: String,
+    /// Just past the closing bracket.
+    end: usize,
+}
+
+/// The picture written at `start`, if `![` there begins one.
+///
+/// The path may be bracketed to hold spaces, `![](<my pictures/a.png>)`, and
+/// may be followed by a title, which is not used.
+fn image_at(src: &[char], start: usize) -> Option<Image> {
+    if src.get(start..start + 2) != Some(&['!', '[']) {
+        return None;
+    }
+    let alt_end = (start + 2..src.len()).find(|&j| matches!(src[j], ']' | '['))?;
+    if src[alt_end] != ']' || src.get(alt_end + 1) != Some(&'(') {
+        return None;
+    }
+    let close = (alt_end + 2..src.len()).find(|&j| src[j] == ')')?;
+    let inside: String = src[alt_end + 2..close].iter().collect();
+    let inside = inside.trim();
+    let path = match inside.strip_prefix('<') {
+        Some(bracketed) => bracketed.split('>').next().unwrap_or(""),
+        None => inside.split_whitespace().next().unwrap_or(""),
+    };
+    // Spaces may be written the way they are in an address.
+    let path = path.replace("%20", " ");
+    (!path.is_empty()).then_some(Image {
+        alt_end,
+        path,
+        end: close + 1,
+    })
 }
 
 /// Where math opened at `start` with `fence` dollar signs ends: the index
@@ -488,7 +600,13 @@ pub fn render_line_with(
     }
 
     if is_fence(source) {
+        let printed = block.output;
         block.fence(source);
+        let kind = if printed || block.output {
+            LineKind::Printed
+        } else {
+            LineKind::Fence
+        };
         // Of an opening fence, the rendered view keeps only the language.
         let ticks = chars
             .iter()
@@ -498,11 +616,16 @@ pub fn render_line_with(
         for (index, &c) in chars.iter().enumerate().skip(ticks) {
             out.push(c, index, dim);
         }
-        return out.finish(LineKind::Fence, None);
+        return out.finish(kind, None);
     }
     if block.in_fence {
-        whole(&mut out, Style::tone(Tone::Code));
-        return out.finish(LineKind::Code, None);
+        // What a run printed is text, not code.
+        let (tone, kind) = match block.output {
+            true => (Tone::Quote, LineKind::Printed),
+            false => (Tone::Code, LineKind::Code),
+        };
+        whole(&mut out, Style::tone(tone));
+        return out.finish(kind, None);
     }
 
     let indent = chars.iter().take_while(|c| c.is_whitespace()).count();
@@ -512,17 +635,26 @@ pub fn render_line_with(
         return out.finish(LineKind::Text, None);
     }
 
-    // Math standing on its own, all on one line: `$$ ... $$`.
+    // Math standing on its own, all on one line: `$$ ... $$`. Or a picture
+    // with a line to itself.
     let end = chars.len() - chars.iter().rev().take_while(|c| c.is_whitespace()).count();
-    if rest.starts_with(&['$', '$']) && math_end(&chars, indent, 2) == Some(end) {
+    let alone = if rest.starts_with(&['$', '$']) && math_end(&chars, indent, 2) == Some(end) {
         out.math(&chars, 0, indent, end, 2, plain);
+        Some(LineKind::Math)
+    } else if let Some(image) = image_at(&chars, indent).filter(|image| image.end == end) {
+        out.image(&chars, 0, indent, image, plain);
+        Some(LineKind::Text)
+    } else {
+        None
+    };
+    if let Some(written) = alone {
         return match out.embeds[0].shown {
             // The picture has the line to itself.
             Some(_) => Line::blank(LineKind::Picture { collapsed: 0 }, {
                 out.embeds[0].shown = Some(0..1);
                 out.embeds
             }),
-            None => out.finish(LineKind::Math, None),
+            None => out.finish(written, None),
         };
     }
 
@@ -772,11 +904,7 @@ pub fn render(request: &Request<'_>) -> Rendered {
         if (start..=end).contains(&cursor.0) {
             under_cursor = Some((piece.clone(), start, end));
         }
-        let empty = match &piece {
-            Typeset::Math(body) | Typeset::Display(body) | Typeset::Typst(body) => {
-                body.trim().is_empty()
-            }
-        };
+        let empty = piece.source().trim().is_empty();
         let pictured = rendered && !edited && !empty && pictures(&piece).is_some();
         let stop = (end + 1).min(last);
         for index in at..stop {
@@ -905,6 +1033,17 @@ fn inline(src: &[char], base: usize, style: Style, out: &mut Out) {
                 out.push(src[i + 1], base + i + 1, style);
                 i += 2;
             }
+            '!' if next == Some('[') => match image_at(src, i) {
+                Some(image) => {
+                    let end = image.end;
+                    out.image(src, base, i, image, style);
+                    i = end;
+                }
+                None => {
+                    out.push(c, base + i, style);
+                    i += 1;
+                }
+            },
             '$' => {
                 let fence = if next == Some('$') { 2 } else { 1 };
                 match math_end(src, i, fence) {
@@ -1079,11 +1218,7 @@ mod tests {
     /// Every piece has a picture, as wide in characters as its source is
     /// long.
     fn with_pictures(piece: &Typeset) -> Option<usize> {
-        match piece {
-            Typeset::Math(body) | Typeset::Display(body) | Typeset::Typst(body) => {
-                Some(body.chars().count())
-            }
-        }
+        Some(piece.source().chars().count())
     }
 
     fn note(
@@ -1546,6 +1681,90 @@ mod tests {
             note(&["a $x$ b"], false, (0, 0), &with_pictures).under_cursor,
             None
         );
+    }
+
+    #[test]
+    fn pictures_are_found_where_they_are_written() {
+        // On a line of its own, a picture has the line.
+        let line = render_line_with(
+            "  ![a plot](../assets/plot.png)",
+            &mut past_front(),
+            true,
+            &with_pictures,
+        );
+        assert_eq!(line.kind, LineKind::Picture { collapsed: 0 });
+        assert_eq!(
+            line.embeds[0].piece,
+            Typeset::Image("../assets/plot.png".into())
+        );
+
+        // Among words, it takes room in the line like math does.
+        let line = render_line_with(
+            "see ![](a.png) here",
+            &mut past_front(),
+            true,
+            &with_pictures,
+        );
+        assert_eq!(line.text, format!("see {} here", "\u{a0}".repeat(5)));
+        assert_eq!(line.embeds[0].source, 4..14);
+
+        // Paths with spaces, bracketed or encoded, and titles.
+        for (written, path) in [
+            ("![](<my pictures/a b.png>)", "my pictures/a b.png"),
+            ("![](my%20pictures/a.png)", "my pictures/a.png"),
+            ("![alt](a.png \"A title\")", "a.png"),
+        ] {
+            let line = render_line_with(written, &mut past_front(), true, &with_pictures);
+            assert_eq!(
+                line.embeds[0].piece,
+                Typeset::Image(path.into()),
+                "{written}"
+            );
+        }
+
+        // Shown as written, the alternative text stands out from the rest.
+        let line = rendered("![a plot](p.png)");
+        assert_eq!(line.text, "![a plot](p.png)");
+        assert_eq!(styled(&line, |s| s.tone == Tone::Link), ["a plot"]);
+
+        // What only looks like one is left alone, and so is one in code.
+        for source in ["![] not one", "![a](", "wow! [link](a.md)", "`![](a.png)`"] {
+            let line = render_line_with(source, &mut past_front(), true, &with_pictures);
+            assert!(
+                line.embeds
+                    .iter()
+                    .all(|embed| !matches!(embed.piece, Typeset::Image(_))),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_run_printed_is_told_apart_from_code() {
+        let lines = [
+            "```python",
+            "print(1)",
+            "```",
+            "```output",
+            "1",
+            "```",
+            "after",
+        ];
+        let shown = note(&lines, true, (6, 0), &|_| None);
+        let kinds: Vec<LineKind> = shown.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::Fence,
+                LineKind::Code,
+                LineKind::Fence,
+                LineKind::Printed,
+                LineKind::Printed,
+                LineKind::Printed,
+                LineKind::Text,
+            ]
+        );
+        assert_eq!(styled(&shown.lines[4], |s| s.tone == Tone::Quote), ["1"]);
     }
 
     #[test]

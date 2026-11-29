@@ -11,15 +11,23 @@
 //! nothing here knows about pixels or terminals, all of it can be driven and
 //! checked from tests.
 
+pub mod assist;
+pub mod attach;
 mod commands;
 pub mod markdown;
 mod picker;
+pub mod presets;
+pub mod run;
 mod session;
+mod settings;
+pub mod spell;
 mod workspace;
 
 pub use commands::{COMMANDS, Command, CommandInfo, Menu, MenuEntry};
-pub use picker::{Item, Picker, PickerKind};
+pub use picker::{Button, Item, Picker, PickerKind};
 pub use session::{Session, locate};
+pub use settings::{Numbers, Settings};
+pub use spell::Speller;
 pub use workspace::{
-    ClipboardFactory, Flow, InputBox, Options, Overlay, Panel, Tab, View, Workspace,
+    ClipboardFactory, Completion, Flow, InputBox, Options, Overlay, Panel, Tab, View, Workspace,
 };

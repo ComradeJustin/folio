@@ -198,12 +198,15 @@ fn the_note_picker_filters_opens_and_creates() {
     ws.feed("hello<Esc>:w<CR>");
     assert_eq!(
         fs::read_to_string(dir.path().join("new thought.md")).unwrap(),
-        "# new thought\n\nhello"
+        "---\ntags: []\n---\n# new thought\n\nhello"
     );
 
     // Typing into the picker never reaches the note.
     ws.feed("<Space>fzzz<Esc>");
-    assert_eq!(ws.tab().editor.text(), "# new thought\n\nhello");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "---\ntags: []\n---\n# new thought\n\nhello"
+    );
     assert_eq!(ws.tab().editor.mode(), Mode::Normal);
     ws.shutdown();
 }
