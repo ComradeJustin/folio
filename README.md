@@ -38,11 +38,13 @@ run on Linux or macOS yet (see [Status](#status)).
   on is shown as it is written.
 - **Math typeset in place,** written as LaTeX (`$E = mc^2$`) or as Typst, by
   the Typst compiler built into the program. A `.typ` note has its pages
-  beside it.
-- **Code blocks that run where they stand.** Python keeps what it has
-  defined from one block to the next; other languages run by their usual
-  commands. What a block prints, and the pictures it makes, go under it. Code
-  is checked for mistakes as it is typed.
+  beside it (click one to go to where that text is written), exports to
+  PDF, and has the packages it imports fetched for it.
+- **Code blocks that run where they stand.** In a Jupyter kernel where the
+  machine has one for the language, so that later blocks see what earlier
+  ones defined; otherwise by Python or the language's usual command. What a
+  block prints appears under it as it is printed, with the pictures it
+  makes. Code is checked for mistakes as it is typed.
 - **Help with the writing itself:** spell check, slips put right as you type
   if you ask for that, suggestions for links, labels, LaTeX commands and
   names in code, and pictures pasted or dropped into a note.
@@ -73,6 +75,8 @@ run on Linux or macOS yet (see [Status](#status)).
   and can be put back with a key.
 - **The vault as an MCP server** (`folio mcp`) for any agent, and a command
   line for scripts: `folio append`, `grep`, `backlinks`, `labels`, `mv`.
+- **A terminal in a pane of the window,** for everything that is done at a
+  shell: it has every key until you take the keys back.
 
 **Making it yours**
 
@@ -96,9 +100,10 @@ frames to pictures).
   except the window's own title bar, and the vault, daemon, editor,
   application layer and command line type-check for Linux; but the window
   has never been built or run on Linux or macOS.
-- **In progress:** fetching Typst packages, PDF export, Jupyter kernels and
-  output shown as it is printed, a terminal pane, and two notes side by side.
-- **Not started:** sync between machines, and a terminal frontend.
+- **In progress:** two notes side by side.
+- **Not started:** sync between machines, a terminal frontend, and
+  interactive output shown inside the window (it opens in the system's
+  browser meanwhile).
 
 The [roadmap](#roadmap) has the detail, and [Known limits](#known-limits)
 says what does not work the way you might expect.
@@ -1245,24 +1250,25 @@ A terminal frontend would replace only `folio-gui`.
 4. **Done** - rendered Markdown, labels, side panel, smart lists, daily notes
    and capture.
 5. **Done** - Typst: math and Typst blocks typeset in place, LaTeX math
-   converted, `.typ` notes with a live preview beside them. Still owed:
-   fetching packages, PDF export, click-to-source in the preview, and splits
-   for two notes side by side.
-6. **Code blocks, in progress.** Done: running blocks by a Python session
-   or a plain command, output and pictures written into the note or only
-   shown; pictures in notes; line numbers, spell check and correction,
-   suggestions in prose, math and code; code checked as it is written;
-   folders, presets and pages for notes and settings. Still to come: Jupyter
-   kernels (state and rich output for every language), output as it is
-   printed, and interactive output in a webview, which starts with a spike
-   that is still open: embedding a webview inside the GPU window on Linux
-   (X11 and Wayland).
-7. **Agents, in progress.** Done: the vault as an MCP server; an agent
-   panel over the Agent Client Protocol, with the vault's tools handed to
-   the agent; what another writer changed marked and put back, in notes
-   that are open and in notes that are not; conversations that are kept;
-   several agents at once; windows that outlive the daemon they were using.
-   Still to come: an embedded terminal pane.
+   converted, `.typ` notes with a live preview beside them, packages
+   fetched, PDF export, and a click on a page leading to its source. Still
+   owed: splits for two notes side by side.
+6. **Code blocks, done but for one thing.** Running blocks in Jupyter
+   kernels, by a Python session or by a plain command; output shown as it
+   is printed, and with its pictures written into the note or only shown;
+   pictures in notes; line numbers, spell check and correction, suggestions
+   in prose, math and code; code checked as it is written; folders, presets
+   and pages for notes and settings. Still to come: interactive output
+   inside the window. Today a block's HTML output is saved and opened in
+   the system's browser; showing it in the note needs a web view embedded
+   in the GPU window, which waits on a spike that is still open, on Linux
+   (X11 and Wayland), and will not be done for Windows alone.
+7. **Done** - agents: the vault as an MCP server; an agent panel over the
+   Agent Client Protocol, with the vault's tools handed to the agent; what
+   another writer changed marked and put back, in notes that are open and
+   in notes that are not; conversations that are kept; several agents at
+   once; a terminal in a pane of the window; windows that outlive the
+   daemon they were using.
 8. **Sync.** Self-hosted relay speaking the same update protocol, device
    pairing, encryption.
 9. **Terminal frontend.** Same daemon, editor core and application layer,
