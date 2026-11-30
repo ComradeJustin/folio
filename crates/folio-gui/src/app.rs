@@ -439,6 +439,29 @@ impl App {
         }
     }
 
+    /// What is under the pointer, for a press of a button. A press in the
+    /// pane that has not got the keys gives it them first: what is under
+    /// the pointer is then found in that pane as it is in any that has
+    /// them, and the press is a press on it.
+    fn pressed_on(&mut self) -> Option<Target> {
+        let under = |app: &App| {
+            let rope = app.workspace.tab().editor.rope();
+            let screen = app.screen.as_ref()?;
+            screen.ui.hit(app.mouse.0, app.mouse.1, rope)
+        };
+        let found = under(self);
+        if found != Some(Target::OtherPane) {
+            return found;
+        }
+        self.workspace.other_pane();
+        if let Some(screen) = &mut self.screen {
+            let view = &mut self.workspace.view();
+            screen.ui.layout(&mut self.fonts, view);
+        }
+        self.refresh();
+        under(self).filter(|found| *found != Target::OtherPane)
+    }
+
     /// One of the window's own buttons, or the bar they are on, was
     /// pressed.
     fn frame_pressed(&mut self, event_loop: &ActiveEventLoop, part: Frame) {
@@ -764,13 +787,17 @@ impl ApplicationHandler<UserEvent> for App {
                     (Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest), _) => {
                         CursorIcon::NeswResize
                     }
-                    (None, Some(Target::Text(_))) => CursorIcon::Text,
+                    (None, Some(Target::Text(_) | Target::OtherPane)) => CursorIcon::Text,
                     (None, Some(Target::Inside | Target::Window(_)) | None) => CursorIcon::Default,
                     (None, Some(_)) => CursorIcon::Pointer,
                 };
                 // In the text there is nothing to show for it.
-                let over =
-                    over.filter(|target| !matches!(target, Target::Text(_) | Target::Checkbox(_)));
+                let over = over.filter(|target| {
+                    !matches!(
+                        target,
+                        Target::Text(_) | Target::Checkbox(_) | Target::OtherPane
+                    )
+                });
                 if over != self.hovered {
                     match over {
                         Some(Target::Row(row) | Target::RowButton(row, _)) => {
@@ -814,13 +841,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let overlay_open = !matches!(self.workspace.overlay(), Overlay::None);
-                let hit = self.screen.as_ref().and_then(|s| {
-                    s.ui.hit(
-                        self.mouse.0,
-                        self.mouse.1,
-                        self.workspace.tab().editor.rope(),
-                    )
-                });
+                let hit = self.pressed_on();
                 // The window's own buttons, and the bar it is moved by.
                 if let Some(Target::Window(part)) = hit {
                     self.pressed = None;
@@ -855,7 +876,7 @@ impl ApplicationHandler<UserEvent> for App {
                             Some(Target::SettingPart(row, part)) => {
                                 return workspace.settings_click(row, Some(part));
                             }
-                            Some(Target::Inside | Target::Window(_)) => {}
+                            Some(Target::Inside | Target::Window(_) | Target::OtherPane) => {}
                             // (A list that is up has every click, so what is
                             // under it is not found: this is a click away.)
                             None => workspace.click(None),
@@ -895,10 +916,7 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Right,
                 ..
             } => {
-                let hit = self.screen.as_ref().and_then(|s| {
-                    let rope = self.workspace.tab().editor.rope();
-                    s.ui.hit(self.mouse.0, self.mouse.1, rope)
-                });
+                let hit = self.pressed_on();
                 self.pressed = None;
                 self.input(event_loop, |workspace| {
                     workspace.context_click(match hit {
@@ -946,6 +964,10 @@ impl ApplicationHandler<UserEvent> for App {
                     screen.ui.scroll_agent(exactly);
                 } else if screen.ui.over_preview(self.mouse.0) {
                     screen.ui.scroll_preview(exactly);
+                } else if screen.ui.over_other(self.mouse.0) {
+                    // (The keys stay in the pane they are in.)
+                    let view = &mut self.workspace.view();
+                    screen.ui.scroll_other(&mut self.fonts, view, exactly);
                 } else {
                     screen
                         .ui

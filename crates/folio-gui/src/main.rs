@@ -421,6 +421,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             font_size: 15.0,
             connected: true,
             smooth: false,
+            other: None,
         };
         ui.layout_complete(&mut fonts, &mut view);
         let mut painter = painter(&ui);
