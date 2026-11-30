@@ -59,8 +59,9 @@ run on Linux or macOS yet (see [Status](#status)).
   every note has a history, and any version of it can be restored.
 - **Today's note, quick capture** to an inbox, and presets that new notes
   start from.
-- **Tabs, a side panel** (outline, labels, backlinks, every note), and a menu
-  on Space that shows what every key does, so nothing has to be memorised.
+- **Tabs, two panes side by side** (two notes, or two places in one), **a
+  side panel** (outline, labels, backlinks, every note), and a menu on Space
+  that shows what every key does, so nothing has to be memorised.
 
 **Working alongside programs and agents**
 
@@ -97,7 +98,7 @@ frames to pictures).
   application layer and command line type-check for Linux; but the window
   has never been built or run on Linux or macOS.
 - **In progress:** fetching Typst packages, PDF export, Jupyter kernels and
-  output shown as it is printed, a terminal pane, and two notes side by side.
+  output shown as it is printed, and a terminal pane.
 - **Not started:** sync between machines, and a terminal frontend.
 
 The [roadmap](#roadmap) has the detail, and [Known limits](#known-limits)
@@ -245,6 +246,9 @@ the menu rather than said beside everything it could be pressed on.
 | Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
 | Backlinks | `Space b` |
 | Tabs | `gt` `gT`, `3gt`, Ctrl-Tab, `Space 1`-`9`, `Space w n` and `Space w p`; `:q` or `Space q` closes one |
+| Two panes | `Ctrl-W v` or `Space w s` splits the window: the note twice, side by side. `:vs name` puts another note beside this one |
+| The other pane | `Ctrl-W w` or `Space w o`; `Ctrl-W h` and `Ctrl-W l` go to the left and the right one. A click does it too |
+| Close a pane | `Ctrl-W c`, `:q` or `Space w c` closes the one with the keys; `Ctrl-W o` closes the other |
 
 In a picker: type to filter, Up/Down (or Ctrl-N/Ctrl-P, Tab) to choose, Enter
 to accept, Esc to leave.
@@ -322,7 +326,37 @@ beside the line you are on; the mouse wheel scrolls them. An error is reported
 under the pages with its line, and the last good pages stay up meanwhile.
 Files it includes or imports are found in the vault, relative to the note.
 Packages (`@preview/...`) work if the Typst command line has already fetched
-them on this machine.
+them on this machine. (While the window is split in two the pages are not
+shown: the second pane has their room.)
+
+**Two notes side by side, or one note twice.** `Ctrl-W v` (or `:vs`, or
+`Space w s`) splits the window into two panes with a hairline between them.
+To begin with both show the note you were in, at the same place: scroll one
+away, and you have two parts of a long note in view at once. `:vs name`
+shows another note beside this one instead.
+
+![One note in two panes, at two places](docs/split.png)
+
+One pane has the keys. Its cursor is the solid one, the status line and the
+side panel speak for it, and its tab is the one marked in the row of tabs;
+the other pane has a hollow cursor, and its tab a fainter mark. `Ctrl-W w`
+gives the keys to the other pane, `Ctrl-W h` and `Ctrl-W l` to the left and
+the right one, and so does a click in it. Whatever opens a note opens it in
+the pane that has the keys: finding one, following a link, going back, `gt`,
+a click in the side panel or on a tab. The other pane stays as it is.
+
+Each pane has its own cursor and its own place, and lays the note out to its
+own width. One note in both panes is one note: what is typed in one is in
+the other as it is typed, and its undo history, marks, registers and search
+are the note's and not a pane's, as a buffer's are in Neovim whatever
+windows show it. The pane without the keys stays on the text it was showing
+when lines are added or taken away above it.
+
+`Ctrl-W c` or `:q` closes the pane that has the keys, and `Ctrl-W o` the
+other one; the notes stay open in their tabs. With one pane `:q` closes the
+tab, as it always did. There are two panes at most, in equal halves. Where
+the window has less than 480 pixels of room for the note, only the pane
+with the keys is shown, and `Ctrl-W w` shows the other.
 
 **Code runs where it stands.** With the cursor in a code block, `Space r r`
 runs it. What it prints is written into the note, in a block marked `output`
@@ -728,7 +762,9 @@ for a word, triple-click for a line, Shift-click to select up to there; then
 Delete or Backspace removes it, and `d`, `c` and `y` work as on any
 selection. Every list and the quick-action menu can be clicked, rows show
 what else can be done with them as buttons, and the wheel scrolls whatever
-it is over. The pointer shows what a press would do: a text cursor over the
+it is over: of two panes, the one under the pointer, whichever has the
+keys. A click in the other pane gives it the keys and puts the cursor
+there. The pointer shows what a press would do: a text cursor over the
 note, a hand over what can be clicked, arrows on the window's edges. Tabs can be clicked, and `Menu` at the end of the status line
 opens the quick actions without a key.
 
@@ -787,6 +823,7 @@ The modal keymap follows Neovim.
 | Undo | `u`, Ctrl-R. Undoes only your own edits, never another writer's |
 | Search | `/` and `?` with live preview and highlighting, where to land (`/word/e`, `/word/+1`), and one search after another (`/a/;/b`); `n N`; `*` `#`, on a word or on what is selected; `:noh` |
 | Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:s/a//gn` to count, and the last one again (`&`, `g&`, `:s`, `:&&`); `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>`; cut short as in Neovim (`:nohl`, `:del`) |
+| Windows | `Ctrl-W v` and `:vs` split, `:vs name` with another note; `Ctrl-W w`, `Ctrl-W Ctrl-W`, `Ctrl-W p` and `Ctrl-W W` go to the other pane, `Ctrl-W h` `l` (or the arrows, or `t` `b`) to the left and right one, `1 Ctrl-W w` to the first; `Ctrl-W c` and `:clo` close the pane, `Ctrl-W q` is `:q`, `Ctrl-W o` and `:on` close the other; `:bd` closes the note's tab |
 
 Where it differs from Neovim on purpose:
 
@@ -807,19 +844,38 @@ Where it differs from Neovim on purpose:
   between diagnostics in Neovim.
 - Only the cursor's line is shown as written; the rest of a selection stays
   as it reads.
+- There are two panes at most, and they are side by side. `Ctrl-W s` and
+  `:sp` split as `Ctrl-W v` and `:vs` do; and a split where there are two
+  panes already closes the one without the keys first.
+- A tab is a note that is open, not an arrangement of windows. There is one
+  row of tabs, and `gt`, `gT` and `:bn` show another of them in the pane
+  that has the keys. `:q` closes that pane, and the tab only when there is
+  one pane.
+- Ctrl-O and Ctrl-I go by one list of places for the window, whichever pane
+  each was in; Neovim keeps a list for each window.
+- A pane that the keys leave is left in Normal mode, and what was selected
+  in it is selected no longer, also where both panes show the one note
+  (Neovim carries a selection across two windows of one buffer).
 
 Not there yet: block selection (Ctrl-V), macros, `gj`/`gk` on wrapped lines
 (they move by whole lines), and confirming each substitution (`:s/a/b/c`
-is refused rather than done unasked).
+is refused rather than done unasked). Of windows: more than two, one above
+another, resizing them and moving them about (`Ctrl-W x`, `r`, `H`, `<`,
+`=`), and `:new`. And each note has its own search, named registers and
+`.`, where Neovim has one of each for every buffer: `n` in a pane repeats
+the last search made in that pane's note. (One note in two panes is one
+note, and has them once.)
 
 `folio-gui --plain` types directly instead of using modes: Ctrl-Z / Ctrl-Y to
 undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
-for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab.
+for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab. Panes are in
+the menu there (`Ctrl-Space w`): split, the other pane, close pane.
 
 Mouse: click to place the cursor, drag to select, tick a checkbox, click
-anything in the side panel, a list or the menu; right-click a misspelled
-word for other spellings, and anywhere else for the menu; wheel to scroll;
-drop a picture to put it in the note.
+anything in the side panel, a list or the menu; click in the other pane to
+give it the keys; right-click a misspelled word for other spellings, and
+anywhere else for the menu; wheel to scroll; drop a picture to put it in
+the note.
 
 ## How it works
 
@@ -882,7 +938,7 @@ drop a picture to put it in the note.
 | `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher. |
 | `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
 | `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
-| `folio-app` | The application without a screen: tabs, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, and a vault's own commands. Also tested by keystrokes, against a real daemon. |
+| `folio-app` | The application without a screen: tabs and panes, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, and a vault's own commands. Also tested by keystrokes, against a real daemon. |
 | `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
 | `folio-cli` | The `folio` binary: runs the daemon, acts as a client, and serves the vault to agents over MCP. |
 
@@ -903,7 +959,14 @@ A terminal frontend would replace only `folio-gui`.
 
 **Editor and window**
 
-- No splits: one note is visible at a time.
+- Two panes at most, side by side, in equal halves: none above another,
+  and no dragging the line between them. The side panel, the status line
+  and the lists (headings, backlinks, labels) are of the note in the pane
+  that has the keys.
+- While the window is split, the pages of a `.typ` note are not shown.
+- In a window with less than 480 pixels of room for the note (before the
+  display's scaling), only the pane that has the keys is shown; the other
+  is still there, and `Ctrl-W w` shows it.
 - The window's own frame is for Windows; elsewhere the system's is used.
   Its button for making the window larger does not offer Windows 11's snap
   layouts when the pointer rests on it (dragging the window to an edge of
@@ -1029,7 +1092,8 @@ A terminal frontend would replace only `folio-gui`.
 - The preview cannot be clicked to go to the source, has no zoom, and there
   is no export to PDF from inside folio (`typst compile note.typ` on the file
   does that).
-- The preview is half the window and only appears when there is room for it.
+- The preview is half the window and only appears when there is room for
+  it, and while the window is not split in two.
 - Typst source is not syntax-highlighted beyond its headings.
 - The first build takes a long while: the compiler is a large dependency.
 - One bundled monospace face (JetBrains Mono, with bold and italic); no
@@ -1089,14 +1153,13 @@ A terminal frontend would replace only `folio-gui`.
 
 1. **Done** - vault engine, daemon, CLI.
 2. **Done** - window and modal editor.
-3. **Done, except splits** - links and backlinks, search across notes, tabs,
-   picker, Space menu.
+3. **Done** - links and backlinks, search across notes, tabs, two panes
+   side by side, picker, Space menu.
 4. **Done** - rendered Markdown, labels, side panel, smart lists, daily notes
    and capture.
 5. **Done** - Typst: math and Typst blocks typeset in place, LaTeX math
    converted, `.typ` notes with a live preview beside them. Still owed:
-   fetching packages, PDF export, click-to-source in the preview, and splits
-   for two notes side by side.
+   fetching packages, PDF export, and click-to-source in the preview.
 6. **Code blocks, in progress.** Done: running blocks by a Python session
    or a plain command, output and pictures written into the note or only
    shown; pictures in notes; line numbers, spell check and correction,

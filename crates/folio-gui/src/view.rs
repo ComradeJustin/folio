@@ -9489,4 +9489,123 @@ mod tests {
         assert_eq!(ui.preview_width, 600.0);
         assert!(ui.other.is_none());
     }
+
+    /// A frame of a workspace, as the window lays one out.
+    fn frame(ui: &mut Ui, fonts: &mut FontSystem, workspace: &mut folio_app::Workspace) {
+        if let Some(scroll) = workspace.take_scroll() {
+            ui.scroll(scroll);
+        }
+        ui.layout(fonts, &mut workspace.view());
+    }
+
+    #[test]
+    fn a_split_workspace_is_laid_out_frame_after_frame_as_its_panes_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        folio_core::Vault::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join("long.md"), editor().text()).unwrap();
+        std::fs::write(dir.path().join("other.md"), "# Other\n\nA second note.\n").unwrap();
+        let session = folio_app::Session::connect(dir.path(), "test").unwrap();
+        let options = folio_app::Options {
+            actor: "test".into(),
+            keymap: Keymap::Modal,
+            waker: Arc::new(|| {}),
+            clipboard: None,
+            own: None,
+        };
+        let mut ws = folio_app::Workspace::open(session, "long.md", options).unwrap();
+        let mut fonts = fonts();
+        let mut ui = window(&mut fonts, 1001, 400, 1.0);
+        let tops = |ui: &Ui| {
+            (
+                ui.pane.top_line,
+                ui.other.as_ref().map(|other| other.top_line),
+            )
+        };
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!((ui.pane.left, ui.pane.right), (0.0, 1001.0));
+
+        // Split: the note in both halves, the keys in the left-hand one.
+        ws.feed("<C-w>v");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!((ui.pane.left, ui.pane.right), (0.0, 500.0));
+        assert_eq!(tops(&ui), (0, Some(0)));
+        // The left-hand pane goes down the note; the other stays.
+        ws.feed("30Gzt");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!(tops(&ui), (29, Some(0)));
+
+        // The keys go to the right-hand pane. Each half of the window goes
+        // on showing what it showed: only which has the keys has changed.
+        ws.feed("<C-w>l");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!((ui.pane.left, ui.pane.right), (501.0, 1001.0));
+        assert_eq!(tops(&ui), (0, Some(29)));
+        assert_eq!(ws.tab().editor.line_col().0, 0);
+
+        // A click in the left-hand pane: it has not got the keys, so that
+        // is what the click is found to be on. It is given them, and in
+        // the frame that follows the same point is a place in its text.
+        let other = ui.other.as_ref().expect("a second pane");
+        let (x, y) = (other.body_left + 40.0, ui.body_top + 100.0);
+        assert_eq!(
+            ui.hit(x, y, ws.tab().editor.rope()),
+            Some(Target::OtherPane)
+        );
+        ws.other_pane();
+        frame(&mut ui, &mut fonts, &mut ws);
+        let Some(Target::Text(pos)) = ui.hit(x, y, ws.tab().editor.rope()) else {
+            panic!("the click is on the text of the pane that now has the keys");
+        };
+        ws.click(Some(pos));
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!(ws.tab().editor.cursor(), pos);
+        let clicked = ws.tab().editor.line_col().0;
+        assert!((29..40).contains(&clicked), "line {clicked}");
+        assert_eq!(ui.pane.left, 0.0);
+        assert_eq!(tops(&ui), (29, Some(0)), "the click moved neither view");
+
+        // The wheel over the right-hand pane moves that pane. The keys
+        // stay where they are, and so does the pane that has them.
+        let over = ui
+            .other
+            .as_ref()
+            .map_or(0.0, |other| other.body_left + 40.0);
+        assert!(ui.over_other(over));
+        ui.scroll_other(&mut fonts, &mut ws.view(), 12.0);
+        let (mine, theirs) = tops(&ui);
+        let theirs = theirs.expect("a second pane");
+        assert!(mine == 29 && (4..12).contains(&theirs), "{mine} {theirs}");
+        assert_eq!(ws.tab().editor.line_col().0, clicked);
+        ui.scroll_by(&mut fonts, &mut ws.view(), -6.0);
+        assert!(ui.pane.top_line < 29);
+        assert_eq!(tops(&ui).1, Some(theirs));
+
+        // A line typed in above what the other pane shows: that pane goes
+        // on showing what it showed, a line further down the note.
+        ws.feed("ggOa new line<Esc>");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!(tops(&ui), (0, Some(theirs + 1)));
+
+        // Another note beside this one: it has the left-hand half and the
+        // keys, and the note that was there is on the right, where the
+        // pane with the keys was in it.
+        ws.feed("20Gzt");
+        frame(&mut ui, &mut fonts, &mut ws);
+        ws.feed(":vs other<CR>");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!(ui.pane.lines[0].text, "# Other");
+        let other = ui.other.as_ref().expect("a second pane");
+        assert!(other.lines[0].text.starts_with("line 19 "));
+        assert_eq!(other.top_line, 19);
+
+        // The pane with the keys is closed: the other has all the room,
+        // and is where it was.
+        ws.feed("<C-w>c");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert!(ui.other.is_none());
+        assert_eq!((ui.pane.left, ui.pane.right), (0.0, 1001.0));
+        assert_eq!(ui.pane.top_line, 19);
+        assert!(ui.pane.lines[0].text.starts_with("line 19 "));
+        ws.shutdown();
+    }
 }

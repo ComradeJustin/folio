@@ -1157,16 +1157,26 @@ impl Workspace {
         self.tab_mut().editor.set_cursor(cursor);
     }
 
-    /// Whether the note being shown has been sent to have its code looked
-    /// over and what was found has yet to come back.
-    pub fn is_checking(&self) -> bool {
-        let tab = self.tab();
-        self.settings.checking && tab.asked.is_some() && tab.checked != tab.asked
+    /// The notes being shown: the one in the pane with the keys, and the
+    /// other pane's where there are two panes and it is another note.
+    fn in_view(&self) -> impl Iterator<Item = &Tab> {
+        let beside = self.other_tab().filter(|index| *index != self.active);
+        [Some(self.active), beside]
+            .into_iter()
+            .flatten()
+            .map(|index| &self.tabs[index])
     }
 
-    /// Whether code is running in the note being shown.
+    /// Whether a note being shown has been sent to have its code looked
+    /// over and what was found has yet to come back.
+    pub fn is_checking(&self) -> bool {
+        let waiting = |tab: &Tab| tab.asked.is_some() && tab.checked != tab.asked;
+        self.settings.checking && self.in_view().any(waiting)
+    }
+
+    /// Whether code is running in a note being shown.
     pub fn is_running(&self) -> bool {
-        self.tab().running.is_some()
+        self.in_view().any(|tab| tab.running.is_some())
     }
 
     /// Run the code block at an anchor in a tab's note, and after it the
