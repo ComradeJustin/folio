@@ -4380,6 +4380,13 @@ impl Ui {
             made,
         );
         if !(self.agent_said.as_ref()).is_some_and(|said| said.key == key) {
+            // (Another conversation than the one laid out last is shown
+            // from its end, not from as far back as that one was scrolled.
+            // Each counts up from a number of its own, far from any other.)
+            let another = |said: &Said| said.key.0 >> 32 != key.0 >> 32;
+            if self.agent_said.as_ref().is_some_and(another) {
+                self.agent_scroll = 0.0;
+            }
             let (lines, marks, pictures) = self.said_lines(talk, line_px);
             let mut buffer = Buffer::new(fonts, metrics);
             let wrap = Wrap::WordOrGlyph;

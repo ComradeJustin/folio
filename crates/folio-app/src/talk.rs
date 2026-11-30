@@ -101,7 +101,11 @@ pub struct Talk {
     pub hidden: bool,
     pub status: Status,
     pub asking: Option<Asking>,
-    /// Goes up whenever there is something new to show.
+    /// Goes up whenever there is something new to show. Each conversation
+    /// counts up from a number of its own, and again from another when it
+    /// is shown after another conversation was: its upper half says which
+    /// showing of which conversation this is, and its lower half how far
+    /// that has got.
     pub version: u64,
     pub(crate) link: Option<Agent>,
     /// What was said before the agent was ready to hear it.
@@ -267,6 +271,7 @@ impl Talk {
         self.link = Some(link);
         self.status = Status::Starting;
         self.settings.clear();
+        self.plan.clear();
         self.since = self.entries.len();
         self.version += 1;
     }
