@@ -905,8 +905,11 @@ pub struct Ui {
     overlay_quads: Vec<Quad>,
     overlay_images: Vec<Image>,
     overlay_text: Vec<(Buffer, Placed)>,
-    /// A change of view asked for by a command, applied at the next layout.
+    /// A change of view asked for by a command, applied at the next layout;
+    /// and how far a command has asked the view to move, in pixels down.
+    /// Both are asked of the pane that has the keys when it is laid out.
     pending_scroll: Option<Scroll>,
+    pending_lines: f32,
     /// Whether lines are numbered down the side, and how.
     numbers: Numbers,
     /// How many words the note has, for the note and revision counted.
@@ -1014,6 +1017,7 @@ impl Ui {
             overlay_images: Vec::new(),
             overlay_text: Vec::new(),
             pending_scroll: None,
+            pending_lines: 0.0,
             numbers: Numbers::Off,
             counted: None,
             running: None,
@@ -1084,7 +1088,7 @@ impl Ui {
             // By so many lines of text, as the wheel does it; and as with
             // the wheel, what is asked for twice before a frame is drawn
             // is gone twice as far.
-            Scroll::Lines(delta) => self.pane.wheel += delta as f32 * self.line_px(),
+            Scroll::Lines(delta) => self.pending_lines += delta as f32 * self.line_px(),
             _ => self.pending_scroll = Some(scroll),
         }
     }
@@ -1680,6 +1684,11 @@ impl Ui {
             (self.pane.left + ((area - self.pane.text_width) / 2.0).max(margin)).round();
         let rows = (self.body_height / line_px).floor().max(1.0) as usize;
 
+        // What a command asked the view to move by is the wheel's to see
+        // to, in the pane the keys are in now.
+        if keys {
+            self.pane.wheel += std::mem::take(&mut self.pending_lines);
+        }
         let last_line = editor.rope().len_lines() - 1;
         // The pane without the keys stays on the text it was showing: if
         // the note has changed since (what is typed in the other pane is
@@ -9541,6 +9550,27 @@ mod tests {
         assert_eq!((ui.pane.left, ui.pane.right), (501.0, 1001.0));
         assert_eq!(tops(&ui), (0, Some(29)));
         assert_eq!(ws.tab().editor.line_col().0, 0);
+        // A view that is asked to move before the frame in which the keys
+        // are seen to have crossed is the view of the pane they are in.
+        ws.feed("<C-w>h<C-e>");
+        frame(&mut ui, &mut fonts, &mut ws);
+        let places = |ui: &Ui| {
+            let other = ui.other.as_ref().expect("a second pane");
+            (
+                ui.pane.left,
+                (ui.pane.top_line, ui.pane.lift),
+                (other.top_line, other.lift),
+            )
+        };
+        let (left, mine, theirs) = places(&ui);
+        assert_eq!((left, theirs), (0.0, (0, 0.0)));
+        assert!(mine > (29, 0.0), "{mine:?}");
+        ws.feed("<C-y>");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!(places(&ui), (0.0, (29, 0.0), (0, 0.0)));
+        ws.feed("<C-w>l");
+        frame(&mut ui, &mut fonts, &mut ws);
+        assert_eq!(places(&ui), (501.0, (0, 0.0), (29, 0.0)));
 
         // A click in the left-hand pane: it has not got the keys, so that
         // is what the click is found to be on. It is given them, and in
