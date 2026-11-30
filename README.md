@@ -966,6 +966,10 @@ A terminal frontend would replace only `folio-gui`.
 - One terminal, along the bottom, a third of the window tall: it cannot be
   made taller, moved, or split. What was on it is not kept when the window
   closes, and the shell is not started again where it was left.
+- Making the window narrower cuts what is on the terminal's screen to the
+  new width: lines are not wrapped again, and what was cut does not come
+  back when the window is made wider. (What a program draws afresh, as a
+  shell does its prompt, is drawn at the new width.)
 - Text is plain, bold, dim, italic, underlined or turned round, in any
   colour. What is struck through or blinking is shown without that, the
   cursor is always a block, and a program cannot name the window or ring a
