@@ -644,6 +644,50 @@ fn an_agent_that_cannot_take_a_session_up_again_starts_one_under_the_old_convers
 }
 
 #[test]
+fn a_session_the_agent_no_longer_has_is_a_new_one_under_the_old_conversation() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, python, &[agent]);
+    // A conversation was kept, in a session that the agent, which can
+    // take sessions up again, has since lost.
+    let talks = dir.path().join(".folio/talks");
+    fs::create_dir_all(&talks).unwrap();
+    let kept = serde_json::json!({
+        "agent": "Fake Agent",
+        "session": "session-lost",
+        "entries": [{ "you": "long ago" }, { "agent": "Indeed." }],
+    });
+    fs::write(talks.join("stand-in.json"), kept.to_string()).unwrap();
+
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aaremember<CR>");
+    wait(&mut ws, "it answers", answered);
+    assert_eq!(
+        spoken(&ws),
+        [
+            "you: long ago",
+            "agent: Indeed.",
+            "note: The agent remembers from here.",
+            "you: remember",
+            "agent: I was told nothing",
+        ]
+    );
+    ws.shutdown();
+    // The session it was given instead is the one asked for the next time.
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aaremember<CR>");
+    wait(&mut ws, "it answers", answered);
+    assert_eq!(
+        spoken(&ws)[5..],
+        ["you: remember", "agent: I was told: remember"]
+    );
+    ws.shutdown();
+}
+
+#[test]
 fn a_new_conversation_puts_the_old_one_away() {
     let Some(python) = python() else {
         return;
