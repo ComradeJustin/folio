@@ -28,6 +28,7 @@ use crate::{
     commands::{self, Bound, COMMANDS, Command, Menu, Pressed},
     extend::{self, Custom},
     folders,
+    page::{Change, Control, Row, Section, SettingsPage, What},
     picker::{Action, Item, Picker, PickerKind, When},
     presets, run,
     session::Session,
@@ -80,6 +81,8 @@ pub enum Overlay {
     Picker(Picker),
     /// A single line to type into.
     Input(InputBox),
+    /// The page of settings, in place of the note.
+    Settings(SettingsPage),
 }
 
 pub struct InputBox {
@@ -343,6 +346,10 @@ pub struct Workspace {
     overlay: Overlay,
     panel: Option<Panel>,
     settings: Settings,
+    /// The settings as they were last read from the vault's file, or
+    /// written to it: what has changed in the file since is someone
+    /// else's doing, and is kept.
+    saved: Settings,
     back: Vec<Location>,
     forward: Vec<Location>,
     /// A change of view the editor asked for, until the frontend takes it.
@@ -386,9 +393,16 @@ pub struct Workspace {
     registry: Option<Registry>,
     /// Whether another vault has been gone to since the frontend last asked.
     vault_changed: bool,
-    /// Whether the list of agents was come to from the settings, to go
-    /// back to them.
-    agents_from_settings: bool,
+    /// Whether the list that is up was come to from the page of settings,
+    /// to go back to it.
+    from_settings: bool,
+    /// The row of the page of settings that was last chosen.
+    settings_at: usize,
+    /// Whether the window is over the whole screen.
+    fullscreen: bool,
+    /// The theme whose colours are being shown: the one chosen, or the one
+    /// being looked at in the list of them.
+    theme_shown: String,
     /// Folders chosen in the system's dialog, on their way back from it.
     browsed: (Sender<PathBuf>, Receiver<PathBuf>),
 }
@@ -416,6 +430,7 @@ impl Workspace {
             overlay: Overlay::None,
             panel: None,
             settings: Settings::default(),
+            saved: Settings::default(),
             back: Vec::new(),
             forward: Vec::new(),
             scroll: None,
@@ -441,12 +456,18 @@ impl Workspace {
             customs: channel(),
             registry: None,
             vault_changed: false,
-            agents_from_settings: false,
+            from_settings: false,
+            settings_at: 0,
+            fullscreen: false,
+            theme_shown: String::new(),
             browsed: channel(),
         };
         // What was switched on and off the last time this vault was open.
-        workspace.settings = Settings::load(workspace.session.root());
+        let (settings, unread) = Settings::read(workspace.session.root());
+        workspace.saved = settings.clone();
+        workspace.settings = settings;
         workspace.colours = theme::load(workspace.session.root(), &workspace.settings.theme);
+        workspace.theme_shown = workspace.settings.theme.clone();
         if workspace.settings.panel {
             workspace.panel = Some(workspace.fresh_panel());
         }
@@ -467,6 +488,10 @@ impl Workspace {
         }
         workspace.tabs.push(tab);
         workspace.opened(0);
+        // What could not be read of the settings is as usual, and said.
+        if let Some(unread) = unread {
+            workspace.message(unread);
+        }
         Ok(workspace)
     }
 
@@ -519,7 +544,14 @@ impl Workspace {
         self.refresh_derived();
         self.speller();
         self.ask_check();
-        let tabs = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
+        self.show_theme();
+        let mut tabs: Vec<String> = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
+        // The page of settings is shown as a tab of its own, after the notes.
+        let mut active = self.active;
+        if matches!(self.overlay, Overlay::Settings(_)) {
+            tabs.push("Settings".to_owned());
+            active = tabs.len() - 1;
+        }
         let connected = self.session.is_connected();
         let tab = &mut self.tabs[self.active];
         let others = marked(tab);
@@ -536,7 +568,7 @@ impl Workspace {
             .map(|problem| problem.message.as_str());
         View {
             tabs,
-            active: self.active,
+            active,
             path: &tab.path,
             editor: &mut tab.editor,
             scroll_top: &mut tab.scroll_top,
@@ -670,6 +702,7 @@ impl Workspace {
             Overlay::Menu(_) => self.menu_key(press),
             Overlay::Picker(_) => self.picker_key(press),
             Overlay::Input(_) => self.input_key(press),
+            Overlay::Settings(_) => self.settings_key(press),
             Overlay::None => match self
                 .completion_key(press)
                 .or_else(|| self.take_back_correction(press))
@@ -712,12 +745,14 @@ impl Workspace {
             return;
         }
         match &mut self.overlay {
+            // (A question has nothing typed into it.)
+            Overlay::Picker(picker) if picker.kind == PickerKind::Confirm => {}
             Overlay::Picker(picker) => {
                 picker.query.extend(clean());
                 self.picker_changed();
             }
             Overlay::Input(input) => input.text.extend(clean()),
-            Overlay::Menu(_) => {}
+            Overlay::Menu(_) | Overlay::Settings(_) => {}
             Overlay::None => {
                 self.tab_mut().editor.insert_text(text);
                 self.after_editor(None);
@@ -731,11 +766,29 @@ impl Workspace {
     pub fn click(&mut self, pos: Option<usize>) {
         self.pump();
         if !matches!(self.overlay, Overlay::None) {
-            self.overlay = Overlay::None;
+            self.leave_overlay();
         } else if let Some(pos) = pos {
             self.tab_mut().editor.set_cursor(pos);
             // The keys are for the note again.
             self.focus_agent(false);
+            // (And what was being suggested was for somewhere else.)
+            self.refresh_completion();
+        }
+    }
+
+    /// Put away whatever is up over the note. A list that was come to from
+    /// the page of settings goes back to that page.
+    fn leave_overlay(&mut self) {
+        let of_settings = |kind: PickerKind| {
+            use PickerKind::{Agents, DefaultPreset, Fonts, Themes, Vaults};
+            matches!(kind, Themes | Fonts | Agents | DefaultPreset | Vaults)
+        };
+        let back = self.from_settings
+            && matches!(&self.overlay, Overlay::Picker(picker) if of_settings(picker.kind));
+        self.overlay = Overlay::None;
+        self.from_settings = false;
+        if back {
+            self.open_settings();
         }
     }
 
@@ -771,6 +824,7 @@ impl Workspace {
         self.remember_here();
         self.place_cursor(|editor| editor.jump_to(line, 0));
         self.scroll = Some(Scroll::Top);
+        self.refresh_completion();
     }
 
     /// Show a note, as choosing it in a list does.
@@ -779,6 +833,7 @@ impl Workspace {
         self.overlay = Overlay::None;
         self.remember_here();
         self.open_note(path, at);
+        self.refresh_completion();
         self.refresh_panel();
     }
 
@@ -1340,6 +1395,14 @@ impl Workspace {
     /// A key while suggestions are showing: one that chooses among them is
     /// taken here, and any other goes on to the editor as usual.
     fn completion_key(&mut self, press: KeyPress) -> Option<Flow> {
+        // What is on offer is for where the cursor was when it was offered.
+        // If the cursor has been put somewhere else since (by the pointer,
+        // say), there is nothing on offer there.
+        let (line, column) = self.tab().editor.line_col();
+        let stale = |offered: &Completion| offered.line != line || column < offered.start;
+        if self.completion.as_ref().is_some_and(stale) {
+            self.completion = None;
+        }
         let completion = self.completion.as_mut()?;
         let count = completion.items.len();
         match (press.key, press.ctrl) {
@@ -1902,8 +1965,8 @@ impl Workspace {
                 talk.focused = false;
             }
             (Key::Char('w'), true) => {
-                let kept = talk.input.trim_end().rfind(char::is_whitespace);
-                talk.input.truncate(kept.map_or(0, |space| space + 1));
+                let kept = folio_editor::before_last_word(&talk.input);
+                talk.input.truncate(kept);
             }
             (Key::Char(c), false) if !press.alt => talk.input.push(c),
             _ => {}
@@ -2046,9 +2109,17 @@ impl Workspace {
 
     /// Keep the settings for the next session. Failing to is not worth
     /// interrupting anyone for: the setting still holds for this one.
-    fn save_settings(&self) {
-        if let Err(e) = self.settings.save(self.session.root()) {
-            tracing::warn!("could not save settings: {e}");
+    ///
+    /// What has been changed in the file meanwhile, by hand or by another
+    /// window on the vault, is kept: only what was changed here is written
+    /// over it.
+    fn save_settings(&mut self) {
+        match self.settings.save_over(self.session.root(), &self.saved) {
+            Ok(now) => {
+                self.saved = now.clone();
+                self.settings = now;
+            }
+            Err(e) => tracing::warn!("could not save settings: {e}"),
         }
     }
 
@@ -2212,6 +2283,11 @@ impl Workspace {
         self.remember_vault();
         for tab in &self.tabs {
             tab.watcher.abort();
+            // What its code was running does not outlive the window, or go
+            // on in a vault that has been left.
+            if let Some(running) = &tab.running {
+                running.handle.stop();
+            }
         }
         self.session.shutdown();
     }
@@ -2273,6 +2349,7 @@ impl Workspace {
         // the latest.
         self.remember_vault();
         next.fonts = std::mem::take(&mut self.fonts);
+        next.fullscreen = self.fullscreen;
         next.registry = self.registry.take();
         next.remember_vault();
         next.vault_changed = true;
@@ -2290,6 +2367,14 @@ impl Workspace {
         };
         if !new && !root.is_dir() {
             return self.message(format!("No folder {}", root.display()));
+        }
+        // The folder all of someone's files are in is where the path that
+        // is typed starts from, not a folder of notes; nor is a whole disk.
+        if !vaults::could_hold_notes(&root, vaults::home().as_deref()) {
+            return self.message(format!(
+                "{} is not a folder of notes: name one in it",
+                root.display()
+            ));
         }
         self.switch_vault(&root);
     }
@@ -2401,6 +2486,8 @@ impl Workspace {
     }
 
     fn run(&mut self, command: Command) -> Flow {
+        // (A list that a command opens was not come to from the settings.)
+        self.from_settings = false;
         match command {
             Command::Quit => return Flow::Quit,
             Command::CloseTab => return self.close_tab(),
@@ -2483,7 +2570,6 @@ impl Workspace {
                 None => self.message("No agent running"),
             },
             Command::ChooseAgent => {
-                self.agents_from_settings = false;
                 self.open_picker(PickerKind::Agents);
             }
             Command::ChooseModel => {
@@ -2646,7 +2732,8 @@ impl Workspace {
                 self.new_in = None;
                 self.open_picker(PickerKind::Presets);
             }
-            Command::Settings => self.open_picker(PickerKind::Settings),
+            Command::Settings => self.open_settings(),
+            Command::ToggleFullscreen => self.fullscreen = !self.fullscreen,
             Command::SearchNotes => self.open_picker(PickerKind::Search),
             Command::Outline => self.open_picker(PickerKind::Outline),
             Command::Labels => self.open_picker(PickerKind::Labels),
@@ -3077,11 +3164,7 @@ impl Workspace {
             }
             (Key::Char('u'), true) => input.text.clear(),
             (Key::Char('w'), true) => {
-                let kept = input
-                    .text
-                    .trim_end()
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |space| space + 1);
+                let kept = folio_editor::before_last_word(&input.text);
                 input.text.truncate(kept);
             }
             (Key::Char(c), false) if !press.alt => input.text.push(c),
@@ -3139,7 +3222,17 @@ impl Workspace {
                 Err(e) => return self.message(format!("{e:#}")),
             },
             PickerKind::Presets => self.preset_items(),
-            PickerKind::Settings => self.settings_items(),
+            PickerKind::DefaultPreset => {
+                let usual = &self.settings.preset;
+                let presets = presets::all(self.session.root()).into_iter();
+                presets
+                    .map(|preset| {
+                        let on = preset.name == *usual;
+                        let action = Action::SetPreset(preset.name.clone());
+                        Item::new(preset.name, preset.about, action).checked(on)
+                    })
+                    .collect()
+            }
             PickerKind::Fonts => self.font_items(),
             PickerKind::Commands => {
                 // Those that come with folio, then the vault's own, each
@@ -3171,11 +3264,11 @@ impl Workspace {
                 let names = theme::names(self.session.root()).into_iter();
                 names
                     .map(|name| {
-                        let about = match name.as_str() {
-                            "dark" | "light" => "",
-                            _ => "this vault's",
+                        let about = match theme::preset(&name) {
+                            Some(_) => "",
+                            None => "this vault's",
                         };
-                        Item::new(name.clone(), about, Action::SetTheme(name.clone()))
+                        Item::new(theme::label(&name), about, Action::SetTheme(name.clone()))
                             .checked(name == *current)
                     })
                     .collect()
@@ -3329,9 +3422,35 @@ impl Workspace {
         let Overlay::Picker(picker) = &mut self.overlay else {
             return Flow::Continue;
         };
+        // A question is answered, not searched: `y` is its first answer and
+        // `n` its last, and nothing else that is typed narrows the answers
+        // down to the one that was not meant.
+        if picker.kind == PickerKind::Confirm {
+            match (press.key, press.ctrl) {
+                (Key::Char('y' | 'Y'), false) => {
+                    picker.selected = 0;
+                    return self.accept_picker();
+                }
+                (Key::Char('n' | 'N'), false) => {
+                    picker.selected = picker.items.len().saturating_sub(1);
+                    return self.accept_picker();
+                }
+                (Key::Char('j'), false) => picker.move_selection(1),
+                (Key::Char('k'), false) => picker.move_selection(-1),
+                _ => {}
+            }
+            if matches!(press.key, Key::Char(_) | Key::Backspace)
+                && !matches!(
+                    (press.key, press.ctrl),
+                    (Key::Char('[' | 'c' | 'n' | 'p'), true)
+                )
+            {
+                return Flow::Continue;
+            }
+        }
         let mut changed = false;
         match (press.key, press.ctrl) {
-            (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.overlay = Overlay::None,
+            (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.leave_overlay(),
             (Key::Enter, _) => return self.accept_picker(),
             (Key::Delete, _) if picker.kind == PickerKind::Vaults => {
                 return self.press_button("forget");
@@ -3340,8 +3459,6 @@ impl Workspace {
             (Key::Char('r'), true) => return self.press_button("rename"),
             (Key::Char('t'), true) => return self.press_button("move"),
             (Key::Char('e'), true) => return self.press_button("edit"),
-            (Key::Left, _) => return self.press_button("smaller"),
-            (Key::Right, _) => return self.press_button("larger"),
             (Key::Up, _) | (Key::Char('p' | 'k'), true) => picker.move_selection(-1),
             (Key::Tab, _) if press.shift => picker.move_selection(-1),
             (Key::Down | Key::Tab, _) | (Key::Char('n' | 'j'), true) => picker.move_selection(1),
@@ -3351,11 +3468,7 @@ impl Workspace {
                 picker.query.clear();
             }
             (Key::Char('w'), true) => {
-                let kept = picker
-                    .query
-                    .trim_end()
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |space| space + 1);
+                let kept = folio_editor::before_last_word(&picker.query);
                 changed = kept != picker.query.len();
                 picker.query.truncate(kept);
             }
@@ -3501,7 +3614,12 @@ impl Workspace {
     pub fn show_tab(&mut self, index: usize) {
         self.pump();
         if index < self.tabs.len() {
+            // (From the page of settings, a tab is somewhere else to be.)
+            if matches!(self.overlay, Overlay::Settings(_)) {
+                self.overlay = Overlay::None;
+            }
             self.active = index;
+            self.refresh_completion();
             self.refresh_panel();
         }
     }
@@ -3536,16 +3654,7 @@ impl Workspace {
     /// was chosen in, which some choices put back up.
     fn act(&mut self, action: Action, mut picker: Picker) -> Flow {
         match action {
-            Action::Run(command) => {
-                let flow = self.run(command);
-                // Settings are often changed several at a time: stay there,
-                // showing them as they now are.
-                if picker.kind == PickerKind::Settings && matches!(self.overlay, Overlay::None) {
-                    picker.replace_source(self.settings_items());
-                    self.overlay = Overlay::Picker(picker);
-                }
-                return flow;
-            }
+            Action::Run(command) => return self.run(command),
             Action::Create { path } => {
                 self.remember_here();
                 self.open_note(&path, None);
@@ -3584,10 +3693,7 @@ impl Workspace {
                     self.overlay = Overlay::Picker(picker);
                 }
             }
-            Action::OpenPicker(kind) => {
-                self.agents_from_settings = picker.kind == PickerKind::Settings;
-                self.open_picker(kind);
-            }
+            Action::OpenPicker(kind) => self.open_picker(kind),
             Action::BrowseVault => {
                 // The dialog is the system's, and is waited for off to one
                 // side: the window goes on working meanwhile.
@@ -3602,7 +3708,15 @@ impl Workspace {
             }
             Action::AgentSetting(id) => self.choose_agent_value(&id),
             Action::SetAgentValue { id, value } => self.set_agent_value(id, value),
-            Action::OpenVault(root) => self.switch_vault(&root),
+            Action::OpenVault(root) => {
+                // One on the list whose folder has gone is not made again
+                // by being chosen: it is still listed, to be forgotten.
+                if !root.is_dir() {
+                    self.open_picker(PickerKind::Vaults);
+                    return self.say(format!("{} is not there any more", root.display()));
+                }
+                self.switch_vault(&root)
+            }
             Action::ForgetVault(root) => {
                 if let Some(registry) = &self.registry {
                     registry.forget(&root);
@@ -3656,8 +3770,13 @@ impl Workspace {
             Action::SetPreset(name) => {
                 self.settings.preset = name;
                 self.save_settings();
-                picker.replace_source(self.preset_items());
-                self.overlay = Overlay::Picker(picker);
+                match picker.kind {
+                    PickerKind::DefaultPreset => self.open_settings(),
+                    _ => {
+                        picker.replace_source(self.preset_items());
+                        self.overlay = Overlay::Picker(picker);
+                    }
+                }
             }
             Action::RenameNote { path } => {
                 self.overlay = Overlay::Input(InputBox {
@@ -3687,14 +3806,7 @@ impl Workspace {
             Action::SetFont(name) => {
                 self.settings.font = name;
                 self.save_settings();
-                self.open_picker(PickerKind::Settings);
-            }
-            Action::Resize(by) => {
-                let size = self.settings.font_size as i32 + by;
-                self.settings.font_size = size.clamp(9, 40) as u32;
-                self.save_settings();
-                picker.replace_source(self.settings_items());
-                self.overlay = Overlay::Picker(picker);
+                self.open_settings();
             }
             Action::Browse(folder) => {
                 self.browsing = folder;
@@ -3758,25 +3870,16 @@ impl Workspace {
             }
             Action::AcceptWord(word) => self.keep_word(&word),
             Action::SetTheme(name) => {
-                self.colours = theme::load(self.session.root(), &name);
                 self.settings.theme = name;
                 self.save_settings();
-                self.open_picker(PickerKind::Settings);
+                self.open_settings();
             }
             Action::Custom(index) => self.run_custom(index),
             Action::SetAgent(name) => {
-                // Another agent is another conversation: the one that was
-                // being talked to is done with.
-                let another = (self.talk.as_ref()).is_some_and(|talk| talk.spec != name);
-                if let Some(talk) = self.talk.take_if(|_| another)
-                    && let Some(link) = &talk.link
-                {
-                    link.stop();
-                }
-                self.settings.agent = name;
-                self.save_settings();
-                match self.agents_from_settings {
-                    true => self.open_picker(PickerKind::Settings),
+                let from_settings = self.from_settings;
+                self.set_agent(name);
+                match from_settings {
+                    true => self.open_settings(),
                     false => self.open_agent(),
                 }
             }
@@ -4101,82 +4204,431 @@ impl Workspace {
             .collect()
     }
 
-    /// What can be switched and chosen, as it stands.
-    fn settings_items(&self) -> Vec<Item> {
+    // ---- the page of settings ------------------------------------------------
+
+    /// Everything that can be switched and chosen, as it stands.
+    fn settings_page(&self) -> SettingsPage {
         let settings = &self.settings;
-        // (Whether a thing is on is said by its mark, and only by that.)
-        let switch = |name: &'static str, on: bool, command: Command| {
-            Item::new(name, "", Action::Run(command)).checked(on)
+        let root = self.session.root();
+        let switch = |what, name, about, on| Row {
+            what,
+            name,
+            about,
+            control: Control::Switch(on),
         };
-        let numbers = match settings.numbers {
-            Numbers::Relative => "relative",
-            _ => "",
+        let value = |what, name, about, now: String| Row {
+            what,
+            name,
+            about,
+            control: Control::Value(now),
         };
         let font = match settings.font.as_str() {
-            "" => "built in",
-            font => font,
+            "" => "Built in".to_owned(),
+            font => font.to_owned(),
         };
-        vec![
-            Item::new("Line numbers", numbers, Action::Run(Command::ToggleNumbers))
-                .checked(settings.numbers != Numbers::Off),
-            switch("Spell check", settings.spelling, Command::ToggleSpelling),
-            switch(
-                "Suggestions",
-                settings.suggestions,
-                Command::ToggleSuggestions,
-            ),
-            switch(
-                "Autocorrect",
-                settings.autocorrect,
-                Command::ToggleAutocorrect,
-            ),
-            switch("Code checking", settings.checking, Command::ToggleChecking),
-            switch(
-                "Keep code output",
-                settings.keep_output,
-                Command::ToggleKeepOutput,
-            ),
-            switch(
-                "Run on open",
-                settings.run_on_open,
-                Command::ToggleRunOnOpen,
-            ),
-            switch(
-                "Rendered Markdown",
-                settings.rendered,
-                Command::ToggleRendered,
-            ),
-            switch("Side panel", settings.panel, Command::TogglePanel),
-            switch("Typst preview", settings.preview, Command::TogglePreview),
-            switch(
-                "Smooth scrolling",
-                settings.smooth_scroll,
-                Command::ToggleSmoothScroll,
-            ),
-            Item::new(
-                "Theme",
-                settings.theme.clone(),
-                Action::OpenPicker(PickerKind::Themes),
-            ),
-            Item::new(
-                "Agent",
-                settings.agent.clone(),
-                Action::OpenPicker(PickerKind::Agents),
-            ),
-            Item::new("Font", font, Action::OpenPicker(PickerKind::Fonts)),
-            Item::new(
-                "Text size",
-                settings.font_size.to_string(),
-                Action::Resize(1),
-            )
-            .button("smaller", Action::Resize(-1))
-            .button("larger", Action::Resize(1)),
-            Item::new(
-                "Default preset",
-                settings.preset.clone(),
-                Action::OpenPicker(PickerKind::Presets),
-            ),
-        ]
+        let numbers = Control::Choice {
+            options: vec!["Off", "On", "Relative"],
+            chosen: match settings.numbers {
+                Numbers::Off => 0,
+                Numbers::On => 1,
+                Numbers::Relative => 2,
+            },
+        };
+        let sections = vec![
+            Section {
+                title: "Appearance",
+                rows: vec![
+                    value(What::Theme, "Theme", "", theme::label(&settings.theme)),
+                    value(What::Font, "Font", "The typeface of the note", font),
+                    Row {
+                        what: What::FontSize,
+                        name: "Text size",
+                        about: "",
+                        control: Control::Number(settings.font_size),
+                    },
+                    Row {
+                        what: What::Numbers,
+                        name: "Line numbers",
+                        about: "Relative counts from the cursor's line",
+                        control: numbers,
+                    },
+                    switch(
+                        What::Rendered,
+                        "Rendered Markdown",
+                        "Markup is hidden, except on the cursor's line",
+                        settings.rendered,
+                    ),
+                    switch(
+                        What::SmoothScroll,
+                        "Smooth scrolling",
+                        "",
+                        settings.smooth_scroll,
+                    ),
+                ],
+            },
+            Section {
+                title: "Window",
+                rows: vec![
+                    switch(What::FullScreen, "Full screen", "F11", self.fullscreen),
+                    switch(
+                        What::Panel,
+                        "Side panel",
+                        "Outline, labels, links and notes, beside the note",
+                        settings.panel,
+                    ),
+                    switch(
+                        What::Preview,
+                        "Typst preview",
+                        "Pages beside a .typ note",
+                        settings.preview,
+                    ),
+                ],
+            },
+            Section {
+                title: "Writing",
+                rows: vec![
+                    switch(What::Spelling, "Spell check", "", settings.spelling),
+                    switch(
+                        What::Autocorrect,
+                        "Autocorrect",
+                        "Only a slip that could be one word alone",
+                        settings.autocorrect,
+                    ),
+                    switch(
+                        What::Suggestions,
+                        "Suggestions",
+                        "Notes, labels, math and code, while typing",
+                        settings.suggestions,
+                    ),
+                    value(
+                        What::Preset,
+                        "New notes start from",
+                        "",
+                        settings.preset.clone(),
+                    ),
+                ],
+            },
+            Section {
+                title: "Code",
+                rows: vec![
+                    switch(
+                        What::Checking,
+                        "Code checking",
+                        "Mistakes are marked as code is written",
+                        settings.checking,
+                    ),
+                    switch(
+                        What::KeepOutput,
+                        "Keep code output",
+                        "Written into the note; otherwise only shown",
+                        settings.keep_output,
+                    ),
+                    switch(
+                        What::RunOnOpen,
+                        "Run on open",
+                        "Opening a note runs the code whose output is only shown",
+                        settings.run_on_open,
+                    ),
+                ],
+            },
+            Section {
+                title: "Agent",
+                rows: vec![value(What::Agent, "Agent", "", settings.agent.clone())],
+            },
+            Section {
+                title: "Vault",
+                rows: vec![Row {
+                    what: What::Vault,
+                    name: "Vault",
+                    about: "These settings are this vault's",
+                    control: Control::Go(vaults::shown(root)),
+                }],
+            },
+        ];
+        let mut page = SettingsPage {
+            vault: vaults::name(root),
+            sections,
+            selected: 0,
+        };
+        page.selected = self.settings_at.min(page.len().saturating_sub(1));
+        page
+    }
+
+    /// Show the page of settings, at the row it was last left at.
+    fn open_settings(&mut self) {
+        self.from_settings = false;
+        self.completion = None;
+        self.overlay = Overlay::Settings(self.settings_page());
+    }
+
+    fn settings_key(&mut self, press: KeyPress) -> Flow {
+        let Overlay::Settings(page) = &mut self.overlay else {
+            return Flow::Continue;
+        };
+        let change = match (press.key, press.ctrl) {
+            (Key::Esc, _) | (Key::Char('[' | 'c'), true) | (Key::Char('q'), false) => {
+                self.overlay = Overlay::None;
+                return Flow::Continue;
+            }
+            // The page is the last of the tabs: the one after it is the
+            // first note, and the one before it the last.
+            (Key::Tab, true) => {
+                self.overlay = Overlay::None;
+                self.active = match press.shift {
+                    true => self.tabs.len() - 1,
+                    false => 0,
+                };
+                return Flow::Continue;
+            }
+            (Key::Up, _) | (Key::Char('k'), false) | (Key::Char('p'), true) => {
+                page.move_selection(-1);
+                None
+            }
+            (Key::Tab, _) if press.shift => {
+                page.move_selection(-1);
+                None
+            }
+            (Key::Down | Key::Tab, _) | (Key::Char('j'), false) | (Key::Char('n'), true) => {
+                page.move_selection(1);
+                None
+            }
+            (Key::Home, _) | (Key::Char('g'), false) => {
+                page.move_selection(isize::MIN / 2);
+                None
+            }
+            (Key::End, _) | (Key::Char('G'), false) => {
+                page.move_selection(isize::MAX / 2);
+                None
+            }
+            (Key::PageUp, _) | (Key::Char('{'), false) => {
+                page.move_section(false);
+                None
+            }
+            (Key::PageDown, _) | (Key::Char('}'), false) => {
+                page.move_section(true);
+                None
+            }
+            (Key::Left, _) | (Key::Char('h' | '-'), false) => Some(Change::Step(-1)),
+            (Key::Right, _) | (Key::Char('l' | '+' | '='), false) => Some(Change::Step(1)),
+            (Key::Enter, _) | (Key::Char(' '), false) => Some(Change::Press),
+            _ => None,
+        };
+        self.settings_at = page.selected;
+        match (change, page.row().map(|row| row.what)) {
+            (Some(change), Some(what)) => self.change_setting(what, change),
+            _ => Flow::Continue,
+        }
+    }
+
+    /// A row of the page of settings was clicked: anywhere on it, or on a
+    /// part of its control (one of a choice's options; the way back or on
+    /// from a value; smaller or larger for a number).
+    pub fn settings_click(&mut self, row: usize, part: Option<usize>) -> Flow {
+        self.pump();
+        let Overlay::Settings(page) = &mut self.overlay else {
+            return Flow::Continue;
+        };
+        let Some(clicked) = page.rows().nth(row) else {
+            return Flow::Continue;
+        };
+        let change = match (&clicked.control, part) {
+            (Control::Choice { .. }, Some(part)) => Some(Change::Pick(part)),
+            (Control::Value(_) | Control::Number(_), Some(0)) => Some(Change::Step(-1)),
+            (Control::Value(_) | Control::Number(_), Some(_)) => Some(Change::Step(1)),
+            (Control::Switch(_) | Control::Value(_) | Control::Go(_), _) => Some(Change::Press),
+            _ => None,
+        };
+        let what = clicked.what;
+        page.selected = row;
+        self.settings_at = row;
+        match change {
+            Some(change) => self.change_setting(what, change),
+            None => Flow::Continue,
+        }
+    }
+
+    /// The pointer is over a row of the page: that is the row chosen.
+    pub fn settings_point(&mut self, row: usize) {
+        if let Overlay::Settings(page) = &mut self.overlay
+            && row < page.len()
+        {
+            page.selected = row;
+            self.settings_at = row;
+        }
+    }
+
+    /// The wheel turned over the page: the row chosen moves.
+    pub fn settings_scroll(&mut self, rows: isize) {
+        if let Overlay::Settings(page) = &mut self.overlay {
+            page.move_selection(rows);
+            self.settings_at = page.selected;
+        }
+    }
+
+    /// Whether the window is to be over the whole screen.
+    pub fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// Say whether the window is over the whole screen, as the window
+    /// itself knows it.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        if self.fullscreen != on {
+            self.fullscreen = on;
+            self.remake_settings();
+        }
+    }
+
+    /// Put the window over the whole screen, or back as it was, whatever
+    /// is up at the time.
+    pub fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        self.remake_settings();
+    }
+
+    /// The page of settings, if it is up, as the settings now are.
+    fn remake_settings(&mut self) {
+        if matches!(self.overlay, Overlay::Settings(_)) {
+            self.overlay = Overlay::Settings(self.settings_page());
+        }
+    }
+
+    /// Do what was asked of a row of the page of settings, and show the
+    /// page as the settings then are.
+    fn change_setting(&mut self, what: What, change: Change) -> Flow {
+        // Which of several is `by` on from the one it is now, going round.
+        fn stepped<T: PartialEq + Clone>(all: &[T], now: &T, by: i32) -> Option<T> {
+            let count = all.len() as i32;
+            if count == 0 {
+                return None;
+            }
+            let at = all.iter().position(|one| one == now).unwrap_or(0) as i32;
+            Some(all[(at + by).rem_euclid(count) as usize].clone())
+        }
+        let mut flow = Flow::Continue;
+        match (what, change) {
+            (What::Theme, Change::Step(by)) => {
+                let names = theme::names(self.session.root());
+                if let Some(name) = stepped(&names, &self.settings.theme, by) {
+                    self.settings.theme = name;
+                    self.save_settings();
+                }
+            }
+            (What::Theme, _) => return self.list_for_setting(PickerKind::Themes),
+            (What::Font, Change::Step(by)) => {
+                let mut fonts = vec![String::new()];
+                fonts.extend(self.fonts.iter().cloned());
+                if let Some(font) = stepped(&fonts, &self.settings.font, by) {
+                    self.settings.font = font;
+                    self.save_settings();
+                }
+            }
+            (What::Font, _) => return self.list_for_setting(PickerKind::Fonts),
+            (What::FontSize, Change::Step(by)) => {
+                let size = self.settings.font_size as i32 + by;
+                self.settings.font_size = size.clamp(9, 40) as u32;
+                self.save_settings();
+            }
+            (What::FontSize, _) => {}
+            (What::Numbers, change) => {
+                let all = [Numbers::Off, Numbers::On, Numbers::Relative];
+                let next = match change {
+                    Change::Press => stepped(&all, &self.settings.numbers, 1),
+                    Change::Step(by) => {
+                        let at = all.iter().position(|one| *one == self.settings.numbers);
+                        let to = at.unwrap_or(0) as i32 + by;
+                        all.get(to.clamp(0, 2) as usize).copied()
+                    }
+                    Change::Pick(at) => all.get(at).copied(),
+                };
+                if let Some(next) = next {
+                    self.settings.numbers = next;
+                    self.save_settings();
+                }
+            }
+            (What::Preset, Change::Step(by)) => {
+                let all: Vec<String> = (presets::all(self.session.root()).into_iter())
+                    .map(|preset| preset.name)
+                    .collect();
+                if let Some(preset) = stepped(&all, &self.settings.preset, by) {
+                    self.settings.preset = preset;
+                    self.save_settings();
+                }
+            }
+            (What::Preset, _) => return self.list_for_setting(PickerKind::DefaultPreset),
+            // (Another agent is the end of the conversation with this one,
+            // so it is chosen from the list, not gone past on the way.)
+            (What::Agent, _) => return self.list_for_setting(PickerKind::Agents),
+            (What::Vault, Change::Press) => return self.list_for_setting(PickerKind::Vaults),
+            (What::Vault, _) => {}
+            // A switch goes over when it is pressed. Left puts it off and
+            // Right puts it on, whichever it was.
+            (switch, change) => {
+                let settings = &self.settings;
+                let (on, command) = match switch {
+                    What::FullScreen => (self.fullscreen, Command::ToggleFullscreen),
+                    What::Rendered => (settings.rendered, Command::ToggleRendered),
+                    What::SmoothScroll => (settings.smooth_scroll, Command::ToggleSmoothScroll),
+                    What::Panel => (settings.panel, Command::TogglePanel),
+                    What::Preview => (settings.preview, Command::TogglePreview),
+                    What::Spelling => (settings.spelling, Command::ToggleSpelling),
+                    What::Autocorrect => (settings.autocorrect, Command::ToggleAutocorrect),
+                    What::Suggestions => (settings.suggestions, Command::ToggleSuggestions),
+                    What::Checking => (settings.checking, Command::ToggleChecking),
+                    What::KeepOutput => (settings.keep_output, Command::ToggleKeepOutput),
+                    _ => (settings.run_on_open, Command::ToggleRunOnOpen),
+                };
+                let goes = match change {
+                    Change::Step(by) => on != (by > 0),
+                    Change::Press | Change::Pick(_) => true,
+                };
+                if goes {
+                    flow = self.run(command);
+                }
+            }
+        }
+        self.overlay = Overlay::Settings(self.settings_page());
+        flow
+    }
+
+    /// Put up a list of what a setting could be, with the page to come
+    /// back to when one has been chosen, or none.
+    fn list_for_setting(&mut self, kind: PickerKind) -> Flow {
+        self.open_picker(kind);
+        self.from_settings = matches!(self.overlay, Overlay::Picker(_));
+        Flow::Continue
+    }
+
+    /// Have another agent be the one that is talked to. Another agent is
+    /// another conversation: the one that was being talked to is done with.
+    fn set_agent(&mut self, name: String) {
+        let another = (self.talk.as_ref()).is_some_and(|talk| talk.spec != name);
+        if let Some(talk) = self.talk.take_if(|_| another)
+            && let Some(link) = &talk.link
+        {
+            link.stop();
+        }
+        self.settings.agent = name;
+        self.save_settings();
+    }
+
+    /// Show the colours of the theme that is chosen; or, while the list of
+    /// themes is up, of the one that is being looked at there.
+    fn show_theme(&mut self) {
+        let looked_at = match &self.overlay {
+            Overlay::Picker(picker) if picker.kind == PickerKind::Themes => {
+                match picker.selected_action() {
+                    Some(Action::SetTheme(name)) => Some(name.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let wanted = looked_at.unwrap_or_else(|| self.settings.theme.clone());
+        if self.theme_shown != wanted {
+            self.colours = theme::load(self.session.root(), &wanted);
+            self.theme_shown = wanted;
+        }
     }
 
     /// The typefaces to choose from, the one in use marked.
@@ -4308,26 +4760,40 @@ impl Workspace {
             return self.message(format!("Could not delete {path}: {e:#}"));
         }
         // A tab cannot go on showing a note that is gone; and there is
-        // always a tab, so the last one turns to the inbox.
+        // always a tab, so the last one turns to the inbox. The vault is
+        // asked for that, not the tabs: the tab there is may be the inbox
+        // itself, and then it is a new inbox that is wanted.
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
             if self.tabs.len() == 1 {
-                self.open_note(INBOX, None);
+                match self.session.open(INBOX, self.template_for(INBOX, None)) {
+                    Ok((note, created)) => {
+                        let mut tab = self.new_tab(note);
+                        // (A new note is for writing in.)
+                        if created {
+                            tab.editor.start_typing_at_end();
+                        }
+                        self.tabs.push(tab);
+                    }
+                    Err(e) => {
+                        return self.message(format!(
+                            "Deleted {path}, but could not open another note: {e:#}"
+                        ));
+                    }
+                }
             }
-            let index = self
-                .tabs
-                .iter()
-                .position(|tab| tab.path == path)
-                .unwrap_or(index);
             let tab = self.tabs.remove(index);
             tab.watcher.abort();
             if let Some(running) = &tab.running {
                 running.handle.stop();
             }
             self.session.close(tab.note);
-            self.active = self.active.min(self.tabs.len() - 1);
+            // The tab that was being shown still is; or, if that was the
+            // one that went, the one that has taken its place.
             if self.active > index {
                 self.active -= 1;
             }
+            self.active = self.active.min(self.tabs.len() - 1);
+            self.completion = None;
         }
         self.message(format!("Deleted {path} (kept in trash)"));
     }

@@ -70,6 +70,8 @@ pub enum Command {
     ClearHighlight,
     AllCommands,
     Settings,
+    /// The window over the whole screen, or back as it was.
+    ToggleFullscreen,
     Quit,
 }
 
@@ -188,6 +190,7 @@ impl Command {
             Command::ClearHighlight => Icon::Eraser,
             Command::AllCommands => Icon::List,
             Command::Settings => Icon::Gear,
+            Command::ToggleFullscreen => Icon::Window,
             Command::Quit => Icon::Quit,
         }
     }
@@ -336,6 +339,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         "wp",
         "Window: previous tab",
         "gT, Ctrl-Shift-Tab",
+    ),
+    info(
+        Command::ToggleFullscreen,
+        "wf",
+        "Window: full screen",
+        "F11",
     ),
     info(Command::Save, "ww", "Window: save", ":w"),
     info(Command::Quit, "wq", "Window: quit", ":qa"),

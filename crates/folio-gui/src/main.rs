@@ -1,3 +1,8 @@
+// A window, not a program of the terminal: started from a shortcut or by
+// name, it brings no console up with it. (Started from a terminal, what it
+// has to say is still said there: see `console`.)
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! `folio-gui`: the window.
 //!
 //! `folio-gui` by itself opens the vault that was open last, at the note
@@ -12,7 +17,9 @@
 //! menu can be drawn too, and the keys are really typed into the vault.
 
 mod app;
+mod console;
 mod gfx;
+mod icon;
 mod scene;
 mod view;
 
@@ -88,9 +95,21 @@ struct Args {
     /// Open the window without giving it keyboard focus.
     #[arg(long, hide = true)]
     no_focus: bool,
+
+    /// Leave the window's title bar and buttons to the system.
+    #[arg(long)]
+    system_frame: bool,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
+    console::attach();
+    if let Err(error) = run() {
+        console::report(&format!("{error:#}"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     init_logging();
     let args = Args::parse();
     let keymap = if args.plain {
@@ -126,11 +145,15 @@ fn main() -> anyhow::Result<()> {
         // Nowhere has been said to hold notes yet: ask.
         workspace.run_command(Command::Vaults);
     }
+    // The size the window is left at is kept for the next time.
+    let state = vaults::config_dir().map(|folder| folder.join("window"));
     let window = app::Options {
         keys: args.keys,
         exit_after: args.exit_after_ms.map(Duration::from_millis),
         dump_text: args.dump_text,
         no_focus: args.no_focus,
+        system_frame: args.system_frame,
+        state,
     };
     app::run(event_loop, workspace, fonts, window)
 }
@@ -235,12 +258,16 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
     let gpu = runtime.block_on(gfx::Gpu::new(instance, None))?;
     let mut fonts = load_fonts();
     let mut painter = gfx::Painter::new(&gpu, gfx::OFFSCREEN_FORMAT);
+    // A frame is drawn as the window would draw it: with its own bar across
+    // the top, where the window has one.
+    let chrome = (cfg!(windows) && !args.system_frame).then(view::Chrome::default);
 
     if args.live {
         // The real thing, minus the window.
         let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
         let renderer = Renderer::new(Some(&root), || {});
         let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
+        ui.set_chrome(chrome);
         let options = Options {
             actor: args.actor.clone(),
             keymap,
@@ -313,6 +340,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         let folder = args.note.as_deref().and_then(Path::parent);
         let renderer = Renderer::new(folder.filter(|folder| folder.is_dir()), || {});
         let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
+        ui.set_chrome(chrome);
         let typst_math = folio_core::structure::front_matter_value(&editor.text(), "math")
             .is_some_and(|value| value.eq_ignore_ascii_case("typst"));
         let labels = editor.labels();

@@ -36,10 +36,7 @@ impl Editor {
             }
             (Key::Char('w'), true) => {
                 let text = &mut self.prompt.as_mut()?.text;
-                let kept = text
-                    .trim_end()
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |space| space + 1);
+                let kept = crate::text::before_last_word(text);
                 text.truncate(kept);
                 self.prompt_changed();
             }

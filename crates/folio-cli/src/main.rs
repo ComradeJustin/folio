@@ -1,4 +1,8 @@
-//! `folio`: run a vault's daemon, and talk to it from the command line.
+//! `folio`: open the window, run a vault's daemon, and talk to it from the
+//! command line.
+//!
+//! By itself `folio` is the window: it starts `folio-gui`, which opens the
+//! vault that was open last. With a command it is a client of the vault.
 //!
 //! Every editing command is an ordinary client: it holds a replica, applies
 //! its change, and lets the daemon merge it with whatever else is going on.
@@ -42,12 +46,16 @@ struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
 
+    /// What to do. With nothing said, the window is opened.
     #[command(subcommand)]
-    command: Cmd,
+    command: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open the window: at a note, on a folder as a vault, or (with neither)
+    /// where it was left. `folio` by itself does the same.
+    Open { path: Option<PathBuf> },
     /// Turn a directory into a vault.
     Init {
         #[arg(default_value = ".")]
@@ -160,8 +168,14 @@ fn guard(pid: u32) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // By itself, or asked to open something, this is the window.
+    let command = match cli.command {
+        None => return open_window(None, cli.vault.as_deref()),
+        Some(Cmd::Open { path }) => return open_window(path.as_deref(), cli.vault.as_deref()),
+        Some(command) => command,
+    };
 
-    if let Cmd::Init { dir } = &cli.command {
+    if let Cmd::Init { dir } = &command {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("could not create {}", dir.display()))?;
         Vault::init(dir)?;
@@ -172,14 +186,14 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Cmd::Guard { pid } = &cli.command {
+    if let Cmd::Guard { pid } = &command {
         guard(*pid);
         return Ok(());
     }
 
     let root = vault_root(cli.vault.as_deref())?;
-    match cli.command {
-        Cmd::Init { .. } | Cmd::Guard { .. } => unreachable!("handled above"),
+    match command {
+        Cmd::Init { .. } | Cmd::Guard { .. } | Cmd::Open { .. } => unreachable!("handled above"),
         Cmd::Daemon => run_daemon(&root, cli.verbose).await,
         Cmd::Mcp => mcp::serve(root, cli.actor).await,
         command => {
@@ -188,6 +202,32 @@ async fn main() -> anyhow::Result<()> {
             run_client(&client, command).await
         }
     }
+}
+
+/// Start the window and leave it running by itself: the `folio-gui` that is
+/// beside this program, or failing that whichever is found by that name.
+fn open_window(path: Option<&Path>, vault: Option<&Path>) -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let name = format!("folio-gui{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|this| Some(this.parent()?.join(&name)))
+        .filter(|program| program.is_file());
+    let mut window = Command::new(beside.unwrap_or_else(|| PathBuf::from(&name)));
+    if let Some(vault) = vault {
+        window.arg("--vault").arg(vault);
+    }
+    if let Some(path) = path {
+        window.arg(path);
+    }
+    window
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("could not start the window ({name})"))?;
+    Ok(())
 }
 
 fn vault_root(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
@@ -227,7 +267,7 @@ async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
 
 async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
     match command {
-        Cmd::Init { .. } | Cmd::Daemon | Cmd::Mcp | Cmd::Guard { .. } => {
+        Cmd::Init { .. } | Cmd::Daemon | Cmd::Mcp | Cmd::Guard { .. } | Cmd::Open { .. } => {
             unreachable!("handled by main")
         }
         Cmd::Ls => {

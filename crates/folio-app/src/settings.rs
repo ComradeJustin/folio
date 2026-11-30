@@ -140,29 +140,127 @@ impl Settings {
         root.join(SIDECAR_DIR).join("settings.json")
     }
 
+    /// Where a settings file is kept that could not be read in full: as it
+    /// was written, beside the one that is then written over it.
+    fn kept(root: &Path) -> PathBuf {
+        root.join(SIDECAR_DIR).join(UNREADABLE)
+    }
+
     /// The vault's settings, or the defaults where it has none.
     pub fn load(root: &Path) -> Self {
-        let mut settings: Settings = std::fs::read_to_string(Self::file(root))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        Self::read(root).0
+    }
+
+    /// The vault's settings, and what there is to say if its file could
+    /// not all be read. A setting that cannot be read is as usual, and the
+    /// rest are as the file has them: one slip in a file written by hand
+    /// does not undo the whole of it. The file is then copied beside
+    /// itself, as it was, since the next change of a setting writes over
+    /// it.
+    pub fn read(root: &Path) -> (Self, Option<String>) {
+        let Ok(text) = std::fs::read_to_string(Self::file(root)) else {
+            return (Settings::default(), None);
+        };
+        let (mut settings, unread) = Self::parse(&text);
+        let said = unread.map(|unread| {
+            let kept = std::fs::write(Self::kept(root), &text).is_ok();
+            match kept {
+                true => format!("{unread}; the file is kept as {UNREADABLE}"),
+                false => unread,
+            }
+        });
         // An agent's command saved under a name that has since been retired
         // is brought up to date, in the file too.
         let mut renewed = false;
         for spec in &mut settings.agents {
             renewed |= spec.renew();
         }
-        if renewed {
+        if renewed && said.is_none() {
             let _ = settings.save(root);
         }
-        settings
+        (settings, said)
+    }
+
+    /// Settings as a file says them, a setting at a time; and what could
+    /// not be read of it, if anything.
+    fn parse(text: &str) -> (Self, Option<String>) {
+        use serde_json::Value;
+        let written = match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(written)) => written,
+            Ok(_) => {
+                let said = "settings.json is not a list of settings".to_owned();
+                return (Settings::default(), Some(said));
+            }
+            Err(e) => {
+                let said = format!("settings.json could not be read (line {})", e.line());
+                return (Settings::default(), Some(said));
+            }
+        };
+        let Ok(Value::Object(mut read)) = serde_json::to_value(Settings::default()) else {
+            return (Settings::default(), None);
+        };
+        let whole = |read: &serde_json::Map<String, Value>| {
+            serde_json::from_value::<Settings>(Value::Object(read.clone()))
+        };
+        let mut unread: Vec<String> = Vec::new();
+        for (name, value) in written {
+            // (What is not a setting is passed over.)
+            if !read.contains_key(&name) {
+                continue;
+            }
+            let usual = read.insert(name.clone(), value);
+            if whole(&read).is_err() {
+                read.extend(usual.map(|usual| (name.clone(), usual)));
+                unread.push(name);
+            }
+        }
+        let mut settings = whole(&read).unwrap_or_default();
+        // (Text is a size that can be read.)
+        settings.font_size = settings.font_size.clamp(FONT_SIZES.0, FONT_SIZES.1);
+        let said = (!unread.is_empty())
+            .then(|| format!("settings.json: could not read {}", unread.join(", ")));
+        (settings, said)
     }
 
     pub fn save(&self, root: &Path) -> io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         std::fs::write(Self::file(root), text + "\n")
     }
+
+    /// Write these settings, keeping what has been changed in the file
+    /// since `since` was read from it (by hand, or by another window on the
+    /// vault) wherever these settings have not themselves changed from
+    /// `since`. Returns the settings as they then are.
+    pub fn save_over(&self, root: &Path, since: &Settings) -> io::Result<Settings> {
+        use serde_json::Value;
+        let listed = |settings: &Settings| match serde_json::to_value(settings) {
+            Ok(Value::Object(listed)) => listed,
+            _ => serde_json::Map::new(),
+        };
+        let there = Self::file(root).is_file();
+        let in_file = Self::read(root).0;
+        let now = match there && in_file != *since {
+            false => self.clone(),
+            true => {
+                let (ours, was, mut theirs) = (listed(self), listed(since), listed(&in_file));
+                for (name, value) in ours {
+                    if was.get(&name) != Some(&value) {
+                        theirs.insert(name, value);
+                    }
+                }
+                serde_json::from_value(Value::Object(theirs)).unwrap_or_else(|_| self.clone())
+            }
+        };
+        now.save(root)?;
+        Ok(now)
+    }
 }
+
+/// What a settings file that could not be read in full is kept as.
+const UNREADABLE: &str = "settings.unreadable.json";
+
+/// The smallest and the largest that text can be set.
+pub const FONT_SIZES: (u32, u32) = (9, 40);
 
 #[cfg(test)]
 mod tests {
@@ -211,5 +309,96 @@ mod tests {
         std::fs::write(Settings::file(dir.path()), "not json").unwrap();
         assert_eq!(Settings::load(dir.path()), Settings::default());
         assert_eq!(Numbers::Off.next().next().next(), Numbers::Off);
+    }
+
+    #[test]
+    fn one_slip_in_the_file_does_not_undo_the_rest_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SIDECAR_DIR)).unwrap();
+        let (file, kept) = (Settings::file(dir.path()), Settings::kept(dir.path()));
+        let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+
+        // One setting that cannot be read: it is as usual, and the others
+        // are as they were written.
+        let written = r#"{"numbers": "relativ", "spelling": false, "font_size": 500,
+            "keys": {"x": "find-note"}, "run": {"python": "python3.12"}}"#;
+        std::fs::write(&file, written).unwrap();
+        let (settings, said) = Settings::read(dir.path());
+        assert_eq!(settings.numbers, Numbers::On);
+        assert!(!settings.spelling);
+        assert_eq!(settings.keys["x"], "find-note");
+        assert_eq!(settings.run["python"], "python3.12");
+        assert_eq!(settings.font_size, 40, "no larger than text can be");
+        let said = said.expect("what could not be read is said");
+        assert!(
+            said.contains("numbers") && !said.contains("spelling"),
+            "{said}"
+        );
+        // The file is kept as it was written, beside itself; and reading it
+        // has not written over it.
+        assert!(said.contains(UNREADABLE), "{said}");
+        assert_eq!(read(&kept), written);
+        assert_eq!(read(&file), written);
+        // So that when it is written over, as a change of setting does,
+        // what was written by hand is still to be had.
+        settings.save(dir.path()).unwrap();
+        assert!(read(&file).contains("find-note") && read(&kept).contains("relativ"));
+
+        // A file that is not what such a file is at all (a comma too many):
+        // the usual settings, and the file kept the same way.
+        let broken = "{\n  \"spelling\": false,\n  \"keys\": {\"x\": \"find-note\"},\n}\n";
+        std::fs::write(&file, broken).unwrap();
+        let (settings, said) = Settings::read(dir.path());
+        assert_eq!(settings, Settings::default());
+        assert!(said.is_some_and(|said| said.contains("line 4")));
+        assert_eq!(read(&kept), broken);
+
+        // One that reads has nothing said of it.
+        std::fs::write(&file, r#"{"spelling": false, "font_size": 3}"#).unwrap();
+        let (settings, said) = Settings::read(dir.path());
+        assert_eq!((settings.font_size, said), (9, None));
+    }
+
+    #[test]
+    fn what_is_changed_in_the_file_meanwhile_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SIDECAR_DIR)).unwrap();
+        // With no file yet, what is saved is what there is to save.
+        let read = Settings::load(dir.path());
+        let ours = Settings {
+            spelling: false,
+            ..read.clone()
+        };
+        let saved = ours.save_over(dir.path(), &read).unwrap();
+        assert_eq!(saved, ours);
+
+        // Someone else (a hand, another window) chooses a theme and gives a
+        // key away; here, the line numbers are changed. Both are so.
+        let mut theirs = saved.clone();
+        theirs.theme = "nord".to_owned();
+        theirs.keys.insert("x".to_owned(), "find-note".to_owned());
+        theirs.save(dir.path()).unwrap();
+        let ours = Settings {
+            numbers: Numbers::Relative,
+            ..saved.clone()
+        };
+        let now = ours.save_over(dir.path(), &saved).unwrap();
+        assert_eq!(
+            (now.theme.as_str(), now.numbers, now.spelling),
+            ("nord", Numbers::Relative, false)
+        );
+        assert_eq!(now.keys["x"], "find-note");
+        assert_eq!(Settings::load(dir.path()), now);
+
+        // Where both have changed the same thing, what was chosen here is
+        // what was chosen last.
+        let mut theirs = now.clone();
+        theirs.theme = "dracula".to_owned();
+        theirs.save(dir.path()).unwrap();
+        let ours = Settings {
+            theme: "light".to_owned(),
+            ..now.clone()
+        };
+        assert_eq!(ours.save_over(dir.path(), &now).unwrap().theme, "light");
     }
 }

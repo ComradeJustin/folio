@@ -24,7 +24,8 @@ pub enum PickerKind {
     Manage,
     /// What a new note can start from.
     Presets,
-    Settings,
+    /// The same, to say which of them a new note usually starts from.
+    DefaultPreset,
     /// The typefaces there are to show notes in.
     Fonts,
     /// A question to answer before something that cannot be taken back with
@@ -100,8 +101,6 @@ pub(crate) enum Action {
         path: String,
     },
     SetFont(String),
-    /// Make text larger or smaller by this much.
-    Resize(i32),
     /// Show a folder on the page of all notes.
     Browse(String),
     /// Start a note in the folder being shown.
@@ -235,7 +234,6 @@ impl Item {
             | Action::DeleteFolder { .. }
             | Action::ConfirmDeleteFolder { .. } => Icon::Trash,
             Action::SetFont(_) => Icon::Font,
-            Action::Resize(_) => Icon::Size,
             Action::Browse(_) | Action::MoveTo { .. } | Action::RenameFolder { .. } => Icon::Folder,
             Action::NewFolder | Action::AskVault { .. } | Action::BrowseVault => Icon::FolderOpen,
             Action::Restore(_) => Icon::Trash,
@@ -313,7 +311,7 @@ impl Picker {
             PickerKind::Reference => "How to write it",
             PickerKind::Manage => "All notes",
             PickerKind::Presets => "A new note, starting from",
-            PickerKind::Settings => "Settings",
+            PickerKind::DefaultPreset => "New notes start from",
             PickerKind::Fonts => "Font",
             PickerKind::Confirm => "Are you sure?",
             PickerKind::Folders => "Move to",
@@ -344,6 +342,7 @@ impl Picker {
             PickerKind::Presets => "Ctrl-E edit",
             PickerKind::History => "Enter restore   u undoes it",
             PickerKind::Vaults => "Del forget",
+            PickerKind::Confirm => "y yes   n no",
             _ => "",
         }
     }

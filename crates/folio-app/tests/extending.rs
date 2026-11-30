@@ -276,15 +276,45 @@ fn the_colours_of_the_window_are_chosen_in_the_settings() {
     let mut ws = open(&dir, "note.md");
     assert_eq!(ws.view().theme.name, "dark");
 
-    ws.feed("<Space>,theme<CR>");
+    // The theme is the first thing on the page of settings.
+    ws.feed("<Space>,<CR>");
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Themes));
     let names: Vec<String> = rows(&ws).into_iter().map(|(name, _)| name).collect();
-    assert_eq!(names, ["dark", "light", "paper"]);
-    ws.feed("light<CR>");
-    assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Settings));
+    // Those that come with folio, by the names they are known by; then
+    // the vault's own.
+    assert_eq!(
+        names[..4],
+        ["Dark", "Light", "Gruvbox Dark", "Gruvbox Light"]
+    );
+    assert!(names.contains(&"Nord".to_owned()) && names.contains(&"Dracula".to_owned()));
+    assert_eq!(names.last().map(String::as_str), Some("paper"));
+    // The one being looked at is shown before it is chosen, and leaving
+    // without choosing leaves the colours as they were.
+    ws.feed("<Down>");
+    assert!(ws.view().theme.light);
+    assert_eq!(ws.settings().theme, "dark");
+    ws.feed("<Esc>");
+    assert!(matches!(ws.overlay(), Overlay::Settings(_)));
+    assert_eq!(ws.view().theme.name, "dark");
+    ws.feed("<CR><Down><CR>");
+    assert!(matches!(ws.overlay(), Overlay::Settings(_)));
     assert!(ws.view().theme.light && ws.view().theme.set.is_empty());
+    // One that comes with its own colours has them all.
+    ws.feed("<CR>nord<CR>");
+    let view = ws.view();
+    assert_eq!(
+        (view.theme.name.as_str(), view.theme.light),
+        ("nord", false)
+    );
+    assert_eq!(
+        view.theme.set.get("background").map(String::as_str),
+        Some("#2e3440")
+    );
+    // Left and Right on the row go from one to the next without the list.
+    ws.feed("l");
+    assert_eq!(ws.settings().theme, "dracula");
 
-    ws.feed("theme<CR>paper<CR><Esc>");
+    ws.feed("<CR>paper<CR><Esc>");
     let view = ws.view();
     assert_eq!(
         (view.theme.name.as_str(), view.theme.light),

@@ -17,12 +17,13 @@ use winit::{
     event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key as WinitKey, ModifiersState, NamedKey},
-    window::{Window, WindowId},
+    window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId},
 };
 
 use crate::{
     gfx::{Gpu, Painter},
-    view::{Target, Ui},
+    icon,
+    view::{Chrome, Frame, Target, Ui},
 };
 
 pub enum UserEvent {
@@ -43,6 +44,60 @@ pub struct Options {
     /// Open the window without giving it keyboard focus, so that an
     /// automated run does not swallow what the user is typing elsewhere.
     pub no_focus: bool,
+    /// Leave the window's frame (its title bar and buttons) to the system,
+    /// rather than drawing them.
+    pub system_frame: bool,
+    /// Where the size of the window is kept from one time to the next, if
+    /// it is kept anywhere.
+    pub state: Option<PathBuf>,
+}
+
+/// The size the window was left at: in pixels as programs count them,
+/// before the display's scaling, and whether it was as large as could be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Kept {
+    width: f64,
+    height: f64,
+    maximized: bool,
+}
+
+impl Kept {
+    /// What a window is the first time.
+    const USUAL: Kept = Kept {
+        width: 1040.0,
+        height: 760.0,
+        maximized: false,
+    };
+
+    /// The size written in a file, if one is, and is a size a window
+    /// could be.
+    fn read(file: &Path) -> Option<Kept> {
+        let text = std::fs::read_to_string(file).ok()?;
+        let mut parts = text.split_whitespace();
+        let width: f64 = parts.next()?.parse().ok()?;
+        let height: f64 = parts.next()?.parse().ok()?;
+        let maximized = parts.next() == Some("maximized");
+        let fits = (320.0..=16384.0).contains(&width) && (240.0..=16384.0).contains(&height);
+        fits.then_some(Kept {
+            width,
+            height,
+            maximized,
+        })
+    }
+
+    fn write(self, file: &Path) {
+        let how = match self.maximized {
+            true => "maximized",
+            false => "normal",
+        };
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(
+            file,
+            format!("{:.0} {:.0} {how}\n", self.width, self.height),
+        );
+    }
 }
 
 struct Screen {
@@ -51,6 +106,11 @@ struct Screen {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
+    /// Whether the bar across the top, with the window's buttons, is drawn
+    /// here rather than by the system.
+    own_frame: bool,
+    /// What the pointer looks like at present.
+    cursor: CursorIcon,
     // Declared last so that it is dropped after the surface that draws to it.
     window: Arc<Window>,
 }
@@ -68,6 +128,11 @@ struct App {
     clicked: Option<(Instant, usize, u32)>,
     /// What the pointer was over when it last moved.
     hovered: Option<Target>,
+    /// When the bar across the top was last clicked: twice in quick
+    /// succession makes the window as large as it can be, or as it was.
+    bar_clicked: Option<Instant>,
+    /// The size the window is when it is not as large as it can be.
+    kept: Kept,
     proxy: EventLoopProxy<UserEvent>,
     options: Options,
     failure: Option<anyhow::Error>,
@@ -92,20 +157,31 @@ pub fn run(
     fonts: FontSystem,
     options: Options,
 ) -> anyhow::Result<()> {
+    let kept = (options.state.as_deref())
+        .and_then(Kept::read)
+        .unwrap_or(Kept::USUAL);
     let mut app = App {
         workspace,
         fonts,
         screen: None,
         modifiers: ModifiersState::empty(),
-        mouse: (0.0, 0.0),
+        mouse: (-1.0, -1.0),
         pressed: None,
         clicked: None,
         hovered: None,
+        bar_clicked: None,
+        kept,
         proxy: event_loop.create_proxy(),
         options,
         failure: None,
     };
     event_loop.run_app(&mut app)?;
+    // (But not by a window that was only opened to check something.)
+    if let Some(file) = &app.options.state
+        && app.options.exit_after.is_none()
+    {
+        app.kept.write(file);
+    }
 
     if app.options.dump_text {
         print!("{}", app.workspace.tab().editor.text());
@@ -148,10 +224,25 @@ pub fn system_clipboard(root: &Path, note: &str) -> Option<Box<dyn Clipboard>> {
 
 impl App {
     fn create_screen(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Screen> {
+        // On Windows the window draws its own bar and buttons, in its own
+        // colours. Elsewhere the system's frame is what has been tried.
+        let own_frame = cfg!(windows) && !self.options.system_frame;
         let attributes = Window::default_attributes()
             .with_title(title(&self.workspace))
-            .with_inner_size(LogicalSize::new(1040.0, 760.0))
+            .with_inner_size(LogicalSize::new(self.kept.width, self.kept.height))
+            .with_min_inner_size(LogicalSize::new(420.0, 300.0))
+            .with_maximized(self.kept.maximized)
+            .with_decorations(!own_frame)
+            .with_window_icon(Icon::from_rgba(icon::rgba(32), 32, 32).ok())
             .with_active(!self.options.no_focus);
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes
+                // (A window without the system's frame still has its shadow.)
+                .with_undecorated_shadow(own_frame)
+                .with_taskbar_icon(Icon::from_rgba(icon::rgba(64), 64, 64).ok())
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
@@ -206,12 +297,20 @@ impl App {
         );
         // A window's frames follow one another, so its view can glide.
         ui.set_animated(true);
+        if own_frame {
+            ui.set_chrome(Some(Chrome {
+                maximized: window.is_maximized(),
+                fullscreen: false,
+            }));
+        }
         Ok(Screen {
             ui,
             painter,
             surface,
             config,
             gpu,
+            own_frame,
+            cursor: CursorIcon::Default,
             window,
         })
     }
@@ -259,7 +358,97 @@ impl App {
             );
         screen.window.set_ime_allowed(typing);
         screen.window.set_title(&title(&self.workspace));
+        // Over the whole screen, or not, as was last asked for.
+        let whole = self.workspace.fullscreen();
+        if whole != screen.window.fullscreen().is_some() {
+            screen
+                .window
+                .set_fullscreen(whole.then_some(Fullscreen::Borderless(None)));
+        }
+        if screen.own_frame {
+            screen.ui.set_chrome(Some(Chrome {
+                maximized: screen.window.is_maximized(),
+                fullscreen: whole,
+            }));
+        }
         screen.window.request_redraw();
+    }
+
+    /// The edge or corner of the window the pointer is on, where the
+    /// window draws its own frame and so has to be resized by it.
+    fn edge(&self) -> Option<ResizeDirection> {
+        let screen = self.screen.as_ref().filter(|screen| screen.own_frame)?;
+        if screen.window.is_maximized() || screen.window.fullscreen().is_some() {
+            return None;
+        }
+        let scale = screen.window.scale_factor() as f32;
+        let (wide, tall) = (screen.config.width as f32, screen.config.height as f32);
+        let (x, y) = self.mouse;
+        if x < 0.0 || y < 0.0 {
+            return None;
+        }
+        // An edge is thin; a corner reaches some way along both its edges.
+        let (near, far) = (5.0 * scale, 14.0 * scale);
+        let (left, right, top, bottom) = (x < near, x >= wide - near, y < near, y >= tall - near);
+        let (lefts, rights) = (x < far, x >= wide - far);
+        let (tops, bottoms) = (y < far, y >= tall - far);
+        Some(match () {
+            () if (top && lefts) || (left && tops) => ResizeDirection::NorthWest,
+            () if (top && rights) || (right && tops) => ResizeDirection::NorthEast,
+            () if (bottom && lefts) || (left && bottoms) => ResizeDirection::SouthWest,
+            () if (bottom && rights) || (right && bottoms) => ResizeDirection::SouthEast,
+            () if left => ResizeDirection::West,
+            () if right => ResizeDirection::East,
+            () if top => ResizeDirection::North,
+            () if bottom => ResizeDirection::South,
+            () => return None,
+        })
+    }
+
+    /// Show the pointer as what it would do where it is.
+    fn point_with(&mut self, cursor: CursorIcon) {
+        if let Some(screen) = &mut self.screen
+            && screen.cursor != cursor
+        {
+            screen.cursor = cursor;
+            screen.window.set_cursor(cursor);
+        }
+    }
+
+    /// One of the window's own buttons, or the bar they are on, was
+    /// pressed.
+    fn frame_pressed(&mut self, event_loop: &ActiveEventLoop, part: Frame) {
+        let Some(screen) = &self.screen else {
+            return;
+        };
+        let window = screen.window.clone();
+        let larger = |workspace: &mut Workspace| match workspace.fullscreen() {
+            // Out of the whole screen first.
+            true => workspace.toggle_fullscreen(),
+            false => window.set_maximized(!window.is_maximized()),
+        };
+        match part {
+            Frame::Close => event_loop.exit(),
+            Frame::Minimize => window.set_minimized(true),
+            Frame::Maximize => {
+                larger(&mut self.workspace);
+                self.refresh();
+            }
+            Frame::Drag => {
+                let again = (self.bar_clicked)
+                    .is_some_and(|when| when.elapsed() < Duration::from_millis(450));
+                self.bar_clicked = match again {
+                    true => None,
+                    false => Some(Instant::now()),
+                };
+                if again {
+                    larger(&mut self.workspace);
+                    self.refresh();
+                } else if !self.workspace.fullscreen() {
+                    let _ = window.drag_window();
+                }
+            }
+        }
     }
 
     fn redraw(&mut self) -> anyhow::Result<()> {
@@ -273,6 +462,7 @@ impl App {
             config,
             gpu,
             window,
+            ..
         } = screen;
 
         let frame = match surface.get_current_texture() {
@@ -369,16 +559,34 @@ impl ApplicationHandler<UserEvent> for App {
                 });
             }
             WindowEvent::Resized(size) => {
+                // (A window put away has no size, and nothing to draw.)
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
                 if let Some(screen) = &mut self.screen {
-                    screen.config.width = size.width.max(1);
-                    screen.config.height = size.height.max(1);
+                    screen.config.width = size.width;
+                    screen.config.height = size.height;
                     screen.surface.configure(&screen.gpu.device, &screen.config);
-                    let scale = screen.window.scale_factor() as f32;
+                    let scale = screen.window.scale_factor();
                     screen
                         .ui
-                        .resize(screen.config.width, screen.config.height, scale);
-                    screen.window.request_redraw();
+                        .resize(screen.config.width, screen.config.height, scale as f32);
+                    // The size it is when it is neither as large as it can
+                    // be nor over the whole screen is the size to keep.
+                    let (maximized, whole) = (
+                        screen.window.is_maximized(),
+                        screen.window.fullscreen().is_some(),
+                    );
+                    if !whole {
+                        self.kept.maximized = maximized;
+                    }
+                    if !maximized && !whole {
+                        let logical = size.to_logical::<f64>(scale);
+                        (self.kept.width, self.kept.height) = (logical.width, logical.height);
+                    }
                 }
+                // (How the window is may have changed the bar's buttons.)
+                self.refresh();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(screen) = &mut self.screen {
@@ -396,6 +604,28 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            // A window that is no longer typed in holds no keys down.
+            WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
+                self.pressed = None;
+            }
+            // F11 puts the window over the whole screen, and back.
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key: WinitKey::Named(NamedKey::F11),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                is_synthetic: false,
+                ..
+            } => {
+                self.input(event_loop, |workspace| {
+                    workspace.toggle_fullscreen();
+                    Flow::Continue
+                });
+            }
             // Synthetic events report keys that were already down when the
             // window gained focus; they are not something the user typed here.
             WindowEvent::KeyboardInput {
@@ -432,20 +662,57 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // What the pointer is over is shown as such: drawn again
                 // only when that changes.
+                let edge = self.edge();
                 let Some(screen) = &mut self.screen else {
                     return;
                 };
                 let rope = self.workspace.tab().editor.rope();
                 let over = screen.ui.point(self.mouse.0, self.mouse.1, rope);
+                // The pointer says what a press here would do.
+                let cursor = match (edge, &over) {
+                    (Some(ResizeDirection::West | ResizeDirection::East), _) => {
+                        CursorIcon::EwResize
+                    }
+                    (Some(ResizeDirection::North | ResizeDirection::South), _) => {
+                        CursorIcon::NsResize
+                    }
+                    (Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast), _) => {
+                        CursorIcon::NwseResize
+                    }
+                    (Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest), _) => {
+                        CursorIcon::NeswResize
+                    }
+                    (None, Some(Target::Text(_))) => CursorIcon::Text,
+                    (None, Some(Target::Inside | Target::Window(_)) | None) => CursorIcon::Default,
+                    (None, Some(_)) => CursorIcon::Pointer,
+                };
                 // In the text there is nothing to show for it.
                 let over =
                     over.filter(|target| !matches!(target, Target::Text(_) | Target::Checkbox(_)));
                 if over != self.hovered {
-                    if let Some(Target::Row(row) | Target::RowButton(row, _)) = over {
-                        self.workspace.picker_point(row);
+                    match over {
+                        Some(Target::Row(row) | Target::RowButton(row, _)) => {
+                            self.workspace.picker_point(row);
+                        }
+                        Some(Target::Setting(row) | Target::SettingPart(row, _)) => {
+                            self.workspace.settings_point(row);
+                        }
+                        _ => {}
                     }
                     self.hovered = over;
                     screen.window.request_redraw();
+                }
+                self.point_with(cursor);
+            }
+            // The pointer has gone: it is over nothing here.
+            WindowEvent::CursorLeft { .. } => {
+                self.mouse = (-1.0, -1.0);
+                if let Some(screen) = &mut self.screen {
+                    let rope = self.workspace.tab().editor.rope();
+                    screen.ui.point(-1.0, -1.0, rope);
+                    if self.hovered.take().is_some() {
+                        screen.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -458,6 +725,12 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                // On an edge of a window that draws its own frame, a press
+                // is the start of resizing it.
+                if let (Some(edge), Some(screen)) = (self.edge(), &self.screen) {
+                    let _ = screen.window.drag_resize_window(edge);
+                    return;
+                }
                 let overlay_open = !matches!(self.workspace.overlay(), Overlay::None);
                 let hit = self.screen.as_ref().and_then(|s| {
                     s.ui.hit(
@@ -466,6 +739,12 @@ impl ApplicationHandler<UserEvent> for App {
                         self.workspace.tab().editor.rope(),
                     )
                 });
+                // The window's own buttons, and the bar it is moved by.
+                if let Some(Target::Window(part)) = hit {
+                    self.pressed = None;
+                    self.hovered = None;
+                    return self.frame_pressed(event_loop, part);
+                }
                 // Clicks in quick succession on one place count up: the
                 // second selects a word, the third a line.
                 let shift = self.modifiers.shift_key();
@@ -492,8 +771,16 @@ impl ApplicationHandler<UserEvent> for App {
                                 return workspace.picker_click(row, Some(button));
                             }
                             Some(Target::MenuEntry(entry)) => return workspace.menu_click(entry),
-                            Some(Target::Inside) => {}
-                            _ if overlay_open => workspace.click(None),
+                            Some(Target::Setting(row)) => {
+                                return workspace.settings_click(row, None);
+                            }
+                            Some(Target::SettingPart(row, part)) => {
+                                return workspace.settings_click(row, Some(part));
+                            }
+                            Some(Target::Inside | Target::Window(_)) => {}
+                            // (A list that is up has every click, so what is
+                            // under it is not found: this is a click away.)
+                            None => workspace.click(None),
                             Some(Target::Text(pos)) => match clicks {
                                 // With Shift, from the cursor to the click.
                                 1 if shift => workspace.drag(workspace.tab().editor.cursor(), pos),
@@ -512,7 +799,6 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             Some(Target::Menu) => workspace.open_menu(),
                             Some(Target::Tab(tab)) => workspace.show_tab(tab),
-                            None => {}
                         }
                         Flow::Continue
                     });
@@ -556,6 +842,8 @@ impl ApplicationHandler<UserEvent> for App {
                 // up, the side panel, the pages of a Typst note, the note.
                 if matches!(self.workspace.overlay(), Overlay::Picker(_)) {
                     self.workspace.picker_scroll(lines.signum());
+                } else if matches!(self.workspace.overlay(), Overlay::Settings(_)) {
+                    self.workspace.settings_scroll(lines.signum());
                 } else if !matches!(self.workspace.overlay(), Overlay::None) {
                     return;
                 } else if screen.ui.over_side(self.mouse.0) {

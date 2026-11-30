@@ -435,3 +435,24 @@ fn a_selection_survives_remote_edits() {
     alice.feed("d");
     assert_eq!(alice.text(), "zero one  three");
 }
+
+#[test]
+fn a_word_is_taken_off_a_prompt_whatever_the_space_before_it() {
+    use folio_editor::before_last_word;
+    assert_eq!(before_last_word("foo bar"), 4);
+    assert_eq!(before_last_word("foo bar  "), 4);
+    assert_eq!(before_last_word("bar"), 0);
+    assert_eq!(before_last_word(""), 0);
+    // A space that is more than one byte: the wide one of a Chinese or
+    // Japanese keyboard, and the one that does not break.
+    assert_eq!(before_last_word("foo\u{3000}bar"), 6);
+    assert_eq!(before_last_word("foo\u{a0}bar "), 5);
+
+    let mut e = editor("some text");
+    e.feed("gg/foo\u{3000}bar<C-w>");
+    assert_eq!(e.prompt(), Some(('/', "foo\u{3000}")));
+    e.feed("<C-w>");
+    assert_eq!(e.prompt(), Some(('/', "")));
+    e.feed("<Esc>:s/a\u{a0}b<C-w>");
+    assert_eq!(e.prompt(), Some((':', "s/a\u{a0}")));
+}

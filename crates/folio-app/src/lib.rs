@@ -20,6 +20,7 @@ pub mod extend;
 pub mod folders;
 pub mod highlight;
 pub mod markdown;
+pub mod page;
 mod picker;
 pub mod presets;
 pub mod run;

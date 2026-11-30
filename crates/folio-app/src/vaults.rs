@@ -66,20 +66,7 @@ impl Registry {
     /// `~/Library/Application Support/folio` on a Mac. `FOLIO_CONFIG_DIR`
     /// says otherwise.
     pub fn user() -> Option<Registry> {
-        let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-        let folder = match set("FOLIO_CONFIG_DIR") {
-            Some(folder) => PathBuf::from(folder),
-            None if cfg!(windows) => PathBuf::from(set("APPDATA")?).join("folio"),
-            None if cfg!(target_os = "macos") => home()?
-                .join("Library")
-                .join("Application Support")
-                .join("folio"),
-            None => match set("XDG_CONFIG_HOME") {
-                Some(folder) => PathBuf::from(folder).join("folio"),
-                None => home()?.join(".config").join("folio"),
-            },
-        };
-        Some(Registry::at(folder.join("vaults.json")))
+        Some(Registry::at(config_dir()?.join("vaults.json")))
     }
 
     /// A list kept in a file of one's choosing.
@@ -157,6 +144,27 @@ impl Registry {
     }
 }
 
+/// The folder folio keeps what is the user's rather than a vault's in: the
+/// list of vaults, and how the window was left. It is where the system
+/// keeps such things (`%APPDATA%\folio` on Windows, `~/.config/folio` on
+/// Linux, `~/Library/Application Support/folio` on a Mac), unless
+/// `FOLIO_CONFIG_DIR` says otherwise.
+pub fn config_dir() -> Option<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    Some(match set("FOLIO_CONFIG_DIR") {
+        Some(folder) => PathBuf::from(folder),
+        None if cfg!(windows) => PathBuf::from(set("APPDATA")?).join("folio"),
+        None if cfg!(target_os = "macos") => home()?
+            .join("Library")
+            .join("Application Support")
+            .join("folio"),
+        None => match set("XDG_CONFIG_HOME") {
+            Some(folder) => PathBuf::from(folder).join("folio"),
+            None => home()?.join(".config").join("folio"),
+        },
+    })
+}
+
 /// A path as it is compared with another: in full, and on Windows without
 /// regard to capitals or which way the strokes lean.
 fn key(path: &Path) -> String {
@@ -172,6 +180,16 @@ fn key(path: &Path) -> String {
 /// Whether two paths are of the same folder.
 pub fn same(one: &Path, other: &Path) -> bool {
     key(one) == key(other)
+}
+
+/// Whether a folder could be meant as a folder of notes. The folder all of
+/// someone's files are in could not, nor could a whole disk: either is where
+/// a path starts from, and made a vault, everything under it would be taken
+/// for notes.
+pub fn could_hold_notes(root: &Path, home: Option<&Path>) -> bool {
+    let own = home.is_some_and(|home| same(home, root));
+    let full = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    !own && full.parent().is_some()
 }
 
 /// The user's own folder.
@@ -466,5 +484,21 @@ mod tests {
         }
         let full = dir.path().join("Work");
         assert_eq!(typed(&full.to_string_lossy()), Some(full));
+    }
+
+    #[test]
+    fn where_a_path_starts_from_is_not_a_folder_of_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("me");
+        let stroke = std::path::MAIN_SEPARATOR;
+        // Someone's own folder, however it is written; but any folder in it.
+        assert!(!could_hold_notes(&own, Some(&own)));
+        let written = PathBuf::from(format!("{}{stroke}", own.display()));
+        assert!(!could_hold_notes(&written, Some(&own)));
+        assert!(could_hold_notes(&own.join("notes"), Some(&own)));
+        assert!(could_hold_notes(&own, None));
+        // A whole disk.
+        let disk = dir.path().ancestors().last().unwrap();
+        assert!(!could_hold_notes(disk, Some(&own)));
     }
 }

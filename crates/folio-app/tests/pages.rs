@@ -4,7 +4,9 @@
 
 use std::{fs, sync::Arc};
 
-use folio_app::{Command, Flow, Options, Overlay, PickerKind, Session, Workspace};
+use folio_app::{
+    Command, Flow, Numbers, Options, Overlay, PickerKind, Session, Workspace, page::Control,
+};
 use folio_core::Vault;
 use folio_editor::{Keymap, Mode};
 use tempfile::TempDir;
@@ -439,50 +441,125 @@ fn settings_are_changed_from_one_page() {
     let mut ws = open(&dir, "index.md");
     ws.set_fonts(vec!["Cascadia Mono".to_owned(), "Consolas".to_owned()]);
     ws.feed("<Space>,");
-    assert_eq!(kind(&ws), Some(PickerKind::Settings));
-    let state = |ws: &Workspace, name: &str| -> (String, Option<bool>) {
-        let Overlay::Picker(picker) = ws.overlay() else {
-            panic!("the settings went away")
-        };
-        let item = picker
-            .items
-            .iter()
-            .find(|item| item.label == name)
-            .unwrap_or_else(|| panic!("no {name}"));
-        (item.detail.clone(), item.checked)
+    let page = |ws: &Workspace| match ws.overlay() {
+        Overlay::Settings(page) => page.clone(),
+        _ => panic!("the settings went away"),
     };
-    // (Whether a thing is on is said by its mark, and nothing else.)
-    assert_eq!(state(&ws, "Spell check"), (String::new(), Some(true)));
-    assert_eq!(state(&ws, "Text size").0, "15");
-    assert_eq!(state(&ws, "Font").0, "built in");
+    let control = |ws: &Workspace, name: &str| -> Control {
+        let row = page(ws).rows().find(|row| row.name == name).cloned();
+        row.unwrap_or_else(|| panic!("no {name}")).control
+    };
+    let chosen = |ws: &Workspace| page(ws).row().map_or("", |row| row.name);
+    // It is a page of its own, shown as a tab after the notes.
+    assert_eq!(ws.view().tabs, ["index", "Settings"]);
+    assert_eq!(ws.view().active, 1);
+    assert_eq!(chosen(&ws), "Theme");
+    assert_eq!(control(&ws, "Spell check"), Control::Switch(true));
+    assert_eq!(control(&ws, "Text size"), Control::Number(15));
+    assert_eq!(control(&ws, "Font"), Control::Value("Built in".into()));
+    // Every row is in a section, and says what it is.
+    let titles: Vec<&str> = page(&ws)
+        .sections
+        .iter()
+        .map(|section| section.title)
+        .collect();
+    assert_eq!(
+        titles,
+        ["Appearance", "Window", "Writing", "Code", "Agent", "Vault"]
+    );
 
-    // Choosing a switch flips it, and the page stays up to change more.
-    ws.feed("<Down><CR>");
-    assert_eq!(state(&ws, "Spell check"), (String::new(), Some(false)));
+    // Pressing a switch puts it over, and the page stays up to change
+    // more. Left puts it off and Right on, whichever it was.
+    ws.feed("}}");
+    assert_eq!(chosen(&ws), "Spell check");
+    ws.feed("<CR>");
+    assert_eq!(control(&ws, "Spell check"), Control::Switch(false));
+    assert!(!ws.settings().spelling);
+    ws.feed("h");
+    assert!(!ws.settings().spelling, "off already");
+    ws.feed("l");
+    assert!(ws.settings().spelling);
+    ws.feed("<Left>");
     assert!(!ws.settings().spelling);
 
-    // Text size goes up and down with the arrows, or its buttons.
-    ws.feed("size<Right><Right><Left>");
-    assert_eq!(
-        (state(&ws, "Text size").0.as_str(), ws.view().font_size),
-        ("16", 16.0)
-    );
-    ws.picker_click(0, Some(0));
+    // Text size goes down and up with the keys, or by its ends.
+    ws.feed("ggjj");
+    assert_eq!(chosen(&ws), "Text size");
+    ws.feed("<Right>l<Left>");
+    assert_eq!(control(&ws, "Text size"), Control::Number(16));
+    assert_eq!(ws.view().font_size, 16.0);
+    ws.settings_click(2, Some(0));
     assert_eq!(ws.settings().font_size, 15);
 
-    // The font is chosen from those there are, and the page comes back.
-    ws.feed("<C-u>font<CR>");
+    // One of a few is chosen by going along them, or by clicking it.
+    ws.feed("j");
+    let numbers = |chosen: usize| Control::Choice {
+        options: vec!["Off", "On", "Relative"],
+        chosen,
+    };
+    assert_eq!(control(&ws, "Line numbers"), numbers(1));
+    ws.feed("l");
+    assert_eq!(ws.settings().numbers, Numbers::Relative);
+    ws.feed("l");
+    assert_eq!(control(&ws, "Line numbers"), numbers(2), "no further");
+    ws.settings_click(3, Some(0));
+    assert_eq!(ws.settings().numbers, Numbers::Off);
+
+    // The font is chosen from a list of those there are, and the page
+    // comes back where it was: when one is chosen, and when none is.
+    ws.feed("kk<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Fonts));
     assert_eq!(rows(&ws), ["Built in", "Cascadia Mono", "Consolas"]);
     ws.feed("cons<CR>");
-    assert_eq!(kind(&ws), Some(PickerKind::Settings));
+    assert_eq!(chosen(&ws), "Font");
     assert_eq!(ws.view().font, "Consolas");
+    ws.feed("<CR><Esc>");
+    assert_eq!(chosen(&ws), "Font");
+    // Or the one before it, and the one after, without the list.
+    ws.feed("h");
+    assert_eq!(ws.settings().font, "Cascadia Mono");
+
+    // What new notes start from is chosen here too.
+    let preset = page(&ws)
+        .rows()
+        .position(|row| row.name == "New notes start from")
+        .unwrap();
+    ws.settings_click(preset, None);
+    assert_eq!(kind(&ws), Some(PickerKind::DefaultPreset));
+    ws.feed("project<CR>");
+    assert_eq!(ws.settings().preset, "project");
+    assert_eq!(chosen(&ws), "New notes start from");
+
+    // Pointing at a row chooses it, and the wheel goes from row to row.
+    ws.settings_point(0);
+    ws.settings_scroll(1);
+    assert_eq!(chosen(&ws), "Font");
+
+    // The whole screen is a switch like the rest, and a key of its own.
+    assert!(!ws.fullscreen());
+    ws.toggle_fullscreen();
+    assert_eq!(control(&ws, "Full screen"), Control::Switch(true));
+    ws.feed("}");
+    assert_eq!(chosen(&ws), "Full screen");
+    ws.feed("<Space>");
+    assert!(!ws.fullscreen());
+
+    // The page is put away, and the note is there again.
+    ws.feed("q");
+    assert!(matches!(ws.overlay(), Overlay::None));
+    assert_eq!(ws.view().tabs, ["index"]);
+    // A tab clicked while it is up is gone to.
+    ws.feed(":e old.md<CR><Space>,");
+    assert_eq!(ws.view().active, 2);
+    ws.show_tab(0);
+    assert!(matches!(ws.overlay(), Overlay::None));
+    assert_eq!(ws.tab().path, "index.md");
     ws.shutdown();
 
     let ws = open(&dir, "index.md");
     assert_eq!(
         (ws.settings().font.as_str(), ws.settings().spelling),
-        ("Consolas", false)
+        ("Cascadia Mono", false)
     );
     ws.shutdown();
 }
@@ -528,8 +605,134 @@ fn a_pointer_can_do_what_keys_do() {
 
     // A command can be asked for outright, and a label's notes listed.
     ws.run_command(Command::Settings);
-    assert_eq!(kind(&ws), Some(PickerKind::Settings));
+    assert!(matches!(ws.overlay(), Overlay::Settings(_)));
     ws.find_by_label("work");
     assert_eq!(rows(&ws), ["work/plan.md"]);
+    ws.shutdown();
+}
+
+#[test]
+fn a_question_is_answered_and_not_searched() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "index.md");
+    let asked = |ws: &Workspace| -> (String, usize) {
+        let Overlay::Picker(picker) = ws.overlay() else {
+            panic!("nothing is asked")
+        };
+        (picker.query.clone(), picker.selected)
+    };
+
+    // What is typed at a question narrows nothing down: `n` is no, and the
+    // note is still there.
+    ws.feed("<Space>gold<Del>");
+    assert_eq!(kind(&ws), Some(PickerKind::Confirm));
+    assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
+    ws.feed("n");
+    assert_eq!(kind(&ws), Some(PickerKind::Manage), "back at the notes");
+    assert!(dir.path().join("old.md").exists());
+
+    // Nothing else that is typed, or pasted, means anything; and the
+    // answer a stray Enter gives is still the harmless one.
+    ws.feed("old<Del>");
+    ws.feed("xq zi<BS>");
+    ws.text_input("in");
+    assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
+    assert_eq!(asked(&ws), (String::new(), 1));
+    ws.feed("k");
+    assert_eq!(asked(&ws).1, 0);
+    ws.feed("j");
+    assert_eq!(asked(&ws).1, 1);
+    ws.feed("<CR>");
+    assert!(dir.path().join("old.md").exists());
+
+    // `y` is yes, wherever the choice was.
+    ws.feed("old<Del>y");
+    assert!(!dir.path().join("old.md").exists());
+    assert_eq!(kind(&ws), Some(PickerKind::Manage));
+    ws.shutdown();
+}
+
+#[test]
+fn the_inbox_can_be_deleted_while_it_is_the_only_note_open() {
+    let dir = vault(&[]);
+    let mut ws = open(&dir, "inbox.md");
+    ws.feed("a thought to throw away<Esc>");
+    assert!(ws.tab().editor.text().contains("a thought"));
+    ws.feed("<Space>ginbox<Del>y<Esc>");
+    // There is still a note being shown: an inbox, and a new one.
+    assert_eq!(ws.tabs().len(), 1);
+    assert_eq!(ws.tab().path, "inbox.md");
+    ws.feed("<Esc>");
+    assert!(!ws.tab().editor.text().contains("a thought"));
+    // The one that was deleted is in the trash, to be brought back.
+    ws.feed("<Space>nt");
+    assert_eq!(rows(&ws), ["inbox.md"]);
+    ws.feed("<Esc>");
+
+    // The note being shown is still the one shown when the note of a tab
+    // before it is deleted.
+    ws.feed(":e a<CR><Esc>:e b<CR><Esc>:e c<CR><Esc>");
+    assert_eq!((ws.tabs().len(), ws.tab().path.as_str()), (4, "c.md"));
+    ws.feed("<Space>ga.md<Del>y<Esc>");
+    let open: Vec<&str> = ws.tabs().iter().map(|tab| tab.path.as_str()).collect();
+    assert_eq!(open, ["inbox.md", "b.md", "c.md"]);
+    assert_eq!(ws.tab().path, "c.md");
+    ws.shutdown();
+}
+
+#[test]
+fn a_word_is_taken_off_a_line_being_typed_whatever_the_space_before_it() {
+    let dir = vault(NOTES);
+    let mut ws = open(&dir, "index.md");
+    // The wide space of a Japanese keyboard, in a thought being captured.
+    ws.feed("<Space>c\u{8cb7}\u{3044}\u{7269}\u{3000}\u{30ea}\u{30b9}\u{30c8}<C-w>");
+    let Overlay::Input(input) = ws.overlay() else {
+        panic!("nothing is being typed")
+    };
+    assert_eq!(input.text, "\u{8cb7}\u{3044}\u{7269}\u{3000}");
+    // A space that does not break, in what is typed to find a note.
+    ws.feed("<Esc><Space>fin\u{a0}dex<C-w>");
+    let Overlay::Picker(picker) = ws.overlay() else {
+        panic!("no list is up")
+    };
+    assert_eq!(picker.query, "in\u{a0}");
+    ws.feed("<C-w>");
+    assert_eq!(rows(&ws).len(), 3, "nothing typed: every note");
+    ws.shutdown();
+}
+
+#[test]
+fn a_settings_file_with_a_slip_in_it_is_said_and_not_lost() {
+    let dir = vault(NOTES);
+    let file = dir.path().join(".folio/settings.json");
+    fs::write(
+        &file,
+        r#"{"numbers": "relativ", "spelling": true, "keys": {"z": "find-note"}}"#,
+    )
+    .unwrap();
+    let mut ws = open(&dir, "index.md");
+    let said = ws.tab().editor.message().unwrap_or_default().to_owned();
+    assert!(
+        said.contains("numbers") && said.contains("settings.unreadable.json"),
+        "{said}"
+    );
+    // What could be read is so, and a change of setting does not lose it.
+    assert_eq!(ws.settings().keys["z"], "find-note");
+    ws.feed("<Space>ts");
+    assert!(!ws.settings().spelling);
+    assert!(fs::read_to_string(&file).unwrap().contains("find-note"));
+    assert!(dir.path().join(".folio/settings.unreadable.json").exists());
+
+    // Nor does it lose what is changed in the file while the window is
+    // open: the next change made here is added to it.
+    let written = fs::read_to_string(&file).unwrap();
+    let changed = written.replace(r#""theme": "dark""#, r#""theme": "nord""#);
+    assert_ne!(changed, written);
+    fs::write(&file, changed).unwrap();
+    ws.feed("<Space>tn");
+    assert_eq!(ws.settings().theme, "nord");
+    assert_eq!(ws.view().theme.name, "nord");
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.contains(r#""theme": "nord""#) && now.contains(r#""numbers": "relative""#));
     ws.shutdown();
 }

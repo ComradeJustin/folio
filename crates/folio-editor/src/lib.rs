@@ -30,4 +30,4 @@ pub use editor::{Clipboard, Editor, Keymap, Mode, Request, Scroll};
 pub use key::{Key, KeyPress, parse_keys};
 pub use labels::LabelChange;
 pub use ropey::Rope;
-pub use text::{line_end, line_of, line_start};
+pub use text::{before_last_word, line_end, line_of, line_start};

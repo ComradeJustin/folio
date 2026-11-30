@@ -293,3 +293,24 @@ fn blocks_of_shell_share_what_they_set() {
     assert!(text.ends_with("```output\nfolio again\n```\n"), "{text}");
     ws.shutdown();
 }
+
+#[test]
+fn what_is_running_is_stopped_when_the_window_goes() {
+    // Code that takes its time, and then leaves a file to show it got
+    // to the end.
+    let note = "# Lab\n\n```python\nimport time\ntime.sleep(4)\nopen('late.txt', 'w').write('still going')\n```\n";
+    let (dir, mut ws) = workspace(note);
+    ws.feed("4G<Space>rr");
+    std::thread::sleep(Duration::from_millis(1500));
+    ws.pump();
+    // (Where there is no Python it has stopped already, saying so.)
+    if !ws.is_running() {
+        return;
+    }
+    ws.shutdown();
+    std::thread::sleep(Duration::from_millis(4500));
+    assert!(
+        !dir.path().join("lab/late.txt").exists(),
+        "the code went on running after the window had gone"
+    );
+}

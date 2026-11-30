@@ -55,18 +55,29 @@ written for one platform, but until they are built on Linux that is untested.
 
 ```sh
 cargo build
-folio-gui                      # the vault that was open last, where it was left
-folio-gui ~/notes              # a folder, as a vault
-folio-gui ~/notes/today.md     # open (or create) a note in the vault it is in
+folio                          # the window: the vault that was open last, where it was left
+folio open ~/notes             # a folder, as a vault
+folio open ~/notes/today.md    # open (or create) a note in the vault it is in
+folio-gui ~/notes/today.md     # the window by its own name: the same
 ```
 
 Started by itself, the window opens the vault that was open last, at the
 note it was left at; the first time, it asks where your notes are (see
 Vaults, below). The window runs the vault's daemon itself if none is
-running, so that is all you need. `folio init ~/notes` makes a folder a
-vault from the command line. While the window is open, change the same note
-from anywhere else and the
-change appears in the window, merged:
+running, so that is all you need. It needs no file or folder named to it,
+and no terminal: `folio-gui` is a program of its own, with its own picture,
+that can be double-clicked or started from a shortcut, and that says what
+went wrong in a box of the system's if it cannot open.
+
+On Windows, `.\install.ps1` makes it a program like any other: it builds
+both programs, puts them in `%LOCALAPPDATA%\Programs\folio`, adds that to
+your PATH and adds folio to the Start menu. After that `folio` in any
+terminal, or folio in the Start menu, brings the window up.
+`.\install.ps1 -Remove` takes it away again, and leaves your notes alone.
+
+`folio init ~/notes` makes a folder a vault from the command line. While
+the window is open, change the same note from anywhere else and the change
+appears in the window, merged:
 
 ```sh
 folio --as claude append today.md "- added by an agent"   # through the daemon
@@ -106,7 +117,8 @@ the menu rather than said beside everything it could be pressed on.
 | Move this note | `Space n m`: choose the folder it goes in |
 | Another vault | `Space v`: the vaults there are; open another, or make one |
 | What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
-| Settings | `Space ,`: everything that can be switched, the font and its size |
+| Settings | `Space ,`: a page of everything that can be switched or chosen. `j` `k` go from row to row, Enter or Space changes one, `h` `l` go to what is before or after, Esc leaves |
+| Full screen | F11, or `Space w f` |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
 | Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
@@ -292,7 +304,13 @@ insert from.
 suggestions, the checking of code, what is done with output, the rendered
 view, the side panel (and which of its folders are closed) and the Typst
 preview are each remembered for the vault, in `.folio/settings.json`. That file can also name the command to
-run a language with: `"run": {"python": "python3.12"}`.
+run a language with: `"run": {"python": "python3.12"}`. It can be written
+by hand, and a slip in it costs only the slip: a setting that cannot be
+read is as usual, the status line says which, and the rest are as written.
+The file as it was is kept beside it as `settings.unreadable.json`, since
+the next change of a setting writes the file again. What is changed in
+the file while the window is open (by hand, or by another window on the
+vault) is kept when a setting is next changed here.
 
 **New notes start from a preset**: a note to copy, with the labels and
 headings its kind of note always begins with. `Space n n` lists them. Those
@@ -416,10 +434,16 @@ C family, shell, SQL, Lua, Ruby, and JSON, TOML and YAML.
 
 **The window is yours to change.**
 
-- *Colours.* The settings choose a theme: `dark` and `light` come with
-  folio, and a file in `.folio/themes` adds one. `paper.json` there is the
-  theme `paper`; it says which of the two it starts from and the colours
-  that differ, such as `{ "base": "light", "background": "#fbf7ee" }`.
+- *Colours.* The settings choose a theme. `dark` and `light` are folio's
+  own, and the ones programmers know by name come with it: Gruvbox and
+  Solarized (each dark and light), Nord, Dracula, One Dark, Tokyo Night,
+  Catppuccin (Mocha and Latte), Monokai, Rosé Pine, Everforest, Kanagawa,
+  and GitHub (dark and light). In the list of them, the one being looked
+  at is shown at once, before it is chosen; on the settings page `h` and
+  `l` go through them without the list. A file in `.folio/themes` adds
+  one: `paper.json` there is the theme `paper`. It says which of those
+  that come it starts from (`"base": "nord"`) and the colours that differ,
+  such as `{ "base": "light", "background": "#fbf7ee" }`.
 - *Commands.* A vault can have commands of its own: programs, in any
   language, run on the note. Each says what it is given (nothing, what is
   selected, or the whole note) and what is done with what it prints (said
@@ -457,7 +481,10 @@ do, and its notes are left exactly as they are, with a `.folio` folder put
 beside them. "New vault" makes the folder too, and "Browse" asks with the
 system's own dialog for choosing a folder. A folder dropped on the
 window is offered the same way. Delete takes a vault off the list and
-leaves its folder alone. The list is kept with your other settings for
+leaves its folder alone. A vault whose folder has gone is marked missing,
+and choosing it makes nothing where it was. The folder all your files are
+in, and a whole disk, are not taken for a vault: a vault is a folder in
+one. The list is kept with your other settings for
 programs (`%APPDATA%\folio` on Windows, `~/.config/folio` on Linux), which
 is how folio, started by itself, knows where to go; the very first time,
 with nowhere yet to go, it starts in a folder of its own there and shows
@@ -499,9 +526,13 @@ vault by its path. From there:
   the same for the note being shown).
 - A folder is renamed or moved the same way, and takes with it every note
   in it, the folders in it, and anything else that is there.
-- Deleting asks first. A deleted note is kept in the vault's trash; a
-  deleted folder is its notes deleted, and the folder itself goes if
-  nothing else is left in it.
+- Deleting asks first, and the question is answered rather than searched:
+  `y` is yes, `n` is no, Enter gives the answer that is chosen (which
+  starts as no), and nothing else that is typed means anything. A deleted
+  note is kept in the vault's trash; a deleted folder is its notes
+  deleted, and the folder itself goes if nothing else is left in it.
+  Deleting the only note that is open, the inbox included, leaves a new
+  inbox to write in.
 
 Pictures stay in view through all of this: when a note moves, or a folder
 with pictures in it does, the paths written in the notes that show them are
@@ -514,16 +545,42 @@ for a word, triple-click for a line, Shift-click to select up to there; then
 Delete or Backspace removes it, and `d`, `c` and `y` work as on any
 selection. Every list and the quick-action menu can be clicked, rows show
 what else can be done with them as buttons, and the wheel scrolls whatever
-it is over. Tabs can be clicked, and `Menu` at the end of the status line
+it is over. The pointer shows what a press would do: a text cursor over the
+note, a hand over what can be clicked, arrows on the window's edges. Tabs can be clicked, and `Menu` at the end of the status line
 opens the quick actions without a key.
 
-**Settings have a page**, `Space ,`: line numbers, spell check, spelling
-corrected while typing, suggestions, the checking of code, whether what code
-prints is kept in the note, whether code runs when a note opens, the
-rendered view, the side panel and the Typst preview; the typeface the note
-is set in (any installed one whose characters are all one width) and the
-size of its text, which the line numbers follow; and the preset new notes
-start from.
+**Settings have a page of their own**, `Space ,`, shown in place of the note
+and as a tab after the notes' tabs. It is in sections (Appearance, Window,
+Writing, Code, Agent, Vault), a row to a setting, with what the setting is
+now at the row's right-hand end: a switch, one of a few choices, a number,
+or a name. `j` and `k` (or the arrows, or the wheel) go from row to row,
+and `{` and `}` from section to section. Enter or Space puts a switch over,
+goes on to the next of a few choices, or lists what a name could be (the
+themes, the typefaces, the presets, the agents), and the page comes back
+when one is chosen or none is. `h` and `l` put a switch off or on, make a
+number smaller or larger, and go to the theme, typeface or preset before
+or after without the list. The row that is chosen says what it does.
+Everything on the page can be clicked, each part of a control by itself.
+Esc or `q` puts the page away.
+
+On it: the theme; the typeface the note is set in (any installed one whose
+characters are all one width) and the size of its text, which the line
+numbers follow; line numbers; the rendered view; smooth scrolling; the
+whole screen; the side panel and the Typst preview; spell check, spelling
+corrected while typing, and suggestions; the preset new notes start from;
+the checking of code, whether what code prints is kept in the note, and
+whether code runs when a note opens; the agent; and the vault, since these
+are the vault's settings.
+
+**The window has a frame of its own** (on Windows). The bar across its top
+is the tabs at one end and the window's buttons at the other, in the
+theme's colours, so that the window is all of a piece. The rest of the bar
+is what the window is moved by; a double click on it makes the window as
+large as the screen, or as it was, and the edges and corners resize it.
+F11 (or `Space w f`, or the settings) puts it over the whole screen and
+back. The size the window is left at is the size it opens at the next
+time. More tabs than fit move along so that the one being shown is in
+view. `folio-gui --system-frame` leaves the frame to the system.
 
 ### Editing keys
 
@@ -653,6 +710,15 @@ A terminal frontend would replace only `folio-gui`.
 **Editor and window**
 
 - No splits: one note is visible at a time.
+- The window's own frame is for Windows; elsewhere the system's is used.
+  Its button for making the window larger does not offer Windows 11's snap
+  layouts when the pointer rests on it (dragging the window to an edge of
+  the screen still snaps it there).
+- Settings are a vault's: the theme and typeface chosen in one vault are
+  not another's.
+- The themes that come with folio are made from the palettes they are
+  named for, fitted to folio's own parts: they are not those projects' own
+  work, and differ from an editor's version of them in places.
 - In the plain keymap text is selected with the mouse only, not with Shift
   and the arrow keys. Dragging past the edge of the window does not scroll.
 - Renaming a heading does not rewrite the links that name it.
@@ -854,7 +920,11 @@ folio-gui --screenshot out.png --live --keys "<Space>" vault/some-note.md
 The first works on a copy of the note in memory. `--live` opens the real vault
 session, so tabs, pickers and the menu can be drawn, and the keys are really
 typed into the vault: use a scratch vault. Either way the frame waits for its
-math and pages to be typeset.
+math and pages to be typeset, and is drawn as the window would draw it: on
+Windows, with the window's own bar across the top (`--system-frame` leaves
+that off). Set `FOLIO_CONFIG_DIR` to a scratch folder for any such run that
+should not touch your own list of vaults, or the size your window was left
+at.
 
 To see what a piece of math or Typst comes out as, without the window:
 

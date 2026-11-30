@@ -305,3 +305,45 @@ fn a_picture_dropped_on_a_note_is_linked_from_it() {
     );
     ws.shutdown();
 }
+
+#[test]
+fn what_is_suggested_is_for_where_the_cursor_was() {
+    let dir = vault(&[
+        ("note.md", "# Here\n\nfirst line\n\n"),
+        ("work/Project plan.md", "# Project plan\n"),
+    ]);
+    let mut ws = open(&dir, "note.md");
+    ws.feed("Gisee [[pla");
+    assert_eq!(offered(&mut ws), ["Project plan"]);
+    // The pointer puts the cursor somewhere else: nothing is on offer
+    // there, and Tab does not put the note's name in over what is between.
+    ws.click(Some(3));
+    assert!(offered(&mut ws).is_empty());
+    ws.feed("<Tab>");
+    let text = ws.tab().editor.text();
+    assert!(
+        text.contains(
+            "see [[pla
+"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Project plan"), "{text}");
+
+    // The same if the cursor is moved by anything else that is not a key.
+    ws.feed("<Esc>Go[[pla");
+    assert_eq!(offered(&mut ws), ["Project plan"]);
+    ws.tab_mut().editor.set_cursor(2);
+    ws.feed("<Tab>");
+    let text = ws.tab().editor.text();
+    assert!(
+        text.contains(
+            "
+[[pla
+"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("[[Project plan]]"), "{text}");
+    ws.shutdown();
+}

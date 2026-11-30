@@ -436,3 +436,31 @@ fn labels_in_a_notes_header_are_offered_as_they_are_typed() {
     assert!(offered(&mut ws).is_empty());
     ws.shutdown();
 }
+
+#[test]
+fn a_vault_whose_folder_has_gone_is_not_made_again_by_choosing_it() {
+    let dir = TempDir::new().unwrap();
+    let (work, gone) = (dir.path().join("Work"), dir.path().join("Gone"));
+    vault(&work, &[("plan.md", "# Plan\n")]);
+    vault(&gone, &[("a.md", "# A\n")]);
+    let registry = Registry::at(dir.path().join("config/vaults.json"));
+    registry.remember(&gone, None);
+    let mut ws = open(&work, "plan.md");
+    ws.set_registry(Some(registry.clone()));
+    fs::remove_dir_all(&gone).unwrap();
+
+    ws.feed("<Space>v");
+    let listed = rows(&ws);
+    assert_eq!(listed[1].0, "Gone");
+    assert!(listed[1].1.starts_with("missing"), "{}", listed[1].1);
+    ws.feed("<Down><CR>");
+    assert!(!gone.exists(), "nothing is made where it was");
+    assert!(vaults::same(ws.session().root(), &work));
+    assert!(!ws.take_vault_changed());
+    assert!(said(&ws).contains("is not there any more"), "{}", said(&ws));
+    // It is still listed, to be forgotten.
+    assert_eq!(kind(&ws), Some(PickerKind::Vaults));
+    ws.feed("<Down><Del><Esc>");
+    assert_eq!(known(&registry), ["Work"]);
+    ws.shutdown();
+}

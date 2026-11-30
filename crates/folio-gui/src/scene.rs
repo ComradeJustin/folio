@@ -9,7 +9,7 @@ use std::sync::Arc;
 use folio_typst::Picture;
 
 /// An sRGB colour with straight alpha.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
 impl Rgba {

@@ -15,6 +15,16 @@ pub fn line_of(rope: &Rope, pos: usize) -> usize {
     rope.char_to_line(pos.min(rope.len_chars()))
 }
 
+/// How much of a line being typed is left when the word at its end is
+/// taken off it, as Ctrl-W does: a length in bytes, to cut the text to. (A
+/// space can be more than one byte: the wide space of a Chinese or Japanese
+/// keyboard is three.)
+pub fn before_last_word(text: &str) -> usize {
+    let words = text.trim_end();
+    let space = words.char_indices().rev().find(|(_, c)| c.is_whitespace());
+    space.map_or(0, |(at, c)| at + c.len_utf8())
+}
+
 pub fn line_start(rope: &Rope, line: usize) -> usize {
     rope.line_to_char(line)
 }
