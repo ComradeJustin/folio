@@ -1144,7 +1144,7 @@ impl Ui {
     fn picture_of(&self, typeset: &Typeset) -> Option<Arc<Picture>> {
         let picture = match self.renderer.piece(&self.piece(typeset), &self.look())? {
             Outcome::Picture(picture) => picture,
-            Outcome::Failed(_) => return None,
+            Outcome::Failed(_) | Outcome::Fetching(_) => return None,
         };
         // Math that is wider than the text is asked for again, to fit: all
         // of a long formula is shown, smaller, rather than as much of it as
@@ -1318,6 +1318,12 @@ impl Ui {
     pub fn scroll_preview(&mut self, lines: f32) {
         // Clamped to the pages at the next layout.
         self.preview_scroll = (self.preview_scroll + lines * self.line_px()).max(0.0);
+    }
+
+    /// Say whether a Typst package that is not on the machine is fetched,
+    /// as the settings have it.
+    pub fn set_fetching(&self, on: bool) {
+        self.renderer.set_fetching(on);
     }
 
     /// Have the PDF of a Typst note made, off to one side: the workspace
@@ -2346,15 +2352,19 @@ impl Ui {
                     self.last_preview = Some((which, picture.clone()));
                     (Some(picture), None)
                 }
-                Some(Outcome::Failed(why)) => (None, Some(why.to_string())),
+                Some(Outcome::Failed(why)) => (None, Some((why.to_string(), self.theme.warning))),
+                // (Waiting for a package is not something wrong with it.)
+                Some(Outcome::Fetching(package)) => {
+                    (None, Some((fetching(&package), self.theme.dim)))
+                }
                 None => {
                     let last = self.last_preview.as_ref().filter(|(of, _)| *of == which);
                     (last.map(|(_, picture)| picture.clone()), None)
                 }
             };
-            let message = why.map(|why| {
+            let message = why.map(|(why, ink)| {
                 let small = Metrics::new(self.small_px(), self.small_line_px());
-                let spans = [(0..why.len(), self.theme.warning)];
+                let spans = [(0..why.len(), ink)];
                 let mut buffer = Buffer::new(fonts, small);
                 let width = Some(self.text_width - 2.0 * inner);
                 let line = styled_line(why, &attrs, &spans);
@@ -3221,7 +3231,12 @@ impl Ui {
                 }
                 self.preview_pages.retain(|index, _| *index < pages.len());
 
-                if let Some(problem) = preview.problems.iter().find(|problem| !problem.warning) {
+                if let Some(package) = preview.fetching.first() {
+                    // (Not an error: the pages are typeset when it is here.)
+                    message = Some((fetching(package), dim));
+                } else if let Some(problem) =
+                    preview.problems.iter().find(|problem| !problem.warning)
+                {
                     let place = problem
                         .at
                         .map_or(String::new(), |(line, _)| format!("line {}: ", line + 1));
@@ -3873,6 +3888,8 @@ impl Ui {
         let words = self.word_count(editor, path);
         let lines = written_lines(editor.rope());
         let running = self.running.clone();
+        // A Typst package that is on its way, for whatever wanted it.
+        let fetched = self.renderer.fetching();
         let theme = &self.theme;
         let font_px = self.small_px();
         let line_px = self.small_line_px();
@@ -3913,6 +3930,9 @@ impl Ui {
             }
             if let Some(language) = &running {
                 push(&format!("running {language}\u{2026}   "), theme.accent);
+            }
+            if let Some(package) = &fetched {
+                push(&format!("fetching {package}\u{2026}   "), theme.accent);
             }
             if !connected {
                 push("offline   ", theme.warning);
@@ -4500,7 +4520,7 @@ impl Ui {
         let look = Look::new([r, g, b], MATH_PT, self.small_px() * MATH_SCALE / MATH_PT);
         match self.renderer.piece(&piece, &look)? {
             Outcome::Picture(picture) => Some(picture),
-            Outcome::Failed(_) => None,
+            Outcome::Failed(_) | Outcome::Fetching(_) => None,
         }
     }
 
@@ -6155,6 +6175,11 @@ fn to_color(c: Rgba) -> glyphon::Color {
     glyphon::Color::rgba(c.0, c.1, c.2, c.3)
 }
 
+/// What is said where a Typst package is waited for.
+fn fetching(package: &str) -> String {
+    format!("Fetching {package}\u{2026}")
+}
+
 /// A line of a Typst note: shown as written, with headings picked out.
 fn typst_line(source: &str) -> markdown::Line {
     let level = source.chars().take_while(|&c| c == '=').count();
@@ -6930,6 +6955,80 @@ mod tests {
         ui.resize(400, 600, 1.0);
         ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
         assert_eq!(ui.preview_width, 0.0);
+    }
+
+    #[test]
+    fn a_package_on_its_way_is_said_to_be_and_is_not_a_mistake() {
+        use std::sync::{Mutex, mpsc::channel};
+
+        // What stands in for the registry keeps whoever asks waiting until
+        // it is let go, and then has nothing: no network is gone near.
+        let kept = std::env::temp_dir().join(format!("folio-gui-packages-{}", std::process::id()));
+        let (open, gate) = channel::<()>();
+        let gate = Mutex::new(gate);
+        let packages = folio_typst::Packages::fetched_by(&kept, move |_| {
+            let _ = gate.lock().unwrap().recv();
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        let mut fonts = fonts();
+        let renderer = Renderer::with_packages(None, packages, || {});
+        let mut ui = Ui::new(&mut fonts, renderer, 1200, 600, 1.0);
+        ui.set_fetching(true);
+        let import = "#import \"@preview/hello:0.1.0\": greeting\n#greeting\n";
+        let waiting = "Fetching @preview/hello:0.1.0\u{2026}";
+        // (The compiler is on another thread, and says when it pleases:
+        // frames are laid out until one is as it is waited for.)
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let patience = |what: &str| {
+            assert!(Instant::now() < deadline, "{what} never said so");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let floating = |ui: &Ui| -> Vec<String> {
+            let texts = ui.float_text.iter();
+            texts
+                .map(|(buffer, _)| buffer.lines[0].text().to_owned())
+                .collect()
+        };
+
+        // A Typst note that imports it: the pane says what is being
+        // fetched, where it would say what was wrong, and nothing is wrong.
+        let (mut paper, mut top) = (editor_with(import), 0);
+        while !floating(&ui).iter().any(|text| text == waiting) {
+            patience("the pane");
+            ui.layout(&mut fonts, &mut view_of("paper.typ", &mut paper, &mut top));
+        }
+        assert_eq!(floating(&ui), [waiting]);
+        let preview = ui.renderer.preview("paper.typ").expect("compiled");
+        assert!(preview.problems.is_empty(), "{:?}", preview.problems);
+
+        // A block of Typst in a note: the status line says so, and with the
+        // cursor in the block, so does the room its picture will have.
+        let mut note = editor_with(&format!("top\n\n```typst\n{import}```\n\nend\n"));
+        note.feed("3j");
+        let said = |ui: &Ui| {
+            let room = ui.room.as_ref()?;
+            let (buffer, _) = room.message.as_ref()?;
+            Some(buffer.lines[0].text().to_owned())
+        };
+        while said(&ui).is_none() {
+            patience("the block");
+            ui.layout(&mut fonts, &mut view(&mut note, &mut top, true));
+        }
+        assert_eq!(said(&ui).as_deref(), Some(waiting));
+        let status = ui.status_right.lines[0].text().to_owned();
+        assert!(
+            status.contains("fetching @preview/hello:0.1.0\u{2026}"),
+            "{status}"
+        );
+
+        // It turns out not to be there. That is something wrong, and is
+        // said as that; nothing is being fetched any more.
+        drop(open);
+        ui.layout_complete(&mut fonts, &mut view(&mut note, &mut top, true));
+        std::fs::remove_dir_all(&kept).ok();
+        assert!(!ui.status_right.lines[0].text().contains("fetching"));
+        let why = said(&ui).expect("why not");
+        assert!(why.contains("package not found"), "{why}");
     }
 
     #[test]

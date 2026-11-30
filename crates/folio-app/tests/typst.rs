@@ -4,7 +4,7 @@
 
 use std::{fs, sync::Arc};
 
-use folio_app::{Command, Options, Session, Workspace};
+use folio_app::{Command, Options, Overlay, Session, Workspace, page::Control};
 use folio_core::Vault;
 use folio_editor::Keymap;
 use tempfile::TempDir;
@@ -80,4 +80,67 @@ fn the_pdf_of_a_typst_note_is_asked_for_and_what_came_of_it_is_said() {
     ws.feed("<Space>ne");
     assert_eq!(said(&ws), "Only a Typst note can be exported");
     assert!(ws.take_export().is_none() && !ws.is_exporting());
+}
+
+#[test]
+fn whether_packages_are_fetched_is_a_switch_of_the_users_own() {
+    let (one, two) = (
+        vault(&[("index.md", "# Index\n")]),
+        vault(&[("index.md", "# Index\n")]),
+    );
+    let own = TempDir::new().unwrap();
+    let open_as_user = |dir: &TempDir| {
+        let session = Session::connect(dir.path(), "test").unwrap();
+        let options = Options {
+            actor: "test".into(),
+            keymap: Keymap::Modal,
+            waker: Arc::new(|| {}),
+            clipboard: None,
+            own: Some(own.path().to_path_buf()),
+        };
+        Workspace::open(session, "index.md", options).unwrap()
+    };
+    // The switch as the settings show it: the section it is in, and which
+    // way it is.
+    let shown = |ws: &Workspace| match ws.overlay() {
+        Overlay::Settings(page) => {
+            let mut rows = page.sections.iter().flat_map(|section| {
+                let titled = |row| (section.title, row);
+                section.rows.iter().map(titled)
+            });
+            let found = rows.find(|(_, row)| row.name == "Fetch Typst packages");
+            found.map(|(section, row)| (section, row.control.clone()))
+        }
+        _ => panic!("the settings are not up"),
+    };
+
+    // They are fetched unless it is said that they are not to be.
+    let mut ws = open_as_user(&one);
+    assert!(ws.settings().fetch_packages);
+    // It is among the settings, found by what it is about, and Enter puts
+    // it over.
+    ws.feed("<Space>,typst pack");
+    assert_eq!(shown(&ws), Some(("Writing", Control::Switch(true))));
+    ws.feed("<CR>");
+    assert_eq!(shown(&ws), Some(("Writing", Control::Switch(false))));
+    assert!(!ws.settings().fetch_packages);
+    ws.feed("<Esc>");
+    // It has a key of its own, with the other switches.
+    ws.feed("<Space>tp");
+    assert!(ws.settings().fetch_packages);
+    assert_eq!(said(&ws), "Typst packages are fetched");
+    ws.run_command(Command::ToggleFetchPackages);
+    assert_eq!(said(&ws), "Typst packages are not fetched");
+    ws.shutdown();
+
+    // It is the user's, and not a vault's: switched off in one vault, it
+    // is off in the next, whatever that vault's own file says.
+    fs::write(
+        two.path().join(".folio/settings.json"),
+        r#"{"fetch_packages": true}"#,
+    )
+    .unwrap();
+    let ws = open_as_user(&two);
+    assert!(!ws.settings().fetch_packages);
+    ws.shutdown();
 }

@@ -225,11 +225,27 @@ the right, typeset again as you type. The pages follow the cursor, with a mark
 beside the line you are on; the mouse wheel scrolls them. An error is reported
 under the pages with its line, and the last good pages stay up meanwhile.
 Files it includes or imports are found in the vault, relative to the note.
-Packages (`@preview/...`) work if the Typst command line has already fetched
-them on this machine. `Space n e` writes the document as a PDF beside the
+`Space n e` writes the document as a PDF beside the
 note (`work/paper.typ` as `work/paper.pdf`), from the text as it is on
 screen, and the status line says when it is written; a text that cannot be
 typeset is not exported, and the status line says what is wrong with it.
+
+**Typst packages are fetched when they are wanted.** `#import
+"@preview/cetz:0.3.4"` in a `.typ` note, a block of Typst or a piece of
+math works whether or not the package is on the machine: one that is not
+is fetched from Typst's registry, `packages.typst.org`, into the folder the
+Typst command line keeps its downloads in, so that folio and the command
+line each find what the other has fetched. While it is on its way, the
+pages (or the status line, for a block in a note) say `Fetching
+@preview/cetz:0.3.4…` and nothing is marked as wrong; when it has arrived,
+what was waiting for it is typeset by itself. If it cannot be fetched,
+what went wrong is said where an error would be: that there is no such
+package, or no such version (and which is the latest), or that the registry
+could not be reached. Nothing is asked of anywhere but the registry, over
+HTTPS, and nothing is sent but the request for the package. "Fetch Typst
+packages" in the settings (or `Space t p`) switches it off; a package that
+is not on the machine is then not found, and says so. The switch is yours
+and not a vault's: as it is set in one vault, so it is in the next.
 
 **Code runs where it stands.** With the cursor in a code block, `Space r r`
 runs it. What it prints is written into the note, in a block marked `output`
@@ -630,7 +646,8 @@ In it: the theme; the typeface the note is set in (any installed one whose
 characters are all one width) and the size of its text, which the line
 numbers follow; line numbers; the rendered view; smooth scrolling; the
 whole screen; the side panel and the Typst preview; spell check, spelling
-corrected while typing, and suggestions; the preset new notes start from;
+corrected while typing, and suggestions; whether Typst packages are
+fetched; the preset new notes start from;
 the checking of code, whether what code prints is kept in the note, and
 whether code runs when a note opens; the agent; and the vault, since these
 are the vault's settings.
@@ -898,8 +915,14 @@ A terminal frontend would replace only `folio-gui`.
   (fractions, sums, matrices, cases, aligned equations, the usual symbols);
   rarer commands and packages may not, and an unknown command is reported as
   an unknown variable.
-- Packages are not downloaded. A package the Typst command line has already
-  fetched is found; any other is an error.
+- Only packages of the registry's own namespace (`@preview/...`) are
+  fetched; one of any other namespace has to be on the machine, where the
+  Typst command line keeps them. A fetch that failed is not tried again for
+  half a minute, and then only when what wants the package is typeset
+  again: a document as it is typed in, a block in a note when it is changed
+  (or when fetching is switched off and on). A fetch cannot be stopped, and
+  there is no saying how far along it is. A proxy is used if the usual
+  environment variables name one.
 - The preview cannot be clicked to go to the source, and has no zoom.
 - A PDF is written as Typst writes one unasked: every page, with no choice
   of PDF standard. A file a PDF reader holds open may not be written over.

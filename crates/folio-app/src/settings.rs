@@ -86,6 +86,9 @@ pub struct Settings {
     pub run_on_open: bool,
     /// The view glides to where it is going, rather than jumping there.
     pub smooth_scroll: bool,
+    /// A Typst package that a note imports, and that is not on the machine,
+    /// fetched from Typst's registry of them.
+    pub fetch_packages: bool,
     /// The folders shown closed in the side panel.
     pub folded: Vec<String>,
     /// The colours of the window: `dark`, `light`, or the name of a theme
@@ -129,6 +132,7 @@ impl Default for Settings {
             keep_output: true,
             run_on_open: false,
             smooth_scroll: true,
+            fetch_packages: true,
             folded: Vec::new(),
             theme: "dark".to_owned(),
             commands: Vec::new(),
@@ -284,6 +288,7 @@ pub const OWN: &[&str] = &[
     "autocorrect",
     "checking",
     "smooth_scroll",
+    "fetch_packages",
 ];
 
 impl Settings {

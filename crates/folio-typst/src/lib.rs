@@ -11,11 +11,13 @@
 
 mod engine;
 pub mod latex;
+mod packages;
 mod picture;
 mod service;
 mod world;
 
 pub use engine::{Document, Engine, Look, MathSyntax, Piece, Place};
+pub use packages::{Packages, REGISTRY};
 pub use picture::Picture;
 pub use service::{Outcome, PageInfo, Preview, Renderer};
 pub use world::Problem;

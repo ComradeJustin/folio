@@ -8,6 +8,7 @@ use typst_layout::PagedDocument;
 use typst_pdf::{PdfOptions, Timestamp};
 
 use crate::latex;
+use crate::packages::Packages;
 use crate::picture::{MARK_PT, Picture, rasterize};
 use crate::world::{Compiled, Files, Problem, Shared, compile};
 
@@ -105,23 +106,67 @@ pub struct Engine {
     root: Option<PathBuf>,
 }
 
+/// Why there is nothing to show of something that was to be typeset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unset {
+    /// It cannot be typeset: what is wrong with it.
+    Failed(String),
+    /// It imports packages that are being fetched: which. It can be typeset
+    /// when they have arrived.
+    Fetching(Vec<String>),
+}
+
+impl From<String> for Unset {
+    fn from(why: String) -> Self {
+        Unset::Failed(why)
+    }
+}
+
+impl From<&str> for Unset {
+    fn from(why: &str) -> Self {
+        Unset::Failed(why.to_owned())
+    }
+}
+
+impl Unset {
+    /// In words, for whoever has no way to tell the two apart.
+    fn said(self) -> String {
+        match self {
+            Unset::Failed(why) => why,
+            Unset::Fetching(packages) => format!("{} is being fetched", packages.join(", ")),
+        }
+    }
+}
+
 impl Engine {
-    /// `root` is the vault: the only place files may be read from.
+    /// `root` is the vault: the only place files may be read from. Packages
+    /// are looked for where the Typst command line keeps them.
     pub fn new(root: Option<&Path>) -> Self {
+        Self::with_packages(root, Packages::system())
+    }
+
+    /// The same, with packages from wherever they are given as being.
+    pub fn with_packages(root: Option<&Path>, packages: Packages) -> Self {
         Engine {
-            shared: Shared::new(),
+            shared: Shared::new(packages),
             root: root.map(Path::to_path_buf),
         }
     }
 
     /// Turn a piece of a note into a picture, or say why not.
     pub fn picture(&self, piece: &Piece, look: &Look) -> Result<Picture, String> {
+        self.typeset(piece, look).map_err(Unset::said)
+    }
+
+    /// Turn a piece of a note into a picture; or say why not, or what it is
+    /// waiting for.
+    pub(crate) fn typeset(&self, piece: &Piece, look: &Look) -> Result<Picture, Unset> {
         let (piece, widest_pt) = match piece {
             Piece::Within { piece, widest_pt } => (piece.as_ref(), Some(*widest_pt)),
             piece => (piece, None),
         };
         let (text, folder) = match piece {
-            Piece::Within { .. } => return Err("a piece is fitted to one width".to_owned()),
+            Piece::Within { .. } => return Err("a piece is fitted to one width".into()),
             Piece::Math {
                 source,
                 syntax,
@@ -132,7 +177,7 @@ impl Engine {
                     MathSyntax::Latex => latex::to_typst(source)?,
                 };
                 if math.is_empty() {
-                    return Err("nothing to show".to_owned());
+                    return Err("nothing to show".into());
                 }
                 let page = "width: auto, height: auto, margin: 1pt";
                 let body = if *display {
@@ -163,7 +208,7 @@ impl Engine {
                 tallest_pt,
             } => {
                 if path.contains("://") {
-                    return Err("pictures are not fetched from the web".to_owned());
+                    return Err("pictures are not fetched from the web".into());
                 }
                 // As a Typst string: forward slashes, and quotes escaped.
                 let quoted = path.replace('\\', "/").replace('"', "\\\"");
@@ -181,11 +226,20 @@ impl Engine {
         };
         let path = format!("/{folder}/.folio-piece.typ").replace("//", "/");
         let files = Files::new(&self.shared, self.root.as_deref(), &path, text)?;
-        let Compiled { document, problems } = compile(&self.shared, &files);
+        let Compiled {
+            document,
+            problems,
+            fetching,
+        } = compile(&self.shared, &files);
         let Some(document) = document else {
-            return Err(problems
-                .first()
-                .map_or_else(|| "could not be typeset".to_owned(), describe));
+            if !fetching.is_empty() {
+                return Err(Unset::Fetching(fetching));
+            }
+            let first = problems.first();
+            return Err(first.map_or_else(
+                || "could not be typeset".into(),
+                |first| describe(first).into(),
+            ));
         };
         let page = document.pages().first().ok_or("nothing to show")?;
         let wide = page.frame.width().to_pt() as f32;
@@ -202,6 +256,7 @@ impl Engine {
             engine: self,
             files,
             pages: None,
+            fetching: Vec::new(),
         })
     }
 
@@ -209,13 +264,22 @@ impl Engine {
     /// as its text is. A text with errors has no PDF: the first of them is
     /// why not, with its line.
     pub fn pdf(&self, path: &str, text: String) -> Result<Vec<u8>, String> {
+        self.export(path, text).map_err(Unset::said)
+    }
+
+    /// The PDF of a document; or why there is none, or what it is waiting
+    /// for.
+    pub(crate) fn export(&self, path: &str, text: String) -> Result<Vec<u8>, Unset> {
         let mut document = self.document(path)?;
         let problems = document.update(text);
+        if !document.fetching.is_empty() {
+            return Err(Unset::Fetching(document.fetching));
+        }
         if let Some(problem) = problems.iter().find(|problem| !problem.warning) {
             let line = problem
                 .at
                 .map_or(String::new(), |(line, _)| format!("line {}: ", line + 1));
-            return Err(format!("{line}{}", describe(problem)));
+            return Err(format!("{line}{}", describe(problem)).into());
         }
         let pages = document.pages.as_ref().ok_or("nothing to export")?;
         let options = PdfOptions {
@@ -224,7 +288,7 @@ impl Engine {
         };
         typst_pdf::pdf(pages, &options).map_err(|errors| {
             let first = errors.first().map(|error| error.message.to_string());
-            first.unwrap_or_else(|| "could not be made a PDF".to_owned())
+            first.map_or_else(|| "could not be made a PDF".into(), Unset::Failed)
         })
     }
 }
@@ -259,6 +323,8 @@ pub struct Document<'a> {
     files: Files,
     /// The pages from the last compilation that worked.
     pages: Option<PagedDocument>,
+    /// The packages the last compilation wanted that are being fetched.
+    fetching: Vec<String>,
 }
 
 /// Where in a document's pages something is.
@@ -276,13 +342,37 @@ impl Document<'_> {
     /// not blank the preview.
     pub fn update(&mut self, text: String) -> Vec<Problem> {
         self.files.set_text(text);
-        let Compiled { document, problems } = compile(&self.engine.shared, &self.files);
+        self.compile()
+    }
+
+    /// Compile the same text again, when something it reads may have
+    /// changed: a package it imports has arrived, say.
+    pub fn again(&mut self) -> Vec<Problem> {
+        self.files.again();
+        self.compile()
+    }
+
+    fn compile(&mut self) -> Vec<Problem> {
+        let Compiled {
+            document,
+            problems,
+            fetching,
+        } = compile(&self.engine.shared, &self.files);
         if let Some(document) = document {
             self.pages = Some(document);
         }
+        self.fetching = fetching;
         // Let go of what the compiler remembered and has not used lately.
         typst::comemo::evict(10);
         problems
+    }
+
+    /// The packages the text imports that are being fetched, as of the last
+    /// compilation. While there are any, what the compiler said then was
+    /// said for want of them, and the text wants compiling again
+    /// ([`Self::again`]) when they have arrived.
+    pub fn fetching(&self) -> &[String] {
+        &self.fetching
     }
 
     /// The size of each page, in points.

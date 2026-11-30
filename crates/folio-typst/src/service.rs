@@ -11,7 +11,8 @@ use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::engine::{Document, Engine, Look, Piece, Place};
+use crate::engine::{Document, Engine, Look, Piece, Place, Unset};
+use crate::packages::Packages;
 use crate::picture::Picture;
 use crate::world::Problem;
 
@@ -26,6 +27,9 @@ pub enum Outcome {
     Picture(Arc<Picture>),
     /// Why it could not be typeset.
     Failed(Arc<str>),
+    /// It imports a package that is being fetched: which one. Nothing is
+    /// wrong with it, and it is typeset when the package has arrived.
+    Fetching(Arc<str>),
 }
 
 /// One page of a compiled document.
@@ -48,13 +52,17 @@ pub struct Preview {
     pub problems: Vec<Problem>,
     /// Where the cursor's text is on the pages, when that is known.
     pub cursor: Option<Place>,
+    /// The packages the text imports that are being fetched. It is typeset
+    /// again when they have arrived; what the compiler said for want of
+    /// them is not among the problems.
+    pub fetching: Vec<String>,
 }
 
 impl Preview {
-    /// Whether the text as it is now has errors, so that the pages shown are
-    /// those of an earlier version.
+    /// Whether the text as it is now has errors, or is waiting for a
+    /// package, so that the pages shown are those of an earlier version.
     pub fn is_stale(&self) -> bool {
-        self.problems.iter().any(|problem| !problem.warning)
+        self.problems.iter().any(|problem| !problem.warning) || !self.fetching.is_empty()
     }
 }
 
@@ -75,19 +83,43 @@ enum Task {
         scale: u32,
     },
     Forget(String),
-    /// Write the PDF of a document, as its text is given, to a file; and
-    /// say how that went.
-    Export {
-        path: String,
-        text: String,
-        file: PathBuf,
-        done: Done,
-    },
+    Export(Export),
+    /// A fetch of a package is over, however it went: what was waiting for
+    /// one is typeset again.
+    Fetched,
+    /// Whether packages are fetched has changed: what could not be typeset
+    /// is tried again.
+    Again,
 }
 
-/// What is called when a PDF has been written, or could not be: with why
-/// not. It is called on the typesetting thread.
-type Done = Box<dyn FnOnce(Result<(), String>) + Send>;
+/// The PDF of a document, as its text is given, to be written to a file.
+struct Export {
+    path: String,
+    text: String,
+    file: PathBuf,
+    /// Called when it has been written, or with why it could not be. It is
+    /// called on the typesetting thread.
+    done: Box<dyn FnOnce(Result<(), String>) + Send>,
+}
+
+impl Export {
+    /// Make the PDF and write it, and say how that went. An export that is
+    /// waiting for a package says nothing yet, and is given back to be
+    /// tried again when the package has arrived.
+    fn attempt(self, engine: &Engine) -> Option<Export> {
+        // Compiled apart from the pages being shown, which are left as they
+        // are; what the two have in common is remembered by the compiler,
+        // and is not done twice.
+        let written = match engine.export(&self.path, self.text.clone()) {
+            Err(Unset::Fetching(_)) => return Some(self),
+            Err(Unset::Failed(why)) => Err(why),
+            Ok(pdf) => std::fs::write(&self.file, pdf)
+                .map_err(|e| format!("could not write {}: {e}", self.file.display())),
+        };
+        (self.done)(written);
+        None
+    }
+}
 
 struct Slot<T> {
     /// `None` while it is being made.
@@ -114,7 +146,7 @@ impl Cache {
 
 struct State {
     cache: Mutex<Cache>,
-    /// Tasks sent and not yet finished.
+    /// Tasks sent and not yet finished, and packages being fetched.
     outstanding: Mutex<usize>,
     idle: Condvar,
     generation: AtomicU64,
@@ -127,18 +159,46 @@ impl State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Something has been set going that is not yet done.
+    fn begin(&self) {
+        *self.outstanding.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+    }
+
+    /// So many things that were going are done.
+    fn finish(&self, count: usize) {
+        let mut outstanding = self.outstanding.lock().unwrap_or_else(|p| p.into_inner());
+        *outstanding = outstanding.saturating_sub(count);
+        if *outstanding == 0 {
+            self.idle.notify_all();
+        }
+    }
 }
 
 /// Typesets on a thread of its own and remembers the results.
 pub struct Renderer {
     state: Arc<State>,
-    tasks: Sender<Task>,
+    /// (Held here alone: the thread stops when this has gone.)
+    tasks: Arc<Sender<Task>>,
+    packages: Packages,
 }
 
 impl Renderer {
     /// `root` is the vault, the only place files are read from. `waker` is
     /// called, from another thread, each time something new is ready.
+    /// Packages are looked for where the Typst command line keeps them; one
+    /// that is not there is not fetched unless [`Self::set_fetching`] says
+    /// that it may be.
     pub fn new(root: Option<&Path>, waker: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with_packages(root, Packages::system(), waker)
+    }
+
+    /// The same, with packages from wherever they are given as being.
+    pub fn with_packages(
+        root: Option<&Path>,
+        packages: Packages,
+        waker: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let state = Arc::new(State {
             cache: Mutex::default(),
             outstanding: Mutex::new(0),
@@ -147,33 +207,67 @@ impl Renderer {
             waker: Box::new(waker),
         });
         let (tasks, inbox) = channel();
+        let tasks = Arc::new(tasks);
+        // A package being fetched is something asked for and not yet done,
+        // until what was waiting for it has been typeset again. The thread
+        // is told when a fetch is over; by way of what is held here, so
+        // that a fetch does not keep the thread going when this has gone.
+        let (began, over, telling) = (state.clone(), state.clone(), Arc::downgrade(&tasks));
+        packages.watch(
+            move || began.begin(),
+            move || {
+                let tasks = telling.upgrade();
+                if !tasks.is_some_and(|tasks| tasks.send(Task::Fetched).is_ok()) {
+                    over.finish(1);
+                }
+            },
+        );
         let root = root.map(Path::to_path_buf);
-        let worker = state.clone();
+        let (worker, found) = (state.clone(), packages.clone());
         std::thread::Builder::new()
             .name("typst".to_owned())
-            .spawn(move || work(root, inbox, worker))
+            .spawn(move || work(root, found, inbox, worker))
             .expect("could not start the typesetting thread");
-        Renderer { state, tasks }
+        Renderer {
+            state,
+            tasks,
+            packages,
+        }
     }
 
     fn send(&self, task: Task) {
-        *self
-            .state
-            .outstanding
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) += 1;
+        self.state.begin();
         if let Err(SendError(task)) = self.tasks.send(task) {
             // The thread is gone; nothing will come of this.
-            *self
-                .state
-                .outstanding
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) -= 1;
+            self.state.finish(1);
             // (Whoever is waiting to hear of a PDF is told so.)
-            if let Task::Export { done, .. } = task {
-                done(Err("typesetting has stopped".to_owned()));
+            if let Task::Export(export) = task {
+                (export.done)(Err("typesetting has stopped".to_owned()));
             }
         }
+    }
+
+    /// Say whether a package that is not on the machine is fetched from the
+    /// registry. When that changes, what could not be typeset is tried
+    /// again: it may have been for want of a package.
+    pub fn set_fetching(&self, on: bool) {
+        if !self.packages.set_fetching(on) {
+            return;
+        }
+        // (Where nothing has been asked for, there is nothing to try again,
+        // and no reason to set the compiler up.)
+        let cache = self.state.cache();
+        let nothing = cache.pieces.is_empty() && cache.asked.is_empty();
+        drop(cache);
+        if !nothing {
+            self.send(Task::Again);
+        }
+    }
+
+    /// A package that is being fetched at present, by name, if any is: to
+    /// say so while whatever wanted it waits.
+    pub fn fetching(&self) -> Option<String> {
+        self.packages.fetching()
     }
 
     /// The picture of a piece, if it is ready. If it has not been asked for
@@ -267,7 +361,8 @@ impl Renderer {
     /// Write the PDF of a `.typ` note to `file`: the note at `path` in the
     /// vault, as its `text` is. `done` is called, on another thread, when
     /// the file has been written; or with why it could not be, which for a
-    /// text with errors is the first of them.
+    /// text with errors is the first of them. A text that imports a package
+    /// that is being fetched is exported when the package has arrived.
     pub fn export(
         &self,
         path: &str,
@@ -275,12 +370,12 @@ impl Renderer {
         file: PathBuf,
         done: impl FnOnce(Result<(), String>) + Send + 'static,
     ) {
-        self.send(Task::Export {
+        self.send(Task::Export(Export {
             path: path.to_owned(),
             text,
             file,
             done: Box::new(done),
-        });
+        }));
     }
 
     /// Goes up each time something new is ready.
@@ -288,7 +383,8 @@ impl Renderer {
         self.state.generation.load(Ordering::Acquire)
     }
 
-    /// Wait until everything asked for so far is done. Returns false if that
+    /// Wait until everything asked for so far is done, and every package
+    /// that was sent for has arrived or will not. Returns false if that
     /// took longer than `limit`.
     pub fn wait_idle(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
@@ -312,12 +408,14 @@ impl Renderer {
     }
 }
 
-fn work(root: Option<PathBuf>, inbox: Receiver<Task>, state: Arc<State>) {
+fn work(root: Option<PathBuf>, packages: Packages, inbox: Receiver<Task>, state: Arc<State>) {
     // Nothing is set up until there is something to typeset: many notes
     // have no math in them at all.
     let Ok(mut next) = inbox.recv() else { return };
-    let engine = Engine::new(root.as_deref());
+    let engine = Engine::with_packages(root.as_deref(), packages);
     let mut documents: HashMap<String, Document<'_>> = HashMap::new();
+    // PDFs that were asked for and are waiting for a package.
+    let mut exports: Vec<Export> = Vec::new();
 
     loop {
         let first = next;
@@ -345,9 +443,10 @@ fn work(root: Option<PathBuf>, inbox: Receiver<Task>, state: Arc<State>) {
         for (index, task) in batch.into_iter().enumerate() {
             match task {
                 Task::Piece(piece, look) => {
-                    let outcome = match engine.picture(&piece, &look) {
+                    let outcome = match engine.typeset(&piece, &look) {
                         Ok(picture) => Outcome::Picture(Arc::new(picture)),
-                        Err(why) => Outcome::Failed(why.into()),
+                        Err(Unset::Failed(why)) => Outcome::Failed(why.into()),
+                        Err(Unset::Fetching(wanted)) => Outcome::Fetching(wanted.join(", ").into()),
                     };
                     let mut cache = state.cache();
                     if let Some(slot) = cache.pieces.get_mut(&(piece, look)) {
@@ -380,21 +479,7 @@ fn work(root: Option<PathBuf>, inbox: Receiver<Task>, state: Arc<State>) {
                             .map(|preview| preview.problems.clone())
                             .unwrap_or_default(),
                     };
-                    let pages = document.page_sizes().into_iter().enumerate();
-                    let pages = pages.filter_map(|(page, (width_pt, height_pt))| {
-                        Some(PageInfo {
-                            width_pt,
-                            height_pt,
-                            stamp: document.page_stamp(page)?,
-                        })
-                    });
-                    let preview = Preview {
-                        revision,
-                        pages: pages.collect(),
-                        problems,
-                        cursor: cursor.and_then(|byte| document.locate(byte)),
-                    };
-                    state.cache().previews.insert(path, Arc::new(preview));
+                    publish(&state, &path, document, revision, cursor, problems);
                 }
                 Task::Page {
                     path,
@@ -423,33 +508,47 @@ fn work(root: Option<PathBuf>, inbox: Receiver<Task>, state: Arc<State>) {
                 Task::Forget(path) => {
                     documents.remove(&path);
                 }
-                Task::Export {
-                    path,
-                    text,
-                    file,
-                    done,
-                } => {
-                    // Compiled apart from the pages being shown, which are
-                    // left as they are; what the two have in common is
-                    // remembered by the compiler, and is not done twice.
-                    let written = engine.pdf(&path, text).and_then(|pdf| {
-                        std::fs::write(&file, pdf)
-                            .map_err(|e| format!("could not write {}: {e}", file.display()))
-                    });
-                    done(written);
+                Task::Export(export) => {
+                    exports.extend(export.attempt(&engine));
                     typst::comemo::evict(30);
+                }
+                again @ (Task::Fetched | Task::Again) => {
+                    // After a fetch, what was waiting for a package; when
+                    // fetching is switched over, what failed as well.
+                    let failed = matches!(again, Task::Again);
+                    // A piece is let go, and typeset when whoever shows it
+                    // asks for it again.
+                    state.cache().pieces.retain(|_, slot| match &slot.value {
+                        Some(Outcome::Fetching(_)) => false,
+                        Some(Outcome::Failed(_)) => !failed,
+                        _ => true,
+                    });
+                    for (path, document) in &mut documents {
+                        if !failed && document.fetching().is_empty() {
+                            continue;
+                        }
+                        let cache = state.cache();
+                        let Some(revision) = cache.previews.get(path).map(|is| is.revision) else {
+                            continue;
+                        };
+                        let cursor = cache.asked.get(path).and_then(|(_, cursor)| *cursor);
+                        drop(cache);
+                        let problems = document.again();
+                        publish(&state, path, document, revision, cursor, problems);
+                    }
+                    let waiting = std::mem::take(&mut exports);
+                    exports.extend(
+                        waiting
+                            .into_iter()
+                            .filter_map(|export| export.attempt(&engine)),
+                    );
                 }
             }
             state.generation.fetch_add(1, Ordering::AcqRel);
             (state.waker)();
         }
 
-        let mut outstanding = state.outstanding.lock().unwrap_or_else(|p| p.into_inner());
-        *outstanding = outstanding.saturating_sub(count);
-        if *outstanding == 0 {
-            state.idle.notify_all();
-        }
-        drop(outstanding);
+        state.finish(count);
 
         match inbox.recv() {
             Ok(task) => next = task,
@@ -457,6 +556,44 @@ fn work(root: Option<PathBuf>, inbox: Receiver<Task>, state: Arc<State>) {
             Err(_) => break,
         }
     }
+    for export in exports {
+        (export.done)(Err("typesetting has stopped".to_owned()));
+    }
+}
+
+/// Say what a document now is: its pages, what the compiler had to say of
+/// the text at `revision`, and where the cursor's text is.
+fn publish(
+    state: &State,
+    path: &str,
+    document: &Document<'_>,
+    revision: u64,
+    cursor: Option<usize>,
+    mut problems: Vec<Problem>,
+) {
+    let fetching = document.fetching().to_vec();
+    // An error for want of a package that is on its way is no fault of the
+    // text: it is said that the package is being fetched, and no more.
+    if !fetching.is_empty() {
+        problems.retain(|problem| problem.warning);
+    }
+    let pages = document.page_sizes().into_iter().enumerate();
+    let pages = pages.filter_map(|(page, (width_pt, height_pt))| {
+        Some(PageInfo {
+            width_pt,
+            height_pt,
+            stamp: document.page_stamp(page)?,
+        })
+    });
+    let preview = Preview {
+        revision,
+        pages: pages.collect(),
+        problems,
+        cursor: cursor.and_then(|byte| document.locate(byte)),
+        fetching,
+    };
+    let mut cache = state.cache();
+    cache.previews.insert(path.to_owned(), Arc::new(preview));
 }
 
 /// Drop the least recently used finished entries beyond `most`.

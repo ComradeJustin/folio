@@ -10,11 +10,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tylax.workspace = true
 typst.workspace = true
 typst-ide.workspace = true
-typst-kit.workspace = true
+# Its downloader is what fetches a package from the registry.
+typst-kit = { workspace = true, features = ["system-downloader"] }
 typst-layout.workspace = true
 typst-pdf.workspace = true
 typst-render.workspace = true
 
 [dev-dependencies]
+# A package as the registry would send it is made in memory.
+flate2 = "1"
 png.workspace = true
+tar = "0.4"
 tempfile.workspace = true

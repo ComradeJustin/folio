@@ -326,7 +326,9 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             workspace.set_registry(Registry::user());
         }
         workspace.feed(&args.keys);
-        // (A PDF the keys asked for is made as the window would make it.)
+        // (Typst packages are fetched as the settings say, and a PDF the
+        // keys asked for is made as the window would make it.)
+        ui.set_fetching(workspace.settings().fetch_packages);
         if let Some(export) = workspace.take_export() {
             ui.export(export);
         }

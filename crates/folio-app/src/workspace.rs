@@ -1920,6 +1920,7 @@ impl Workspace {
             (Command::TogglePanel, settings.panel),
             (Command::ToggleRendered, settings.rendered),
             (Command::TogglePreview, settings.preview),
+            (Command::ToggleFetchPackages, settings.fetch_packages),
             (Command::ToggleNumbers, settings.numbers != Numbers::Off),
             (Command::ToggleSpelling, settings.spelling),
             (Command::ToggleSuggestions, settings.suggestions),
@@ -3051,6 +3052,15 @@ impl Workspace {
                     "Typst preview on"
                 } else {
                     "Typst preview off"
+                });
+            }
+            Command::ToggleFetchPackages => {
+                self.settings.fetch_packages = !self.settings.fetch_packages;
+                self.save_settings();
+                self.message(if self.settings.fetch_packages {
+                    "Typst packages are fetched"
+                } else {
+                    "Typst packages are not fetched"
                 });
             }
             Command::ToggleSuggestions => {
@@ -4913,6 +4923,12 @@ impl Workspace {
                         "Notes, labels, math and code, while typing",
                         settings.suggestions,
                     ),
+                    switch(
+                        What::FetchPackages,
+                        "Fetch Typst packages",
+                        "From packages.typst.org, when a note imports one",
+                        settings.fetch_packages,
+                    ),
                     value(
                         What::Preset,
                         "New notes start from",
@@ -5236,6 +5252,7 @@ impl Workspace {
                     What::Spelling => (settings.spelling, Command::ToggleSpelling),
                     What::Autocorrect => (settings.autocorrect, Command::ToggleAutocorrect),
                     What::Suggestions => (settings.suggestions, Command::ToggleSuggestions),
+                    What::FetchPackages => (settings.fetch_packages, Command::ToggleFetchPackages),
                     What::Checking => (settings.checking, Command::ToggleChecking),
                     What::KeepOutput => (settings.keep_output, Command::ToggleKeepOutput),
                     _ => (settings.run_on_open, Command::ToggleRunOnOpen),
