@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use folio_app::{Beside, Flow, Options, Session, Workspace};
+use folio_app::{Beside, Flow, Options, Output, Session, Workspace};
 use folio_core::Vault;
 use folio_editor::{Keymap, Mode};
 use tempfile::TempDir;
@@ -475,5 +475,139 @@ fn the_plain_keymap_has_panes_from_the_menu() {
     assert_eq!(shown(&mut ws), one("long.md"));
     assert_eq!(paths(&ws), ["long.md"]);
     assert_eq!(ws.feed("<C-w>"), Flow::Quit);
+    ws.shutdown();
+}
+
+/// Whether there is a Python to start: what runs code starts one, and a
+/// machine without skips that rather than failing it.
+fn python() -> bool {
+    let programs: &[&str] = if cfg!(windows) {
+        &["python", "py"]
+    } else {
+        &["python3", "python"]
+    };
+    programs.iter().any(|program| {
+        let ran = std::process::Command::new(program)
+            .arg("--version")
+            .output();
+        ran.is_ok_and(|ran| ran.status.success())
+    })
+}
+
+/// Code that prints a line, waits until there is a file called `go` beside
+/// the note, and prints another: so that what it has printed can be looked
+/// at while it is known to be still running.
+const TWO_LINES: &str = "import os, time\nprint('first')\nwhile not os.path.exists('go'):\n    time.sleep(0.02)\nprint('second')";
+
+#[test]
+fn what_a_block_prints_is_shown_as_it_prints_in_whichever_pane_shows_it() {
+    if !python() {
+        return;
+    }
+    let note = format!("# Lab\n\n```python\n{TWO_LINES}\n```\n\nAfter.\n");
+    let dir = vault(&[("lab/book.md", &note), ("other.md", "# Other\n")]);
+    // (Code as folio runs it by itself, whether or not the machine has
+    // Jupyter kernels.)
+    fs::write(
+        dir.path().join(".folio/settings.json"),
+        r#"{"kernels": false}"#,
+    )
+    .unwrap();
+    let mut ws = open(&dir, "lab/book.md");
+    // What is shown under blocks without being in the note: in the pane
+    // with the keys, and in the other.
+    fn printed(ws: &mut Workspace) -> (Vec<String>, Vec<String>) {
+        let view = ws.view();
+        let texts = |outputs: &[Output]| -> Vec<String> {
+            outputs.iter().map(|output| output.text.clone()).collect()
+        };
+        let other = view.other.as_ref();
+        (
+            texts(view.outputs),
+            other.map_or(Vec::new(), |other| texts(other.outputs)),
+        )
+    }
+    let first = || vec!["first".to_owned()];
+
+    // The block is run from the right-hand pane, and the keys then go to
+    // another note in the left-hand one: what it prints is shown under it
+    // as it prints, in the pane that has not got the keys.
+    ws.feed("4G:vs other<CR><C-w>l<Space>rr<C-w>h");
+    assert_eq!(shown(&mut ws), two("other.md", "lab/book.md", 0));
+    settle(&mut ws, "the first line is shown beside the keys", |ws| {
+        printed(ws) == (Vec::new(), first())
+    });
+    assert!(ws.is_running(), "it is shown before the block has finished");
+    assert_eq!(ws.tabs()[0].editor.text(), note, "and is not in the note");
+
+    // With the note in both panes, it is under the block in both.
+    ws.feed("<C-w>l<C-w>v");
+    assert_eq!(shown(&mut ws), two("lab/book.md", "lab/book.md", 0));
+    assert_eq!(printed(&mut ws), (first(), first()));
+    assert!(ws.is_running());
+
+    // When the block has finished, what it printed is written in the
+    // note, which is the one note in both, and shown no longer.
+    fs::write(dir.path().join("lab/go"), "").unwrap();
+    settle(&mut ws, "the code finishes", |ws| !ws.is_running());
+    let text = ws.tab().editor.text();
+    assert!(
+        text.contains("```\n```output\nfirst\nsecond\n```\n\nAfter."),
+        "{text}"
+    );
+    assert_eq!(printed(&mut ws), (Vec::new(), Vec::new()));
+
+    // A block whose output is only shown: run in the left-hand pane, it is
+    // shown as it comes in the right-hand one too, and stays in both.
+    fs::remove_file(dir.path().join("lab/go")).unwrap();
+    ws.feed("3G<Space>rk<Space>rr");
+    settle(&mut ws, "the first line is shown in both", |ws| {
+        printed(ws) == (first(), first())
+    });
+    assert!(ws.is_running());
+    fs::write(dir.path().join("lab/go"), "").unwrap();
+    settle(&mut ws, "the code finishes", |ws| !ws.is_running());
+    let all = vec!["first\nsecond".to_owned()];
+    assert_eq!(printed(&mut ws), (all.clone(), all));
+    assert!(!ws.tab().editor.text().contains("```output"));
+    ws.shutdown();
+}
+
+#[test]
+fn a_typst_note_is_exported_from_the_pane_that_has_the_keys() {
+    let dir = vault(&[
+        ("paper.typ", "= Paper\n"),
+        ("work/report.typ", "= Report\n"),
+        ("index.md", "# Index\n"),
+    ]);
+    let mut ws = open(&dir, "paper.typ");
+    ws.feed(":vs work/report.typ<CR>");
+    assert_eq!(shown(&mut ws), two("work/report.typ", "paper.typ", 0));
+    // `Space n e` is the note's in the pane with the keys, whichever side
+    // that is.
+    for (keys, path, file) in [
+        ("<Space>ne", "work/report.typ", "work/report.pdf"),
+        ("<C-w>l<Space>ne", "paper.typ", "paper.pdf"),
+    ] {
+        ws.feed(keys);
+        let export = ws.take_export().expect("a PDF was asked for");
+        assert_eq!(export.path, path);
+        assert_eq!(export.file, ws.session().root().join(file));
+        export.done(Ok(()));
+        ws.pump();
+        assert_eq!(
+            ws.tab().editor.message(),
+            Some(format!("Wrote {file}").as_str())
+        );
+    }
+    // And a note that is not a Typst note is not exported for being
+    // beside one.
+    ws.feed(":e index<CR><Space>ne");
+    assert_eq!(shown(&mut ws), two("work/report.typ", "index.md", 1));
+    assert!(ws.take_export().is_none());
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("Only a Typst note can be exported")
+    );
     ws.shutdown();
 }

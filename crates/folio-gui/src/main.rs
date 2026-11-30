@@ -103,6 +103,12 @@ struct Args {
     /// With --screenshot: what an input method is in the middle of composing.
     #[arg(long, hide = true, default_value = "", requires = "screenshot")]
     preedit: String,
+
+    /// With --screenshot --live: go on taking in what arrives for this many
+    /// milliseconds after the keys, before the frame is drawn. A shell in a
+    /// terminal has printed nothing the moment it is started.
+    #[arg(long, hide = true, requires = "live")]
+    settle_ms: Option<u64>,
 }
 
 fn main() {
@@ -325,7 +331,21 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         if std::env::var_os("FOLIO_CONFIG_DIR").is_some() {
             workspace.set_registry(Registry::user());
         }
+        // (A terminal that the keys open is the size its pane will be, as
+        // one opened in a window is.)
+        if args.settle_ms.is_some() {
+            ui.layout(&mut fonts, &mut workspace.view());
+            if let Some((rows, columns)) = ui.terminal_grid() {
+                workspace.resize_terminal(rows, columns);
+            }
+        }
         workspace.feed(&args.keys);
+        // (Typst packages are fetched as the settings say, and a PDF the
+        // keys asked for is made as the window would make it.)
+        ui.set_fetching(workspace.settings().fetch_packages);
+        if let Some(export) = workspace.take_export() {
+            ui.export(export);
+        }
         // Let a search that the keys started, what the side panel asked the
         // vault for, or code that was set running, come back.
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -337,6 +357,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading)
                 || workspace.panel().is_some_and(|panel| panel.is_loading())
                 || workspace.is_running()
+                || workspace.is_exporting()
                 || workspace.is_checking()
                 || workspace.agent().is_some_and(|talk| {
                     use folio_app::talk::Status;
@@ -347,6 +368,12 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             if !waiting || Instant::now() > deadline {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // And what is still on its way in a terminal, for as long as asked.
+        let settled = Instant::now() + Duration::from_millis(args.settle_ms.unwrap_or(0));
+        while Instant::now() < settled {
+            workspace.pump();
             std::thread::sleep(Duration::from_millis(10));
         }
         if let Some(scroll) = workspace.take_scroll() {
@@ -411,6 +438,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             spelling: None,
             completion: None,
             agent: None,
+            terminal: None,
             theme: &colours,
             others: Vec::new(),
             problems: &[],

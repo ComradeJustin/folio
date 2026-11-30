@@ -21,6 +21,7 @@ pub mod extend;
 pub mod field;
 pub mod folders;
 pub mod highlight;
+pub mod kernel;
 pub mod markdown;
 pub mod page;
 mod picker;
@@ -30,6 +31,7 @@ mod session;
 mod settings;
 pub mod spell;
 pub mod talk;
+pub mod terminal;
 mod theirs;
 pub mod theme;
 pub mod vaults;
@@ -40,7 +42,8 @@ pub use picker::{Button, Item, Picker, PickerKind};
 pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};
 pub use spell::Speller;
+pub use workspace::Export;
 pub use workspace::{
-    Beside, ClipboardFactory, Completion, Flow, InputBox, Options, OtherPane, Output, Overlay,
-    Panel, Tab, View, Workspace,
+    Beside, ClipboardFactory, Completion, Flow, InputBox, Opener, Options, OtherPane, Output,
+    Overlay, Panel, Tab, View, Workspace,
 };

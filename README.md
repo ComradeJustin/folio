@@ -38,11 +38,13 @@ run on Linux or macOS yet (see [Status](#status)).
   on is shown as it is written.
 - **Math typeset in place,** written as LaTeX (`$E = mc^2$`) or as Typst, by
   the Typst compiler built into the program. A `.typ` note has its pages
-  beside it.
-- **Code blocks that run where they stand.** Python keeps what it has
-  defined from one block to the next; other languages run by their usual
-  commands. What a block prints, and the pictures it makes, go under it. Code
-  is checked for mistakes as it is typed.
+  beside it (click one to go to where that text is written), exports to
+  PDF, and has the packages it imports fetched for it.
+- **Code blocks that run where they stand.** In a Jupyter kernel where the
+  machine has one for the language, so that later blocks see what earlier
+  ones defined; otherwise by Python or the language's usual command. What a
+  block prints appears under it as it is printed, with the pictures it
+  makes. Code is checked for mistakes as it is typed.
 - **Help with the writing itself:** spell check, slips put right as you type
   if you ask for that, suggestions for links, labels, LaTeX commands and
   names in code, and pictures pasted or dropped into a note.
@@ -74,6 +76,8 @@ run on Linux or macOS yet (see [Status](#status)).
   and can be put back with a key.
 - **The vault as an MCP server** (`folio mcp`) for any agent, and a command
   line for scripts: `folio append`, `grep`, `backlinks`, `labels`, `mv`.
+- **A terminal in a pane of the window,** for everything that is done at a
+  shell: it has every key until you take the keys back.
 
 **Making it yours**
 
@@ -90,16 +94,16 @@ run on Linux or macOS yet (see [Status](#status)).
 ## Status
 
 folio is usable day to day on Windows 11, where all of it is built and
-tested (about 400 automated tests, and the window is checked by drawing
+tested (about 470 automated tests, and the window is checked by drawing
 frames to pictures).
 
 - **Not run anywhere else yet.** Nothing in it is written for one platform
   except the window's own title bar, and the vault, daemon, editor,
   application layer and command line type-check for Linux; but the window
   has never been built or run on Linux or macOS.
-- **In progress:** fetching Typst packages, PDF export, Jupyter kernels and
-  output shown as it is printed, and a terminal pane.
-- **Not started:** sync between machines, and a terminal frontend.
+- **Not started:** sync between machines, a terminal frontend, and
+  interactive output shown inside the window (it opens in the system's
+  browser meanwhile).
 
 The [roadmap](#roadmap) has the detail, and [Known limits](#known-limits)
 says what does not work the way you might expect.
@@ -225,6 +229,7 @@ the menu rather than said beside everything it could be pressed on.
 | A new conversation | `Space a n` puts away what has been said with the agent, and starts afresh |
 | Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
 | What others changed | `Space a w`: the notes anyone else has changed, each with who and how long ago. Enter opens one with the change marked; Ctrl-Z puts it back without opening it |
+| A terminal | `Space w t`: a shell in a pane along the bottom, which has every key. Ctrl-\ then Ctrl-N gives the keys back to the note, and `Space w t` gives them to the terminal again; Ctrl-\ then Ctrl-W puts the pane out of sight |
 | Go to a heading | `Space h` |
 | Labels on this note | `Space n l`; Enter puts one on or takes it off, typing a new name makes it |
 | Labels of the vault | `Space #`: every label, with how many notes have it. Enter lists those notes; Ctrl-R gives it another name in all of them (the name of another label makes the two one); Del takes it off them all |
@@ -234,9 +239,12 @@ the menu rather than said beside everything it could be pressed on.
 | Side panel | `Space e`: buttons for new note, notes and settings; the outline, labels, what links here and every note. All of it can be clicked |
 | Rendered or source | `Space t m` |
 | Typst preview | `Space t v` shows or hides the pages beside a `.typ` note |
+| Export a PDF | `Space n e` writes the PDF of a `.typ` note beside it, by the same name |
 | Run code | `Space r r` runs the code block the cursor is in, `Space r a` every block in the note, `Space r s` stops it |
 | Keep output, or not | `Space r k`: whether what this block prints is written into the note or only shown |
 | Clear output | `Space r c` takes away what the block the cursor is in printed, and `Space r x` what every block of the note printed. The code stays, and `u` puts back what was written in the note |
+| Start code afresh | `Space r t` ends what the note's code runs in (its Jupyter kernel, or the session kept for it): what its blocks had defined is forgotten, and the next block that is run starts again |
+| Output in the browser | `Space r o` opens what the block the cursor is in showed that can only be shown as HTML (a table, a plot that can be turned), in the system's browser |
 | Problems in code | `Space r p` lists them; `]d` `[d` go to the next and the one before |
 | Line numbers | `Space t n` goes round: on, relative to the cursor, off |
 | Spell check | `Space t s` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
@@ -325,9 +333,32 @@ the right, typeset again as you type. The pages follow the cursor, with a mark
 beside the line you are on; the mouse wheel scrolls them. An error is reported
 under the pages with its line, and the last good pages stay up meanwhile.
 Files it includes or imports are found in the vault, relative to the note.
-Packages (`@preview/...`) work if the Typst command line has already fetched
-them on this machine. (While the window is split in two the pages are not
-shown: the second pane has their room.)
+A click on a page puts the cursor where what was clicked on is written, to
+the letter, and brings that into view; the pages stay as they were clicked.
+`Space n e` writes the document as a PDF beside the
+note (`work/paper.typ` as `work/paper.pdf`), from the text as it is on
+screen, and the status line says when it is written; a text that cannot be
+typeset is not exported, and the status line says what is wrong with it.
+(While the window is split in two the pages are not shown: the second pane
+has their room. `Space n e` still writes the PDF, of the note in the pane
+that has the keys.)
+
+**Typst packages are fetched when they are wanted.** `#import
+"@preview/cetz:0.3.4"` in a `.typ` note, a block of Typst or a piece of
+math works whether or not the package is on the machine: one that is not
+is fetched from Typst's registry, `packages.typst.org`, into the folder the
+Typst command line keeps its downloads in, so that folio and the command
+line each find what the other has fetched. While it is on its way, the
+pages (or the status line, for a block in a note) say `Fetching
+@preview/cetz:0.3.4…` and nothing is marked as wrong; when it has arrived,
+what was waiting for it is typeset by itself. If it cannot be fetched,
+what went wrong is said where an error would be: that there is no such
+package, or no such version (and which is the latest), or that the registry
+could not be reached. Nothing is asked of anywhere but the registry, over
+HTTPS, and nothing is sent but the request for the package. "Fetch Typst
+packages" in the settings (or `Space t p`) switches it off; a package that
+is not on the machine is then not found, and says so. The switch is yours
+and not a vault's: as it is set in one vault, so it is in the next.
 
 **Two notes side by side, or one note twice.** `Ctrl-W v` (or `:vs`, or
 `Space w s`) splits the window into two panes with a hairline between them.
@@ -377,7 +408,10 @@ done
 ````
 
 The output is ordinary text in the note: it is there next time, other tools
-and other writers see it, and running the block again replaces it. Python
+and other writers see it, and running the block again replaces it. While a
+block is still running, what it has printed so far is shown under it, a line
+as it comes, and is written into the note when the block has finished;
+stopping a block (`Space r s`) keeps what it had printed by then. Python
 runs in a session that lasts while the note is open, so a block can use what
 an earlier one defined; the value of a block's last line is shown, as at a
 prompt; and figures drawn with matplotlib are picked up without being saved
@@ -399,6 +433,34 @@ would rather it were there whenever a note is opened, the settings have
 "Code run when a note opens", which runs such blocks then (and the note's
 other Python before them, so that they have what they build on). It is off
 unless you turn it on, because it means that opening a note runs its code.
+
+**Jupyter kernels are used where there are any.** If the machine has a
+Jupyter kernel for the language a block is in (`jupyter kernelspec list`
+names the ones there are), the block is run in that. Every such language
+then keeps what one block defines for the next, and can show what it shows
+in a notebook:
+
+- What is printed appears under the block as it is printed.
+- A picture (PNG, JPEG, GIF or SVG, as a figure drawn with matplotlib is)
+  is saved in the vault and linked under the output, like any other.
+- What goes wrong is shown as its traceback.
+- What can only be shown as HTML, a table or a plot that can be turned, is
+  shown as the text the kernel sends with it. The HTML is saved as a page
+  beside the pictures and linked under the output, and `Space r o` opens it
+  in the browser.
+
+Each open note has a kernel to itself, started by the first block that is
+run in it and ended when its tab is closed, the vault is left or the window
+quits. `Space r s` tells the kernel to leave off what it is doing: it is
+still there afterwards, with all it had defined. Told a second time, or if
+it has not left off in five seconds, it is ended instead. `Space r t` ends
+it on purpose, so that the next block starts afresh. A block can name the
+kernel it wants instead of a language (` ```ir `, ` ```python3 `).
+
+A command named for a language in the vault's settings (`"run"`, below) is
+used whatever kernels there are, and "Jupyter kernels" in the settings
+switches them off altogether: code then runs as it does on a machine that
+has none.
 
 **Code is looked over as you write it.** Python that will not parse is
 underlined in red, where it stops making sense; a name that nothing in the
@@ -458,6 +520,8 @@ How the window looks, and what it does as you type, is yours and not a
 vault's: the theme, the typeface and its size, line numbers, the rendered
 view, the Typst preview, the side panel, spell check and correction,
 suggestions, the checking of code, and whether the view glides. So is
+whether Jupyter kernels are used, which is about the machine and what is
+installed on it. So is
 whether code runs by itself when its note is opened, which a vault is never
 let say for you: a vault that came from someone else does not get its code
 run by being opened. Those are
@@ -560,6 +624,36 @@ as it is written, merges with what you are typing, and is in the note's
 history under the agent's name. It reads and writes only inside the vault
 through folio; what it does with tools of its own is its own affair, and it
 asks before it does it.
+
+**A terminal is a pane of the window.** `Space w t` opens one along the
+bottom, under the note and whatever is beside it: a shell, started in the
+vault's folder, so that command-line programs (agents among them) are used
+without leaving the window. While it has the keys the status line says
+TERMINAL, and every key is the shell's: Esc, Ctrl-C, Ctrl-W, Space, Tab,
+the arrows and the function keys go to whatever is running there, so that
+an editor, or an agent's own interface, works in it. Two things are kept
+back. Ctrl-\ and then Ctrl-N gives the keys to the note again, in Normal
+mode, as it leaves terminal mode in Neovim; and Ctrl-\ and then Ctrl-W
+puts the pane out of sight, as Ctrl-W does an agent's panel. `Space w t`
+gives the keys to a terminal that has not got them, in sight or out of it,
+and puts one that has them out of sight. A click on the note, or on the
+pane, says which of them the keys are for. Where the window is split in
+two, the terminal is under both panes, and the keys go back from it to the
+pane that had them, or to the one that is clicked. Out of sight, the shell goes on
+running. It ends when it is told to (`exit`), which closes the pane; when
+the window closes; and when another vault is gone to. What is running in
+it ends with it.
+
+Ctrl-Shift-V and Shift-Insert put in what has been copied. The wheel goes
+back through what has gone off the top of the pane, and typing comes back
+to the latest. The colours are the theme's: the sixteen that programs ask
+for by name are made from the theme's own, and what is written in them is
+kept readable on whatever it is written on, in a light theme as in a dark
+one. The shell is PowerShell on Windows (`pwsh` where that is installed)
+and `$SHELL` elsewhere; `"shell": "nu"` in your own `settings.json`, beside
+the list of vaults, names another, with what it is to be given after it. A
+vault's own file is not asked: a vault that came from someone else does not
+say which program a terminal runs.
 
 **Any agent can use the vault, with or without the window.** `folio mcp`
 serves it over the Model Context Protocol: listing, reading and searching
@@ -793,10 +887,11 @@ In it: the theme; the typeface the note is set in (any installed one whose
 characters are all one width) and the size of its text, which the line
 numbers follow; line numbers; the rendered view; smooth scrolling; the
 whole screen; the side panel and the Typst preview; spell check, spelling
-corrected while typing, and suggestions; the preset new notes start from;
-the checking of code, whether what code prints is kept in the note, and
-whether code runs when a note opens; the agent; and the vault, since these
-are the vault's settings.
+corrected while typing, and suggestions; whether Typst packages are
+fetched; the preset new notes start from;
+the checking of code, whether what code prints is kept in the note,
+whether code runs when a note opens, and whether Jupyter kernels are used;
+the agent; and the vault, since these are the vault's settings.
 
 **The window has a frame of its own** (on Windows). The bar across its top
 is the tabs at one end and the window's buttons at the other, in the
@@ -875,9 +970,9 @@ the menu there (`Ctrl-Space w`): split, the other pane, close pane.
 
 Mouse: click to place the cursor, drag to select, tick a checkbox, click
 anything in the side panel, a list or the menu; click in the other pane to
-give it the keys; right-click a misspelled word for other spellings, and
-anywhere else for the menu; wheel to scroll; drop a picture to put it in
-the note.
+give it the keys; click a page of a Typst note to go to where it was
+written; right-click a misspelled word for other spellings, and anywhere
+else for the menu; wheel to scroll; drop a picture to put it in the note.
 
 ## How it works
 
@@ -1011,16 +1106,37 @@ A terminal frontend would replace only `folio-gui`.
 
 - There is no sandbox: a block runs as you, with everything you can reach.
   It only ever runs when you ask it to.
-- Python, JavaScript (Node) and the shell (bash) keep what one block defines
-  for the next; every other language starts afresh with each block. There
-  are no Jupyter kernels, and output is text and still pictures: nothing
-  interactive.
+- Where there is no Jupyter kernel for them, Python, JavaScript (Node) and
+  the shell (bash) keep what one block defines for the next, and every
+  other language starts afresh with each block.
+- Output in the window is text and still pictures: nothing interactive.
+  What a kernel shows as HTML is a page to open in the browser, and what in
+  such a page needs a notebook around it (widgets, some plots) does not
+  work there. Mathematics a kernel sends as LaTeX is shown as its text.
+- A kernel is told to leave off in the way it says it is to be. A kernel
+  for Python on Windows does not hear that while it is waiting in the
+  system (one long `time.sleep`, something read from the network): such a
+  block is stopped by ending the kernel, after five seconds, and what it
+  had defined is lost. Jupyter's own programs cannot interrupt it there
+  either.
+- A kernel draws its figures its own way: matplotlib in a kernel makes them
+  half the size that folio's own Python session does, unless it is told
+  otherwise (`%config InlineBackend.figure_format = 'retina'` in a block
+  makes them the same).
+- In a kernel, what a block's own threads print after the block has
+  finished is not shown, `input()` is not answered, and there is no
+  `FOLIO_OUT`: a picture is shown by showing it. A kernel is spoken to over
+  the machine's own network address, with every message signed, and nothing
+  is encrypted.
 - In JavaScript a name declared at the top of a block (`const`, `let`,
   `class`, at the start of a line) can be declared again, so that a block
   can be run twice; `await` at the top of a block is not understood.
-- Output appears when the block has finished, not as it is printed, and one
-  block runs at a time in a note. More than 200 lines are cut down to the
-  first and last hundred.
+- One block runs at a time in a note. More than 200 lines of output are cut
+  down to the first and last hundred, while the block runs as when it has
+  finished. Output is shown as it reaches folio: a program that holds on to
+  what it prints until it has a good deal of it, as many do when they are
+  not printing to a terminal, is shown when it lets go. Pictures are shown
+  when the block has finished.
 - Compiled languages (C, Rust, Java) are not run.
 - Output that is only shown is not part of the note, so it cannot be
   scrolled through line by line or selected: at most sixteen lines of it
@@ -1089,11 +1205,22 @@ A terminal frontend would replace only `folio-gui`.
   (fractions, sums, matrices, cases, aligned equations, the usual symbols);
   rarer commands and packages may not, and an unknown command is reported as
   an unknown variable.
-- Packages are not downloaded. A package the Typst command line has already
-  fetched is found; any other is an error.
-- The preview cannot be clicked to go to the source, has no zoom, and there
-  is no export to PDF from inside folio (`typst compile note.typ` on the file
-  does that).
+- Only packages of the registry's own namespace (`@preview/...`) are
+  fetched; one of any other namespace has to be on the machine, where the
+  Typst command line keeps them. A fetch that failed is not tried again for
+  half a minute, and then only when what wants the package is typeset
+  again: a document as it is typed in, a block in a note when it is changed
+  (or when fetching is switched off and on). A fetch cannot be stopped, and
+  there is no saying how far along it is. A proxy is used if the usual
+  environment variables name one.
+- The preview has no zoom. A click on a page leads to the note's own text
+  only: what a package put there, or a file the note includes, leads
+  nowhere, and nor does a link or a reference, which is not followed
+  either. The pages follow the cursor to where the stretch of text it is in
+  begins, which for a long line of the source may be a line or two above
+  where the cursor's own words are on the page.
+- A PDF is written as Typst writes one unasked: every page, with no choice
+  of PDF standard. A file a PDF reader holds open may not be written over.
 - The preview is half the window and only appears when there is room for
   it, and while the window is not split in two.
 - Typst source is not syntax-highlighted beyond its headings.
@@ -1137,6 +1264,37 @@ A terminal frontend would replace only `folio-gui`.
 - Starting Claude Code this way fetches its adapter with `npx`, which needs
   Node and, the first time, the network.
 
+**Terminal**
+
+- Nothing can be selected in the terminal, or copied out of it; and the
+  mouse is not reported to programs that ask for it. A click gives the pane
+  the keys, and the wheel goes back through what has scrolled away (in a
+  program that has the whole screen, which has nothing above it, the wheel
+  is sent as the arrow keys).
+- One terminal, along the bottom, a third of the window tall: it cannot be
+  made taller, moved, or split. What was on it is not kept when the window
+  closes, and the shell is not started again where it was left.
+- Making the window narrower cuts what is on the terminal's screen to the
+  new width: lines are not wrapped again, and what was cut does not come
+  back when the window is made wider. (What a program draws afresh, as a
+  shell does its prompt, is drawn at the new width.)
+- Text is plain, bold, dim, italic, underlined or turned round, in any
+  colour. What is struck through or blinking is shown without that, the
+  cursor is always a block, and a program cannot name the window or ring a
+  bell.
+- A character the note's typeface has not got comes from another, and is
+  set at the size at which it fits its cell or its two cells: smaller or
+  larger than its neighbours.
+- Keys are sent as xterm sends them, so what has no such form is sent
+  without what it has not: Ctrl-Shift with a letter is Ctrl with it, and
+  Ctrl-Enter is Enter. F11 is the window's own there as anywhere.
+- Where folio itself was started with Ctrl-C switched off (`start /b` does
+  that on Windows), programs in the terminal do not hear Ctrl-C either.
+- The shell is named in the settings file; it has no row in the list of
+  settings.
+- It has been run on Windows only. On Linux and macOS it is the same code
+  on the system's own pseudo-terminals, and has not been tried.
+
 **Vault**
 
 - Search is literal text, one hit per line, and reads every file each time.
@@ -1160,23 +1318,24 @@ A terminal frontend would replace only `folio-gui`.
 4. **Done** - rendered Markdown, labels, side panel, smart lists, daily notes
    and capture.
 5. **Done** - Typst: math and Typst blocks typeset in place, LaTeX math
-   converted, `.typ` notes with a live preview beside them. Still owed:
-   fetching packages, PDF export, and click-to-source in the preview.
-6. **Code blocks, in progress.** Done: running blocks by a Python session
-   or a plain command, output and pictures written into the note or only
-   shown; pictures in notes; line numbers, spell check and correction,
-   suggestions in prose, math and code; code checked as it is written;
-   folders, presets and pages for notes and settings. Still to come: Jupyter
-   kernels (state and rich output for every language), output as it is
-   printed, and interactive output in a webview, which starts with a spike
-   that is still open: embedding a webview inside the GPU window on Linux
-   (X11 and Wayland).
-7. **Agents, in progress.** Done: the vault as an MCP server; an agent
-   panel over the Agent Client Protocol, with the vault's tools handed to
-   the agent; what another writer changed marked and put back, in notes
-   that are open and in notes that are not; conversations that are kept;
-   several agents at once; windows that outlive the daemon they were using.
-   Still to come: an embedded terminal pane.
+   converted, `.typ` notes with a live preview beside them, packages
+   fetched, PDF export, and a click on a page leading to its source.
+6. **Code blocks, done but for one thing.** Running blocks in Jupyter
+   kernels, by a Python session or by a plain command; output shown as it
+   is printed, and with its pictures written into the note or only shown;
+   pictures in notes; line numbers, spell check and correction, suggestions
+   in prose, math and code; code checked as it is written; folders, presets
+   and pages for notes and settings. Still to come: interactive output
+   inside the window. Today a block's HTML output is saved and opened in
+   the system's browser; showing it in the note needs a web view embedded
+   in the GPU window, which waits on a spike that is still open, on Linux
+   (X11 and Wayland), and will not be done for Windows alone.
+7. **Done** - agents: the vault as an MCP server; an agent panel over the
+   Agent Client Protocol, with the vault's tools handed to the agent; what
+   another writer changed marked and put back, in notes that are open and
+   in notes that are not; conversations that are kept; several agents at
+   once; a terminal in a pane of the window; windows that outlive the
+   daemon they were using.
 8. **Sync.** Self-hosted relay speaking the same update protocol, device
    pairing, encryption.
 9. **Terminal frontend.** Same daemon, editor core and application layer,

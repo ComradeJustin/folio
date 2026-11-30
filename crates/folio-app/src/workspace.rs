@@ -37,6 +37,7 @@ use crate::{
     settings::{Numbers, Settings},
     spell::{self, Speller},
     talk::{Status, Talk},
+    terminal::{self, Terminal},
     theme::{self, Colours},
     vaults::{self, Registry},
 };
@@ -152,7 +153,8 @@ pub struct Tab {
     note: Note,
     watcher: JoinHandle<()>,
     told_removed: bool,
-    /// The note's Python, which the blocks run in it share.
+    /// The note's Python, which the blocks run in it share: and whatever
+    /// else stays running between its blocks, its Jupyter kernels too.
     python: run::Session,
     /// The code that is running, if any is.
     running: Option<Running>,
@@ -230,6 +232,19 @@ struct Shown {
     text: String,
     /// The pictures it made, as their paths in the vault.
     pictures: Vec<String>,
+    /// The page of what it showed that can only be shown as HTML, if it
+    /// showed any: its path in the vault.
+    page: Option<String>,
+}
+
+/// The line an anchor is on now: for what is shown, the line its block
+/// opens on. (What is shown is found by that line, and not by the very
+/// place: the line that opens a block may be written again, to say whether
+/// its output is kept, and a place that was at its start is then not.)
+fn line_of(editor: &Editor, anchor: &Anchor) -> Option<usize> {
+    let rope = editor.rope();
+    let at = editor.resolve(anchor)?;
+    Some(rope.char_to_line(at.min(rope.len_chars())))
 }
 
 /// What a block of code printed, to show under the block: it is not part of
@@ -290,6 +305,12 @@ struct Running {
     /// Run because the note was opened, to have something to show: what is
     /// written in the note is left as it is.
     opening: bool,
+    /// What it has printed so far, how much of that has been shown under
+    /// the block, and whether any of it is to be: not what a block prints
+    /// that was run only for the blocks after it to build on.
+    printed: run::Printed,
+    seen: u64,
+    silent: bool,
 }
 
 /// A run that has finished: the note it was in, which run, and how it went.
@@ -361,6 +382,8 @@ pub struct View<'a> {
     pub completion: Option<&'a Completion>,
     /// The conversation with an agent, when there is one to show.
     pub agent: Option<&'a Talk>,
+    /// The terminal, when there is one and it is in sight.
+    pub terminal: Option<&'a Terminal>,
     /// The colours of the window.
     pub theme: &'a Colours,
     /// The lines that other writers have lately changed: the first and last
@@ -495,6 +518,10 @@ pub struct Workspace {
     /// When this window opened the vault, in seconds since the Unix epoch:
     /// what others have changed since is what there is to show of theirs.
     began: i64,
+    /// The terminal, once one has been opened and while its shell runs; and
+    /// how many rows and columns the frontend last said one has room for.
+    terminal: Option<Terminal>,
+    terminal_size: (u16, u16),
     /// The colours of the window, as the vault's settings choose them.
     colours: Colours,
     /// The vault's own commands that have finished, and what they printed.
@@ -517,7 +544,48 @@ pub struct Workspace {
     theme_shown: String,
     /// Folders chosen in the system's dialog, on their way back from it.
     browsed: (Sender<PathBuf>, Receiver<PathBuf>),
+    /// The PDF that has been asked for of a Typst note, until the frontend
+    /// takes it to make it; how those that were taken came out, on their
+    /// way back; and how many have yet to come back.
+    export: Option<Export>,
+    exported: (Sender<Exported>, Receiver<Exported>),
+    exporting: usize,
+    /// What shows a page of output: the system's browser, unless something
+    /// else has been put in its place.
+    opener: Opener,
 }
+
+/// A PDF to be made of a Typst note. It is asked for here and made by the
+/// frontend, which is what typesets: the frontend takes it
+/// ([`Workspace::take_export`]), has the file written off to one side, and
+/// says how that went ([`Export::done`]).
+pub struct Export {
+    /// The note, by its path in the vault, and its text as it is now.
+    pub path: String,
+    pub text: String,
+    /// The file to write: beside the note, by the note's name.
+    pub file: PathBuf,
+    /// The file as it is said, from the top of the vault.
+    name: String,
+    results: Sender<Exported>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Export {
+    /// Say that the file has been written; or why it could not be, which
+    /// for a text with errors is the first of them. From any thread.
+    pub fn done(self, written: Result<(), String>) {
+        if self.results.send((self.name, written)).is_ok() {
+            (self.waker)();
+        }
+    }
+}
+
+/// A PDF that was asked for, as it is said, and how making it went.
+type Exported = (String, Result<(), String>);
+
+/// Shows a page, given the file it is in. Whether it could.
+pub type Opener = Arc<dyn Fn(&Path) -> bool>;
 
 /// One of the vault's own commands, run: the note it was run on, what is to
 /// be done with what it printed, where in the note what it was given was,
@@ -572,6 +640,8 @@ impl Workspace {
             away: Vec::new(),
             asks: None,
             began: crate::theirs::now(),
+            terminal: None,
+            terminal_size: terminal::USUAL_SIZE,
             colours: Colours::default(),
             customs: channel(),
             registry: None,
@@ -582,6 +652,10 @@ impl Workspace {
             fullscreen: false,
             theme_shown: String::new(),
             browsed: channel(),
+            export: None,
+            exported: channel(),
+            exporting: 0,
+            opener: Arc::new(|page| run::open_page(page).is_ok()),
         };
         // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
@@ -769,6 +843,7 @@ impl Workspace {
             spelling: self.speller.as_ref().filter(|_| self.settings.spelling),
             completion: self.completion.as_ref(),
             agent: self.talk.as_ref().filter(|talk| !talk.hidden),
+            terminal: (self.terminal.as_ref()).filter(|terminal| !terminal.hidden()),
             theme: &self.colours,
             others,
             problems,
@@ -873,6 +948,40 @@ impl Workspace {
         self.scroll.take()
     }
 
+    /// Ask for the PDF of the note being shown, to be written beside it by
+    /// the same name. Typesetting is the frontend's, so the frontend makes
+    /// it: what is asked for waits here until it is taken.
+    fn export_pdf(&mut self) {
+        let tab = self.tab();
+        let Some(stem) = tab.path.strip_suffix(".typ") else {
+            return self.message("Only a Typst note can be exported");
+        };
+        let name = format!("{stem}.pdf");
+        let export = Export {
+            path: tab.path.clone(),
+            text: tab.editor.text(),
+            file: self.session.root().join(&name),
+            name: name.clone(),
+            results: self.exported.0.clone(),
+            waker: self.options.waker.clone(),
+        };
+        // (One that was never taken is not one that will come back.)
+        if self.export.replace(export).is_none() {
+            self.exporting += 1;
+        }
+        self.message(format!("Writing {name}\u{2026}"));
+    }
+
+    /// The PDF that was last asked for, once: for the frontend to make.
+    pub fn take_export(&mut self) -> Option<Export> {
+        self.export.take()
+    }
+
+    /// Whether a PDF has been asked for and has yet to be written.
+    pub fn is_exporting(&self) -> bool {
+        self.exporting > 0
+    }
+
     // ---- input ---------------------------------------------------------
 
     pub fn key(&mut self, press: KeyPress) -> Flow {
@@ -880,6 +989,14 @@ impl Workspace {
         self.pump();
         if matches!(self.overlay, Overlay::None) && self.talking() {
             return self.agent_key(press);
+        }
+        // A terminal that has the keys has every one of them.
+        if matches!(self.overlay, Overlay::None)
+            && self.in_terminal()
+            && let Some(terminal) = self.terminal.as_mut()
+        {
+            terminal.key(press);
+            return Flow::Continue;
         }
         let flow = match self.overlay {
             Overlay::Menu(_) => self.menu_key(press),
@@ -930,6 +1047,13 @@ impl Workspace {
     /// Text that arrives whole: an input method's committed text, or a paste.
     pub fn text_input(&mut self, text: &str) {
         self.pump();
+        // (To a terminal that has the keys it goes as it is.)
+        if matches!(self.overlay, Overlay::None)
+            && self.in_terminal()
+            && let Some(terminal) = self.terminal.as_mut()
+        {
+            return terminal.text_input(text);
+        }
         // (Into a line of the window's own it goes as one line, where the
         // cursor is in it.)
         let clean = field::one_line(text);
@@ -973,6 +1097,7 @@ impl Workspace {
             self.tab_mut().editor.set_cursor(pos);
             // The keys are for the note again.
             self.focus_agent(false);
+            self.focus_terminal(false);
             // (And what was being suggested was for somewhere else.)
             self.refresh_completion();
         }
@@ -1127,6 +1252,28 @@ impl Workspace {
         self.refresh_completion();
     }
 
+    /// Put the cursor where a byte of a note's text is, and bring that into
+    /// view: as a click does on what the text became, on a page of a Typst
+    /// note's preview. Where that is, is the frontend's to find out, and it
+    /// may be a moment about it: so nothing is done if another note is
+    /// being shown by now, or something is up over the note. Returns
+    /// whether the cursor was put there.
+    pub fn show_written(&mut self, path: &str, byte: usize) -> bool {
+        self.pump();
+        if !matches!(self.overlay, Overlay::None) || self.tab().path != path {
+            return false;
+        }
+        let rope = self.tab().editor.rope();
+        let pos = rope.byte_to_char(byte.min(rope.len_bytes()));
+        // (Somewhere to come back from, as from any other going.)
+        self.remember_here();
+        self.place_cursor(|editor| editor.set_cursor(pos));
+        // The keys are for the note again.
+        self.focus_agent(false);
+        self.refresh_completion();
+        true
+    }
+
     /// Show a note, as choosing it in a list does.
     pub fn open_path(&mut self, path: &str, at: Option<(usize, usize)>) {
         self.pump();
@@ -1200,7 +1347,8 @@ impl Workspace {
         let Some(block) = block else {
             return self.message("There is no code block here");
         };
-        let Some(runner) = run::runner_for(&block.language, &self.settings.run) else {
+        let settings = &self.settings;
+        let Some(runner) = run::runner(&block.language, &settings.run, settings.kernels) else {
             return self.message(match block.language.as_str() {
                 "" => "No language on this block".to_owned(),
                 language => format!("Nothing here runs {language}"),
@@ -1225,8 +1373,10 @@ impl Workspace {
         let handle = run::Handle::default();
         let (session, stopper) = (tab.python.clone(), handle.clone());
         let (results, waker) = (self.runs.0.clone(), self.options.waker.clone());
+        let printed = run::Printed::new(waker.clone());
+        let printing = printed.clone();
         std::thread::spawn(move || {
-            let outcome = run::execute(&job, &session, &stopper);
+            let outcome = run::execute(&job, &session, &stopper, &printing);
             let _ = results.send((doc, id, outcome));
             waker();
         });
@@ -1237,7 +1387,47 @@ impl Workspace {
             handle,
             queue,
             opening,
+            printed,
+            seen: 0,
+            silent: opening && block.keep.unwrap_or(self.settings.keep_output),
         });
+    }
+
+    /// Show what the code that is running has printed so far under its
+    /// block, as what is only shown is. It is not in the note until the run
+    /// is over, if it is to be there at all.
+    fn show_printed(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(running) = tab.running.as_mut().filter(|running| !running.silent) else {
+                continue;
+            };
+            let version = running.printed.version();
+            if std::mem::replace(&mut running.seen, version) == version {
+                continue;
+            }
+            let text = running.printed.text();
+            let at = line_of(&tab.editor, &running.anchor);
+            let editor = &tab.editor;
+            let shown = tab
+                .shown
+                .iter_mut()
+                .find(|shown| line_of(editor, &shown.anchor) == at);
+            match shown {
+                // (What the block printed the last time, and the pictures
+                // it made then, give way to what it prints now.)
+                Some(shown) => {
+                    (shown.text, shown.pictures, shown.page) = (text, Vec::new(), None);
+                }
+                None if text.is_empty() => continue,
+                None => tab.shown.push(Shown {
+                    anchor: running.anchor.clone(),
+                    text,
+                    pictures: Vec::new(),
+                    page: None,
+                }),
+            }
+            tab.shown_version += 1;
+        }
     }
 
     /// A note has just been opened in a tab. If code is to be run when that
@@ -1252,8 +1442,10 @@ impl Workspace {
         let text = editor.text();
         let lines: Vec<&str> = text.lines().collect();
         let blocks = run::blocks(&lines);
-        let runs =
-            |block: &run::Block| run::runner_for(&block.language, &self.settings.run).is_some();
+        let settings = &self.settings;
+        let runs = |block: &run::Block| {
+            run::runner(&block.language, &settings.run, settings.kernels).is_some()
+        };
         let kept = |block: &run::Block| block.keep.unwrap_or(self.settings.keep_output);
         if !blocks.iter().any(|block| runs(block) && !kept(block)) {
             return;
@@ -1288,7 +1480,8 @@ impl Workspace {
         let at = tab.editor.resolve(&running.anchor);
         let block =
             at.and_then(|pos| run::block_at(&lines, rope.char_to_line(pos.min(rope.len_chars()))));
-        let nothing = outcome.text.is_empty() && outcome.pictures.is_empty();
+        let nothing =
+            outcome.text.is_empty() && outcome.pictures.is_empty() && outcome.page.is_none();
         if let Some(block) = block {
             let keep = block.keep.unwrap_or(keep_usually);
             // Pictures go into the vault: among its own if the note is to
@@ -1306,6 +1499,14 @@ impl Workspace {
                     Err(e) => tracing::warn!("could not save a picture a run made: {e}"),
                 }
             }
+            // What it showed that can only be shown as HTML is a page beside
+            // them, to be opened in a browser.
+            let page = outcome.page.as_ref().filter(|_| !quiet).and_then(|page| {
+                let saved = attach::save_in(&root, &folder, "run", "html", page.as_bytes());
+                saved
+                    .inspect_err(|e| tracing::warn!("could not save a page a run made: {e}"))
+                    .ok()
+            });
             // What is written under the block, from the end of the line
             // before it to the end of its last line; or, with nothing
             // written there, the end of the block.
@@ -1316,7 +1517,7 @@ impl Workspace {
             };
             let was_shown = tab.shown.len();
             tab.shown
-                .retain(|shown| tab.editor.resolve(&shown.anchor) != at);
+                .retain(|shown| line_of(&tab.editor, &shown.anchor) != Some(block.open));
             let mut replacement = None;
             if !keep {
                 // Shown, and what was written before taken away.
@@ -1325,6 +1526,7 @@ impl Workspace {
                         anchor: running.anchor.clone(),
                         text: outcome.text.clone(),
                         pictures,
+                        page,
                     });
                 }
                 replacement = Some(String::new());
@@ -1332,7 +1534,8 @@ impl Workspace {
                 let links: Vec<String> = (pictures.iter())
                     .map(|saved| attach::relative(&tab.path, saved))
                     .collect();
-                let written = run::output_text(&outcome.text, &links);
+                let page = page.map(|saved| attach::relative(&tab.path, &saved));
+                let written = run::output_with_page(&outcome.text, &links, page.as_deref());
                 replacement = Some(match written.is_empty() {
                     true => String::new(),
                     false => format!("\n{written}"),
@@ -1373,6 +1576,62 @@ impl Workspace {
         }
     }
 
+    /// End what the note's code is running in: its kernels, and the
+    /// sessions that are kept for it otherwise. Whatever its blocks had
+    /// defined is forgotten, and the next block that is run starts afresh.
+    fn restart_kernel(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        // (A block that is running is stopped: what it runs in is going.)
+        let running = tab.running.as_mut().is_some_and(|running| {
+            running.queue.clear();
+            running.handle.stop()
+        });
+        let started = running || tab.python.is_started();
+        // What was running is ended as it is let go of: now, or when the
+        // block that was using it has been stopped.
+        tab.python = run::Session::default();
+        self.message(match started {
+            true => "Restarted",
+            false => "Nothing to restart",
+        });
+    }
+
+    /// Show, in the system's browser, what the block the cursor is in
+    /// showed that can only be shown as HTML: the page that was saved of it
+    /// when it ran.
+    fn open_output(&mut self) {
+        let tab = &self.tabs[self.active];
+        let text = tab.editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let Some(block) = run::block_at(&lines, tab.editor.line_col().0) else {
+            return self.message("There is no code block here");
+        };
+        // Shown under the block, or linked under it in the note.
+        let shown = (tab.shown.iter())
+            .find(|shown| line_of(&tab.editor, &shown.anchor) == Some(block.open))
+            .and_then(|shown| shown.page.clone());
+        let page = shown.or_else(|| {
+            let written = run::written_page(&lines, &block)?;
+            attach::resolve(&tab.path, &written)
+        });
+        let file = page.map(|page| self.session.root().join(page));
+        let Some(file) = file.filter(|file| file.is_file()) else {
+            return self.message("This block has no page to open");
+        };
+        let opened = (self.opener)(&file);
+        self.message(match opened {
+            true => "Opened in the browser",
+            false => "Could not open the browser",
+        });
+    }
+
+    /// Have pages of output shown by something other than the system's
+    /// browser: for a frontend that has its own way, and for tests, which
+    /// must not bring a browser up.
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = opener;
+    }
+
     /// Take away what code printed: under the block the cursor is in, or
     /// under every block of the note. What is written in the note is taken
     /// out of it, which `u` puts back; what is only shown is shown no
@@ -1395,10 +1654,9 @@ impl Workspace {
         let mut written = Vec::new();
         let mut cleared = 0;
         for block in blocks.iter().rev() {
-            let opens = Some(folio_editor::line_start(rope, block.open));
             let before = tab.shown.len();
             tab.shown
-                .retain(|shown| tab.editor.resolve(&shown.anchor) != opens);
+                .retain(|shown| line_of(&tab.editor, &shown.anchor) != Some(block.open));
             // (With the empty line between the block and what it printed,
             // if there is one: it was only there to set them apart.)
             if let Some((_, last)) = block.output {
@@ -1443,11 +1701,10 @@ impl Workspace {
             return;
         };
         // What is shown for this block now, if anything is.
-        let at = Some(opens);
         let had = tab
             .shown
             .iter()
-            .position(|shown| tab.editor.resolve(&shown.anchor) == at)
+            .position(|shown| line_of(&tab.editor, &shown.anchor) == Some(block.open))
             .map(|index| tab.shown.remove(index));
         // Changes are made from the end of the note back, so that the
         // places of those still to be made stay where they are.
@@ -1461,7 +1718,15 @@ impl Workspace {
                     links.push(attach::relative(&tab.path, &saved));
                 }
             }
-            let written = had.map_or(String::new(), |shown| run::output_text(&shown.text, &links));
+            let page = had.as_ref().and_then(|shown| shown.page.as_ref());
+            let page = page.and_then(|page| {
+                let saved = std::fs::read(root.join(page))
+                    .and_then(|bytes| attach::save_asset(&root, "run", "html", &bytes));
+                saved.ok().map(|saved| attach::relative(&tab.path, &saved))
+            });
+            let written = had.map_or(String::new(), |shown| {
+                run::output_with_page(&shown.text, &links, page.as_deref())
+            });
             if !written.is_empty() && block.output.is_none() {
                 let under = end_of(block.close);
                 tab.editor
@@ -1472,12 +1737,15 @@ impl Workspace {
             let pictures = (written.iter())
                 .filter_map(|written| attach::resolve(&tab.path, written))
                 .collect();
+            let page = run::written_page(&lines, &block)
+                .and_then(|written| attach::resolve(&tab.path, &written));
             tab.editor
                 .replace_range(end_of(first - 1), end_of(last), "");
             tab.shown.push(Shown {
                 anchor,
                 text,
                 pictures,
+                page,
             });
         } else if let Some(shown) = had {
             tab.shown.push(shown);
@@ -1981,6 +2249,7 @@ impl Workspace {
             (Command::TogglePanel, settings.panel),
             (Command::ToggleRendered, settings.rendered),
             (Command::TogglePreview, settings.preview),
+            (Command::ToggleFetchPackages, settings.fetch_packages),
             (Command::ToggleNumbers, settings.numbers != Numbers::Off),
             (Command::ToggleSpelling, settings.spelling),
             (Command::ToggleSuggestions, settings.suggestions),
@@ -2218,6 +2487,8 @@ impl Workspace {
     /// Normal mode, whatever it was left in.
     fn leave_typing(&mut self) {
         self.completion = None;
+        // (Nor has a terminal got them: whatever asked has them next.)
+        self.focus_terminal(false);
         let editor = &self.tab().editor;
         if editor.keymap() == Keymap::Modal && editor.mode() != Mode::Normal {
             let request = self.tab_mut().editor.key(KeyPress::plain(Key::Esc));
@@ -2807,6 +3078,106 @@ impl Workspace {
         self.after_editor(None);
     }
 
+    // ---- a terminal ---------------------------------------------------------
+
+    /// The terminal, if one is open: in sight or not.
+    pub fn terminal(&self) -> Option<&Terminal> {
+        self.terminal.as_ref()
+    }
+
+    /// Whether the keys are going to the shell in the terminal rather than
+    /// to the note.
+    pub fn in_terminal(&self) -> bool {
+        (self.terminal.as_ref()).is_some_and(Terminal::focused)
+    }
+
+    /// Have the keys go to the terminal, or back to the note: as a click on
+    /// one or the other does.
+    pub fn focus_terminal(&mut self, focused: bool) {
+        if !(self.terminal.as_ref()).is_some_and(|terminal| terminal.focused() != focused) {
+            return;
+        }
+        if focused {
+            // The note is left as it is when an agent is given the keys;
+            // and an agent has not got them now.
+            self.leave_typing();
+            if let Some(talk) = self.talk.as_mut().filter(|talk| talk.focused) {
+                talk.focused = false;
+                talk.version += 1;
+            }
+        }
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.focus(focused);
+        }
+    }
+
+    /// What the command for the terminal does. With none open, one is
+    /// opened: a shell started in the vault's folder, with the keys. One
+    /// that has the keys is put out of sight, its shell still running; and
+    /// one that has not, in sight or out of it, is given them.
+    fn open_terminal(&mut self) {
+        match self.terminal.as_mut() {
+            Some(terminal) if terminal.focused() => terminal.hide(),
+            Some(_) => self.focus_terminal(true),
+            None => {
+                let (root, size) = (self.session.root(), self.terminal_size);
+                let waker = self.options.waker.clone();
+                match Terminal::start(&self.settings.shell, root, size, waker) {
+                    Ok(terminal) => {
+                        self.terminal = Some(terminal);
+                        self.focus_terminal(true);
+                    }
+                    Err(why) => self.message(why),
+                }
+            }
+        }
+    }
+
+    /// Say how many rows and columns a terminal has room for, as the
+    /// frontend lays it out: the one that is open is made that size, and
+    /// one opened later starts at it. Returns whether the open one changed.
+    pub fn resize_terminal(&mut self, rows: u16, columns: u16) -> bool {
+        self.terminal_size = (rows.max(1), columns.max(1));
+        let terminal = self.terminal.as_mut();
+        terminal.is_some_and(|terminal| terminal.resize(rows, columns))
+    }
+
+    /// Go back through what the terminal has printed, by so many rows: up
+    /// it for a number below nothing, as the wheel turned that way does.
+    pub fn scroll_terminal(&mut self, rows: isize) {
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.scroll(rows);
+        }
+    }
+
+    /// Put what has been copied into the terminal, as if it were typed.
+    pub fn terminal_paste(&mut self, text: &str) {
+        self.pump();
+        if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.focused()) {
+            terminal.paste(text);
+        }
+    }
+
+    /// A key that only a terminal has a use for (a function key, Insert),
+    /// with whether Ctrl, Alt and Shift are held.
+    pub fn terminal_key(&mut self, key: terminal::Other, held: (bool, bool, bool)) {
+        self.pump();
+        if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.focused()) {
+            terminal.other_key(key, held);
+        }
+    }
+
+    /// Take in what the shell has printed. A shell that has ended takes
+    /// its terminal with it, and the note has the keys.
+    fn pump_terminal(&mut self) {
+        let ended = self.terminal.as_mut().is_some_and(Terminal::take);
+        if let Some(terminal) = self.terminal.take_if(|_| ended)
+            && let Some(said) = terminal.parting()
+        {
+            self.message(said);
+        }
+    }
+
     /// Take in what has arrived since the last call: edits from other
     /// writers, for every open note; search results; and news of the vault
     /// for the side panel.
@@ -2818,6 +3189,7 @@ impl Workspace {
         }
         self.stay_connected();
         self.pump_agent();
+        self.pump_terminal();
         for tab in &mut self.tabs {
             let updates = tab.note.take_remote_updates();
             if !updates.is_empty() {
@@ -2880,11 +3252,19 @@ impl Workspace {
                 picker.set_items(found.collect());
             }
         }
+        self.show_printed();
         while let Ok((doc, id, outcome)) = self.runs.1.try_recv() {
             self.finish_run(doc, id, outcome);
         }
         while let Ok(done) = self.customs.1.try_recv() {
             self.finish_custom(done);
+        }
+        while let Ok((file, written)) = self.exported.1.try_recv() {
+            self.exporting = self.exporting.saturating_sub(1);
+            self.message(match written {
+                Ok(()) => format!("Wrote {file}"),
+                Err(why) => why,
+            });
         }
         let current = self.tab().note.id();
         while let Ok((doc, backlinks, notes, folders)) = self.surroundings.1.try_recv() {
@@ -2920,6 +3300,8 @@ impl Workspace {
                 running.handle.stop();
             }
         }
+        // Nor does a shell, or what is running in it.
+        drop(self.terminal);
         self.session.shutdown();
     }
 
@@ -3219,8 +3601,9 @@ impl Workspace {
                 let editor = &self.tab().editor;
                 let text = editor.text();
                 let lines: Vec<&str> = text.lines().collect();
+                let settings = &self.settings;
                 let runnable = |block: &run::Block| {
-                    run::runner_for(&block.language, &self.settings.run).is_some()
+                    run::runner(&block.language, &settings.run, settings.kernels).is_some()
                 };
                 let mut queue: VecDeque<Anchor> = run::blocks(&lines)
                     .iter()
@@ -3238,7 +3621,7 @@ impl Workspace {
                 let stopped = match self.tab_mut().running.as_mut() {
                     Some(running) => {
                         running.queue.clear();
-                        running.handle.stop()
+                        running.handle.interrupt()
                     }
                     None => false,
                 };
@@ -3248,13 +3631,17 @@ impl Workspace {
                     "Nothing is running"
                 });
             }
+            Command::RestartKernel => self.restart_kernel(),
+            Command::OpenOutput => self.open_output(),
             Command::ToggleBlockOutput => self.toggle_block_output(),
             Command::ClearOutput => self.clear_output(false),
             Command::ClearAllOutput => self.clear_output(true),
             Command::Problems => self.open_picker(PickerKind::Problems),
             Command::Trash => self.open_picker(PickerKind::Trash),
             Command::History => self.open_picker(PickerKind::History),
+            Command::ExportPdf => self.export_pdf(),
             Command::Agent => self.open_agent(),
+            Command::Terminal => self.open_terminal(),
             Command::UndoOthers => self.undo_others(),
             Command::TheirChanges => self.open_picker(PickerKind::Changed),
             Command::HideAgent => match self.talk.as_mut() {
@@ -3386,6 +3773,15 @@ impl Workspace {
                     "Typst preview on"
                 } else {
                     "Typst preview off"
+                });
+            }
+            Command::ToggleFetchPackages => {
+                self.settings.fetch_packages = !self.settings.fetch_packages;
+                self.save_settings();
+                self.message(if self.settings.fetch_packages {
+                    "Typst packages are fetched"
+                } else {
+                    "Typst packages are not fetched"
                 });
             }
             Command::ToggleSuggestions => {
@@ -3816,6 +4212,7 @@ impl Workspace {
             self.focus_other();
             // The keys are for the note again.
             self.focus_agent(false);
+            self.focus_terminal(false);
             self.refresh_completion();
             self.refresh_panel();
         }
@@ -5437,6 +5834,12 @@ impl Workspace {
                         "Notes, labels, math and code, while typing",
                         settings.suggestions,
                     ),
+                    switch(
+                        What::FetchPackages,
+                        "Fetch Typst packages",
+                        "From packages.typst.org, when a note imports one",
+                        settings.fetch_packages,
+                    ),
                     value(
                         What::Preset,
                         "New notes start from",
@@ -5465,6 +5868,12 @@ impl Workspace {
                         "Run on open",
                         "Opening a note runs the code whose output is only shown",
                         settings.run_on_open,
+                    ),
+                    switch(
+                        What::Kernels,
+                        "Jupyter kernels",
+                        "Code runs in a kernel for its language, where there is one",
+                        settings.kernels,
                     ),
                 ],
             },
@@ -5748,6 +6157,16 @@ impl Workspace {
             (What::Agent, _) => return self.list_for_setting(PickerKind::Agents),
             (What::Vault, Change::Press) => return self.list_for_setting(PickerKind::Vaults),
             (What::Vault, _) => {}
+            (What::Kernels, change) => {
+                let on = match change {
+                    Change::Step(by) => by > 0,
+                    Change::Press | Change::Pick(_) => !self.settings.kernels,
+                };
+                if on != self.settings.kernels {
+                    self.settings.kernels = on;
+                    self.save_settings();
+                }
+            }
             // A switch goes over when it is pressed. Left puts it off and
             // Right puts it on, whichever it was.
             (switch, change) => {
@@ -5761,6 +6180,7 @@ impl Workspace {
                     What::Spelling => (settings.spelling, Command::ToggleSpelling),
                     What::Autocorrect => (settings.autocorrect, Command::ToggleAutocorrect),
                     What::Suggestions => (settings.suggestions, Command::ToggleSuggestions),
+                    What::FetchPackages => (settings.fetch_packages, Command::ToggleFetchPackages),
                     What::Checking => (settings.checking, Command::ToggleChecking),
                     What::KeepOutput => (settings.keep_output, Command::ToggleKeepOutput),
                     _ => (settings.run_on_open, Command::ToggleRunOnOpen),

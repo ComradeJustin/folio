@@ -31,6 +31,8 @@ use glyphon::{
 
 use crate::scene::{Image, Layer, Quad, Rgba, Scene, TextBlock};
 
+mod terminal;
+
 /// The bundled monospace face, in every weight and in italic. Characters it
 /// lacks are filled in from system fonts.
 pub const FONT_FAMILY: &str = betamax_fonts::JETBRAINS_MONO_FAMILY;
@@ -456,6 +458,18 @@ struct Said {
     placed: Placed,
 }
 
+/// A page of a Typst note's preview as it was laid out: which page it is,
+/// where in the window its top left corner is, how many pixels a point of
+/// it is drawn as, and the part of the window it is seen in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PagePlace {
+    page: usize,
+    x: f32,
+    y: f32,
+    pixels_per_pt: f32,
+    seen: Rect,
+}
+
 /// What is drawn behind a line of a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
@@ -476,6 +490,10 @@ pub enum Target {
     /// The pane that has not got the keys, where the window is split in
     /// two: a click there gives it them.
     OtherPane,
+    /// A place on a page of a Typst note's preview: which page, counting
+    /// from nothing, and how far across it and down it, in thousandths of
+    /// a point of the page.
+    Page(usize, i32, i32),
     /// A heading in the side panel, by its line.
     Heading(usize),
     /// A note in the side panel.
@@ -487,6 +505,8 @@ pub enum Target {
     Agent,
     /// One of the answers an agent offers, by its place among them.
     AgentChoice(usize),
+    /// The terminal's pane: a click there gives it the keys.
+    Terminal,
     /// A label in the side panel.
     Label(String),
     /// A button that does what a command does.
@@ -930,6 +950,8 @@ pub struct Ui {
     /// What has been said, laid out: kept from one frame to the next, and
     /// made again only when the conversation or the room for it changes.
     agent_said: Option<Said>,
+    /// The terminal's pane: where it is, and its grid laid out.
+    terminal: terminal::Pane,
     /// What floats over the note: the picture of the piece being edited, and
     /// what the preview has to say. Rectangles, pictures, text.
     float_quads: Vec<Quad>,
@@ -942,6 +964,12 @@ pub struct Ui {
     preview_path: String,
     preview_followed: Option<(usize, i32)>,
     preview_pages: HashMap<usize, Arc<Picture>>,
+    /// Where each page of it was last laid out, for finding what a click
+    /// is on.
+    preview_places: Vec<PagePlace>,
+    /// Where the cursor was put by a click on a page: while it is still
+    /// there, the pages are not moved to follow it.
+    preview_held: Option<usize>,
     // Geometry from the last layout, for hit-testing and scrolling.
     preview_left: f32,
     preview_width: f32,
@@ -1028,6 +1056,7 @@ impl Ui {
             agent_scroll: 0.0,
             agent_text: Vec::new(),
             agent_said: None,
+            terminal: terminal::Pane::default(),
             float_quads: Vec::new(),
             float_images: Vec::new(),
             float_text: Vec::new(),
@@ -1035,6 +1064,8 @@ impl Ui {
             preview_path: String::new(),
             preview_followed: None,
             preview_pages: HashMap::new(),
+            preview_places: Vec::new(),
+            preview_held: None,
             preview_left: 0.0,
             preview_width: 0.0,
             tab_bar_height: 0.0,
@@ -1116,6 +1147,8 @@ impl Ui {
         self.preview_pages.clear();
         self.preview_path.clear();
         self.preview_followed = None;
+        self.preview_places.clear();
+        self.preview_held = None;
         (self.side_scroll, self.agent_scroll, self.preview_scroll) = (0.0, 0.0, 0.0);
         self.agent_said = None;
     }
@@ -1212,7 +1245,7 @@ impl Ui {
     fn picture_of(&self, typeset: &Typeset) -> Option<Arc<Picture>> {
         let picture = match self.renderer.piece(&self.piece(typeset), &self.look())? {
             Outcome::Picture(picture) => picture,
-            Outcome::Failed(_) => return None,
+            Outcome::Failed(_) | Outcome::Fetching(_) => return None,
         };
         // Math that is wider than the text is asked for again, to fit: all
         // of a long formula is shown, smaller, rather than as much of it as
@@ -1382,6 +1415,66 @@ impl Ui {
         self.preview_scroll = (self.preview_scroll + lines * self.line_px()).max(0.0);
     }
 
+    /// The place on a page of the preview that a point in the window is
+    /// at, if it is on one: in the page's own points, whatever size the
+    /// page is drawn at.
+    fn page_at(&self, x: f32, y: f32) -> Option<Target> {
+        let on = |place: &&PagePlace| {
+            let seen = place.seen;
+            x >= seen[0] && x < seen[2] && y >= seen[1] && y < seen[3]
+        };
+        let place = self.preview_places.iter().find(on)?;
+        let thousandths = |pixels: f32| (pixels / place.pixels_per_pt * 1000.0).round() as i32;
+        Some(Target::Page(
+            place.page,
+            thousandths(x - place.x),
+            thousandths(y - place.y),
+        ))
+    }
+
+    /// Ask where in the note what is at a place on a page of its preview
+    /// was written (the place as [`Target::Page`] has it). The answer is
+    /// not waited for: it is taken ([`Self::take_written`]) once it has
+    /// been found, which the window is woken for.
+    pub fn find_written(&self, page: usize, x: i32, y: i32) {
+        let points = |thousandths: i32| thousandths as f32 / 1000.0;
+        self.renderer
+            .find_written(&self.preview_path, page, points(x), points(y));
+    }
+
+    /// Where what was last asked after was written, once: the note, and
+    /// how many bytes into its text. Nothing, if that is not yet known, or
+    /// nothing of the note's own was there.
+    pub fn take_written(&self) -> Option<(String, usize)> {
+        let written = self.renderer.take_written()?;
+        Some((written.path, written.byte))
+    }
+
+    /// Say that the cursor has been put where a click on a page was
+    /// written. The pages are then not moved to follow it there: what was
+    /// clicked on stays where it was clicked.
+    pub fn hold_preview(&mut self, cursor: usize) {
+        self.preview_held = Some(cursor);
+    }
+
+    /// Say whether a Typst package that is not on the machine is fetched,
+    /// as the settings have it.
+    pub fn set_fetching(&self, on: bool) {
+        self.renderer.set_fetching(on);
+    }
+
+    /// Have the PDF of a Typst note made, off to one side: the workspace
+    /// that asked for it is told when the file is written, or why not.
+    pub fn export(&self, export: folio_app::Export) {
+        let (path, text, file) = (
+            export.path.clone(),
+            export.text.clone(),
+            export.file.clone(),
+        );
+        self.renderer
+            .export(&path, text, file, move |written| export.done(written));
+    }
+
     /// Wait for everything asked of the renderer so far, for drawing a
     /// frame that must be complete.
     pub fn wait_for_pictures(&self, limit: Duration) {
@@ -1482,7 +1575,10 @@ impl Ui {
         self.numbers = view.numbers;
         self.running = view.running.map(str::to_owned);
         self.body_top = (self.tab_bar_height + pad * 0.8).round();
-        self.body_height = (self.height - self.body_top - status_height).max(line_px);
+        // A terminal has the foot of the window, under the note and under
+        // whatever is beside the note.
+        let below = status_height + self.place_terminal(view.terminal, status_height);
+        self.body_height = (self.height - self.body_top - below).max(line_px);
 
         // Everything below is drawn afresh, by each pane in its turn and
         // then by what is around them.
@@ -1502,9 +1598,9 @@ impl Ui {
             spelling: view.spelling,
             completion: view.completion,
             covered: !matches!(view.overlay, Overlay::None),
-            elsewhere: view.agent.is_some_and(|talk| talk.focused),
+            elsewhere: view.agent.is_some_and(|talk| talk.focused) || self.terminal.has_keys,
             moment: self.frame_time(),
-            status_height,
+            below,
         };
         // Where text is being typed in the note, for whichever pane shows
         // that place: a word is not marked as misspelled while it is typed.
@@ -1565,11 +1661,13 @@ impl Ui {
                 }
                 std::mem::swap(&mut self.pane, &mut pane);
                 self.other = Some(pane);
+                // (As far down as the panes go: to the status line, or
+                // to the terminal's pane, which is under both.)
                 self.quads.push(Quad {
                     x: middle,
                     y: self.tab_bar_height,
                     w: hair,
-                    h: (self.height - self.tab_bar_height).max(0.0),
+                    h: (self.body_top + self.body_height - self.tab_bar_height).max(0.0),
                     color: self.theme.panel_border,
                 });
                 (self.pane.left, self.pane.right) = mine;
@@ -1624,7 +1722,8 @@ impl Ui {
             status_height,
         );
 
-        self.layout_agent(fonts, view.agent, status_height);
+        self.layout_agent(fonts, view.agent, below);
+        self.layout_terminal(fonts, view.terminal);
 
         self.overlay_quads.clear();
         self.overlay_rounds.clear();
@@ -1903,7 +2002,7 @@ impl Ui {
         self.mark_problems(showing.problems, typst_note.then_some(showing.path));
         self.mark_others(showing.others);
         if keys {
-            self.layout_preview(fonts, editor, showing.path, shared.status_height);
+            self.layout_preview(fonts, editor, showing.path, shared.below);
         }
 
         let last_shown = self.pane.top_line + self.pane.lines.len().saturating_sub(1);
@@ -2608,7 +2707,11 @@ impl Ui {
                     self.pane.last_preview = Some((which, picture.clone()));
                     (Some(picture), None)
                 }
-                Some(Outcome::Failed(why)) => (None, Some(why.to_string())),
+                Some(Outcome::Failed(why)) => (None, Some((why.to_string(), self.theme.warning))),
+                // (Waiting for a package is not something wrong with it.)
+                Some(Outcome::Fetching(package)) => {
+                    (None, Some((fetching(&package), self.theme.dim)))
+                }
                 None => {
                     let last = self
                         .pane
@@ -2618,9 +2721,9 @@ impl Ui {
                     (last.map(|(_, picture)| picture.clone()), None)
                 }
             };
-            let message = why.map(|why| {
+            let message = why.map(|(why, ink)| {
                 let small = Metrics::new(self.small_px(), self.small_line_px());
-                let spans = [(0..why.len(), self.theme.warning)];
+                let spans = [(0..why.len(), ink)];
                 let mut buffer = Buffer::new(fonts, small);
                 let width = Some(self.pane.text_width - 2.0 * inner);
                 let line = styled_line(why, &attrs, &spans);
@@ -3364,6 +3467,7 @@ impl Ui {
         path: &str,
         status_height: f32,
     ) {
+        self.preview_places.clear();
         if self.preview_width <= 0.0 {
             return;
         }
@@ -3406,6 +3510,11 @@ impl Ui {
             self.preview_followed = None;
             self.preview_scroll = 0.0;
         }
+        // A cursor that a click on a page put where it is, is where the
+        // click was: the pages are left as they are while it stays there.
+        if self.preview_held != Some(editor.cursor()) {
+            self.preview_held = None;
+        }
 
         let pad = (16.0 * scale).round();
         let gap = (12.0 * scale).round();
@@ -3435,7 +3544,7 @@ impl Ui {
                 let followed = place.map(|place| (place.page, place.y_pt.round() as i32));
                 if followed.is_some() && followed != self.preview_followed {
                     self.preview_followed = followed;
-                    if let Some(place) = place {
+                    if let Some(place) = place.filter(|_| self.preview_held.is_none()) {
                         let at = offset(place.page) + place.y_pt * pages[place.page].0;
                         let seen = self.preview_scroll + height * 0.12
                             ..self.preview_scroll + height * 0.85;
@@ -3455,6 +3564,18 @@ impl Ui {
                     if y + page_height < top || y > top + height {
                         continue;
                     }
+                    self.preview_places.push(PagePlace {
+                        page: index,
+                        x,
+                        y,
+                        pixels_per_pt,
+                        seen: [
+                            x,
+                            y.max(top),
+                            x + page_width,
+                            (y + page_height).min(top + height),
+                        ],
+                    });
                     // The page as it is now if that has been drawn, and
                     // until then as it last was, so that typing does not
                     // make it flicker.
@@ -3493,7 +3614,12 @@ impl Ui {
                 }
                 self.preview_pages.retain(|index, _| *index < pages.len());
 
-                if let Some(problem) = preview.problems.iter().find(|problem| !problem.warning) {
+                if let Some(package) = preview.fetching.first() {
+                    // (Not an error: the pages are typeset when it is here.)
+                    message = Some((fetching(package), dim));
+                } else if let Some(problem) =
+                    preview.problems.iter().find(|problem| !problem.warning)
+                {
                     let place = problem
                         .at
                         .map_or(String::new(), |(line, _)| format!("line {}: ", line + 1));
@@ -4173,6 +4299,8 @@ impl Ui {
         let words = self.word_count(editor, path);
         let lines = written_lines(editor.rope());
         let running = self.running.clone();
+        // A Typst package that is on its way, for whatever wanted it.
+        let fetched = self.renderer.fetching();
         let theme = &self.theme;
         let font_px = self.small_px();
         let line_px = self.small_line_px();
@@ -4214,6 +4342,9 @@ impl Ui {
             if let Some(language) = &running {
                 push(&format!("running {language}\u{2026}   "), theme.accent);
             }
+            if let Some(package) = &fetched {
+                push(&format!("fetching {package}\u{2026}   "), theme.accent);
+            }
             if !connected {
                 push("offline   ", theme.warning);
             }
@@ -4230,6 +4361,8 @@ impl Ui {
         let (label, label_color) = match (talking, editor.keymap(), editor.mode()) {
             // The keys are an agent's: the note is not what is typed in.
             (true, ..) => (" AGENT ", theme.accent),
+            // Or a terminal's.
+            _ if self.terminal.has_keys => (" TERMINAL ", theme.accent),
             (_, Keymap::Plain, _) => ("", theme.mode_insert),
             (_, _, Mode::Normal) => (" NORMAL ", theme.mode_normal),
             // (Typing over what is there is typing: the editor calls it
@@ -4809,7 +4942,7 @@ impl Ui {
         let look = Look::new([r, g, b], MATH_PT, self.small_px() * MATH_SCALE / MATH_PT);
         match self.renderer.piece(&piece, &look)? {
             Outcome::Picture(picture) => Some(picture),
-            Outcome::Failed(_) => None,
+            Outcome::Failed(_) | Outcome::Fetching(_) => None,
         }
     }
 
@@ -6122,6 +6255,7 @@ impl Ui {
                 color: self.theme.text,
             });
         }
+        base.extend(self.terminal_text());
         for pane in [Some(&self.pane), self.other.as_ref()]
             .into_iter()
             .flatten()
@@ -6214,6 +6348,11 @@ impl Ui {
         }
         if x < self.side_width {
             return None;
+        }
+        // A page of a Typst note's preview is clicked to go to where what
+        // is on it there was written.
+        if let Some(place) = self.page_at(x, y) {
+            return Some(place);
         }
         if y < self.body_top || y > self.body_top + self.body_height || self.over_preview(x) {
             return None;
@@ -6380,11 +6519,14 @@ struct Shared<'a> {
     completion: Option<&'a Completion>,
     /// Whether a menu or a list is up over the note.
     covered: bool,
-    /// Whether the keys are somewhere other than the note: with an agent.
+    /// Whether the keys are somewhere other than the note: with an agent,
+    /// or in the terminal.
     elsewhere: bool,
     /// How long it has been since the last frame.
     moment: f32,
-    status_height: f32,
+    /// How much of the foot of the window is not the note's: the status
+    /// line, and the terminal's pane where there is one.
+    below: f32,
 }
 
 /// What the note's text is laid out from, besides the text itself: handed
@@ -6568,6 +6710,11 @@ struct Caret {
 
 fn to_color(c: Rgba) -> glyphon::Color {
     glyphon::Color::rgba(c.0, c.1, c.2, c.3)
+}
+
+/// What is said where a Typst package is waited for.
+fn fetching(package: &str) -> String {
+    format!("Fetching {package}\u{2026}")
 }
 
 /// A line of a Typst note: shown as written, with headings picked out.
@@ -6804,6 +6951,7 @@ mod tests {
             spelling: None,
             completion: None,
             agent: None,
+            terminal: None,
             theme: Box::leak(Box::default()),
             others: Vec::new(),
             problems: &[],
@@ -7340,9 +7488,11 @@ mod tests {
             "as wide as the pane, less its margins"
         );
         assert!(ui.over_preview(900.0) && !ui.over_preview(300.0));
-        assert_eq!(
-            ui.hit(900.0, 300.0, editor.rope()),
-            None,
+        assert!(
+            matches!(
+                ui.hit(900.0, 300.0, editor.rope()),
+                Some(Target::Page(0, ..))
+            ),
             "the pages are not the text"
         );
 
@@ -7378,6 +7528,192 @@ mod tests {
         ui.resize(400, 600, 1.0);
         ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
         assert_eq!(ui.preview_width, 0.0);
+    }
+
+    #[test]
+    fn a_package_on_its_way_is_said_to_be_and_is_not_a_mistake() {
+        use std::sync::{Mutex, mpsc::channel};
+
+        // What stands in for the registry keeps whoever asks waiting until
+        // it is let go, and then has nothing: no network is gone near.
+        let kept = std::env::temp_dir().join(format!("folio-gui-packages-{}", std::process::id()));
+        let (open, gate) = channel::<()>();
+        let gate = Mutex::new(gate);
+        let packages = folio_typst::Packages::fetched_by(&kept, move |_| {
+            let _ = gate.lock().unwrap().recv();
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        let mut fonts = fonts();
+        let renderer = Renderer::with_packages(None, packages, || {});
+        let mut ui = Ui::new(&mut fonts, renderer, 1200, 600, 1.0);
+        ui.set_fetching(true);
+        let import = "#import \"@preview/hello:0.1.0\": greeting\n#greeting\n";
+        let waiting = "Fetching @preview/hello:0.1.0\u{2026}";
+        // (The compiler is on another thread, and says when it pleases:
+        // frames are laid out until one is as it is waited for.)
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let patience = |what: &str| {
+            assert!(Instant::now() < deadline, "{what} never said so");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let floating = |ui: &Ui| -> Vec<String> {
+            let texts = ui.float_text.iter();
+            texts
+                .map(|(buffer, _)| buffer.lines[0].text().to_owned())
+                .collect()
+        };
+
+        // A Typst note that imports it: the pane says what is being
+        // fetched, where it would say what was wrong, and nothing is wrong.
+        let (mut paper, mut top) = (editor_with(import), 0);
+        while !floating(&ui).iter().any(|text| text == waiting) {
+            patience("the pane");
+            ui.layout(&mut fonts, &mut view_of("paper.typ", &mut paper, &mut top));
+        }
+        assert_eq!(floating(&ui), [waiting]);
+        let preview = ui.renderer.preview("paper.typ").expect("compiled");
+        assert!(preview.problems.is_empty(), "{:?}", preview.problems);
+
+        // A block of Typst in a note: the status line says so, and with the
+        // cursor in the block, so does the room its picture will have.
+        let mut note = editor_with(&format!("top\n\n```typst\n{import}```\n\nend\n"));
+        note.feed("3j");
+        let said = |ui: &Ui| {
+            let room = ui.pane.room.as_ref()?;
+            let (buffer, _) = room.message.as_ref()?;
+            Some(buffer.lines[0].text().to_owned())
+        };
+        while said(&ui).is_none() {
+            patience("the block");
+            ui.layout(&mut fonts, &mut view(&mut note, &mut top, true));
+        }
+        assert_eq!(said(&ui).as_deref(), Some(waiting));
+        let status = ui.status_right.lines[0].text().to_owned();
+        assert!(
+            status.contains("fetching @preview/hello:0.1.0\u{2026}"),
+            "{status}"
+        );
+
+        // It turns out not to be there. That is something wrong, and is
+        // said as that; nothing is being fetched any more.
+        drop(open);
+        ui.layout_complete(&mut fonts, &mut view(&mut note, &mut top, true));
+        std::fs::remove_dir_all(&kept).ok();
+        assert!(!ui.status_right.lines[0].text().contains("fetching"));
+        let why = said(&ui).expect("why not");
+        assert!(why.contains("package not found"), "{why}");
+    }
+
+    #[test]
+    fn a_click_on_a_page_leads_to_where_what_is_there_was_written() {
+        let mut fonts = fonts();
+        let text = "= Title\n\nHello there.\n#pagebreak()\nSecond page.\n";
+        let mut editor = editor_with(text);
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 1200, 600, 1.0);
+        let wait = Duration::from_secs(60);
+        ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
+        let shown = |ui: &Ui, page: usize| {
+            let mut places = ui.preview_places.iter();
+            let place = places.find(|place| place.page == page);
+            *place.expect("the page is in view")
+        };
+
+        // A point of the window that is on a page is a point of the page,
+        // in the page's own points, whatever size the page is drawn at.
+        let first = shown(&ui, 0);
+        let per_pt = first.pixels_per_pt;
+        assert!((per_pt - 568.0 / 595.276).abs() < 1e-3, "{per_pt}");
+        let on_page = |ui: &Ui, editor: &Editor, x: f32, y: f32| match ui.hit(x, y, editor.rope()) {
+            Some(Target::Page(page, across, down)) => (page, across, down),
+            other => panic!("{other:?} is not a place on a page"),
+        };
+        let (page, across, down) = on_page(&ui, &editor, first.x + 100.0, first.y + 50.0);
+        assert_eq!(page, 0);
+        assert!((across as f32 / 1000.0 - 100.0 / per_pt).abs() < 0.01);
+        assert!((down as f32 / 1000.0 - 50.0 / per_pt).abs() < 0.01);
+        // Beside the page is not on it, and nor is the note's own text.
+        assert_eq!(ui.hit(first.x - 4.0, first.y + 50.0, editor.rope()), None);
+        assert!(matches!(
+            ui.hit(ui.pane.body_left + 30.0, ui.body_top + 8.0, editor.rope()),
+            Some(Target::Text(_))
+        ));
+
+        // Where each paragraph stands on its page: found by putting the
+        // cursor in it, which the pages follow.
+        let place_of = |ui: &mut Ui, fonts: &mut FontSystem, editor: &mut Editor, keys: &str| {
+            let mut top = 0;
+            editor.feed(keys);
+            ui.layout_complete(fonts, &mut view_of("paper.typ", editor, &mut top));
+            let preview = ui.renderer.preview("paper.typ").expect("compiled");
+            preview.cursor.expect("the cursor's text is on a page")
+        };
+        let hello = place_of(&mut ui, &mut fonts, &mut editor, "2j");
+        let second = place_of(&mut ui, &mut fonts, &mut editor, "G");
+        assert_eq!((hello.page, second.page), (0, 1));
+        // (And back to the top, to the heading's own words.)
+        place_of(&mut ui, &mut fonts, &mut editor, "ggw");
+        assert_eq!((editor.cursor(), ui.preview_scroll), (2, 0.0));
+        assert_eq!(ui.take_written(), None, "nothing has been asked");
+
+        // A click just inside the first letter of the paragraph: it is
+        // asked where that was written, and the answer is there to take
+        // when it has been found.
+        let first = shown(&ui, 0);
+        let (x, y) = (
+            first.x + (hello.x_pt + 0.5) * per_pt,
+            first.y + (hello.y_pt - 2.0) * per_pt,
+        );
+        let (page, across, down) = on_page(&ui, &editor, x, y);
+        ui.find_written(page, across, down);
+        ui.wait_for_pictures(wait);
+        let found = ui.take_written();
+        assert_eq!(
+            found,
+            Some(("paper.typ".to_owned(), text.find("Hello").unwrap()))
+        );
+        assert_eq!(ui.take_written(), None, "it is taken once");
+        // A click on the empty margin of the page leads nowhere.
+        let (page, across, down) = on_page(&ui, &editor, first.x + 6.0, first.y + 6.0);
+        ui.find_written(page, across, down);
+        ui.wait_for_pictures(wait);
+        assert_eq!(ui.take_written(), None);
+
+        // The pages are moved, by the wheel, to where the second page's
+        // paragraph is near the top of the pane, and it is clicked.
+        ui.preview_scroll = 880.0;
+        ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
+        assert_eq!(ui.preview_scroll, 880.0);
+        let page = shown(&ui, 1);
+        let (x, y) = (
+            page.x + (second.x_pt + 0.5) * per_pt,
+            page.y + (second.y_pt - 2.0) * per_pt,
+        );
+        assert!(y - ui.tab_bar_height < 60.0, "near the top: {y}");
+        let (page, across, down) = on_page(&ui, &editor, x, y);
+        assert_eq!(page, 1);
+        ui.find_written(page, across, down);
+        ui.wait_for_pictures(wait);
+        let (_, byte) = ui.take_written().expect("found");
+        assert_eq!(byte, text.find("Second").unwrap());
+        // The cursor is put there, as the application does it. The pages
+        // would follow a cursor that went there by itself, and bring its
+        // text further down the pane; but what was clicked on stays where
+        // it was clicked.
+        editor.set_cursor(byte);
+        ui.hold_preview(editor.cursor());
+        ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
+        assert_eq!(editor.line_col().0, 4);
+        assert_eq!(ui.preview_scroll, 880.0, "the pages stayed");
+        // When the cursor goes somewhere else, the pages follow it again.
+        place_of(&mut ui, &mut fonts, &mut editor, "ggw");
+        assert_eq!(ui.preview_scroll, 0.0);
+        place_of(&mut ui, &mut fonts, &mut editor, "G");
+        assert!(
+            ui.preview_scroll > 400.0 && ui.preview_scroll != 880.0,
+            "{}",
+            ui.preview_scroll
+        );
     }
 
     #[test]
@@ -9474,9 +9810,15 @@ mod tests {
         let mut aside = editor.aside();
         let (mut top, mut other_top) = (0, 0);
         let mut ui = window(&mut fonts, 1200, 600, 1.0);
-        ui.layout(&mut fonts, &mut view_of("a.typ", &mut editor, &mut top));
+        ui.layout_complete(&mut fonts, &mut view_of("a.typ", &mut editor, &mut top));
         assert_eq!(ui.preview_width, 600.0);
         assert_eq!(ui.pane.right, 600.0);
+        // (The pages are there to be clicked, and are where they are.)
+        assert!(matches!(
+            ui.hit(900.0, 300.0, editor.rope()),
+            Some(Target::Page(0, ..))
+        ));
+        let pages = ui.preview_scroll;
 
         let mut split = beside(
             view_of("a.typ", &mut editor, &mut top),
@@ -9485,7 +9827,7 @@ mod tests {
             &mut other_top,
             false,
         );
-        ui.layout(&mut fonts, &mut split);
+        ui.layout_complete(&mut fonts, &mut split);
         assert_eq!(ui.preview_width, 0.0);
         assert!(!ui.over_preview(900.0));
         let other = ui.other.as_ref().expect("a second pane");
@@ -9493,10 +9835,140 @@ mod tests {
             (ui.pane.right, other.left, other.right),
             (600.0, 601.0, 1200.0)
         );
+        // Where the pages were is the second pane: a click there is a
+        // click in that pane, and on no page.
+        assert!(ui.preview_places.is_empty());
+        assert_eq!(ui.hit(900.0, 300.0, editor.rope()), Some(Target::OtherPane));
+        // And the pages, out of sight, are not moved after a cursor that
+        // moves, or held for one that a click on a page had put somewhere.
+        editor.feed("G");
+        ui.hold_preview(editor.cursor());
+        let mut split = beside(
+            view_of("a.typ", &mut editor, &mut top),
+            (0, "a.typ"),
+            Beside::Same(&mut aside),
+            &mut other_top,
+            false,
+        );
+        ui.layout_complete(&mut fonts, &mut split);
+        assert_eq!(ui.preview_scroll, pages);
+        assert!(ui.float_text.is_empty(), "nothing is said of pages either");
 
-        ui.layout(&mut fonts, &mut view_of("a.typ", &mut editor, &mut top));
+        ui.layout_complete(&mut fonts, &mut view_of("a.typ", &mut editor, &mut top));
         assert_eq!(ui.preview_width, 600.0);
         assert!(ui.other.is_none());
+        assert!(matches!(
+            ui.hit(900.0, 300.0, editor.rope()),
+            Some(Target::Page(0, ..))
+        ));
+    }
+
+    #[test]
+    fn a_terminal_is_under_both_panes_and_takes_its_height_from_both() {
+        let mut fonts = fonts();
+        let mut one = editor();
+        let mut two = editor();
+        let (mut top, mut other_top) = (0, 0);
+        let mut ui = window(&mut fonts, 1001, 700, 1.0);
+        macro_rules! split {
+            ($terminal:expr) => {
+                &mut View {
+                    terminal: $terminal,
+                    ..beside(
+                        view(&mut one, &mut top, true),
+                        (1, "b.md"),
+                        Beside::Note(&mut two),
+                        &mut other_top,
+                        false,
+                    )
+                }
+            };
+        }
+        // What of each pane is in sight: how far down the window its text
+        // may be drawn, and how many lines of its note are laid out.
+        fn seen(ui: &Ui) -> Vec<(f32, usize)> {
+            let scene = ui.scene();
+            let panes = [Some(&ui.pane), ui.other.as_ref()];
+            let foot = |pane: &Pane| {
+                let texts = scene.layers[0].texts.iter();
+                let mut found = texts.filter(|text| std::ptr::eq(text.buffer, &pane.body));
+                found.next().map_or(0.0, |text| text.clip[3])
+            };
+            let panes = panes.into_iter().flatten();
+            panes.map(|pane| (foot(pane), pane.lines.len())).collect()
+        }
+        let hairline = |ui: &Ui| {
+            let found = ui
+                .quads
+                .iter()
+                .find(|quad| quad.x == 500.0 && quad.w == 1.0);
+            found.map(|quad| quad.y + quad.h)
+        };
+
+        ui.layout(&mut fonts, split!(None));
+        let alone = ui.body_height;
+        let status = 700.0 - ui.bar_height();
+        let before = seen(&ui);
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|(foot, _)| *foot == status));
+        assert_eq!(hairline(&ui), Some(status));
+        assert!(!ui.over_terminal(250.0, 600.0) && !ui.over_terminal(750.0, 600.0));
+
+        // The terminal's pane is across the foot of the window, under both
+        // panes, and both are that much shorter.
+        let (rows, columns) = ui.terminal_grid().expect("the room there would be");
+        let terminal = folio_app::terminal::Terminal::blank(rows, columns);
+        ui.layout(&mut fonts, split!(Some(&terminal)));
+        let pane_top = ui.body_top + ui.body_height;
+        let height = alone - ui.body_height;
+        assert!((height - 700.0 / 3.0).abs() < 20.0, "a third: {height}");
+        for x in [10.0, 250.0, 499.0, 500.5, 750.0, 990.0] {
+            assert!(ui.over_terminal(x, pane_top + 1.0), "under both at {x}");
+            assert!(ui.over_terminal(x, status - 1.0));
+            assert!(!ui.over_terminal(x, pane_top - 1.0));
+        }
+        let after = seen(&ui);
+        assert_eq!(after.len(), 2);
+        for ((foot, lines), (_, lines_before)) in after.iter().zip(&before) {
+            assert_eq!(*foot, pane_top, "its text stops at the terminal");
+            assert!(lines < lines_before, "{lines} of {lines_before} lines");
+        }
+        // Their halves of the window are as they were, and the line
+        // between them stops where they do.
+        let other = ui.other.as_ref().expect("a second pane");
+        assert_eq!((ui.pane.left, ui.pane.right), (0.0, 500.0));
+        assert_eq!((other.left, other.right), (501.0, 1001.0));
+        assert_eq!(hairline(&ui), Some(pane_top));
+        // The grid has the whole width, not a pane's.
+        assert_eq!(ui.terminal_grid(), Some((rows, columns)));
+
+        // A point over the terminal is the terminal's, whichever pane it
+        // is under; just above it, it is that pane's.
+        let (mine, theirs) = (ui.pane.body_left + 30.0, other.body_left + 30.0);
+        for x in [mine, theirs] {
+            assert_eq!(
+                ui.hit(x, pane_top + 20.0, one.rope()),
+                Some(Target::Terminal)
+            );
+        }
+        assert!(matches!(
+            ui.hit(mine, pane_top - 20.0, one.rope()),
+            Some(Target::Text(_))
+        ));
+        assert_eq!(
+            ui.hit(theirs, pane_top - 20.0, one.rope()),
+            Some(Target::OtherPane)
+        );
+
+        // While the terminal has the keys, the status line says so, and
+        // the pane they will come back to has no cursor to show.
+        let mut focused = folio_app::terminal::Terminal::blank(rows, columns);
+        focused.focus(true);
+        ui.layout(&mut fonts, split!(Some(&focused)));
+        assert!(ui.terminal.has_keys);
+        assert!(ui.status_left.lines[0].text().contains("TERMINAL"));
+        assert!(ui.pane.cursor_glyph.is_none());
+        assert!(ui.typing_at().is_none_or(|(_, y, _)| y >= pane_top));
     }
 
     /// A frame of a workspace, as the window lays one out.

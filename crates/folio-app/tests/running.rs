@@ -18,6 +18,10 @@ use tempfile::TempDir;
 fn workspace(note: &str) -> (TempDir, Workspace) {
     let dir = TempDir::new().unwrap();
     Vault::init(dir.path()).unwrap();
+    // These are about code as folio runs it by itself, whether or not the
+    // machine has Jupyter kernels: `kernels.rs` is about those.
+    let settings = dir.path().join(".folio/settings.json");
+    fs::write(settings, r#"{"kernels": false}"#).unwrap();
     fs::create_dir_all(dir.path().join("lab")).unwrap();
     fs::write(dir.path().join("lab/book.md"), note).unwrap();
     let session = Session::connect(dir.path(), "test").unwrap();

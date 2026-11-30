@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::Context;
-use folio_app::{Flow, Overlay, Workspace, attach};
+use folio_app::{Flow, Overlay, Workspace, attach, terminal::Other};
 use folio_editor::{Clipboard, Key, KeyPress, parse_keys};
 use folio_typst::Renderer;
 use glyphon::FontSystem;
@@ -376,10 +376,28 @@ impl App {
         let Some(screen) = &mut self.screen else {
             return;
         };
+        // Where a click on a page of a Typst note's preview was written,
+        // now that it has been found: the cursor goes there, and the pages
+        // stay as they were clicked.
+        if let Some((path, byte)) = screen.ui.take_written()
+            && self.workspace.show_written(&path, byte)
+        {
+            let cursor = self.workspace.tab().editor.cursor();
+            screen.ui.hold_preview(cursor);
+        }
         if let Some(scroll) = self.workspace.take_scroll() {
             screen.ui.scroll(scroll);
         }
+        // Typst packages are fetched, or not, as the settings now say.
+        let fetched = self.workspace.settings().fetch_packages;
+        screen.ui.set_fetching(fetched);
+        // A PDF that was asked for is made by what typesets, off to one
+        // side; the workspace is told when it is written.
+        if let Some(export) = self.workspace.take_export() {
+            screen.ui.export(export);
+        }
         let typing = self.workspace.in_field() || self.workspace.tab().editor.wants_text();
+        let typing = typing || self.workspace.in_terminal();
         screen.window.set_ime_allowed(typing);
         screen.window.set_title(&title(&self.workspace));
         // Over the whole screen, or not, as was last asked for.
@@ -516,6 +534,13 @@ impl App {
         // What is to be drawn is worked out first, since the theme says
         // which format it is drawn in.
         ui.layout(&mut self.fonts, &mut self.workspace.view());
+        // A terminal is as many rows and columns as there is room for: told
+        // when that changes, and then drawn again at the size it now is.
+        if let Some((rows, columns)) = ui.terminal_grid()
+            && self.workspace.resize_terminal(rows, columns)
+        {
+            window.request_redraw();
+        }
         // An input method puts what it offers where the typing is.
         if let Some((x, y, tall)) = ui.typing_at() {
             let at = (x.round() as i32, y.round() as i32, tall.round() as u32);
@@ -699,6 +724,32 @@ impl ApplicationHandler<UserEvent> for App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
+                // A terminal that has the keys has every one of them: Ctrl-V
+                // is the program's there, and what pastes is Ctrl-Shift-V or
+                // Shift-Insert; and it has keys the editor has no name for.
+                if self.workspace.in_terminal() {
+                    let held = (
+                        self.modifiers.control_key(),
+                        self.modifiers.alt_key(),
+                        self.modifiers.shift_key(),
+                    );
+                    if terminal_pastes(&event.logical_key, held) {
+                        if let Some(text) = copied_text() {
+                            self.input(event_loop, |workspace| {
+                                workspace.terminal_paste(&text);
+                                Flow::Continue
+                            });
+                        }
+                        return;
+                    }
+                    if let Some(key) = terminal_other(&event.logical_key) {
+                        self.input(event_loop, |workspace| {
+                            workspace.terminal_key(key, held);
+                            Flow::Continue
+                        });
+                        return;
+                    }
+                }
                 // Ctrl-V and Shift-Insert put what has been copied into a
                 // line of the window's own that is being typed in. (In the
                 // note they are the editor's keys, and pasting is `p`.)
@@ -787,7 +838,9 @@ impl ApplicationHandler<UserEvent> for App {
                     (Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest), _) => {
                         CursorIcon::NeswResize
                     }
-                    (None, Some(Target::Text(_) | Target::OtherPane)) => CursorIcon::Text,
+                    (None, Some(Target::Text(_) | Target::OtherPane | Target::Terminal)) => {
+                        CursorIcon::Text
+                    }
                     (None, Some(Target::Inside | Target::Window(_)) | None) => CursorIcon::Default,
                     (None, Some(_)) => CursorIcon::Pointer,
                 };
@@ -798,6 +851,8 @@ impl ApplicationHandler<UserEvent> for App {
                         Target::Text(_) | Target::Checkbox(_) | Target::OtherPane
                     )
                 });
+                // (Nor on a page of a Typst note's preview.)
+                let over = over.filter(|target| !matches!(target, Target::Page(..)));
                 if over != self.hovered {
                     match over {
                         Some(Target::Row(row) | Target::RowButton(row, _)) => {
@@ -860,6 +915,13 @@ impl ApplicationHandler<UserEvent> for App {
                     (self.press_point, self.dragging) = (self.mouse, false);
                     click = Some(this);
                 }
+                // A click on a page of a Typst note's preview goes to where
+                // what is there was written. Where that is has to be asked
+                // of what typeset it; the cursor is put there when the
+                // answer has come.
+                if let (Some(Target::Page(page, x, y)), Some(screen)) = (&hit, &self.screen) {
+                    screen.ui.find_written(*page, *x, *y);
+                }
                 // A click on something does that thing; a click away from a
                 // menu or list that is up puts it away.
                 if overlay_open || hit.is_some() {
@@ -877,6 +939,8 @@ impl ApplicationHandler<UserEvent> for App {
                                 return workspace.settings_click(row, Some(part));
                             }
                             Some(Target::Inside | Target::Window(_) | Target::OtherPane) => {}
+                            // (Asked after above; nothing is done till then.)
+                            Some(Target::Page(..)) => {}
                             // (A list that is up has every click, so what is
                             // under it is not found: this is a click away.)
                             None => workspace.click(None),
@@ -896,6 +960,7 @@ impl ApplicationHandler<UserEvent> for App {
                             Some(Target::Folder(folder)) => workspace.toggle_folder(&folder),
                             Some(Target::Agent) => workspace.focus_agent(true),
                             Some(Target::AgentChoice(choice)) => workspace.agent_choice(choice),
+                            Some(Target::Terminal) => workspace.focus_terminal(true),
                             Some(Target::Label(label)) => workspace.find_by_label(&label),
                             Some(Target::Command(command)) => {
                                 return workspace.run_command(command);
@@ -942,7 +1007,15 @@ impl ApplicationHandler<UserEvent> for App {
                     self.workspace.overlay(),
                     Overlay::Picker(_) | Overlay::Settings(_)
                 );
-                let lines = whole_of(&mut self.wheel_rest, if listed { exactly } else { 0.0 });
+                // (So does a terminal, which is rows and nothing between.)
+                let (x, y) = self.mouse;
+                let on_rows = match self.workspace.overlay() {
+                    Overlay::None => {
+                        (self.screen.as_ref()).is_some_and(|screen| screen.ui.over_terminal(x, y))
+                    }
+                    _ => listed,
+                };
+                let lines = whole_of(&mut self.wheel_rest, if on_rows { exactly } else { 0.0 });
                 let Some(screen) = &mut self.screen else {
                     return;
                 };
@@ -960,6 +1033,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 } else if screen.ui.over_side(self.mouse.0) {
                     screen.ui.scroll_side(exactly);
+                } else if on_rows {
+                    // Back through what has gone off the top of it.
+                    self.workspace.scroll_terminal(lines);
                 } else if screen.ui.over_agent(self.mouse.0) {
                     screen.ui.scroll_agent(exactly);
                 } else if screen.ui.over_preview(self.mouse.0) {
@@ -1058,6 +1134,45 @@ fn pastes(event: &KeyEvent, modifiers: ModifiersState) -> bool {
         WinitKey::Character(text) => ctrl && !alt && text.eq_ignore_ascii_case("v"),
         _ => false,
     }
+}
+
+/// Whether a key is one that pastes into a terminal: Ctrl-Shift-V, or
+/// Shift-Insert. (Ctrl-V by itself is for the program in it.)
+fn terminal_pastes(key: &WinitKey, (ctrl, alt, shift): (bool, bool, bool)) -> bool {
+    match key {
+        WinitKey::Named(NamedKey::Insert) => shift && !ctrl && !alt,
+        WinitKey::Named(NamedKey::Paste) => true,
+        WinitKey::Character(text) => ctrl && shift && !alt && text.eq_ignore_ascii_case("v"),
+        _ => false,
+    }
+}
+
+/// The key of a terminal that a key is, if it is one the editor has no
+/// name for: a function key, or Insert.
+fn terminal_other(key: &WinitKey) -> Option<Other> {
+    let WinitKey::Named(named) = key else {
+        return None;
+    };
+    // (F11 is the window's own, there as anywhere: it puts the window over
+    // the whole screen.)
+    let functions = [
+        (NamedKey::F1, 1),
+        (NamedKey::F2, 2),
+        (NamedKey::F3, 3),
+        (NamedKey::F4, 4),
+        (NamedKey::F5, 5),
+        (NamedKey::F6, 6),
+        (NamedKey::F7, 7),
+        (NamedKey::F8, 8),
+        (NamedKey::F9, 9),
+        (NamedKey::F10, 10),
+        (NamedKey::F12, 12),
+    ];
+    if *named == NamedKey::Insert {
+        return Some(Other::Insert);
+    }
+    let function = functions.iter().find(|(key, _)| key == named)?;
+    Some(Other::Function(function.1))
 }
 
 /// The text that has been copied, if what has been copied is text.

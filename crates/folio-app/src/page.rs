@@ -22,10 +22,12 @@ pub enum What {
     Spelling,
     Autocorrect,
     Suggestions,
+    FetchPackages,
     Preset,
     Checking,
     KeepOutput,
     RunOnOpen,
+    Kernels,
     Agent,
     Vault,
 }

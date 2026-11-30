@@ -22,9 +22,17 @@ pub enum Command {
     RunBlock,
     RunAll,
     StopRun,
+    /// End what the note's code is running in, so that the next block
+    /// starts afresh, with nothing defined.
+    RestartKernel,
+    /// Show what the block the cursor is in showed that can only be shown
+    /// as HTML, in the system's browser.
+    OpenOutput,
     TogglePanel,
     ToggleRendered,
     TogglePreview,
+    /// Whether a Typst package that is not on the machine is fetched.
+    ToggleFetchPackages,
     ToggleNumbers,
     ToggleSpelling,
     ToggleSuggestions,
@@ -56,6 +64,8 @@ pub enum Command {
     Trash,
     /// What the note being shown was before, to bring that back.
     History,
+    /// Write the PDF of the Typst note being shown, beside it.
+    ExportPdf,
     /// Talk to an agent, in a panel beside the note.
     Agent,
     /// Say which agent is talked to.
@@ -93,6 +103,9 @@ pub enum Command {
     Settings,
     /// The window over the whole screen, or back as it was.
     ToggleFullscreen,
+    /// A shell in a pane of the window: open it, give it the keys, or put
+    /// it out of sight.
+    Terminal,
     Quit,
 }
 
@@ -179,9 +192,12 @@ impl Command {
             Command::RunBlock => Icon::Play,
             Command::RunAll => Icon::PlayAll,
             Command::StopRun => Icon::Stop,
+            Command::RestartKernel => Icon::Undo,
+            Command::OpenOutput => Icon::Open,
             Command::TogglePanel => Icon::Panel,
             Command::ToggleRendered => Icon::Markdown,
             Command::TogglePreview => Icon::Eye,
+            Command::ToggleFetchPackages => Icon::Inbox,
             Command::ToggleNumbers => Icon::Numbers,
             Command::ToggleSpelling => Icon::Spell,
             Command::ToggleSuggestions => Icon::Suggest,
@@ -198,6 +214,7 @@ impl Command {
             Command::DeleteNote => Icon::Trash,
             Command::Trash => Icon::Trash,
             Command::History => Icon::History,
+            Command::ExportPdf => Icon::Save,
             Command::Agent => Icon::Agent,
             Command::ChooseAgent => Icon::Agent,
             Command::ChooseModel => Icon::Model,
@@ -222,6 +239,7 @@ impl Command {
             Command::AllCommands => Icon::List,
             Command::Settings => Icon::Gear,
             Command::ToggleFullscreen => Icon::Window,
+            Command::Terminal => Icon::Terminal,
             Command::Quit => Icon::Quit,
         }
     }
@@ -338,6 +356,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Labels, "nl", "Note: labels", ""),
     info(Command::DeleteNote, "nd", "Note: delete", ""),
     info(Command::History, "nh", "Note: history", ""),
+    info(Command::ExportPdf, "ne", "Note: export PDF", ""),
     // (Not "trash", which beside "delete" reads as something done to the
     // note.)
     info(Command::Trash, "nt", "Note: deleted notes", ""),
@@ -345,6 +364,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::RunBlock, "rr", "Run: block", ""),
     info(Command::RunAll, "ra", "Run: all blocks", ""),
     info(Command::StopRun, "rs", "Run: stop", ""),
+    info(Command::RestartKernel, "rt", "Run: restart", ""),
+    info(Command::OpenOutput, "ro", "Run: open output in browser", ""),
     info(
         Command::ToggleBlockOutput,
         "rk",
@@ -362,6 +383,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         "",
     ),
     info(Command::TogglePreview, "tv", "Toggle: Typst preview", ""),
+    info(
+        Command::ToggleFetchPackages,
+        "tp",
+        "Toggle: fetch Typst packages",
+        "",
+    ),
     info(Command::ToggleNumbers, "tn", "Toggle: line numbers", ""),
     info(
         Command::ToggleSpelling,
@@ -397,6 +424,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::SplitPane, "ws", "Window: split", "Ctrl-W v"),
     info(Command::OtherPane, "wo", "Window: other pane", "Ctrl-W w"),
     info(Command::ClosePane, "wc", "Window: close pane", "Ctrl-W c"),
+    info(Command::Terminal, "wt", "Window: terminal", ""),
     info(Command::Save, "ww", "Window: save", ":w"),
     info(Command::Quit, "wq", "Window: quit", ":qa"),
 ];
