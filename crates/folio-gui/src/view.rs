@@ -163,6 +163,20 @@ const MAX_COLUMNS: f32 = 88.0;
 /// through; what is only shown cannot.)
 const SHOWN_ROWS: usize = 16;
 
+/// The first row to show of a list: where it was, moved just far enough for
+/// the row that is selected to be among the `most` rows shown, and never so
+/// far that there is room left empty below the last row.
+fn list_first(was: usize, selected: usize, most: usize, rows: usize) -> usize {
+    let most = most.max(1);
+    let first = was.min(rows.saturating_sub(most));
+    first.clamp((selected + 1).saturating_sub(most), selected)
+}
+
+/// What the room for a picture within a line of text is laid out as: a
+/// letter, as many bytes long as the space that no line is broken at, which
+/// is what the room is written as. It is not drawn.
+const ROOM: char = '\u{b5}';
+
 /// Most rows a picker lists at once.
 const PICKER_ROWS: usize = 12;
 
@@ -265,7 +279,7 @@ impl Theme {
         Theme {
             background: Rgba::rgb(250, 249, 246),
             text: Rgba::rgb(40, 42, 46),
-            dim: Rgba::rgb(138, 142, 150),
+            dim: Rgba::rgb(108, 112, 120),
             heading: Rgba::rgb(24, 52, 100),
             accent: Rgba::rgb(36, 96, 200),
             code: Rgba::rgb(28, 116, 60),
@@ -278,7 +292,7 @@ impl Theme {
             name: Rgba::rgb(0, 118, 120),
             call: Rgba::rgb(30, 90, 190),
             number: Rgba::rgb(166, 98, 0),
-            comment: Rgba::rgb(138, 142, 150),
+            comment: Rgba::rgb(108, 112, 120),
             cursor: Rgba::rgb(172, 184, 206),
             selection: Rgba::rgb(192, 212, 246),
             search_match: Rgba::rgb(250, 226, 140),
@@ -745,6 +759,8 @@ pub struct Ui {
     tabs_right: f32,
     /// How far down the page of settings is scrolled.
     page_scroll: f32,
+    /// The first row shown of a list that is up.
+    list_first: usize,
     /// Where the pointer is, for showing what it is over.
     pointer: (f32, f32),
     /// The typeface the note is set in and the size of its text (before the
@@ -754,6 +770,13 @@ pub struct Ui {
     font_size: f32,
     advance_em: f32,
     quads: Vec<Quad>,
+    /// Rectangles of the note that go over what is selected rather than
+    /// under it: the boxes of tasks, which a selection would hide.
+    late_quads: Vec<Quad>,
+    /// The character the cursor is on, laid out again in the colour of
+    /// text: under a block cursor a dim character (markup, say) could not
+    /// be made out.
+    cursor_glyph: Option<(Buffer, Placed)>,
     /// Which of those have rounded corners: see [`Layer::rounds`]. Each of
     /// the three lists of rectangles has such a list beside it.
     rounds: Vec<(usize, f32)>,
@@ -880,11 +903,14 @@ impl Ui {
             tabs_x: 0.0,
             tabs_right: 0.0,
             page_scroll: 0.0,
+            list_first: 0,
             pointer: (-1.0, -1.0),
             font: FONT_FAMILY.to_owned(),
             font_size: 15.0,
             advance_em: ADVANCE_EM,
             quads: Vec::new(),
+            late_quads: Vec::new(),
+            cursor_glyph: None,
             rounds: Vec::new(),
             float_rounds: Vec::new(),
             overlay_rounds: Vec::new(),
@@ -1140,6 +1166,14 @@ impl Ui {
         self.side_scroll = (self.side_scroll + lines as f32 * self.small_line_px()).max(0.0);
     }
 
+    /// Scroll a list that is up, or the settings, by rows.
+    pub fn scroll_list(&mut self, rows: isize) {
+        // (Both are held within what there is at the next layout.)
+        self.list_first = self.list_first.saturating_add_signed(rows);
+        let row = (self.small_line_px() + 12.0 * self.scale).round();
+        self.page_scroll = (self.page_scroll + rows as f32 * row).max(0.0);
+    }
+
     /// Say where the pointer is. Returns what it is over now, so that the
     /// caller can tell when that has changed.
     pub fn point(&mut self, x: f32, y: f32, rope: &Rope) -> Option<Target> {
@@ -1267,6 +1301,11 @@ impl Ui {
             Some(_) if free >= 520.0 * self.scale => (free * 0.4)
                 .clamp(300.0 * self.scale, 520.0 * self.scale)
                 .round(),
+            // A window too narrow for both: while the conversation has the
+            // keys, or is asking something, it has the room, so that what
+            // is typed and what is asked can be seen. The note has it back
+            // when the keys go back to the note.
+            Some(talk) if talk.focused || talk.asking.is_some() => free.max(0.0).round(),
             _ => 0.0,
         };
         self.agent_left = self.width - self.agent_width;
@@ -1329,17 +1368,37 @@ impl Ui {
             outputs: (view.outputs, view.outputs_version),
         };
 
-        let put = match self.pending_scroll.take() {
-            Some(Scroll::Center) => Some(cursor_line.saturating_sub(rows / 2)),
-            Some(Scroll::Top) => Some(cursor_line),
-            Some(Scroll::Bottom) => Some((cursor_line + 1).saturating_sub(rows)),
-            // (By so many lines is the wheel's way, and was added to what
-            // the wheel has asked for.)
-            Some(Scroll::Lines(_)) | None => None,
-        };
-        if let Some(top) = put {
-            self.top_line = top.min(last_line);
+        // The cursor's line put at the top, the middle or the foot of the
+        // view. It is put at the top, and the view then taken up the note
+        // by as much room as is wanted above it: measured, since a line may
+        // be several rows tall, or have a picture in it. The view ends on
+        // the start of a line, as it does in Vim.
+        // (By so many lines is the wheel's way, and was added to what the
+        // wheel has asked for.)
+        let asked = self.pending_scroll.take();
+        if let Some(Scroll::Center | Scroll::Top | Scroll::Bottom) = asked {
+            self.top_line = cursor_line.min(last_line);
             (self.lift, self.wheel, self.adrift) = (0.0, 0.0, None);
+            self.build(fonts, editor, shown);
+            let tall = (self.body.layout_runs())
+                .filter(|run| run.line_i == 0)
+                .map(|run| run.line_top + run.line_height)
+                .fold(0.0, f32::max);
+            let above = match asked {
+                Some(Scroll::Center) => (self.body_height - tall) / 2.0,
+                Some(Scroll::Bottom) => self.body_height - tall,
+                _ => 0.0,
+            };
+            if above >= 1.0 {
+                self.shift(fonts, editor, shown, -above.floor());
+                // Part of a line showing at the top: in the middle, the
+                // whole of that line is shown; at the foot, none of it, or
+                // the cursor's line would be cut off.
+                if self.lift > 0.0 && asked == Some(Scroll::Bottom) {
+                    self.top_line = (self.top_line + 1).min(cursor_line);
+                }
+                self.lift = 0.0;
+            }
         }
 
         // What the wheel asked for: all of it at once, or a part of it in
@@ -1407,7 +1466,24 @@ impl Ui {
             .row_of(cursor_line)
             .and_then(|row| self.caret(row, cursor_byte));
         *view.scroll_top = self.top_line;
-        editor.set_view(self.top_line, rows);
+        // The editor is told how many of the note's lines are in view, for
+        // the keys that go by that (`H`, `M`, `L`, a page up or down): the
+        // lines that are wholly in view, not how many rows of text would
+        // fit, since a wrapped line or a picture takes several.
+        let foot = self.lift + self.body_height + 0.5;
+        let mut whole: Vec<(usize, f32)> = Vec::new();
+        for run in self.body.layout_runs() {
+            let end = run.line_top + run.line_height;
+            match (self.line_of(run.line_i), whole.last_mut()) {
+                (Some(line), Some((last, to))) if *last == line => *to = end,
+                (Some(line), _) => whole.push((line, end)),
+                // (A row under a line goes with that line.)
+                (None, Some((_, to))) => *to = end,
+                (None, None) => {}
+            }
+        }
+        let in_view = whole.iter().take_while(|(_, to)| *to <= foot).count();
+        editor.set_view(self.top_line, in_view.clamp(1, rows.max(1)));
 
         self.quads.clear();
         self.rounds.clear();
@@ -1418,12 +1494,23 @@ impl Ui {
 
         // A faint band on the cursor's line.
         if !visual && let Some(caret) = caret {
-            let margin = pad * 0.45;
+            // (Not so far to the left as the line's number is.)
+            let margin = (8.0 * self.scale).round();
+            // All of the line, where it is on several rows.
+            let row = self.row_of(cursor_line);
+            let rows_of_it = (self.body.layout_runs()).filter(|run| Some(run.line_i) == row);
+            let (from, to) =
+                rows_of_it.fold((caret.top, caret.top + caret.height), |(from, to), run| {
+                    (
+                        from.min(run.line_top),
+                        to.max(run.line_top + run.line_height),
+                    )
+                });
             self.quads.push(Quad {
                 x: left - margin,
-                y: top + caret.top,
+                y: top + from,
                 w: self.text_width + 2.0 * margin,
-                h: caret.height,
+                h: to - from,
                 color: self.theme.current_line,
             });
         }
@@ -1457,8 +1544,11 @@ impl Ui {
         if let Some((start, end)) = editor.selection() {
             self.range_quads(editor.rope(), start, end, self.theme.selection, true);
         }
+        // (The boxes of tasks are over what is selected, not hidden by it.)
+        self.quads.append(&mut self.late_quads);
 
         // (While the keys are an agent's, the note has no cursor to show.)
+        self.cursor_glyph = None;
         if let Some(caret) = caret
             && editor.prompt().is_none()
             && matches!(view.overlay, Overlay::None)
@@ -1470,6 +1560,36 @@ impl Ui {
                 (true, None) => ADVANCE_EM * self.font_px(),
                 (false, _) => (2.0 * self.scale).round(),
             };
+            // Under a block, the character is set again in the colour of
+            // text, whatever colour it was: as it was in every other way.
+            let under = self.row_of(cursor_line).and_then(|row| {
+                let line = self.body.lines.get(row)?;
+                let c = line.text().get(cursor_byte..)?.chars().next()?;
+                (block && !c.is_whitespace()).then(|| {
+                    let attrs = line.attrs_list().get_span(cursor_byte);
+                    (c, AttrsOwned::new(&attrs.color(to_color(self.theme.text))))
+                })
+            });
+            if let Some((c, attrs)) = under {
+                let metrics = Metrics::new(self.font_px(), self.line_px());
+                let one = BufferLine::new(
+                    c.to_string(),
+                    LineEnding::Lf,
+                    AttrsList::new(&attrs.as_attrs()),
+                    Shaping::Advanced,
+                );
+                let mut buffer = Buffer::new(fonts, metrics);
+                set_body_lines(&mut buffer, fonts, metrics, None, Wrap::None, vec![one]);
+                let base = buffer.layout_runs().next().map(|run| run.line_y);
+                if let Some(base) = base {
+                    let at = Placed {
+                        x: left + caret.x,
+                        y: top + caret.baseline - base,
+                        clip: self.body_clip(),
+                    };
+                    self.cursor_glyph = Some((buffer, at));
+                }
+            }
             self.quads.push(Quad {
                 x: left + caret.x,
                 y: top + caret.top + caret.height * 0.1,
@@ -1824,6 +1944,7 @@ impl Ui {
                     editing: (cursor_line, cursor_line),
                     cursor: (cursor_line, cursor_col),
                     pictures: &pictures,
+                    columns: Some(((self.text_width / cell).floor() as usize).max(12)),
                 });
                 // Lines folded away into a picture take no room, so more
                 // lines fit than the height suggests.
@@ -1927,26 +2048,41 @@ impl Ui {
             // The room left for a picture within the line is a whole number
             // of characters; narrow the last of them so that it is exactly
             // as wide as the picture.
+            //
+            // The room is written as spaces, and a line may be broken at any
+            // space: half a picture's room at the end of one row and half
+            // at the start of the next. So it is laid out as letters that
+            // are not seen, which are kept together as a word is, and go
+            // on to the next row whole when there is not room for them.
+            let mut text = shown.text.clone();
             if !matches!(shown.kind, LineKind::Picture { .. }) {
                 let cell = advance * font_px * scale;
                 let line_height = metrics.map_or(line_px, |metrics| metrics.line_height);
+                let unseen = base.clone().color(glyphon::Color::rgba(0, 0, 0, 0));
+                let space = '\u{a0}'.len_utf8();
                 for embed in &shown.embeds {
-                    let (Some(room), Some(picture)) = (&embed.shown, self.picture_of(&embed.piece))
-                    else {
+                    let Some(room) = &embed.shown else {
                         continue;
                     };
-                    let space = '\u{a0}'.len_utf8();
-                    let spaces = (room.len() / space) as f32;
-                    let rest = picture.width as f32 - (spaces - 1.0) * cell;
+                    let spaces = room.len() / space;
+                    if text.get(room.clone()) == Some("\u{a0}".repeat(spaces).as_str()) {
+                        text.replace_range(room.clone(), &ROOM.to_string().repeat(spaces));
+                        styles.add_span(room.clone(), &unseen);
+                    }
+                    let Some(picture) = self.picture_of(&embed.piece) else {
+                        continue;
+                    };
+                    let rest = picture.width as f32 - (spaces as f32 - 1.0) * cell;
                     if rest > 0.0 && rest < cell {
                         let narrow =
                             Metrics::new((font_px * scale * rest / cell).max(0.5), line_height);
-                        styles.add_span(room.end - space..room.end, &base.clone().metrics(narrow));
+                        let last = unseen.clone().metrics(narrow);
+                        styles.add_span(room.end - space..room.end, &last);
                     }
                 }
             }
             buffer_lines.push(BufferLine::new(
-                shown.text.clone(),
+                text,
                 LineEnding::Lf,
                 styles,
                 Shaping::Advanced,
@@ -2239,6 +2375,14 @@ impl Ui {
             .edges
             .map_or((0.0, 0.0), |(_, ascent, descent)| (ascent, descent));
         let mut room_at = None;
+        self.late_quads.clear();
+        // (A picture keeps within the text's own width, and a little over.)
+        let clip = [
+            clip[0],
+            clip[1],
+            clip[2].min(left + self.text_width + margin),
+            clip[3],
+        ];
         for run in self.body.layout_runs() {
             let Some(line) = self.lines.get(run.line_i) else {
                 continue;
@@ -2329,11 +2473,23 @@ impl Ui {
                         };
                         (left + across, y + (h - ph) / 2.0)
                     }
-                    // In a line of text: on the text's baseline.
+                    // In a line of text: on the text's baseline. It is drawn
+                    // once, on the row its room starts on: a room too wide
+                    // for a row runs on to the next, and the picture is
+                    // not drawn again there over what is written.
                     _ => {
+                        let starts = |g: &&glyphon::LayoutGlyph| g.start == room.start;
+                        let Some(first) = run.glyphs.iter().find(starts) else {
+                            continue;
+                        };
                         let Some((x, w)) = extent(room) else { continue };
+                        let whole = run.glyphs.iter().any(|g| g.end == room.end);
+                        let across = match whole {
+                            true => x + (w - pw) / 2.0,
+                            false => first.x,
+                        };
                         let baseline = picture.baseline.unwrap_or((ph + edges.0 - edges.1) / 2.0);
-                        (left + x + (w - pw) / 2.0, top + run.line_y - baseline)
+                        (left + across, top + run.line_y - baseline)
                     }
                 };
                 self.images.push(Image {
@@ -2377,6 +2533,20 @@ impl Ui {
                     );
                 }
             }
+            // A line through what is struck out, at the middle of its small
+            // letters.
+            for bytes in &line.struck {
+                if let Some((x, w)) = extent(bytes) {
+                    let thick = scale.round().max(1.0);
+                    self.quads.push(Quad {
+                        x: left + x,
+                        y: (top + run.line_y - edges.0 * 0.3).round(),
+                        w,
+                        h: thick,
+                        color: self.theme.dim,
+                    });
+                }
+            }
             if let (Some(bytes), LineKind::Task { checked }) = (&line.checkbox, line.kind)
                 && let Some((x, w)) = extent(bytes)
             {
@@ -2392,14 +2562,14 @@ impl Ui {
                 } else {
                     self.theme.dim
                 };
-                self.quads.push(Quad {
+                self.late_quads.push(Quad {
                     x: bx,
                     y: by,
                     w: size,
                     h: size,
                     color: outline,
                 });
-                self.quads.push(Quad {
+                self.late_quads.push(Quad {
                     x: bx + stroke,
                     y: by + stroke,
                     w: size - 2.0 * stroke,
@@ -2408,7 +2578,7 @@ impl Ui {
                 });
                 if checked {
                     let gap = stroke * 2.0;
-                    self.quads.push(Quad {
+                    self.late_quads.push(Quad {
                         x: bx + gap,
                         y: by + gap,
                         w: size - 2.0 * gap,
@@ -2947,6 +3117,7 @@ impl Ui {
                 x,
                 top: run.line_top,
                 height: run.line_height,
+                baseline: run.line_y,
                 glyph_width: glyph.map(|g| g.w),
             };
             if glyph.is_some() {
@@ -3538,6 +3709,44 @@ impl Ui {
             color: theme.status_background,
         });
 
+        // Right: keys typed so far, cursor position, connection; and how
+        // long the note is, where there is room to say so.
+        let (line, col) = editor.line_col();
+        let count = |number: usize, one: &str| {
+            format!("{number} {one}{}", if number == 1 { "" } else { "s" })
+        };
+        // At the far end, the way into everything for a pointer; and
+        // before it, room for the gear that is the way into the settings.
+        let menu = match icon_font() {
+            Some(_) => format!("       {}Menu", iconed(Icon::Menu)),
+            None => "       \u{2261} Menu".to_owned(),
+        };
+        let right_side = |counted: bool| {
+            let mut right = String::new();
+            let mut spans = Vec::new();
+            let mut push = |text: &str, color: Rgba| {
+                let start = right.len();
+                right.push_str(text);
+                spans.push((start..right.len(), color));
+            };
+            if !editor.pending_keys().is_empty() && editor.prompt().is_none() {
+                push(&format!("{}   ", editor.pending_keys()), theme.accent);
+            }
+            if let Some(language) = &running {
+                push(&format!("running {language}\u{2026}   "), theme.accent);
+            }
+            if !connected {
+                push("offline   ", theme.warning);
+            }
+            if counted {
+                let length = format!("{}  {}   ", count(words, "word"), count(lines, "line"));
+                push(&length, theme.dim);
+            }
+            push(&format!("{}:{}", line + 1, col + 1), theme.status_text);
+            push(&menu, theme.status_text);
+            (right, spans)
+        };
+
         // Left: the prompt being typed, or a message, or mode and path.
         let (label, label_color) = match (talking, editor.keymap(), editor.mode()) {
             // The keys are an agent's: the note is not what is typed in.
@@ -3548,6 +3757,61 @@ impl Ui {
             (_, _, Mode::Visual) => (" VISUAL ", theme.mode_visual),
             (_, _, Mode::VisualLine) => (" V-LINE ", theme.mode_visual),
         };
+        let cell = ADVANCE_EM * font_px;
+        let left_x = (pad * 0.5).round();
+        let prompt = editor.prompt().map(|(kind, text)| format!("{kind}{text}"));
+        // What is said after the mode: something to be told, or where the
+        // note is.
+        let (said, said_ink, is_path) = match (editor.message(), problem) {
+            (Some(message), _) => (message.to_owned(), theme.warning, false),
+            // What is wrong where the cursor is.
+            (None, Some(problem)) => (problem.to_owned(), theme.warning, false),
+            (None, None) => (path.to_owned(), theme.status_text, true),
+        };
+        let lead = match label.is_empty() {
+            true => 0,
+            false => label.chars().count() + 2,
+        };
+        let wanted = match &prompt {
+            Some(prompt) => prompt.chars().count() + 1,
+            None => lead + said.chars().count(),
+        };
+        // The right-hand side gives way to it: how long the note is can be
+        // done without while something is being said.
+        let (mut right_width, mut room) = (0.0, 0);
+        for counted in [true, false] {
+            let (right, spans) = right_side(counted);
+            set_lines(
+                &mut self.status_right,
+                fonts,
+                metrics,
+                None,
+                Wrap::None,
+                vec![styled_line(right, &attrs, &spans)],
+            );
+            right_width = (self.status_right.layout_runs().next()).map_or(0.0, |run| run.line_w);
+            let free = self.width - pad * 0.5 - right_width - 8.0 * self.scale - left_x;
+            room = (free / cell).floor().max(0.0) as usize;
+            if wanted <= room {
+                break;
+            }
+        }
+        // And what still does not fit is cut to the room there is, with a
+        // mark that it was: a message at its end, and where the note is at
+        // its start, since it is the note's own name that tells it apart.
+        let fit = room.saturating_sub(lead);
+        let long = said.chars().count();
+        let said = match long > fit && prompt.is_none() {
+            false => said,
+            true if is_path => {
+                let kept: String = said.chars().skip(long + 1 - fit.max(1)).collect();
+                format!("\u{2026}{kept}")
+            }
+            true => {
+                let kept: String = said.chars().take(fit.saturating_sub(1)).collect();
+                format!("{kept}\u{2026}")
+            }
+        };
         let mut left = String::new();
         let mut spans = Vec::new();
         let mut push = |text: &str, color: Rgba, into: &mut String| {
@@ -3556,19 +3820,15 @@ impl Ui {
             spans.push((start..into.len(), color));
         };
         let mut badge = 0..0;
-        if let Some((kind, text)) = editor.prompt() {
-            push(&format!("{kind}{text}"), theme.text, &mut left);
-        } else {
-            if !label.is_empty() {
-                push(label, theme.status_background, &mut left);
-                badge = 0..left.len();
-                push("  ", theme.status_text, &mut left);
-            }
-            match (editor.message(), problem) {
-                (Some(message), _) => push(message, theme.warning, &mut left),
-                // What is wrong where the cursor is.
-                (None, Some(problem)) => push(problem, theme.warning, &mut left),
-                (None, None) => push(path, theme.status_text, &mut left),
+        match &prompt {
+            Some(prompt) => push(prompt, theme.text, &mut left),
+            None => {
+                if !label.is_empty() {
+                    push(label, theme.status_background, &mut left);
+                    badge = 0..left.len();
+                    push("  ", theme.status_text, &mut left);
+                }
+                push(&said, said_ink, &mut left);
             }
         }
         set_lines(
@@ -3579,73 +3839,18 @@ impl Ui {
             Wrap::None,
             vec![styled_line(left, &attrs, &spans)],
         );
-
-        // Right: keys typed so far, cursor position, connection.
-        let (line, col) = editor.line_col();
-        let mut right = String::new();
-        let mut spans = Vec::new();
-        let mut push = |text: &str, color: Rgba, into: &mut String| {
-            let start = into.len();
-            into.push_str(text);
-            spans.push((start..into.len(), color));
-        };
-        if !editor.pending_keys().is_empty() && editor.prompt().is_none() {
-            push(
-                &format!("{}   ", editor.pending_keys()),
-                theme.accent,
-                &mut right,
-            );
-        }
-        if let Some(language) = running {
-            push(
-                &format!("running {language}\u{2026}   "),
-                theme.accent,
-                &mut right,
-            );
-        }
-        if !connected {
-            push("offline   ", theme.warning, &mut right);
-        }
-        let count = |number: usize, one: &str| {
-            format!("{number} {one}{}", if number == 1 { "" } else { "s" })
-        };
-        push(
-            &format!("{}  {}   ", count(words, "word"), count(lines, "line")),
-            theme.dim,
-            &mut right,
-        );
-        push(
-            &format!("{}:{}", line + 1, col + 1),
-            theme.status_text,
-            &mut right,
-        );
-        // At the far end, the way into everything for a pointer; and
-        // before it, room for the gear that is the way into the settings.
-        let menu = match icon_font() {
-            Some(_) => format!("       {}Menu", iconed(Icon::Menu)),
-            None => "       \u{2261} Menu".to_owned(),
-        };
-        push(&menu, theme.status_text, &mut right);
-        set_lines(
-            &mut self.status_right,
-            fonts,
-            metrics,
-            None,
-            Wrap::None,
-            vec![styled_line(right, &attrs, &spans)],
-        );
-
         let left_width = self
             .status_left
             .layout_runs()
             .next()
             .map_or(0.0, |run| run.line_w);
-        let right_width = self
-            .status_right
-            .layout_runs()
-            .next()
-            .map_or(0.0, |run| run.line_w);
-        self.status_left_x = (pad * 0.5).round();
+        // A line being typed that is longer than there is room for goes
+        // out at its start, so that its end, where the typing is, is seen.
+        let over = match prompt.is_some() {
+            true => (left_width + cell - room as f32 * cell).max(0.0).round(),
+            false => 0.0,
+        };
+        self.status_left_x = left_x - over;
         self.status_right_x = (self.width - pad * 0.5 - right_width).round();
         self.status_text_y = (bar_top + (height - line_px) / 2.0).round();
         let button = [
@@ -3665,7 +3870,6 @@ impl Ui {
         }
         self.chrome_targets.push((button, Target::Menu));
         // Beside it, the settings: a gear.
-        let cell = ADVANCE_EM * font_px;
         let slot = [button[0] - 3.5 * cell, bar_top, button[0], bar_top + height];
         let hot = self.pointed(&slot);
         if hot {
@@ -3798,9 +4002,19 @@ impl Ui {
             (named..modelled, dim),
             (modelled..header.len(), state_ink),
         ];
-        let (buffer, tall) = lay(fonts, vec![styled_line(header, &bold, &spans)]);
-        // The name and the model are each a way to choose another.
+        // (On one line, and no further along it than where its buttons are.)
         let cell = ADVANCE_EM * font_px;
+        let mut buffer = Buffer::new(fonts, metrics);
+        let line = styled_line(header, &bold, &spans);
+        set_lines(&mut buffer, fonts, metrics, None, Wrap::None, vec![line]);
+        let tall = line_px;
+        let named = [
+            whole[0],
+            whole[1],
+            left + width - inner - 11.5 * cell,
+            whole[3],
+        ];
+        // The name and the model are each a way to choose another.
         let from = (top + inner * 0.8).round();
         let choose = |start: usize, end: usize, command: Command| {
             let rect = [
@@ -3823,7 +4037,7 @@ impl Ui {
             y,
             clip,
         };
-        self.agent_text.push((buffer, placed(above, whole)));
+        self.agent_text.push((buffer, placed(above, named)));
         self.chrome_targets.extend(choices);
         // At the far end of that line, what puts the panel out of sight and
         // what ends the session: each to be clicked.
@@ -4170,6 +4384,7 @@ impl Ui {
                         editing: (usize::MAX, usize::MAX),
                         cursor: (usize::MAX, 0),
                         pictures: &room,
+                        columns: None,
                     });
                     for shown in rendered.lines {
                         // The lines that open and close a block of code
@@ -4298,6 +4513,19 @@ impl Ui {
         // A group says what it is, over what is in it; the menu itself
         // has no need to.
         let head = usize::from(!menu.title.is_empty());
+        // In a window too short for that many rows there are more columns,
+        // each of them narrower: everything on the menu is on it, and none
+        // of it above the top of the window.
+        let room = self.height - status_height - self.tab_bar_height - 2.0 * inner;
+        let most = ((room / row).floor() as usize).saturating_sub(head).max(1);
+        let (columns, column_width) = match rows > most {
+            true => {
+                let columns = menu.entries.len().div_ceil(most).max(1);
+                (columns, ((self.width - pad) / columns as f32).floor())
+            }
+            false => (columns, column_width),
+        };
+        let rows = menu.entries.len().div_ceil(columns);
 
         let height = inner * 2.0 + row * (rows + head) as f32;
         let top = self.height - status_height - height;
@@ -4353,14 +4581,23 @@ impl Ui {
             let mut lines = Vec::with_capacity(rows);
             for (at, (index, entry)) in entries.enumerate() {
                 let picture = iconed(entry.icon);
-                let lead = match picture.is_empty() {
-                    true => format!("{:<5}", entry.key),
-                    false => format!("{:<4}{picture}", entry.key),
+                // What switches something has a mark for its picture while
+                // that thing is on, and nothing while it is off.
+                let mark = |on: bool| if on { '\u{2713}' } else { ' ' };
+                let lead = match (picture.is_empty(), entry.on) {
+                    (true, None) => format!("{:<5}", entry.key),
+                    (true, Some(on)) => format!("{:<3}{} ", entry.key, mark(on)),
+                    (false, None) => format!("{:<4}{picture}", entry.key),
+                    (false, Some(on)) => format!("{:<4}{}  ", entry.key, mark(on)),
                 };
                 let text = format!("{lead}{}", entry.label);
+                let marked = match entry.on {
+                    Some(_) => self.theme.accent,
+                    None => self.theme.dim,
+                };
                 let spans = [
                     (0..text.len(), self.theme.text),
-                    (entry.key.len()..lead.len(), self.theme.dim),
+                    (entry.key.len()..lead.len(), marked),
                     (0..entry.key.len(), self.theme.accent),
                 ];
                 lines.push(styled_line(text, &attrs, &spans));
@@ -4961,17 +5198,21 @@ impl Ui {
             vec![styled_line(line, &attrs, &spans)],
         );
         let typed_width = query.layout_runs().next().map_or(0.0, |run| run.line_w);
+        // More than the box is wide goes out at its start: the end of what
+        // is typed, and the cursor after it, stay in the box.
+        let caret = ADVANCE_EM * font_px;
+        let over = (text_left + typed_width + caret - clip[2]).max(0.0).round();
         self.overlay_quads.push(Quad {
-            x: text_left + typed_width,
+            x: text_left + typed_width - over,
             y: query_top + row * 0.19,
-            w: ADVANCE_EM * font_px,
+            w: caret,
             h: row * 0.62,
             color: self.theme.cursor,
         });
         self.overlay_text.push((
             query,
             Placed {
-                x: text_left,
+                x: text_left - over,
                 y: query_top,
                 clip,
             },
@@ -4993,66 +5234,115 @@ impl Ui {
     /// clicked to choose it; the row that is selected (the one the pointer
     /// is on, if it is on one) shows what else can be done with it.
     fn layout_picker(&mut self, fonts: &mut FontSystem, picker: &Picker, pad: f32) {
-        let listed = picker.items.len().clamp(1, PICKER_ROWS);
-        // (A question has answers to choose from: they are not counted, and
-        // nothing is typed to find one.)
+        // (A question has answers to choose from: nothing is typed to find
+        // one.)
         let asked = picker.kind == PickerKind::Confirm;
-        let title = match picker.items.len() {
-            count if count > 0 && !asked => format!("{}  ({count})", picker.heading()),
+        // How many things it is a list of: not counting the ways to make
+        // another, or to go somewhere else.
+        let title = match picker.count() {
+            Some(count) if count > 0 => format!("{}  ({count})", picker.heading()),
             _ => picker.heading(),
         };
         let hint = picker.hint();
         let extra = if hint.is_empty() { 0.0 } else { 1.2 };
+        // As many rows as fit down the window, and no more than a list
+        // shows at once. (How tall the box's rows are, and where its rows
+        // start, are the box's to say: worked out here the same way.)
+        let box_row = (self.small_line_px() + 6.0 * self.scale).round();
+        let inner = (14.0 * self.scale).round();
+        let head = if asked { 1.0 } else { 2.0 };
+        let content_top = (self.tab_bar_height + pad * 1.4).round() + inner + box_row * head;
+        let foot = self.height - self.bar_height() - inner * 2.0;
+        let fits = ((foot - content_top) / box_row - extra).floor().max(1.0) as usize;
+        let most = fits.min(PICKER_ROWS);
+        let listed = picker.items.len().clamp(1, most);
         let typed = (!asked).then_some(picker.query.as_str());
         let frame = self.layout_box(fonts, title, typed, listed as f32 + extra, pad);
         let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
         let cell = ADVANCE_EM * self.small_px();
+        // How many characters a row has room for.
+        let across = ((frame.clip[2] - frame.text_left) / cell).floor().max(4.0) as usize;
 
-        // The matches, scrolled so that the selected one is in view.
-        let first = (picker.selected + 1).saturating_sub(PICKER_ROWS);
+        // The matches, moved just far enough for the selected one to be in
+        // view: the list stays where it is while the selection moves about
+        // within what is shown, as it does under the pointer.
+        let first = list_first(self.list_first, picker.selected, most, picker.items.len());
+        self.list_first = first;
         let mut lines: Vec<BufferLine> = Vec::with_capacity(listed);
         if picker.items.is_empty() {
             let text = picker.empty_text().to_owned();
             let spans = [(0..text.len(), self.theme.dim)];
             lines.push(styled_line(text, &attrs, &spans));
         }
-        for (at, item) in picker
-            .items
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(PICKER_ROWS)
-        {
+        for (at, item) in picker.items.iter().enumerate().skip(first).take(most) {
             // Things that are on or off show which.
             let mark = match item.checked {
                 Some(true) => "\u{2713} ",
                 Some(false) => "  ",
                 None => "",
             };
-            let detail: String = item.detail.chars().take(140).collect();
-            let gap = if detail.is_empty() { "" } else { "   " };
             // (A row that is marked on or off has its mark for a picture.)
             let picture = match item.checked {
                 Some(_) => String::new(),
                 None => iconed(item.icon()),
             };
+            // A row is no longer than its box, and the one that is chosen
+            // stops short of its buttons: what does not fit is cut, with a
+            // mark that it was, rather than run on under them.
+            let buttons: usize = match at == picker.selected {
+                true => (item.buttons.iter())
+                    .map(|button| button.label.chars().count() + 3)
+                    .sum(),
+                false => 0,
+            };
+            let taken = mark.chars().count() + picture.chars().count() + 1 + buttons;
+            let cut = |text: &str, room: usize| -> String {
+                match text.chars().count() > room {
+                    true => {
+                        let kept: String = text.chars().take(room.saturating_sub(1)).collect();
+                        format!("{kept}\u{2026}")
+                    }
+                    false => text.to_owned(),
+                }
+            };
+            let named = cut(&item.label, across.saturating_sub(taken).max(2));
+            let left = across.saturating_sub(taken + named.chars().count() + 3);
+            let detail = match left {
+                0 => String::new(),
+                left => cut(&item.detail, left),
+            };
+            let gap = if detail.is_empty() { "" } else { "   " };
             let lead = mark.len() + picture.len();
-            let text = format!("{mark}{picture}{}{gap}{detail}", item.label);
-            let label = lead..lead + item.label.len();
+            let text = format!("{mark}{picture}{named}{gap}{detail}");
+            let label = lead..lead + named.len();
             let mut spans = vec![
                 (0..mark.len(), self.theme.accent),
                 (mark.len()..lead, self.theme.dim),
                 (label.clone(), self.theme.text),
                 (label.end..text.len(), self.theme.dim),
             ];
-            // Emphasise the characters that matched what was typed.
-            spans.extend(item.matched.iter().map(|&matched| {
-                let start = label.start + char_to_byte(&item.label, matched);
+            // Emphasise the characters that matched what was typed. (Those
+            // of them that are still there, in a name that was cut.)
+            let shown = named.chars().count() - usize::from(named != item.label);
+            let matched = item.matched.iter().filter(|&&matched| matched < shown);
+            spans.extend(matched.map(|&matched| {
+                let start = label.start + char_to_byte(&named, matched);
                 (
-                    start..label.start + char_to_byte(&item.label, matched + 1),
+                    start..label.start + char_to_byte(&named, matched + 1),
                     self.theme.accent,
                 )
             }));
+            // And, in a line that a search found, what was searched for:
+            // if it is in the part of the line there was room to show.
+            let kept = detail.chars().count() - usize::from(detail != item.detail);
+            if !item.found.is_empty() && item.found.end <= kept {
+                let from = label.end + gap.len();
+                spans.push((
+                    from + char_to_byte(&detail, item.found.start)
+                        ..from + char_to_byte(&detail, item.found.end),
+                    self.theme.text,
+                ));
+            }
             lines.push(styled_line(text, &attrs, &spans));
 
             let y = frame.content_top + (at - first) as f32 * frame.row;
@@ -5229,6 +5519,15 @@ impl Ui {
                 color: self.theme.status_text,
             },
         ];
+        if let Some((buffer, placed)) = &self.cursor_glyph {
+            base.push(TextBlock {
+                buffer,
+                x: placed.x,
+                y: placed.y,
+                clip: placed.clip,
+                color: self.theme.text,
+            });
+        }
         if self.tab_bar_height > 0.0 {
             base.push(TextBlock {
                 buffer: &self.tabs,
@@ -5259,11 +5558,12 @@ impl Ui {
         }
         let placed = |texts| placed_text(texts, self.theme.text);
         // Line numbers go where the text is now, which the side panel and
-        // the width of the window move.
+        // the width of the window move: and nowhere, while something else
+        // has all of the note's room.
         let beside = [
             self.side_width,
             self.tab_bar_height,
-            self.body_left,
+            self.body_left.min(self.body_clip()[2]),
             self.body_top + self.body_height,
         ];
         base.extend(self.gutter.iter().map(|(buffer, left_of, down)| TextBlock {
@@ -5495,6 +5795,7 @@ fn room_line() -> markdown::Line {
         map: Some(vec![0]),
         code: Vec::new(),
         labels: Vec::new(),
+        struck: Vec::new(),
         checkbox: None,
         embeds: Vec::new(),
     }
@@ -5518,6 +5819,7 @@ fn printed_line(text: String) -> markdown::Line {
         map: None,
         code: Vec::new(),
         labels: Vec::new(),
+        struck: Vec::new(),
         checkbox: None,
         embeds: Vec::new(),
     }
@@ -5622,6 +5924,9 @@ struct Caret {
     x: f32,
     top: f32,
     height: f32,
+    /// Where the baseline of the row's text is, down from the top of the
+    /// text.
+    baseline: f32,
     /// Width of the character under the cursor, if there is one.
     glyph_width: Option<f32>,
 }
@@ -5653,6 +5958,7 @@ fn typst_line(source: &str) -> markdown::Line {
         map: None,
         code: Vec::new(),
         labels: Vec::new(),
+        struck: Vec::new(),
         checkbox: None,
         embeds: Vec::new(),
     }
@@ -7610,6 +7916,307 @@ mod tests {
         assert!(!ui.is_gliding());
         let (_, y) = cursor_point(&ui, &editor);
         assert!(y > from && y < to, "the cursor is at {y}");
+    }
+
+    #[test]
+    fn what_is_drawn_on_a_line_is_not_lost_under_the_cursor_or_a_selection() {
+        let mut fonts = fonts();
+        let long = "wraps around the edge of the column ".repeat(6);
+        let text = format!("# Title\n\n- [ ] one\n- [x] two\n\nkeep ~~gone~~ this\n\n{long}\n");
+        let mut editor = editor_with(&text);
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 620, 460, 1.0);
+        // (Line numbers on, as they usually are.)
+        fn numbered<'a>(editor: &'a mut Editor, top: &'a mut usize) -> View<'a> {
+            View {
+                numbers: Numbers::On,
+                smooth: false,
+                ..view(editor, top, true)
+            }
+        }
+        ui.layout(&mut fonts, &mut numbered(&mut editor, &mut top));
+
+        // The character the cursor is on is set again in the colour of
+        // text: the mark of a heading is dim, and the block is not far off.
+        let under = |ui: &Ui| {
+            ui.cursor_glyph
+                .as_ref()
+                .map(|(buffer, _)| buffer.lines[0].text().to_owned())
+        };
+        assert_eq!(under(&ui).as_deref(), Some("#"));
+        // (A space has nothing to set, and a bar between letters covers none.)
+        editor.feed("l");
+        ui.layout(&mut fonts, &mut numbered(&mut editor, &mut top));
+        assert_eq!(under(&ui), None);
+        editor.feed("i");
+        ui.layout(&mut fonts, &mut numbered(&mut editor, &mut top));
+        assert_eq!(under(&ui), None);
+        editor.feed("<Esc>");
+
+        // A line through what is struck out: thin, and as long as the word.
+        ui.layout(&mut fonts, &mut numbered(&mut editor, &mut top));
+        let cell = ui.advance_em * ui.font_px();
+        let struck = |ui: &Ui| {
+            let thin = |quad: &&Quad| quad.h == 1.0 && quad.color == ui.theme.dim;
+            ui.quads.iter().find(thin).map(|quad| quad.w)
+        };
+        let wide = struck(&ui).expect("a line through it");
+        assert!((wide - 4.0 * cell).abs() < 1.0, "{wide}");
+
+        // The band on the cursor's line is as tall as the line, where the
+        // line is on several rows; and starts clear of the line's number.
+        editor.feed("8G");
+        ui.layout(&mut fonts, &mut numbered(&mut editor, &mut top));
+        let band = |ui: &Ui| {
+            ui.quads
+                .iter()
+                .find(|quad| quad.color == ui.theme.current_line)
+                .copied()
+        };
+        let band = band(&ui).expect("a band on the cursor's line");
+        let rows = ui.body.layout_runs().filter(|run| run.line_i == 7).count();
+        assert!(rows >= 3, "{rows}");
+        assert!(
+            (band.h - rows as f32 * ui.line_px()).abs() < 1.0,
+            "{} for {rows} rows",
+            band.h
+        );
+        // (A number ends a character and a half short of the text.)
+        let numbers_end = ui.body_left - 1.5 * ADVANCE_EM * ui.number_px();
+        assert!(!ui.gutter.is_empty());
+        assert!(
+            band.x >= numbers_end,
+            "the band at {} and a number to {numbers_end}",
+            band.x
+        );
+
+        // The boxes of tasks are drawn over what is selected, not under it.
+        // (The cursor's own line is shown as written, so the box looked for
+        // is the one on the other line of the two.)
+        editor.feed("4GVk");
+        ui.layout(&mut fonts, &mut numbered(&mut editor, &mut top));
+        let last_selected = ui
+            .quads
+            .iter()
+            .rposition(|quad| quad.color == ui.theme.selection);
+        let ticked = ui
+            .quads
+            .iter()
+            .position(|quad| quad.color == ui.theme.accent);
+        let (selected, ticked) = (
+            last_selected.expect("a selection"),
+            ticked.expect("a ticked box"),
+        );
+        assert!(
+            ticked > selected,
+            "the box at {ticked}, the selection to {selected}"
+        );
+    }
+
+    #[test]
+    fn the_view_is_put_round_the_cursor_by_what_is_seen_not_by_counting_lines() {
+        // Every line of this note is several rows tall.
+        let long = "wraps around the edge of the column ".repeat(5);
+        let text: String = (0..40).map(|at| format!("{at} {long}\n")).collect();
+        let mut fonts = fonts();
+        let mut editor = editor_with(&text);
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 620, 460, 1.0);
+        fn still<'a>(editor: &'a mut Editor, top: &'a mut usize) -> View<'a> {
+            View {
+                smooth: false,
+                ..view(editor, top, true)
+            }
+        }
+        editor.feed("20G");
+        ui.layout(&mut fonts, &mut still(&mut editor, &mut top));
+        let tall =
+            ui.body.layout_runs().filter(|run| run.line_i == 0).count() as f32 * ui.line_px();
+        assert!(tall >= 3.0 * ui.line_px());
+        let middle = |ui: &Ui, editor: &Editor| {
+            let (_, y) = cursor_point(ui, editor);
+            y - ui.body_top
+        };
+
+        // `zz` puts the cursor's line in the middle of what is seen: within
+        // one line's height of it, the view starting where a line starts.
+        editor.feed("zz");
+        ui.scroll(Scroll::Center);
+        ui.layout(&mut fonts, &mut still(&mut editor, &mut top));
+        let at = middle(&ui, &editor);
+        assert!(
+            (at - ui.body_height / 2.0).abs() <= tall,
+            "at {at} of {}",
+            ui.body_height
+        );
+        assert_eq!(ui.lift, 0.0);
+        // `zb` puts all of it at the foot, and `zt` at the top.
+        ui.scroll(Scroll::Bottom);
+        ui.layout(&mut fonts, &mut still(&mut editor, &mut top));
+        let foot = ui
+            .body
+            .layout_runs()
+            .filter(|run| ui.line_of(run.line_i) == Some(19));
+        let foot = foot
+            .map(|run| run.line_top + run.line_height)
+            .fold(0.0, f32::max);
+        assert!(
+            foot <= ui.body_height + 0.5 && foot > ui.body_height - tall,
+            "{foot}"
+        );
+        ui.scroll(Scroll::Top);
+        ui.layout(&mut fonts, &mut still(&mut editor, &mut top));
+        assert_eq!((ui.top_line, ui.lift), (19, 0.0));
+
+        // The editor is told how many lines are in view, not how many rows
+        // would fit: the last line of the window is one that is in it, and
+        // going to it does not move the view.
+        let before = ui.top_line;
+        editor.feed("L");
+        let landed = editor.line_col().0;
+        ui.layout(&mut fonts, &mut still(&mut editor, &mut top));
+        assert_eq!(ui.top_line, before, "the cursor went to line {landed}");
+        assert!(landed > before);
+    }
+
+    #[test]
+    fn math_that_does_not_fit_at_the_end_of_a_row_goes_to_the_next_whole() {
+        let mut fonts = fonts();
+        // Words up to near the edge of the text, then a formula.
+        let words = "word ".repeat(15);
+        let text = format!("top\n\n{words}$a^2 + b^2 = c^2 + d^2 + e^2$ and on.\n");
+        let mut editor = editor_with(&text);
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 760, 400, 1.0);
+        ui.layout_complete(&mut fonts, &mut view(&mut editor, &mut top, true));
+        // One picture of it, not one on each row its room was on.
+        assert_eq!(ui.images.len(), 1);
+        let image = &ui.images[0];
+        let rows: Vec<f32> = (ui.body.layout_runs())
+            .filter(|run| run.line_i == 2)
+            .map(|run| run.line_top)
+            .collect();
+        assert!(rows.len() >= 2, "the paragraph is on {} rows", rows.len());
+        // It is where the second row starts, all of it within the text.
+        let wide = image.picture.width as f32;
+        assert!(
+            image.x - ui.body_left < 3.0,
+            "at {} from {}",
+            image.x,
+            ui.body_left
+        );
+        assert!(image.x + wide <= ui.body_left + ui.text_width + 1.0);
+        assert!(
+            image.y > ui.text_top() + rows[1] - 2.0,
+            "{} on a row at {}",
+            image.y,
+            rows[1]
+        );
+        // And its room is laid out as letters that are not seen, which no
+        // row is broken in the middle of.
+        let laid = ui.body.lines[2].text();
+        assert!(laid.contains(ROOM) && !laid.contains('\u{a0}'), "{laid:?}");
+    }
+
+    #[test]
+    fn the_menu_and_the_status_line_fit_a_small_window() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("# Title\n\nsome words\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 480, 320, 1.0);
+        ui.set_chrome(Some(Chrome::default()));
+        let status = ui.bar_height();
+
+        // All of the menu is on it, and none of it above the bar.
+        let menu = Overlay::Menu(Menu::new());
+        let Overlay::Menu(listed) = &menu else {
+            unreachable!()
+        };
+        let entries = listed.entries.len();
+        let mut shown = View {
+            overlay: &menu,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout(&mut fonts, &mut shown);
+        let frame = ui.overlay_frame.expect("the menu is up");
+        assert!(frame[1] >= ui.tab_bar_height, "{frame:?}");
+        let rows = ui
+            .overlay_targets
+            .iter()
+            .filter(|(_, t)| matches!(t, Target::MenuEntry(_)));
+        assert_eq!(rows.clone().count(), entries);
+        for (rect, _) in rows {
+            assert!(
+                rect[1] >= frame[1] && rect[3] <= 320.0 - status + 0.5,
+                "{rect:?}"
+            );
+        }
+
+        // Something being said has room made for it: how long the note is
+        // gives way, and what still does not fit is cut at its end.
+        let said = |ui: &Ui| {
+            (
+                ui.status_left.lines[0].text().to_owned(),
+                ui.status_right.lines[0].text().to_owned(),
+            )
+        };
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let (left, right) = said(&ui);
+        assert!(
+            left.ends_with("a.md") && right.contains("words"),
+            "{left:?} {right:?}"
+        );
+        editor.set_message(
+            "This is a thing to be told that is a good deal longer than the room there is",
+        );
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let (left, right) = said(&ui);
+        assert!(!right.contains("words"), "{right:?}");
+        assert!(
+            left.contains("This is a thing") && left.ends_with('\u{2026}'),
+            "{left:?}"
+        );
+        let end = ui.status_left_x
+            + ui.status_left
+                .layout_runs()
+                .next()
+                .map_or(0.0, |run| run.line_w);
+        assert!(end <= ui.status_right_x, "{end} past {}", ui.status_right_x);
+        // Where the note is, is cut at its start: its name is what tells it.
+        editor.feed("l");
+        let mut deep = View {
+            path: "reading/papers/of a year/A paper with a long name to it.md",
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout(&mut fonts, &mut deep);
+        let (left, _) = said(&ui);
+        assert!(
+            left.contains('\u{2026}') && left.ends_with("name to it.md"),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn a_list_stays_where_it_is_while_what_is_selected_is_in_view() {
+        // Forty rows, twelve at a time. Going down, the list moves when the
+        // selection reaches the foot of what is shown, and not before.
+        assert_eq!(list_first(0, 5, 12, 40), 0);
+        assert_eq!(list_first(0, 11, 12, 40), 0);
+        assert_eq!(list_first(0, 12, 12, 40), 1);
+        assert_eq!(list_first(0, 30, 12, 40), 19);
+        // Then a row further up that is in view is selected, as it is when
+        // the pointer goes over it: the list does not move.
+        assert_eq!(list_first(19, 22, 12, 40), 19);
+        assert_eq!(list_first(19, 19, 12, 40), 19);
+        // Above what is shown, it moves up just to it.
+        assert_eq!(list_first(19, 10, 12, 40), 10);
+        // The wheel moves the list as far as there is list, and no further.
+        assert_eq!(list_first(100, 39, 12, 40), 28);
+        assert_eq!(list_first(100, 3, 12, 40), 3);
+        // A list that is all in view, or has nothing in it, starts at its start.
+        assert_eq!(list_first(7, 2, 12, 5), 0);
+        assert_eq!(list_first(7, 0, 12, 0), 0);
+        assert_eq!(list_first(3, 0, 0, 9), 0);
     }
 
     #[test]

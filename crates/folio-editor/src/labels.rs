@@ -6,7 +6,24 @@ use folio_core::{
     structure::{front_matter_labels_in_text, labels_in_text, set_front_matter_labels},
 };
 
-use crate::editor::{Editor, Keymap, Mode};
+use crate::{
+    editor::{Editor, Keymap, Mode, typed},
+    key::{Key, KeyPress},
+    text::{line_end, line_of, line_start, prev_grapheme},
+};
+
+/// One Backspace back from a position in Insert mode: a character, or from
+/// the start of a line the line break before it.
+fn prev_place_in_text(rope: &ropey::Rope, pos: usize) -> usize {
+    let line = line_of(rope, pos);
+    if pos > line_start(rope, line) {
+        prev_grapheme(rope, pos)
+    } else if line > 0 {
+        line_end(rope, line - 1)
+    } else {
+        0
+    }
+}
 
 /// What toggling a label did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,12 +81,22 @@ impl Editor {
     /// Put the cursor at the very end of the note, ready to type: what a
     /// freshly created note wants.
     pub fn start_typing_at_end(&mut self) {
+        let typing = self.mode == Mode::Insert;
         if self.keymap == Keymap::Modal {
+            if self.is_visual() {
+                self.leave_visual();
+            }
             self.mode = Mode::Insert;
         }
         self.cursor = self.rope.len_chars();
         self.want_col = None;
         self.clamp_cursor();
+        if !typing {
+            // What is typed now is an insert of its own, to undo and to
+            // repeat: as if `a` had been pressed at the end of the note.
+            self.undo_checkpoint();
+            self.begin_insert_as("a");
+        }
     }
 
     /// Add a line at the end of the note without moving the cursor, as a
@@ -93,31 +120,90 @@ impl Editor {
 
 impl Editor {
     /// Replace a stretch of the note (given in characters) with other text,
-    /// as a command that writes into the note does. One undo step. The
-    /// cursor stays on the text it was on, or goes to the start of the
-    /// stretch if it was inside it.
+    /// as a command that writes into the note does. One undo step; but
+    /// while text is being typed in Insert mode it is part of that typing,
+    /// which is undone as the one step it was before. The cursor stays on
+    /// the text it was on, or goes to the start of the stretch if it was
+    /// inside it.
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) {
         let len = self.rope.len_chars();
         let (start, end) = (start.min(len), end.clamp(start.min(len), len));
-        let text = if self.eol == "\n" {
+        let text = self.with_line_breaks(text);
+        let added = text.chars().count();
+        let moved = |pos: usize| {
+            if pos >= end {
+                pos - (end - start) + added
+            } else if pos > start {
+                start
+            } else {
+                pos
+            }
+        };
+        let typing = self.typing_in_insert_mode();
+        if typing {
+            self.record_change_behind_cursor(start, end, &text);
+        } else {
+            self.undo_checkpoint();
+        }
+        // (Undoing it brings the cursor back to it, not to wherever the
+        // cursor happened to be.)
+        let cursor = std::mem::replace(&mut self.cursor, start);
+        self.replace(start, end, &text);
+        if !typing {
+            self.undo_checkpoint();
+        }
+        self.cursor = moved(cursor);
+        self.insert_start = self.insert_start.map(moved);
+        self.auto_indent = false;
+        self.want_col = None;
+        self.clamp_cursor();
+    }
+
+    /// A change the host is about to make, while keys are being typed, to
+    /// the line they are typed on and behind the cursor: a slip in spelling
+    /// put right, say. It is recorded as the keys that would make it (left
+    /// to its end, back over it, the new text, and right again), so that
+    /// `.` types the line as it came to be. A change anywhere else is the
+    /// host's own and is not repeated.
+    fn record_change_behind_cursor(&mut self, start: usize, end: usize, text: &str) {
+        let cursor = self.cursor;
+        let line = line_of(&self.rope, cursor);
+        let on_line = start >= line_start(&self.rope, line) && end <= cursor;
+        if !on_line || text.contains(['\n', '\r']) {
+            return;
+        }
+        let characters = |from: usize, to: usize| {
+            let mut pos = to;
+            let mut count = 0;
+            while pos > from {
+                pos = prev_grapheme(&self.rope, pos);
+                count += 1;
+            }
+            count
+        };
+        let key = |key: Key, times: usize| std::iter::repeat_n(KeyPress::plain(key), times);
+        let (back, erased) = (characters(end, cursor), characters(start, end));
+        let keys: Vec<KeyPress> = key(Key::Left, back)
+            .chain(key(Key::Backspace, erased))
+            .chain(typed(text))
+            .chain(key(Key::Right, back))
+            .collect();
+        self.record_keys(keys);
+    }
+
+    /// The text with the note's own line breaks.
+    fn with_line_breaks(&self, text: &str) -> String {
+        if self.eol == "\n" {
             text.to_owned()
         } else {
             text.replace('\n', self.eol)
-        };
-        let added = text.chars().count();
-        let cursor = self.cursor;
-        self.undo_checkpoint();
-        self.replace(start, end, &text);
-        self.undo_checkpoint();
-        self.cursor = if cursor >= end {
-            cursor - (end - start) + added
-        } else if cursor > start {
-            start
-        } else {
-            cursor
-        };
-        self.want_col = None;
-        self.clamp_cursor();
+        }
+    }
+
+    /// True while keys are being typed into the note in Insert mode, which
+    /// Escape will end as one undo step and one change to repeat.
+    fn typing_in_insert_mode(&self) -> bool {
+        self.keymap == Keymap::Modal && self.mode == Mode::Insert
     }
 
     /// A marker that stays with the character at a position while the note
@@ -137,18 +223,49 @@ impl Editor {
     /// leave the cursor `back` characters before the end of it, in a state
     /// to go on typing: what taking a suggestion, or something from a
     /// reference, does. With `start` at the cursor, nothing is replaced.
+    ///
+    /// It is typing done for the user: part of the insert it is taken in
+    /// (or the start of one, from Normal mode), undone with it and repeated
+    /// with it by `.`.
     pub fn put(&mut self, start: usize, text: &str, back: usize) {
         let cursor = self.cursor.min(self.rope.len_chars());
         let start = start.min(cursor);
-        let before = self.rope.len_chars();
-        self.replace_range(start, cursor, text);
+        let text = self.with_line_breaks(text);
+        if self.keymap != Keymap::Modal {
+            self.undo_checkpoint();
+        } else if self.mode != Mode::Insert {
+            if self.is_visual() {
+                self.leave_visual();
+            }
+            self.undo_checkpoint();
+            self.mode = Mode::Insert;
+            self.cursor = cursor;
+            self.begin_insert_as("i");
+        }
+        // The keys that would have done the same: back over what is
+        // replaced, the text, and left to where the cursor is put.
+        let mut erased = 0;
+        let mut pos = cursor;
+        while pos > start {
+            pos = prev_place_in_text(&self.rope, pos);
+            erased += 1;
+        }
+        let erase = std::iter::repeat_n(KeyPress::plain(Key::Backspace), erased);
+        let left = std::iter::repeat_n(KeyPress::plain(Key::Left), back);
+        let keys: Vec<KeyPress> = erase.chain(typed(&text)).chain(left).collect();
+        self.record_keys(keys);
+
+        self.cursor = start;
+        self.replace(start, cursor, &text);
+        if self.keymap != Keymap::Modal {
+            self.undo_checkpoint();
+        }
         // Just past what was put in, wherever the mode would have had the
         // cursor stop.
-        let end = start + (self.rope.len_chars() + (cursor - start) - before);
-        if self.keymap == Keymap::Modal {
-            self.mode = Mode::Insert;
-        }
+        let end = start + text.chars().count();
         self.cursor = end.saturating_sub(back).max(start);
+        self.insert_start = self.insert_start.map(|at| at.min(start));
+        self.auto_indent = false;
         self.want_col = None;
         self.clamp_cursor();
     }

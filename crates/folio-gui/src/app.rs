@@ -861,10 +861,14 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 // The wheel moves what the pointer is over: a list that is
                 // up, the side panel, the pages of a Typst note, the note.
+                // (A list moves under the pointer and what is selected with
+                // it, so that the selection stays where it was in the window.)
                 if matches!(self.workspace.overlay(), Overlay::Picker(_)) {
-                    self.workspace.picker_scroll(lines.signum());
+                    screen.ui.scroll_list(lines);
+                    self.workspace.picker_scroll(lines);
                 } else if matches!(self.workspace.overlay(), Overlay::Settings(_)) {
-                    self.workspace.settings_scroll(lines.signum());
+                    screen.ui.scroll_list(lines);
+                    self.workspace.settings_scroll(lines);
                 } else if !matches!(self.workspace.overlay(), Overlay::None) {
                     return;
                 } else if screen.ui.over_side(self.mouse.0) {

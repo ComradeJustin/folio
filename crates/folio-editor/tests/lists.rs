@@ -39,7 +39,9 @@ fn enter_continues_a_list() {
 fn enter_on_an_empty_item_ends_the_list() {
     // The empty item's marker goes, and the cursor stays on that line.
     assert_eq!(run("- a", "A<CR><CR>after<Esc>"), "- a\nafter");
-    assert_eq!(run("1. a", "A<CR><CR><Esc>"), "1. a\n");
+    // (The empty line the list ends on is a line of the note: it has a line
+    // break of its own, after the one that ends the item.)
+    assert_eq!(run("1. a", "A<CR><CR><Esc>"), "1. a\n\n");
     assert_eq!(run("- [ ] a", "A<CR><CR>x<Esc>"), "- [ ] a\nx");
 }
 

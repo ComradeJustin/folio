@@ -556,7 +556,8 @@ impl Workspace {
         self.speller();
         self.ask_check();
         self.show_theme();
-        let tabs: Vec<String> = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
+        let paths: Vec<&str> = self.tabs.iter().map(|tab| tab.path.as_str()).collect();
+        let tabs = tab_labels(&paths);
         let active = self.active;
         let connected = self.session.is_connected();
         let tab = &mut self.tabs[self.active];
@@ -1703,7 +1704,22 @@ impl Workspace {
     /// The Space menu as this vault has it: with its own commands, and the
     /// keys it has changed.
     fn menu(&self) -> Menu {
-        Menu::with(&self.settings.keys, &self.custom_commands())
+        let settings = &self.settings;
+        let states = vec![
+            (Command::TogglePanel, settings.panel),
+            (Command::ToggleRendered, settings.rendered),
+            (Command::TogglePreview, settings.preview),
+            (Command::ToggleNumbers, settings.numbers != Numbers::Off),
+            (Command::ToggleSpelling, settings.spelling),
+            (Command::ToggleSuggestions, settings.suggestions),
+            (Command::ToggleChecking, settings.checking),
+            (Command::ToggleAutocorrect, settings.autocorrect),
+            (Command::ToggleKeepOutput, settings.keep_output),
+            (Command::ToggleRunOnOpen, settings.run_on_open),
+            (Command::ToggleSmoothScroll, settings.smooth_scroll),
+            (Command::ToggleFullscreen, self.fullscreen),
+        ];
+        Menu::with(&self.settings.keys, &self.custom_commands()).showing(states)
     }
 
     /// Run one of the vault's own commands on the note being shown. It runs
@@ -2352,7 +2368,9 @@ impl Workspace {
                 && picker.generation == generation
             {
                 picker.loading = false;
-                picker.set_items(hits.into_iter().map(search_item).collect());
+                let query = picker.query.trim().to_owned();
+                let found = hits.into_iter().map(|hit| search_item(hit, &query));
+                picker.set_items(found.collect());
             }
         }
         while let Ok((doc, id, outcome)) = self.runs.1.try_recv() {
@@ -5186,20 +5204,64 @@ fn folio_binary() -> Option<String> {
     Some(found.to_string_lossy().into_owned())
 }
 
-fn search_item(hit: SearchHit) -> Item {
+fn search_item(hit: SearchHit, query: &str) -> Item {
     let path = hit.path.to_string();
     let label = format!("{path}:{}", hit.line + 1);
-    Item::new(
-        label,
-        hit.context,
-        Action::Open {
-            path,
-            at: Some((hit.line, hit.column)),
-        },
-    )
+    // Where in the line what was searched for is, as the search itself
+    // finds it: letter for letter, and capitals aside unless there is one
+    // in what was searched for.
+    let exact = query.chars().any(char::is_uppercase);
+    let lowered = |text: &str| -> Vec<char> {
+        match exact {
+            true => text.chars().collect(),
+            false => text.chars().flat_map(char::to_lowercase).collect(),
+        }
+    };
+    let (line, wanted) = (lowered(&hit.context), lowered(query));
+    let same_length = line.len() == hit.context.chars().count();
+    let at = (same_length && !wanted.is_empty())
+        .then(|| line.windows(wanted.len()).position(|here| here == wanted))
+        .flatten();
+    let found = at.map_or(0..0, |at| at..at + wanted.len());
+    let open = Action::Open {
+        path,
+        at: Some((hit.line, hit.column)),
+    };
+    Item {
+        found,
+        ..Item::new(label, hit.context, open)
+    }
 }
 
 /// A tab's label: the note's name without folder or extension.
 fn tab_label(path: &str) -> String {
     NotePath::parse(path).map_or_else(|_| path.to_owned(), |parsed| parsed.stem().to_owned())
+}
+
+/// The longest a tab's label is: a name longer than this is cut short, so
+/// that one note does not take the whole bar.
+const TAB_CHARS: usize = 28;
+
+/// What each tab is called: the note's name; and, where two notes that are
+/// open have the same name, the folder each is in as well, to tell them
+/// apart by.
+fn tab_labels(paths: &[&str]) -> Vec<String> {
+    let names: Vec<String> = paths.iter().map(|path| tab_label(path)).collect();
+    let label = |(path, name): (&&str, &String)| {
+        let shared = names.iter().filter(|other| *other == name).count() > 1;
+        let named = match (shared, folders::parent(path)) {
+            (true, folder) if !folder.is_empty() => format!("{folder}/{name}"),
+            _ => name.clone(),
+        };
+        match named.chars().count() > TAB_CHARS {
+            // (The end of it, which is the note's own name.)
+            true => {
+                let skipped = named.chars().count() + 1 - TAB_CHARS;
+                let kept: String = named.chars().skip(skipped).collect();
+                format!("\u{2026}{kept}")
+            }
+            false => named,
+        }
+    };
+    paths.iter().zip(&names).map(label).collect()
 }

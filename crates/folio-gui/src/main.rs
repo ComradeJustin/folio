@@ -103,6 +103,7 @@ struct Args {
 
 fn main() {
     console::attach();
+    console::keep_account(vaults::config_dir().map(|folder| folder.join("crash.log")));
     if let Err(error) = run() {
         console::report(&format!("{error:#}"));
         std::process::exit(1);
@@ -206,20 +207,52 @@ fn place(args: &Args, registry: Option<&Registry>) -> anyhow::Result<Place> {
     }
 }
 
-/// Warnings and errors go to stderr. The graphics stack reports every quirk
-/// of the installed drivers as a warning, so only its errors are shown.
+/// Warnings and errors go to stderr; or, where nothing that is printed is
+/// read (the window started from a shortcut, say), to a file beside the
+/// list of vaults, so that they can be looked at afterwards. The graphics
+/// stack reports every quirk of the installed drivers as a warning, so only
+/// its errors are shown.
 fn init_logging() {
     use tracing::Level;
-    use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
+    use tracing_subscriber::{
+        filter::Targets, fmt::writer::BoxMakeWriter, layer::SubscriberExt, util::SubscriberInitExt,
+    };
 
     let filter = Targets::new()
         .with_default(Level::WARN)
         .with_target("wgpu_hal", Level::ERROR)
         .with_target("wgpu_core", Level::ERROR);
+    let kept = (!console::heard()).then(kept_log).flatten();
+    let plain = kept.is_some();
+    let writer = match kept {
+        Some(file) => BoxMakeWriter::new(std::sync::Mutex::new(file)),
+        None => BoxMakeWriter::new(std::io::stderr),
+    };
+    let said = tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_ansi(!plain);
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(said)
         .with(filter)
         .init();
+}
+
+/// The most that is kept of what has been warned of: past this the file is
+/// started again, so that it does not grow for ever.
+const LOG_BYTES: u64 = 1 << 20;
+
+/// The file that warnings are added to where there is no terminal.
+fn kept_log() -> Option<std::fs::File> {
+    let folder = vaults::config_dir()?;
+    std::fs::create_dir_all(&folder).ok()?;
+    let file = folder.join("folio.log");
+    let full = std::fs::metadata(&file).is_ok_and(|kept| kept.len() > LOG_BYTES);
+    let mut how = std::fs::OpenOptions::new();
+    match full {
+        true => how.write(true).truncate(true),
+        false => how.append(true),
+    };
+    how.create(true).open(file).ok()
 }
 
 /// The typefaces a note can be shown in: those installed whose characters

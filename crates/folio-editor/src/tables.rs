@@ -71,6 +71,53 @@ fn cell_at(line: &str, column: usize) -> usize {
     bars.saturating_sub(1)
 }
 
+/// Where in a row the cursor is, in terms that still mean something once the
+/// row has been written out again with other widths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    /// Before the row's first bar or on it, this far along the line.
+    Before(usize),
+    /// In a cell, this many characters after where its text starts.
+    In { cell: usize, offset: usize },
+    /// After the bar that closes the row.
+    After,
+}
+
+fn spot_at(line: &str, column: usize) -> Spot {
+    let chars: Vec<char> = line.chars().collect();
+    let mut bars = Vec::new();
+    let mut escaped = false;
+    for (at, c) in chars.iter().enumerate() {
+        if *c == '|' && !escaped {
+            bars.push(at);
+        }
+        escaped = *c == '\\' && !escaped;
+    }
+    let before = bars.iter().filter(|bar| **bar < column).count();
+    if before == 0 {
+        return Spot::Before(column);
+    }
+    // A last bar with nothing after it closes the row; anything else after
+    // the last bar is a cell that has not been closed.
+    let last_bar = bars[bars.len() - 1];
+    let closed = chars[last_bar + 1..].iter().all(|c| c.is_whitespace());
+    if closed && before == bars.len() && bars.len() > 1 {
+        return Spot::After;
+    }
+    let cell = before - 1;
+    let (from, to) = (
+        bars[cell] + 1,
+        bars.get(cell + 1).copied().unwrap_or(chars.len()),
+    );
+    let text_start = (from..to)
+        .find(|at| !chars[*at].is_whitespace())
+        .unwrap_or(to);
+    Spot::In {
+        cell,
+        offset: column.saturating_sub(text_start),
+    }
+}
+
 impl Editor {
     /// In a row of a table: go to the next cell, or the one before, and set
     /// the table out in columns. Returns whether the cursor was in a table,
@@ -80,8 +127,9 @@ impl Editor {
     }
 
     /// In a row of a table: set the table out in columns, leaving the
-    /// cursor in the cell it is in. Only what is a table already is touched:
-    /// a line that merely starts with a bar is left alone.
+    /// cursor on the text it is on, wherever that is written to. Only what
+    /// is a table already is touched: a line that merely starts with a bar
+    /// is left alone.
     pub(crate) fn table_tidy(&mut self) -> bool {
         self.table_go(None)
     }
@@ -114,6 +162,13 @@ impl Editor {
         cell = cell_at(&line_string(&self.rope, here), column)
             .min(rows[row].len() - 1)
             .max(cell);
+        // With nowhere to go, the cursor stays on what it is on.
+        let stay = forward
+            .is_none()
+            .then(|| spot_at(&line_string(&self.rope, here), column));
+        if let Some(Spot::In { cell: at, .. }) = stay {
+            cell = at.min(rows[row].len() - 1);
+        }
 
         // A head by itself is not a table yet: going on from it puts the
         // rule under it.
@@ -170,12 +225,15 @@ impl Editor {
             if at > 0 {
                 written.push('\n');
             }
+            let row_start = written.chars().count();
             written.push_str(&indent);
             written.push('|');
             for (index, text) in cells.iter().enumerate() {
                 let width = widths[index];
                 let align = aligns.get(index).copied().unwrap_or(Align::Unsaid);
                 written.push(' ');
+                let cell_start = written.chars().count();
+                let here = (at, index) == (row, cell);
                 if !body(at) {
                     // The rule, saying how its column is set where it did.
                     let (open, close) = match align {
@@ -187,8 +245,12 @@ impl Editor {
                     written.push_str(open);
                     written.push_str(&"-".repeat(width - 2));
                     written.push_str(close);
+                    if here && let Some(Spot::In { offset, .. }) = stay {
+                        cursor = cell_start + offset.min(width);
+                    }
                 } else {
-                    let room = width - text.chars().count();
+                    let length = text.chars().count();
+                    let room = width - length;
                     let before = match align {
                         Align::Right => room,
                         Align::Centre => room / 2,
@@ -196,12 +258,29 @@ impl Editor {
                     };
                     written.push_str(&" ".repeat(before));
                     written.push_str(text);
-                    if (at, index) == (row, cell) {
-                        cursor = written.chars().count();
+                    if here {
+                        cursor = match stay {
+                            // As far into the text as it was, or as far
+                            // past it as there is room in the cell.
+                            Some(Spot::In { offset, .. }) => {
+                                let past = offset.saturating_sub(length).min(room - before);
+                                cell_start + before + offset.min(length) + past
+                            }
+                            _ => written.chars().count(),
+                        };
                     }
                     written.push_str(&" ".repeat(room - before));
                 }
                 written.push_str(" |");
+            }
+            if at == row {
+                match stay {
+                    Some(Spot::Before(column)) => {
+                        cursor = row_start + column.min(indent.chars().count());
+                    }
+                    Some(Spot::After) => cursor = written.chars().count(),
+                    _ => {}
+                }
             }
         }
 

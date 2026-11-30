@@ -61,6 +61,40 @@ pub fn is_blank_line(rope: &Rope, line: usize) -> bool {
     (line_start(rope, line)..line_end(rope, line)).all(|i| rope.char(i).is_whitespace())
 }
 
+/// True for a line with nothing on it at all. A line of spaces is blank but
+/// not empty, and paragraphs end at empty lines only.
+pub fn is_empty_line(rope: &Rope, line: usize) -> bool {
+    line_start(rope, line) == line_end(rope, line)
+}
+
+/// The next place a cursor can rest going right: the character after this
+/// one, or the start of the next line from the last character of a line.
+/// `last_line` is the last line there is to go to.
+pub fn next_place(rope: &Rope, pos: usize, last_line: usize) -> Option<usize> {
+    let line = line_of(rope, pos);
+    let next = next_grapheme(rope, pos);
+    if next < line_end(rope, line) {
+        Some(next)
+    } else if line < last_line {
+        Some(line_start(rope, line + 1))
+    } else {
+        None
+    }
+}
+
+/// The place before this one: the character to the left, or the last
+/// character of the line above from the start of a line.
+pub fn prev_place(rope: &Rope, pos: usize) -> Option<usize> {
+    let line = line_of(rope, pos);
+    if pos > line_start(rope, line) {
+        Some(prev_grapheme(rope, pos))
+    } else if line > 0 {
+        Some(last_char_start(rope, line - 1))
+    } else {
+        None
+    }
+}
+
 /// Position of the first non-whitespace character of a line, or the end of
 /// the line if there is none.
 pub fn first_non_blank(rope: &Rope, line: usize) -> usize {
@@ -229,22 +263,31 @@ pub fn first_difference(a: &Rope, b: &Rope) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
 
-/// End of the previous word (`ge`).
+/// End of the previous word (`ge`). An empty line counts as a word, as it
+/// does going forward.
 pub fn word_end_backward(rope: &Rope, pos: usize, big: bool) -> usize {
     let len = rope.len_chars();
-    let mut i = pos.min(len);
-    if i < len && class(rope.char(i), big) != Class::Space {
-        // Leave the word the cursor is in.
-        let here = class(rope.char(i), big);
-        while i > 0 && class(rope.char(i - 1), big) == here {
-            i -= 1;
+    let class_at = |i: usize| {
+        if i < len {
+            class(rope.char(i), big)
+        } else {
+            Class::Space
         }
+    };
+    let mut i = pos.min(len);
+    if i == 0 {
+        return 0;
+    }
+    let here = class_at(i);
+    i -= 1;
+    // Leave the word the cursor is in.
+    while here != Class::Space && class_at(i) == here {
         if i == 0 {
             return 0;
         }
         i -= 1;
     }
-    while i > 0 && (i >= len || class(rope.char(i), big) == Class::Space) {
+    while i > 0 && class_at(i) == Class::Space && !is_empty_line_at(rope, i) {
         i -= 1;
     }
     i

@@ -126,9 +126,10 @@ fn single_commands() {
     assert_eq!(run("abc", "2rx"), s("xxc", 1));
     assert_eq!(run("abc", "5rx"), s("abc", 0));
     assert_eq!(run("abc", "sX<Esc>"), s("Xbc", 0));
-    assert_eq!(run("a\nb", ">>"), s("    a\nb", 4));
+    // Shifting leaves the cursor in the column it was in.
+    assert_eq!(run("a\nb", ">>"), s("    a\nb", 0));
     assert_eq!(run("    a\n\tb\n  c", "3<<"), s("a\nb\nc", 0));
-    assert_eq!(run("a\nb", "Vj>"), s("    a\n    b", 4));
+    assert_eq!(run("a\nb", "Vj>"), s("    a\n    b", 0));
 }
 
 #[test]

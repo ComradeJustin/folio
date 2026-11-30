@@ -4,9 +4,66 @@ use crate::{
     editor::{Editor, Op, Pending, Prompt, Request},
     key::{Key, KeyPress},
     normal::Motion,
-    search::{Search, replacement},
+    search::{Offset, Replacement, Search},
     text::{first_non_blank, line_end, line_of, line_start, line_string},
 };
+
+/// What a `:` command does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Close,
+    Quit,
+    Save,
+    Edit,
+    NextTab,
+    PrevTab,
+    NoHighlight,
+    Substitute,
+    Delete,
+    Yank,
+    Help,
+}
+
+/// The commands there are: the least of a name that Vim takes for it, and
+/// the name in full. Anything from the one to the other names the command
+/// (`:noh`, `:nohl`, `:nohls` and so on to `:nohlsearch`).
+const COMMANDS: &[(&str, &str, Command)] = &[
+    ("q", "quit", Command::Close),
+    ("clo", "close", Command::Close),
+    ("bd", "bdelete", Command::Close),
+    ("tabc", "tabclose", Command::Close),
+    ("wq", "wq", Command::Close),
+    ("x", "xit", Command::Close),
+    ("exi", "exit", Command::Close),
+    ("qa", "qall", Command::Quit),
+    ("quita", "quitall", Command::Quit),
+    ("wqa", "wqall", Command::Quit),
+    ("xa", "xall", Command::Quit),
+    ("w", "write", Command::Save),
+    ("wa", "wall", Command::Save),
+    ("up", "update", Command::Save),
+    ("e", "edit", Command::Edit),
+    ("tabnew", "tabnew", Command::Edit),
+    ("tabe", "tabedit", Command::Edit),
+    ("tabn", "tabnext", Command::NextTab),
+    ("bn", "bnext", Command::NextTab),
+    ("tabp", "tabprevious", Command::PrevTab),
+    ("tabN", "tabNext", Command::PrevTab),
+    ("bp", "bprevious", Command::PrevTab),
+    ("bN", "bNext", Command::PrevTab),
+    ("noh", "nohlsearch", Command::NoHighlight),
+    ("s", "substitute", Command::Substitute),
+    ("d", "delete", Command::Delete),
+    ("y", "yank", Command::Yank),
+    ("h", "help", Command::Help),
+];
+
+fn command_named(name: &str) -> Option<Command> {
+    COMMANDS
+        .iter()
+        .find(|(least, full, _)| name.len() >= least.len() && full.starts_with(name))
+        .map(|(_, _, command)| *command)
+}
 
 impl Editor {
     pub(crate) fn open_prompt(&mut self, kind: char) {
@@ -71,11 +128,14 @@ impl Editor {
             return;
         }
         let backward = prompt.kind == '?';
-        if prompt.text.is_empty() {
+        // (Only the pattern: what is typed after it says where the cursor
+        // goes from the match, not what matches.)
+        let (pattern, _) = split_search(&prompt.text, prompt.kind);
+        if pattern.is_empty() {
             prompt.preview = None;
             self.cursor = prompt.origin;
         } else {
-            let search = Search::new(&prompt.text, backward);
+            let search = Search::new(&pattern, backward);
             self.cursor = search
                 .find(&self.rope, prompt.origin, !backward)
                 .map_or(prompt.origin, |(pos, _)| pos);
@@ -124,12 +184,24 @@ impl Editor {
         // The search runs as a motion from where it was started, so that an
         // operator typed before it (`d/word`) covers the right text.
         self.cursor = prompt.origin;
-        if !text.is_empty() {
+        let backward = prompt.kind == '?';
+        // After the pattern and the delimiter that ends it may come an
+        // offset: `/word/e`, `?word?-1`.
+        let (pattern, after) = split_search(&text, prompt.kind);
+        let offset = after.map(Offset::parse);
+        if !pattern.is_empty() {
             remember(&mut self.search_history, &text);
-            self.search = Some(Search::new(&text, prompt.kind == '?'));
+            let mut search = Search::new(&pattern, backward);
+            search.offset = offset.unwrap_or_default();
+            self.search = Some(search);
         } else if let Some(search) = self.search.as_mut() {
-            // An empty search repeats the last one, in this direction.
-            search.backward = prompt.kind == '?';
+            // An empty search repeats the last one, in this direction: with
+            // its offset, or with the one given after a delimiter (`//e`),
+            // which may be none (`//`).
+            search.backward = backward;
+            if let Some(offset) = offset {
+                search.offset = offset;
+            }
         }
         self.run_motion(Motion::Search { reverse: false });
         None
@@ -154,55 +226,55 @@ impl Editor {
         let (name, argument) = rest.split_at(name_len);
         let argument = argument.strip_prefix('!').unwrap_or(argument);
 
-        match name {
-            // A range on its own goes to its last line.
-            "" if argument.is_empty() => {
-                if let Some((_, last)) = range {
-                    let from = self.cursor;
-                    self.cursor = first_non_blank(&self.rope, last);
-                    self.want_col = None;
-                    self.note_jump(from);
-                }
-                None
+        // A range on its own goes to its last line, in the column the
+        // cursor is keeping to, as `G` does.
+        if name.is_empty() && argument.is_empty() {
+            if let Some((_, last)) = range {
+                let from = self.cursor;
+                let column = self.want_col.unwrap_or(self.line_col().1);
+                self.go_to_column(last, column);
+                self.want_col = Some(column);
+                self.note_jump(from);
             }
-            "q" | "quit" | "clo" | "close" | "bd" | "bdelete" | "tabc" | "tabclose" | "wq"
-            | "x" | "xit" | "exit" => Some(Request::Close),
-            "qa" | "qall" | "quita" | "quitall" | "wqa" | "wqall" | "xa" | "xall" => {
-                Some(Request::Quit)
-            }
-            "w" | "write" | "wa" | "wall" | "up" | "update" => Some(Request::Save),
-            "e" | "edit" | "tabnew" | "tabe" | "tabedit" => match argument.trim() {
+            return None;
+        }
+        let Some(command) = command_named(name) else {
+            self.message = Some(format!("E492: Not an editor command: {line}"));
+            return None;
+        };
+        match command {
+            Command::Close => Some(Request::Close),
+            Command::Quit => Some(Request::Quit),
+            Command::Save => Some(Request::Save),
+            Command::Edit => match argument.trim() {
                 "" => Some(Request::FindNote),
                 path => Some(Request::Open(path.to_owned())),
             },
-            "tabn" | "tabnext" | "bn" | "bnext" => Some(Request::NextTab),
-            "tabp" | "tabprevious" | "tabN" | "tabNext" | "bp" | "bprevious" => {
-                Some(Request::PrevTab)
-            }
-            "noh" | "nohlsearch" => {
+            Command::NextTab => Some(Request::NextTab),
+            Command::PrevTab => Some(Request::PrevTab),
+            Command::NoHighlight => {
                 self.highlight = false;
                 None
             }
-            "s" | "substitute" => {
+            Command::Substitute => {
                 self.substitute(range, argument);
                 None
             }
-            "d" | "delete" | "y" | "yank" => {
+            Command::Delete | Command::Yank => {
                 let (first, last) = range.unwrap_or((self.line(), self.line()));
-                let op = if name.starts_with('d') {
-                    Op::Delete
+                if command == Command::Delete {
+                    // The cursor goes to the lines first, which is where
+                    // undoing the delete brings it back to.
+                    let column = self.line_col().1;
+                    self.go_to_column(first, column);
+                    self.operate_lines(Op::Delete, first, last);
                 } else {
-                    Op::Yank
-                };
-                self.operate_lines(op, first, last);
+                    self.operate_lines(Op::Yank, first, last);
+                }
                 None
             }
-            "h" | "help" => {
+            Command::Help => {
                 self.message = Some("Press Space for the list of commands".into());
-                None
-            }
-            _ => {
-                self.message = Some(format!("E492: Not an editor command: {line}"));
                 None
             }
         }
@@ -292,7 +364,7 @@ impl Editor {
             }
         }
         let mut pattern = parts[0].clone();
-        let with = replacement(parts.get(1).map_or("", String::as_str));
+        let with = Replacement::parse(parts.get(1).map_or("", String::as_str));
         let flags = parts.get(2).map_or("", String::as_str);
         if pattern.is_empty() {
             // An empty pattern means the last search.
@@ -304,6 +376,14 @@ impl Editor {
                 }
             }
         }
+        // `n` only counts, whatever else is asked for. Asking about each
+        // match in turn is not something this prompt can do, and replacing
+        // them all unasked would be worse than replacing none.
+        let count_only = flags.contains('n');
+        if flags.contains('c') && !count_only {
+            self.message = Some("Confirming each substitution is not supported yet".into());
+            return;
+        }
         if flags.contains('i') {
             pattern.push_str("\\c");
         } else if flags.contains('I') {
@@ -313,31 +393,62 @@ impl Editor {
         let search = Search::new(&pattern, false);
 
         let (first, last) = range.unwrap_or((self.line(), self.line()));
-        let (mut substitutions, mut lines, mut last_changed) = (0, 0, None);
-        // Bottom to top, so a replacement that adds lines does not shift the
-        // lines still to be done.
-        for line in (first..=last).rev() {
-            let text = line_string(&self.rope, line);
-            let (changed, count) = search.substitute(&text, &with, everywhere);
-            if count > 0 && changed != text {
+        let matching: Vec<(usize, usize)> = (first..=last)
+            .map(|line| {
+                (
+                    line,
+                    search.count(&line_string(&self.rope, line), everywhere),
+                )
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        let matches: usize = matching.iter().map(|(_, count)| count).sum();
+        let plural = |count: usize| if count == 1 { "" } else { "s" };
+        // Lines that replacements with line breaks in them have added.
+        let mut added = 0;
+        if let (Some((top, _)), false) = (matching.first(), count_only) {
+            // The cursor starts on the first line there is something to
+            // replace on, which is where undoing it all brings it back to.
+            self.cursor = line_start(&self.rope, *top);
+            // Bottom to top, so a replacement that adds lines does not shift
+            // the lines still to be done.
+            for (line, _) in matching.iter().rev() {
+                let text = line_string(&self.rope, *line);
+                let (changed, _) = search.substitute(&text, &with, everywhere);
+                added += changed.matches('\n').count();
                 self.replace(
-                    line_start(&self.rope, line),
-                    line_end(&self.rope, line),
+                    line_start(&self.rope, *line),
+                    line_end(&self.rope, *line),
                     &changed,
                 );
-                substitutions += count;
-                lines += 1;
-                last_changed.get_or_insert(line);
             }
         }
-        match last_changed {
-            Some(line) => {
-                self.cursor = first_non_blank(&self.rope, line.min(self.last_line()));
+        match matching.last() {
+            Some(_) if count_only => {
+                let lines = matching.len();
+                self.message = Some(format!(
+                    "{matches} match{} on {lines} line{}",
+                    if matches == 1 { "" } else { "es" },
+                    plural(lines)
+                ));
+            }
+            Some((line, _)) => {
+                // The last line anything was replaced on, where it is now.
+                let line = (*line + added).min(self.last_line());
+                self.cursor = first_non_blank(&self.rope, line);
                 self.want_col = None;
-                if lines > 1 {
-                    self.message = Some(format!("{substitutions} substitutions on {lines} lines"));
+                // As Vim does with 'report' as it comes: more than two are
+                // worth a mention.
+                if matches > 2 {
+                    let lines = matching.len();
+                    self.message = Some(format!(
+                        "{matches} substitution{} on {lines} line{}",
+                        plural(matches),
+                        plural(lines)
+                    ));
                 }
             }
+            None if flags.contains('e') => {}
             None => self.message = Some(format!("E486: Pattern not found: {pattern}")),
         }
         self.search = Some(search);
@@ -348,8 +459,49 @@ impl Editor {
 /// First and last line of a range, zero-based.
 type LineRange = (usize, usize);
 
+/// A search as typed, taken apart: the pattern, and what comes after the
+/// delimiter that ends it, if one does. A delimiter with a backslash before
+/// it, or inside `[...]`, is part of the pattern.
+fn split_search(text: &str, delimiter: char) -> (String, Option<&str>) {
+    let mut pattern = String::new();
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                // Going backward, `\?` is a question mark, not a count.
+                Some((_, '?')) if delimiter == '?' => pattern.push('?'),
+                Some((_, escaped)) => {
+                    pattern.push('\\');
+                    pattern.push(escaped);
+                }
+                None => pattern.push('\\'),
+            },
+            '[' => {
+                // A bracket expression, if it is closed; a `]` that comes
+                // first in one is a member of it.
+                let inside = &text[at + 1..];
+                let members = inside.strip_prefix('^').unwrap_or(inside);
+                let skipped = inside.len() - members.len() + usize::from(members.starts_with(']'));
+                match inside[skipped..].find(']') {
+                    Some(close) => {
+                        let whole = &text[at..at + 1 + skipped + close + 1];
+                        pattern.push_str(whole);
+                        for _ in whole.chars().skip(1) {
+                            chars.next();
+                        }
+                    }
+                    None => pattern.push('['),
+                }
+            }
+            c if c == delimiter => return (pattern, Some(&text[at + c.len_utf8()..])),
+            c => pattern.push(c),
+        }
+    }
+    (pattern, None)
+}
+
 /// Add to a history, moving a repeated entry to the end.
-fn remember(history: &mut Vec<String>, entry: &str) {
+pub(crate) fn remember(history: &mut Vec<String>, entry: &str) {
     if entry.is_empty() {
         return;
     }
@@ -357,5 +509,40 @@ fn remember(history: &mut Vec<String>, entry: &str) {
     history.push(entry.to_owned());
     if history.len() > 100 {
         history.remove(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_is_split_at_the_delimiter_that_ends_it() {
+        let split = |text, delimiter| split_search(text, delimiter);
+        assert_eq!(split("foo", '/'), ("foo".to_owned(), None));
+        assert_eq!(split("foo/e+1", '/'), ("foo".to_owned(), Some("e+1")));
+        assert_eq!(split("foo/", '/'), ("foo".to_owned(), Some("")));
+        assert_eq!(split("/e", '/'), (String::new(), Some("e")));
+        assert_eq!(split("a\\/b/e", '/'), ("a\\/b".to_owned(), Some("e")));
+        assert_eq!(split("[/]x/-1", '/'), ("[/]x".to_owned(), Some("-1")));
+        assert_eq!(split("a[b/c", '/'), ("a[b".to_owned(), Some("c")));
+        assert_eq!(split("a/b?e", '?'), ("a/b".to_owned(), Some("e")));
+        assert_eq!(split("a\\?b?e", '?'), ("a?b".to_owned(), Some("e")));
+    }
+
+    #[test]
+    fn commands_go_by_any_name_vim_would_take() {
+        assert_eq!(command_named("noh"), Some(Command::NoHighlight));
+        assert_eq!(command_named("nohls"), Some(Command::NoHighlight));
+        assert_eq!(command_named("no"), None);
+        assert_eq!(command_named("q"), Some(Command::Close));
+        assert_eq!(command_named("qa"), Some(Command::Quit));
+        assert_eq!(command_named("quita"), Some(Command::Quit));
+        assert_eq!(command_named("tabn"), Some(Command::NextTab));
+        assert_eq!(command_named("tabnew"), Some(Command::Edit));
+        assert_eq!(command_named("tabN"), Some(Command::PrevTab));
+        assert_eq!(command_named("ta"), None);
+        assert_eq!(command_named("sub"), Some(Command::Substitute));
+        assert_eq!(command_named("se"), None);
     }
 }

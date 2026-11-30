@@ -186,6 +186,8 @@ pub struct Line {
     pub code: Vec<Range<usize>>,
     /// Displayed bytes that are labels, with their colour index.
     pub labels: Vec<(Range<usize>, u8)>,
+    /// Displayed bytes that are struck through, for a line through them.
+    pub struck: Vec<Range<usize>>,
     /// Displayed bytes where a task's checkbox goes.
     pub checkbox: Option<Range<usize>>,
     /// The typeset pieces in the line, in order.
@@ -202,6 +204,7 @@ impl Line {
             map: Some(vec![0]),
             code: Vec::new(),
             labels: Vec::new(),
+            struck: Vec::new(),
             checkbox: None,
             embeds,
         }
@@ -323,6 +326,7 @@ fn fresh_out(hide: bool, pictures: Pictures<'_>) -> Out<'_> {
         hid_something: false,
         code: Vec::new(),
         labels: Vec::new(),
+        struck: Vec::new(),
         embeds: Vec::new(),
         hide,
         pictures,
@@ -337,6 +341,7 @@ struct Out<'a> {
     hid_something: bool,
     code: Vec<Range<usize>>,
     labels: Vec<(Range<usize>, u8)>,
+    struck: Vec<Range<usize>>,
     embeds: Vec<Embed>,
     /// Whether markup is left out (the rendered view) or shown dimmed (the
     /// source view).
@@ -387,6 +392,7 @@ impl Out<'_> {
             map: self.hid_something.then_some(self.map),
             code: self.code,
             labels: self.labels,
+            struck: self.struck,
             checkbox,
             embeds: self.embeds,
         }
@@ -579,6 +585,7 @@ pub fn render_line_with(
         hid_something: false,
         code: Vec::new(),
         labels: Vec::new(),
+        struck: Vec::new(),
         embeds: Vec::new(),
         hide,
         pictures,
@@ -856,6 +863,10 @@ pub struct Request<'a> {
     /// The cursor's line, and its column in characters.
     pub cursor: (usize, usize),
     pub pictures: Pictures<'a>,
+    /// How many characters fit across the text: a table is kept within
+    /// that, since a table whose rows are broken is no table. Nothing, to
+    /// have every column as wide as what is in it.
+    pub columns: Option<usize>,
 }
 
 /// Lines ready to display.
@@ -884,6 +895,7 @@ pub fn render(request: &Request<'_>) -> Rendered {
         editing,
         cursor,
         pictures,
+        columns,
         ..
     } = *request;
     let mut block = request.block;
@@ -931,7 +943,7 @@ pub fn render(request: &Request<'_>) -> Rendered {
             // other rows; the row being edited is shown as written.
             if hide && outside {
                 if !table.as_ref().is_some_and(|table| table.has(at)) {
-                    table = Table::at(at, line, total, pictures);
+                    table = Table::at(at, line, total, pictures, columns);
                 }
                 if let Some(table) = &table {
                     lines.push(table.row(&source, &mut block, at, pictures));
@@ -1072,12 +1084,39 @@ fn table_rule(chars: &[char]) -> Option<Vec<Align>> {
     cells.iter().map(align).collect()
 }
 
+/// The narrowest a column of a table is made to fit the table in.
+const NARROWEST_COLUMN: usize = 3;
+
 /// How many characters wide a cell is once it is rendered.
 fn cell_width(chars: &[char], cell: Range<usize>, pictures: Pictures<'_>) -> usize {
     let mut out = fresh_out(true, pictures);
     let start = cell.start;
     inline(&chars[cell], start, Style::tone(Tone::Text), &mut out);
-    out.text.chars().count()
+    out.text.chars().map(columns_of).sum()
+}
+
+/// How many columns a character takes where characters are set in columns:
+/// two for the characters of Chinese, Japanese and Korean and for the
+/// pictures that are characters, which are about twice as wide as a letter,
+/// and one for everything else.
+fn columns_of(c: char) -> usize {
+    match c as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
 }
 
 impl Table {
@@ -1092,6 +1131,7 @@ impl Table {
         line: &dyn Fn(usize) -> String,
         total: usize,
         pictures: Pictures<'_>,
+        columns: Option<usize>,
     ) -> Option<Table> {
         let chars = |index: usize| line(index).chars().collect::<Vec<char>>();
         let row = |index: usize| table_cells(&chars(index)).is_some();
@@ -1115,6 +1155,22 @@ impl Table {
             let cells = table_cells(&chars).unwrap_or_default();
             for (width, cell) in widths.iter_mut().zip(cells) {
                 *width = (*width).max(cell_width(&chars, cell, pictures));
+            }
+        }
+        // Wider than the text is, its rows would be broken across lines and
+        // its columns lost. The widest columns give way, a character at a
+        // time, until it fits; what does not fit in a cell is cut short
+        // there, and is all to be seen on the row when the cursor is on it.
+        if let Some(columns) = columns {
+            let across = |widths: &[usize]| 1 + widths.iter().map(|width| width + 3).sum::<usize>();
+            while across(&widths) > columns {
+                let Some(widest) = widths.iter_mut().max_by_key(|width| **width) else {
+                    break;
+                };
+                if *widest <= NARROWEST_COLUMN {
+                    break;
+                }
+                *widest -= 1;
             }
         }
         Some(Table {
@@ -1162,14 +1218,26 @@ impl Table {
                 .get(column)
                 .cloned()
                 .unwrap_or(chars.len()..chars.len());
-            let spare = width.saturating_sub(cell_width(&chars, cell.clone(), pictures));
+            // What is in the cell, or as much of it as its column has room
+            // for, with a mark that there is more.
+            let mut shown = cell.clone();
+            let mut wide = cell_width(&chars, shown.clone(), pictures);
+            let cut = wide > *width;
+            while cut && shown.end > shown.start && wide + 1 > *width {
+                shown.end -= 1;
+                wide = cell_width(&chars, shown.clone(), pictures);
+            }
+            let spare = width.saturating_sub(wide + usize::from(cut));
             let (before, after) = match self.aligns[column] {
                 Align::Left => (0, spare),
                 Align::Right => (spare, 0),
                 Align::Centre => (spare / 2, spare - spare / 2),
             };
             out.insert(&" ".repeat(before), cell.start.min(end), style);
-            inline(&chars[cell.clone()], cell.start, style, &mut out);
+            inline(&chars[shown.clone()], shown.start, style, &mut out);
+            if cut {
+                out.insert("\u{2026}", shown.end.min(end), dim);
+            }
             out.insert(&" ".repeat(after), cell.end.min(end), style);
             out.insert(" \u{2502}", cell.end.min(end), dim);
             if column + 1 < columns {
@@ -1390,7 +1458,11 @@ fn inline(src: &[char], base: usize, style: Style, out: &mut Out) {
                             },
                         };
                         out.markup(&src[i..i + run], base + i);
+                        let from = out.text.len();
                         inline(&src[i + run..end], base + i + run, inner, out);
+                        if c == '~' && out.text.len() > from {
+                            out.struck.push(from..out.text.len());
+                        }
                         out.markup(&src[end..end + run], base + end);
                         i = end + run;
                     }
@@ -1466,6 +1538,7 @@ mod tests {
             editing: (cursor.0, cursor.0),
             cursor,
             pictures,
+            columns: None,
         })
     }
 
@@ -1849,6 +1922,7 @@ mod tests {
             editing: (0, 0),
             cursor: (0, 0),
             pictures: &with_pictures,
+            columns: None,
         });
         let kinds: Vec<LineKind> = partial.lines.iter().map(|line| line.kind).collect();
         assert_eq!(
@@ -2010,6 +2084,73 @@ mod tests {
             }
             assert_eq!(skipped, read, "after {upto} lines");
         }
+    }
+
+    #[test]
+    fn what_is_struck_through_says_where() {
+        let line = rendered("keep ~~gone~~ this");
+        assert_eq!(line.text, "keep gone this");
+        assert_eq!((line.struck.len(), line.struck[0].clone()), (1, 5..9));
+        // Shown as written, the marks are there and the same word is struck.
+        let source = render_line("keep ~~gone~~ this", &mut past_front(), false);
+        let struck: Vec<&str> = (source.struck.iter())
+            .map(|range| &source.text[range.clone()])
+            .collect();
+        assert_eq!(struck, ["gone"]);
+        // A task that is done recedes, and nothing of it is struck.
+        assert!(rendered("- [x] done").struck.is_empty());
+        assert!(rendered("no ~ marks ~ here").struck.is_empty());
+    }
+
+    #[test]
+    fn a_table_is_kept_as_wide_as_the_text() {
+        let lines = [
+            "| Name | Notes |",
+            "|---|---|",
+            "| Ada | Wrote the first program for a machine that was never built |",
+            "| \u{6797} | \u{65e5}\u{672c}\u{8a9e} |",
+        ];
+        let set = |columns: Option<usize>| {
+            render(&Request {
+                line: &|index| lines[index].to_owned(),
+                total: lines.len(),
+                lines: 0..lines.len(),
+                block: Block::default(),
+                rendered: true,
+                editing: (usize::MAX, usize::MAX),
+                cursor: (usize::MAX, 0),
+                pictures: &|_| None,
+                columns,
+            })
+        };
+        let across = |line: &Line| line.text.chars().map(columns_of).sum::<usize>();
+        // With nothing to keep to, a column is as wide as what is in it.
+        let free = set(None);
+        assert!(free.lines[2].text.contains("never built"));
+        // Kept to the width of the text, no row is wider than that, and
+        // every row is as wide as every other: one whose characters are
+        // twice as wide as a letter among them.
+        let kept = set(Some(40));
+        let widths: Vec<usize> = kept.lines.iter().map(across).collect();
+        assert!(
+            widths
+                .iter()
+                .all(|width| *width == widths[0] && *width <= 40),
+            "{widths:?}"
+        );
+        // What a cell has no room for is cut, with a mark that it was.
+        let cut = &kept.lines[2].text;
+        assert!(
+            cut.contains("Wrote the first") && cut.contains('\u{2026}'),
+            "{cut}"
+        );
+        assert!(!cut.contains("never built"));
+        // (A cell that is short is as it was.)
+        assert!(kept.lines[2].text.contains(" Ada "));
+        // A table too wide for any width is as narrow as it can be made.
+        let narrow = set(Some(4));
+        assert_eq!(narrow.lines.len(), 4);
+        assert!(narrow.lines[2].text.contains('\u{2026}'));
     }
 
     #[test]

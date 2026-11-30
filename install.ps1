@@ -63,6 +63,9 @@ foreach ($program in 'folio.exe', 'folio-gui.exe') {
         try { Move-Item $placed $aside -Force } catch { }
     }
     Copy-Item $built $placed -Force
+    # What was moved aside is done with, unless a window is still running
+    # from it: then it goes the next time.
+    Remove-Item "$placed.old" -Force -ErrorAction SilentlyContinue
 }
 
 if (-not $NoPath) {

@@ -1,0 +1,6 @@
+# Text is kept with the line ends it is written with here, which are
+# single line feeds, whatever the system the files are checked out on has
+# for its own.
+* text=auto eol=lf
+*.png binary
+*.ico binary

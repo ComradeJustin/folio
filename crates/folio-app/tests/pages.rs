@@ -949,3 +949,78 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.shutdown();
 }
+
+#[test]
+fn what_is_shown_says_enough_to_tell_things_apart() {
+    let dir = vault(&[
+        (
+            "index.md",
+            "# Index
+
+the quick brown fox
+",
+        ),
+        (
+            "reading/list.md",
+            "# Reading
+",
+        ),
+        (
+            "projects/list.md",
+            "# Projects
+
+A Quick note.
+",
+        ),
+    ]);
+    let mut ws = open(&dir, "index.md");
+
+    // Two notes of one name, both open, are told apart by their folders.
+    ws.feed(":e reading/list<CR>");
+    assert_eq!(ws.view().tabs, ["index", "list"]);
+    ws.feed(":e projects/list<CR>");
+    assert_eq!(ws.view().tabs, ["index", "reading/list", "projects/list"]);
+
+    // A line that a search found says where in it what was searched for
+    // is, capitals aside.
+    ws.feed("<Space>squick");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        ws.pump();
+        if matches!(ws.overlay(), Overlay::Picker(picker) if picker.items.len() == 2) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "nothing was found");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let Overlay::Picker(picker) = ws.overlay() else {
+        unreachable!()
+    };
+    for item in &picker.items {
+        let found: String = (item.detail.chars())
+            .skip(item.found.start)
+            .take(item.found.len())
+            .collect();
+        assert_eq!(found.to_lowercase(), "quick", "in {:?}", item.detail);
+    }
+    ws.feed("<Esc>");
+
+    // What switches something says, in the menu, which way it is now.
+    let on = |ws: &Workspace, label: &str| -> Option<bool> {
+        let Overlay::Menu(menu) = ws.overlay() else {
+            panic!("no menu is up")
+        };
+        let entry = menu.entries.iter().find(|entry| entry.label == label);
+        entry.unwrap_or_else(|| panic!("no {label}")).on
+    };
+    ws.feed("<Space>");
+    assert_eq!(on(&ws, "Side panel"), Some(false));
+    assert_eq!(on(&ws, "Find note"), None, "not a switch");
+    ws.feed("t");
+    assert_eq!(on(&ws, "Spell check"), Some(true));
+    assert_eq!(on(&ws, "Autocorrect"), Some(false));
+    ws.feed("s<Space>t");
+    assert_eq!(on(&ws, "Spell check"), Some(false));
+    ws.feed("<Esc>");
+    ws.shutdown();
+}

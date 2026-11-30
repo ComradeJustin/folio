@@ -123,7 +123,7 @@ fn what_a_block_prints_can_be_shown_without_being_kept() {
     // the block again shows what it prints now.
     ws.feed("ggOA line above<Esc>");
     assert_eq!(shown(&mut ws), [output("42", 5)]);
-    ws.feed("5Gf6r7");
+    ws.feed("5G0f6r7");
     run(&mut ws, "<Space>rr");
     assert_eq!(shown(&mut ws), [output("49", 5)]);
 
@@ -477,11 +477,12 @@ fn slips_in_spelling_are_put_right_as_they_are_typed() {
     ws.feed("<Esc>cc```<CR>teh = 1 <CR>```<Esc>");
     assert!(ws.tab().editor.text().contains("\nteh = 1 \n"));
 
-    // One step to undo, as any change is.
+    // It is part of the typing it was made in, which is one step to undo,
+    // as any insert is.
     ws.feed("Goteh <Esc>");
     assert_eq!(last(&ws), "the ");
     ws.feed("u");
-    assert_eq!(last(&ws), "teh ");
+    assert_eq!(last(&ws), "```");
     ws.shutdown();
 
     // It stays on.
@@ -523,7 +524,7 @@ fn a_misspelled_word_can_be_kept_from_the_list_of_spellings() {
         ws.tab().editor.message(),
         Some("\"qwertzia\" is a word in this vault now")
     );
-    ws.feed("ggwz=");
+    ws.feed("gg0wz=");
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("frist is still misspelled")
     };

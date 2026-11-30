@@ -398,6 +398,8 @@ pub struct MenuEntry {
     /// Whether it opens a group rather than doing something.
     pub group: bool,
     pub icon: Icon,
+    /// For what switches something on and off: which it is now.
+    pub on: Option<bool>,
 }
 
 /// What pressing a key of the menu came to.
@@ -418,6 +420,8 @@ pub struct Menu {
     /// What the vault's own commands are called.
     custom: Vec<String>,
     group: Option<char>,
+    /// What each thing that can be switched on and off is now.
+    states: Vec<(Command, bool)>,
 }
 
 /// Whether one of two keys would be pressed on the way to the other: the
@@ -496,9 +500,18 @@ impl Menu {
             bound,
             custom: custom.iter().map(|own| own.name.clone()).collect(),
             group: None,
+            states: Vec::new(),
         };
         menu.list();
         menu
+    }
+
+    /// The same menu, saying of each thing that can be switched on and off
+    /// which it is now.
+    pub fn showing(mut self, states: Vec<(Command, bool)>) -> Self {
+        self.states = states;
+        self.list();
+        self
     }
 
     /// List what there is to press where the menu now is: on the menu
@@ -526,15 +539,22 @@ impl Menu {
             label: label.to_owned(),
             group: false,
             icon,
+            on: None,
         };
         let mut entries = Vec::new();
         for info in COMMANDS {
+            let now = self
+                .states
+                .iter()
+                .find(|(command, _)| *command == info.command);
+            let on = now.map(|(_, on)| *on);
             for key in keys_of(Bound::Command(info.command)) {
                 let icon = info.command.icon();
-                match group {
-                    Some(_) => entries.push(entry(key, &short(info.name), icon)),
-                    None => entries.push(entry(key, info.name, icon)),
-                }
+                let listed = match group {
+                    Some(_) => entry(key, &short(info.name), icon),
+                    None => entry(key, info.name, icon),
+                };
+                entries.push(MenuEntry { on, ..listed });
             }
         }
         if group.is_none() {
@@ -548,6 +568,7 @@ impl Menu {
                         label: format!("{name} \u{2026}"),
                         group: true,
                         icon: group_icon(*key),
+                        on: None,
                     });
                 }
             }
@@ -563,6 +584,7 @@ impl Menu {
                 label: "Go to tab".to_owned(),
                 group: false,
                 icon: Icon::Tabs,
+                on: None,
             });
         }
         self.title = match group {

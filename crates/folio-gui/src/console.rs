@@ -112,6 +112,15 @@ mod system {
 
     pub fn report(message: &str) {
         eprintln!("folio: {message}");
+        alert(message);
+    }
+
+    pub fn heard() -> bool {
+        HEARD.load(Ordering::Relaxed)
+    }
+
+    /// Say something in a box, where nothing that is printed is read.
+    pub fn alert(message: &str) {
         if HEARD.load(Ordering::Relaxed) {
             return;
         }
@@ -135,6 +144,19 @@ pub fn attach() {
     system::attach();
 }
 
+/// Whether what is printed has anywhere to be read: a terminal, a file, or
+/// another program. (To be asked once `attach` has been called.)
+pub fn heard() -> bool {
+    #[cfg(windows)]
+    {
+        system::heard()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Say what went wrong: in the terminal, or with no terminal in a box of
 /// the system's, so that a window that could not open does not just fail
 /// to appear.
@@ -143,4 +165,85 @@ pub fn report(message: &str) {
     system::report(message);
     #[cfg(not(windows))]
     eprintln!("folio: {message}");
+}
+
+/// Keep account of what goes wrong where nothing was expected to. A window
+/// that is gone without a word is no help to anyone: what stopped it is
+/// said where it can be read (the terminal, or with none a box of the
+/// system's), and is added to a file, to be looked at afterwards.
+///
+/// This is for what stops the window itself. Some of what other threads
+/// are asked for is allowed to go wrong and is caught where it does
+/// (turning LaTeX into Typst, for one), and none of that is news.
+pub fn keep_account(log: Option<std::path::PathBuf>) {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        usual(info);
+        if std::thread::current().name() != Some("main") {
+            return;
+        }
+        let said = format!("folio {} stopped: {info}", env!("CARGO_PKG_VERSION"));
+        if let Some(log) = &log {
+            use std::io::Write;
+            if let Some(folder) = log.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let when = stamp(since.map_or(0, |since| since.as_secs()));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log);
+            if let Ok(mut file) = file {
+                let _ = writeln!(
+                    file,
+                    "{when}
+{said}
+"
+                );
+            }
+        }
+        #[cfg(windows)]
+        system::alert(&said);
+    }));
+}
+
+/// A moment, as seconds since the start of 1970, written as a date and a
+/// time of day (by the clock at Greenwich).
+fn stamp(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // The date of a count of days: the reckoning that takes years to start
+    // in March, so that the day a leap year adds is the last of its year.
+    let shifted = days as i64 + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moment_is_written_as_a_date_and_a_time() {
+        assert_eq!(stamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(stamp(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(stamp(1_000_000_000), "2001-09-09 01:46:40 UTC");
+        assert_eq!(stamp(1_796_083_199), "2026-11-30 23:59:59 UTC");
+    }
 }

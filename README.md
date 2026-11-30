@@ -67,7 +67,12 @@ Vaults, below). The window runs the vault's daemon itself if none is
 running, so that is all you need. It needs no file or folder named to it,
 and no terminal: `folio-gui` is a program of its own, with its own picture,
 that can be double-clicked or started from a shortcut, and that says what
-went wrong in a box of the system's if it cannot open.
+went wrong in a box of the system's if it cannot open. If it ever stops
+when it should not, it says why the same way, and adds it to `crash.log`
+beside the list of vaults (`%APPDATA%\folio` on Windows), to be looked
+at afterwards. What it only warns of is printed where it was started
+from; started from a shortcut, with nowhere to print, it is added to
+`folio.log` in the same place.
 
 On Windows, `.\install.ps1` makes it a program like any other: it builds
 both programs, puts them in `%LOCALAPPDATA%\Programs\folio`, adds that to
@@ -151,8 +156,9 @@ case or folder) or as ordinary Markdown `[label](relative/path.md)`.
 ### What the window does for you
 
 **Markdown is shown rendered.** Headings are larger, `**bold**` is bold,
-links show only their text, tasks have boxes to tick, code and quotations are
-set apart, and the markup characters are out of sight. The line the cursor is
+links show only their text, tasks have boxes to tick, `~~struck~~` has a
+line through it, code and quotations are set apart, and the markup
+characters are out of sight. The line the cursor is
 on (or the lines of a selection) is shown exactly as written, so what you edit
 is always the real text. Nothing about the file changes; `Space t m` shows the
 whole note as source.
@@ -290,8 +296,9 @@ meant to be, and ends with a way to keep it as it is.
 corrected as you finish it, and only where there is no doubt what was meant:
 two letters changed round (`teh`, `recieve`), or one letter out with only
 one word it could be (`adress`). `wich` could be *which* or *witch*, and is
-left for you. The status line says what was changed; Backspace straight
-afterwards puts back what you typed, and `u` undoes it like any change.
+left for you. The status line says what was changed, and Backspace straight
+afterwards puts back what you typed. A correction is part of the typing it
+was made in, as an abbreviation is in Neovim: `u` undoes the two together.
 
 **Help with what to type.** In a piece of math, a backslash lists the LaTeX
 commands that fit what you have typed, each with what it gives, and Tab puts
@@ -622,14 +629,18 @@ The modal keymap follows Neovim.
 | Select | `v`, `V`, then an operator; `o` swaps ends, `gv` reselects |
 | Registers | `"a`-`"z`, `"A` appends, `"0` last yank, `"_` discards, `"+` clipboard |
 | Undo | `u`, Ctrl-R. Undoes only your own edits, never another writer's |
-| Search | `/` and `?` with live preview and highlighting, `n N`, `*` `#`, `:noh` |
-| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>` |
+| Search | `/` and `?` with live preview and highlighting, and where to land (`/word/e`, `/word/+1`); `n N`; `*` `#`, on a word or on what is selected; `:noh` |
+| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:s/a//gn` to count, `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>`; cut short as in Neovim (`:nohl`, `:del`) |
 
 Where it differs from Neovim on purpose:
 
 - Space opens the quick-action menu instead of moving right.
 - Enter on a link follows it.
 - Yanks and deletes go to the system clipboard, and `p` pastes from it.
+- `p` over a selection keeps the register, as Neovim's `P` does: what was
+  pasted can be pasted again.
+- Marks and the last selection (`gv`, `'<`, `'>`) stay on the text they were
+  put on when it moves along its line; Neovim keeps them in their column.
 - Searches ignore case unless the pattern has an uppercase letter
   (`smartcase`); `\c` and `\C` force it either way.
 - In a list, Enter, `o`, `O`, Tab and Shift-Tab work on list items.
@@ -642,7 +653,10 @@ Where it differs from Neovim on purpose:
   as it reads.
 
 Not there yet: block selection (Ctrl-V), macros, Replace mode, `gj`/`gk` on
-wrapped lines (they move by whole lines), and counts on insert commands.
+wrapped lines (they move by whole lines), counts on insert commands,
+confirming each substitution (`:s/a/b/c` is refused rather than done
+unasked), repeating the last substitution (`&`, or `:s` by itself), and a
+second search after a search's offset (`/a/;/b`).
 
 `folio-gui --plain` types directly instead of using modes: Ctrl-Z / Ctrl-Y to
 undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
@@ -820,9 +834,15 @@ A terminal frontend would replace only `folio-gui`.
 - Markdown is read a line at a time. That covers headings, emphasis, code,
   links, lists, tasks, quotations, rules, fenced code and front matter, but
   not footnotes, or emphasis that runs across a line break.
-- A table's columns are counted in characters, so a cell with characters
-  twice as wide as the rest (Chinese, Japanese, emoji) sits askew. The row
+- A table is kept as wide as the text: a cell with more in it than its
+  column has room for is cut short there, with a mark that it was, and is
+  all to be seen when the cursor is on its row. Characters twice as wide
+  as a letter (Chinese, Japanese, emoji) are counted as two, but are not
+  exactly two wide, so a row with them in it sits a little askew. The row
   being edited is not in line with the others.
+- Math within a line goes on to the next row whole when it does not fit
+  at the end of one. A formula wider than the text itself is cut off at
+  the text's edge.
 - A list item or quotation that wraps continues at the left edge rather than
   under its own text.
 - Code is coloured by its words, not parsed: a word of the language used as

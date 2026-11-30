@@ -4,6 +4,8 @@
 //! and commands. Search results come from the daemon as the query changes;
 //! everything else is filtered here with a fuzzy match.
 
+use std::ops::Range;
+
 use folio_core::DocId;
 
 use crate::commands::{Command, Icon};
@@ -194,6 +196,9 @@ pub struct Item {
     pub detail: String,
     /// Characters of `label` that matched the query, for emphasis.
     pub matched: Vec<usize>,
+    /// Characters of `detail` to emphasise: where, in a line that a search
+    /// found, what was searched for is.
+    pub found: Range<usize>,
     /// For things that are on or off: which it is.
     pub checked: Option<bool>,
     /// What else can be done with it, for a pointer to press.
@@ -208,6 +213,7 @@ impl Item {
             label: label.into(),
             detail: detail.into(),
             matched: Vec::new(),
+            found: 0..0,
             checked: None,
             buttons: Vec::new(),
             action,
@@ -342,6 +348,30 @@ impl Picker {
             (None, "") => self.title().to_owned(),
             (None, place) => format!("{}  in {place}/", self.title()),
         }
+    }
+
+    /// How many things the list is of: its rows, without those that are
+    /// ways to make another, or to go somewhere else. Nothing, where its
+    /// rows are not things to be counted: the answers to a question.
+    pub fn count(&self) -> Option<usize> {
+        if self.kind == PickerKind::Confirm {
+            return None;
+        }
+        let thing = |item: &&Item| match &item.action {
+            Action::Create { .. }
+            | Action::NewNoteHere
+            | Action::NewFolder
+            | Action::OpenPicker(_)
+            | Action::AskVault { .. }
+            | Action::BrowseVault
+            | Action::AcceptWord(_)
+            | Action::Back => false,
+            // (The way back up out of a folder; a label yet to be made.)
+            Action::Browse(_) => item.label != "..",
+            Action::ToggleLabel(_) => item.checked.is_some(),
+            _ => true,
+        };
+        Some(self.items.iter().filter(thing).count())
     }
 
     /// What can be done here beyond choosing a row, to say under the list.
@@ -566,6 +596,39 @@ fn match_word(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_counts_what_it_is_of_and_not_the_ways_to_make_more() {
+        let open = |path: &str| Action::Open {
+            path: path.to_owned(),
+            at: None,
+        };
+        let rows = vec![
+            Item::new("New note", "", Action::NewNoteHere),
+            Item::new("New folder", "", Action::NewFolder),
+            Item::new("Trash", "", Action::OpenPicker(PickerKind::Trash)),
+            Item::new("..", "", Action::Browse(String::new())),
+            Item::new("work/", "", Action::Browse("work".to_owned())),
+            Item::new("a.md", "", open("a.md")),
+            Item::new("b.md", "", open("b.md")),
+        ];
+        assert_eq!(Picker::new(PickerKind::Manage, rows).count(), Some(3));
+        // A note that could be made is not one that is there.
+        let mut notes = Picker::new(PickerKind::Notes, vec![Item::new("a.md", "", open("a.md"))]);
+        notes.query = "zzz".to_owned();
+        notes.refilter();
+        assert_eq!(notes.items.len(), 1, "the way to make it");
+        assert_eq!(notes.count(), Some(0));
+        // Nor is a label that could be.
+        let labels = vec![
+            Item::new("work", "", Action::ToggleLabel("work".to_owned())).checked(true),
+            Item::new("New label: x", "", Action::ToggleLabel("x".to_owned())),
+        ];
+        assert_eq!(Picker::new(PickerKind::Labels, labels).count(), Some(1));
+        // The answers to a question are not counted at all.
+        let asked = vec![Item::new("Keep it", "", Action::Back)];
+        assert_eq!(Picker::new(PickerKind::Confirm, asked).count(), None);
+    }
 
     fn rank(query: &str, candidates: &[&str]) -> Vec<String> {
         let mut scored: Vec<(i32, &str)> = candidates
