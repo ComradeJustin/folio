@@ -376,9 +376,15 @@ pub struct Workspace {
     /// that back.
     corrected: Option<Corrected>,
     /// The folder that the page of all notes is showing, and whether that
-    /// page is where a note is being moved from.
+    /// page is where what is being done to a note was asked for.
     browsing: String,
     from_page: bool,
+    /// How that page was when it was left to do something: what was typed
+    /// there, and which row was chosen (what it said, and where it was).
+    page_left: Option<(String, Option<String>, usize)>,
+    /// The note whose labels are being set from that page, and the labels
+    /// it has: nothing, when it is the note being shown.
+    labelling: Option<(String, Vec<String>)>,
     /// The folder a note about to be named is to go in.
     new_in: Option<String>,
     /// When to try next to find the vault's daemon again, while it is gone.
@@ -396,8 +402,10 @@ pub struct Workspace {
     /// Whether the list that is up was come to from the page of settings,
     /// to go back to it.
     from_settings: bool,
-    /// The row of the page of settings that was last chosen.
-    settings_at: usize,
+    /// The setting that was last chosen in the list of them, and what has
+    /// been typed there to find one by.
+    settings_at: Option<What>,
+    settings_query: String,
     /// Whether the window is over the whole screen.
     fullscreen: bool,
     /// The theme whose colours are being shown: the one chosen, or the one
@@ -449,6 +457,8 @@ impl Workspace {
             corrected: None,
             browsing: String::new(),
             from_page: false,
+            page_left: None,
+            labelling: None,
             new_in: None,
             retry: None,
             talk: None,
@@ -457,7 +467,8 @@ impl Workspace {
             registry: None,
             vault_changed: false,
             from_settings: false,
-            settings_at: 0,
+            settings_at: None,
+            settings_query: String::new(),
             fullscreen: false,
             theme_shown: String::new(),
             browsed: channel(),
@@ -545,13 +556,8 @@ impl Workspace {
         self.speller();
         self.ask_check();
         self.show_theme();
-        let mut tabs: Vec<String> = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
-        // The page of settings is shown as a tab of its own, after the notes.
-        let mut active = self.active;
-        if matches!(self.overlay, Overlay::Settings(_)) {
-            tabs.push("Settings".to_owned());
-            active = tabs.len() - 1;
-        }
+        let tabs: Vec<String> = self.tabs.iter().map(|tab| tab_label(&tab.path)).collect();
+        let active = self.active;
         let connected = self.session.is_connected();
         let tab = &mut self.tabs[self.active];
         let others = marked(tab);
@@ -752,7 +758,12 @@ impl Workspace {
                 self.picker_changed();
             }
             Overlay::Input(input) => input.text.extend(clean()),
-            Overlay::Menu(_) | Overlay::Settings(_) => {}
+            Overlay::Settings(_) => {
+                self.settings_query.extend(clean());
+                self.settings_at = None;
+                self.overlay = Overlay::Settings(self.settings_page());
+            }
+            Overlay::Menu(_) => {}
             Overlay::None => {
                 self.tab_mut().editor.insert_text(text);
                 self.after_editor(None);
@@ -785,11 +796,98 @@ impl Workspace {
         };
         let back = self.from_settings
             && matches!(&self.overlay, Overlay::Picker(picker) if of_settings(picker.kind));
+        // And a step of something asked for on the page of notes goes back
+        // to that page, as it was.
+        let of_page = match &self.overlay {
+            Overlay::Picker(picker) => match picker.kind {
+                PickerKind::Confirm | PickerKind::Folders | PickerKind::Trash => true,
+                PickerKind::Presets => self.new_in.is_some(),
+                PickerKind::Labels => self.labelling.is_some(),
+                _ => false,
+            },
+            Overlay::Input(input) => {
+                !matches!(input.purpose, Purpose::Capture | Purpose::Vault { .. })
+            }
+            _ => false,
+        };
+        let to_page = self.from_page && of_page;
+        if matches!(&self.overlay, Overlay::Picker(picker) if picker.kind == PickerKind::Manage) {
+            self.from_page = false;
+        }
         self.overlay = Overlay::None;
         self.from_settings = false;
         if back {
             self.open_settings();
+        } else if to_page {
+            self.open_picker(PickerKind::Manage);
         }
+    }
+
+    /// Ask what a note should be called: its path, to be changed.
+    fn ask_rename(&mut self, path: String) {
+        self.overlay = Overlay::Input(InputBox {
+            title: format!("Rename {path}"),
+            text: path.clone(),
+            purpose: Purpose::Rename { path },
+        });
+    }
+
+    /// Ask whether a note should really be deleted.
+    fn ask_delete(&mut self, path: String) {
+        let ask = vec![
+            Item::new(
+                format!("Delete {path}"),
+                "it is kept in the vault's trash",
+                Action::ConfirmDelete { path },
+            ),
+            Item::new("Keep it", "", Action::Back),
+        ];
+        let mut confirm = Picker::new(PickerKind::Confirm, ask);
+        // The harmless answer is the one a stray Enter gives.
+        confirm.selected = 1;
+        self.overlay = Overlay::Picker(confirm);
+    }
+
+    /// Put a label on a note, or take it off: the note being shown, or the
+    /// one whose labels are being set from the page of notes, which need
+    /// not be open here.
+    fn toggle_label(&mut self, label: &str) -> anyhow::Result<LabelChange> {
+        let path = self.labelling.as_ref().map(|(path, _)| path.clone());
+        let open = match &path {
+            None => Some(self.active),
+            Some(path) => self.tabs.iter().position(|tab| tab.path == *path),
+        };
+        let (change, labels) = match (open, &path) {
+            // Open here: through its editor, so that what is on screen
+            // stays true and the change can be undone.
+            (Some(index), _) => {
+                let tab = &mut self.tabs[index];
+                let change = tab.editor.toggle_label(label);
+                for update in tab.editor.take_updates() {
+                    tab.note.push_update(update);
+                }
+                if tab.editor.take_needs_sync() {
+                    tab.note.request_sync();
+                }
+                (change, tab.editor.labels())
+            }
+            (None, Some(path)) => {
+                let note = self.session.open_id(self.note_id(path)?)?;
+                let mut editor = Editor::new(note.doc(), &self.options.actor, self.options.keymap);
+                let change = editor.toggle_label(label);
+                for update in editor.take_updates() {
+                    note.push_update(update);
+                }
+                let labels = editor.labels();
+                self.session.close(note);
+                (change, labels)
+            }
+            (None, None) => unreachable!("the note being shown is open"),
+        };
+        if let Some((_, mine)) = &mut self.labelling {
+            *mine = labels;
+        }
+        Ok(change)
     }
 
     /// The mouse, dragged with its button down from one place in the text
@@ -2129,6 +2227,7 @@ impl Workspace {
     pub fn drop_file(&mut self, file: &Path) {
         self.pump();
         self.overlay = Overlay::None;
+        self.from_page = false;
         let root = self.session.root().to_path_buf();
         // A folder is a vault to open, once it has been said that it is
         // meant: a folder that is not one yet has folio's own put in it.
@@ -2140,7 +2239,7 @@ impl Workspace {
                     file.display().to_string(),
                     Action::OpenVault(file.to_path_buf()),
                 ),
-                Item::new("Stay here", "", Action::Run(Command::ClearHighlight)),
+                Item::new("Stay here", "", Action::Back),
             ];
             self.overlay = Overlay::Picker(Picker::new(PickerKind::Confirm, ask));
             return;
@@ -2486,8 +2585,10 @@ impl Workspace {
     }
 
     fn run(&mut self, command: Command) -> Flow {
-        // (A list that a command opens was not come to from the settings.)
+        // (A list that a command opens was not come to from the settings,
+        // nor from the page of notes.)
         self.from_settings = false;
+        self.from_page = false;
         match command {
             Command::Quit => return Flow::Quit,
             Command::CloseTab => return self.close_tab(),
@@ -2612,10 +2713,9 @@ impl Workspace {
                 }
                 None => self.message("No agent running"),
             },
-            Command::MoveNote => {
-                self.from_page = false;
-                self.choose_folder(self.tab().path.clone());
-            }
+            Command::MoveNote => self.choose_folder(self.tab().path.clone()),
+            Command::RenameNote => self.ask_rename(self.tab().path.clone()),
+            Command::DeleteNote => self.ask_delete(self.tab().path.clone()),
             Command::ToggleChecking => {
                 self.settings.checking = !self.settings.checking;
                 self.save_settings();
@@ -2727,16 +2827,28 @@ impl Workspace {
                 });
             }
             Command::FindNote => self.open_picker(PickerKind::Notes),
-            Command::ManageNotes => self.open_picker(PickerKind::Manage),
+            Command::ManageNotes => {
+                self.page_left = None;
+                self.open_picker(PickerKind::Manage);
+            }
             Command::NewNote => {
                 self.new_in = None;
                 self.open_picker(PickerKind::Presets);
             }
-            Command::Settings => self.open_settings(),
+            Command::Settings => {
+                self.settings_query.clear();
+                self.open_settings();
+            }
             Command::ToggleFullscreen => self.fullscreen = !self.fullscreen,
             Command::SearchNotes => self.open_picker(PickerKind::Search),
             Command::Outline => self.open_picker(PickerKind::Outline),
-            Command::Labels => self.open_picker(PickerKind::Labels),
+            Command::Labels => {
+                self.labelling = None;
+                match self.tab().path.ends_with(".typ") {
+                    true => self.message("A Typst note has no labels"),
+                    false => self.open_picker(PickerKind::Labels),
+                }
+            }
             Command::Backlinks => self.open_picker(PickerKind::Backlinks),
             Command::AllCommands => self.open_picker(PickerKind::Commands),
         }
@@ -3131,7 +3243,7 @@ impl Workspace {
             return Flow::Continue;
         };
         match (press.key, press.ctrl) {
-            (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.overlay = Overlay::None,
+            (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.leave_overlay(),
             (Key::Enter, _) => {
                 let Overlay::Input(input) = std::mem::replace(&mut self.overlay, Overlay::None)
                 else {
@@ -3346,6 +3458,29 @@ impl Workspace {
         if kind == PickerKind::Manage {
             picker.place = self.browsing.clone();
             self.from_page = true;
+            // Come back to from something done there, it is as it was left:
+            // what was typed, and the row that was chosen. If that row has
+            // gone (the note was deleted, or is somewhere else now), what
+            // was typed to find it has done its work, and the folder is
+            // shown, at the row where it was.
+            if let Some((query, at, index)) = self.page_left.take() {
+                let searched = !query.is_empty();
+                picker.query = query;
+                picker.refilter();
+                let same = |item: &Item| Some(&item.label) == at.as_ref();
+                match picker.items.iter().position(same) {
+                    Some(found) => picker.selected = found,
+                    None => {
+                        picker.query.clear();
+                        picker.refilter();
+                        let last = picker.items.len().saturating_sub(1);
+                        picker.selected = if searched { 0 } else { index.min(last) };
+                    }
+                }
+            }
+        }
+        if let (PickerKind::Labels, Some((path, _))) = (kind, &self.labelling) {
+            picker.named = Some(format!("Labels on {path}"));
         }
         self.overlay = Overlay::Picker(picker);
     }
@@ -3353,7 +3488,10 @@ impl Workspace {
     /// Every label in the vault, those on the current note first and ticked,
     /// then the most used.
     fn label_items(&self) -> anyhow::Result<Vec<Item>> {
-        let mine = self.tab().editor.labels();
+        let mine = match &self.labelling {
+            Some((_, labels)) => labels.clone(),
+            None => self.tab().editor.labels(),
+        };
         let on_note = |label: &str| {
             mine.iter()
                 .any(|own| own.to_lowercase() == label.to_lowercase())
@@ -3455,9 +3593,12 @@ impl Workspace {
             (Key::Delete, _) if picker.kind == PickerKind::Vaults => {
                 return self.press_button("forget");
             }
-            (Key::Delete, _) => return self.press_button("delete"),
+            // What is done to a row has the letter it has in the Space menu,
+            // for the note being shown: `r`, `m`, `l`, `d`.
+            (Key::Delete, _) | (Key::Char('d'), true) => return self.press_button("delete"),
             (Key::Char('r'), true) => return self.press_button("rename"),
-            (Key::Char('t'), true) => return self.press_button("move"),
+            (Key::Char('m' | 't'), true) => return self.press_button("move"),
+            (Key::Char('l'), true) => return self.press_button("labels"),
             (Key::Char('e'), true) => return self.press_button("edit"),
             (Key::Up, _) | (Key::Char('p' | 'k'), true) => picker.move_selection(-1),
             (Key::Tab, _) if press.shift => picker.move_selection(-1),
@@ -3653,6 +3794,16 @@ impl Workspace {
     /// Do what choosing something in a list does. `picker` is the list it
     /// was chosen in, which some choices put back up.
     fn act(&mut self, action: Action, mut picker: Picker) -> Flow {
+        // How the page of notes was, to come back to it as it was. (Going
+        // to another folder is not coming back.)
+        if picker.kind == PickerKind::Manage {
+            let at = picker.items.get(picker.selected);
+            let at = at.map(|item| item.label.clone());
+            self.page_left = match action {
+                Action::Browse(_) => None,
+                _ => Some((picker.query.clone(), at, picker.selected)),
+            };
+        }
         match action {
             Action::Run(command) => return self.run(command),
             Action::Create { path } => {
@@ -3680,19 +3831,46 @@ impl Workspace {
                 self.after_editor(None);
             }
             Action::ToggleLabel(label) => {
-                let change = self.tab_mut().editor.toggle_label(&label);
-                self.after_editor(None);
-                if change == LabelChange::WrittenInline {
-                    self.message(format!("#{label} is written in the text; remove it there"));
+                match self.toggle_label(&label) {
+                    Ok(LabelChange::WrittenInline) => {
+                        self.message(format!("#{label} is written in the text; remove it there"))
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.message(format!("{e:#}")),
                 }
                 // Labels are often set several at a time: stay open, showing
-                // the note's labels as they now are.
+                // the note's labels as they now are, with the one that was
+                // chosen still the one chosen wherever it now is in them.
                 if let Ok(items) = self.label_items() {
                     picker.query.clear();
                     picker.replace_source(items);
+                    let same = |item: &Item| item.label.eq_ignore_ascii_case(&label);
+                    if let Some(at) = picker.items.iter().position(same) {
+                        picker.selected = at;
+                    }
                     self.overlay = Overlay::Picker(picker);
                 }
             }
+            Action::LabelNote { path } => {
+                if path.ends_with(".typ") {
+                    self.back_to_page();
+                    return self.say("A Typst note has no labels".to_owned());
+                }
+                // The labels it has: as its text now is, if it is open
+                // here, and otherwise as the vault last read it.
+                let open = self.tabs.iter().find(|tab| tab.path == path);
+                let labels = match open {
+                    Some(tab) => tab.editor.labels(),
+                    None => {
+                        let notes = self.session.overview().unwrap_or_default();
+                        let found = notes.into_iter().find(|note| note.path.as_str() == path);
+                        found.map_or(Vec::new(), |note| note.labels)
+                    }
+                };
+                self.labelling = Some((path, labels));
+                self.open_picker(PickerKind::Labels);
+            }
+            Action::Back => self.back_to_page(),
             Action::OpenPicker(kind) => self.open_picker(kind),
             Action::BrowseVault => {
                 // The dialog is the system's, and is waited for off to one
@@ -3778,30 +3956,11 @@ impl Workspace {
                     }
                 }
             }
-            Action::RenameNote { path } => {
-                self.overlay = Overlay::Input(InputBox {
-                    title: format!("Move {path} to"),
-                    text: path.clone(),
-                    purpose: Purpose::Rename { path },
-                });
-            }
-            Action::DeleteNote { path } => {
-                let ask = vec![
-                    Item::new(
-                        format!("Delete {path}"),
-                        "it is kept in the vault's trash",
-                        Action::ConfirmDelete { path },
-                    ),
-                    Item::new("Keep it", "", Action::OpenPicker(PickerKind::Manage)),
-                ];
-                let mut confirm = Picker::new(PickerKind::Confirm, ask);
-                // The harmless answer is the one a stray Enter gives.
-                confirm.selected = 1;
-                self.overlay = Overlay::Picker(confirm);
-            }
+            Action::RenameNote { path } => self.ask_rename(path),
+            Action::DeleteNote { path } => self.ask_delete(path),
             Action::ConfirmDelete { path } => {
                 self.delete_note(&path);
-                self.open_picker(PickerKind::Manage);
+                self.back_to_page();
             }
             Action::SetFont(name) => {
                 self.settings.font = name;
@@ -3829,7 +3988,7 @@ impl Workspace {
             }
             Action::RenameFolder { path } => {
                 self.overlay = Overlay::Input(InputBox {
-                    title: format!("Move the folder {path} to"),
+                    title: format!("Rename the folder {path}"),
                     text: path.clone(),
                     purpose: Purpose::RenameFolder { path },
                 });
@@ -3852,7 +4011,7 @@ impl Workspace {
                 };
                 let ask = vec![
                     Item::new(what, kept, Action::ConfirmDeleteFolder { path }),
-                    Item::new("Keep it", "", Action::OpenPicker(PickerKind::Manage)),
+                    Item::new("Keep it", "", Action::Back),
                 ];
                 let mut confirm = Picker::new(PickerKind::Confirm, ask);
                 confirm.selected = 1;
@@ -3860,7 +4019,7 @@ impl Workspace {
             }
             Action::ConfirmDeleteFolder { path } => {
                 self.delete_folder(&path);
-                self.open_picker(PickerKind::Manage);
+                self.back_to_page();
             }
             Action::MoveNote { path } => self.choose_folder(path),
             Action::MoveTo { path, folder } => {
@@ -4044,6 +4203,7 @@ impl Workspace {
     fn browse_up(&mut self) -> Flow {
         if !self.browsing.is_empty() {
             self.browsing = folders::parent(&self.browsing).to_owned();
+            self.page_left = None;
             self.open_picker(PickerKind::Manage);
         }
         Flow::Continue
@@ -4081,6 +4241,7 @@ impl Workspace {
             Ok(folder) => {
                 self.message(format!("Made the folder {folder}"));
                 self.browsing = folder;
+                self.page_left = None;
                 self.open_picker(PickerKind::Manage);
             }
             Err(why) => self.message(format!("Could not make that folder: {why}")),
@@ -4166,11 +4327,18 @@ impl Workspace {
                 path: path.clone(),
                 at: None,
             };
-            Item::new(name, labels.join(" "), open)
+            // What can be done to a note, in the order it is done in the
+            // Space menu for the note being shown. (A Typst note has no
+            // labels: a `#word` in it is code.)
+            let item = Item::new(name, labels.join(" "), open)
                 .when(when)
                 .button("rename", Action::RenameNote { path: path.clone() })
-                .button("move", Action::MoveNote { path: path.clone() })
-                .button("delete", Action::DeleteNote { path })
+                .button("move", Action::MoveNote { path: path.clone() });
+            let item = match path.ends_with(".typ") {
+                true => item,
+                false => item.button("labels", Action::LabelNote { path: path.clone() }),
+            };
+            item.button("delete", Action::DeleteNote { path })
         };
         // Those in this folder, by their names; and all of them by their
         // paths, to be found from anywhere.
@@ -4345,12 +4513,34 @@ impl Workspace {
                 }],
             },
         ];
+        // What has been typed narrows them down: to the settings whose
+        // names it finds, as it finds notes and commands by theirs, and to
+        // those of a section it names, or that say it of themselves.
+        let mut sections = sections;
+        let query = self.settings_query.trim();
+        if !query.is_empty() {
+            let wanted = query.to_lowercase();
+            for section in &mut sections {
+                let named = section.title.to_lowercase().contains(&wanted);
+                section.rows.retain(|row| {
+                    named
+                        || crate::picker::fuzzy(query, row.name).is_some()
+                        || row.about.to_lowercase().contains(&wanted)
+                });
+            }
+            sections.retain(|section| !section.rows.is_empty());
+        }
         let mut page = SettingsPage {
             vault: vaults::name(root),
+            query: self.settings_query.clone(),
             sections,
             selected: 0,
         };
-        page.selected = self.settings_at.min(page.len().saturating_sub(1));
+        // The one that was chosen still is, if it is still listed.
+        let chosen = page
+            .rows()
+            .position(|row| Some(row.what) == self.settings_at);
+        page.selected = chosen.unwrap_or(0);
         page
     }
 
@@ -4361,26 +4551,24 @@ impl Workspace {
         self.overlay = Overlay::Settings(self.settings_page());
     }
 
+    /// A key while the settings are up. They are a list like the others:
+    /// what is typed narrows them down, Up and Down (or Tab, or Ctrl-N and
+    /// Ctrl-P) go from one to the next, Enter does what the chosen one
+    /// does, and Esc puts the list away. Left and Right change the one
+    /// chosen where it stands: a switch off or on, a number down or up, a
+    /// name to the one before or after.
     fn settings_key(&mut self, press: KeyPress) -> Flow {
         let Overlay::Settings(page) = &mut self.overlay else {
             return Flow::Continue;
         };
+        let typed_before = self.settings_query.len();
+        let mut typed = false;
         let change = match (press.key, press.ctrl) {
-            (Key::Esc, _) | (Key::Char('[' | 'c'), true) | (Key::Char('q'), false) => {
+            (Key::Esc, _) | (Key::Char('[' | 'c'), true) => {
                 self.overlay = Overlay::None;
                 return Flow::Continue;
             }
-            // The page is the last of the tabs: the one after it is the
-            // first note, and the one before it the last.
-            (Key::Tab, true) => {
-                self.overlay = Overlay::None;
-                self.active = match press.shift {
-                    true => self.tabs.len() - 1,
-                    false => 0,
-                };
-                return Flow::Continue;
-            }
-            (Key::Up, _) | (Key::Char('k'), false) | (Key::Char('p'), true) => {
+            (Key::Up, _) | (Key::Char('p' | 'k'), true) => {
                 page.move_selection(-1);
                 None
             }
@@ -4388,33 +4576,62 @@ impl Workspace {
                 page.move_selection(-1);
                 None
             }
-            (Key::Down | Key::Tab, _) | (Key::Char('j'), false) | (Key::Char('n'), true) => {
+            (Key::Down | Key::Tab, _) | (Key::Char('n' | 'j'), true) => {
                 page.move_selection(1);
                 None
             }
-            (Key::Home, _) | (Key::Char('g'), false) => {
+            (Key::Home, _) => {
                 page.move_selection(isize::MIN / 2);
                 None
             }
-            (Key::End, _) | (Key::Char('G'), false) => {
+            (Key::End, _) => {
                 page.move_selection(isize::MAX / 2);
                 None
             }
-            (Key::PageUp, _) | (Key::Char('{'), false) => {
+            (Key::PageUp, _) => {
                 page.move_section(false);
                 None
             }
-            (Key::PageDown, _) | (Key::Char('}'), false) => {
+            (Key::PageDown, _) => {
                 page.move_section(true);
                 None
             }
-            (Key::Left, _) | (Key::Char('h' | '-'), false) => Some(Change::Step(-1)),
-            (Key::Right, _) | (Key::Char('l' | '+' | '='), false) => Some(Change::Step(1)),
-            (Key::Enter, _) | (Key::Char(' '), false) => Some(Change::Press),
+            (Key::Left, _) => Some(Change::Step(-1)),
+            (Key::Right, _) => Some(Change::Step(1)),
+            (Key::Enter, _) => Some(Change::Press),
+            (Key::Backspace, _) | (Key::Char('h'), true) => {
+                self.settings_query.pop();
+                typed = true;
+                None
+            }
+            (Key::Char('u'), true) => {
+                self.settings_query.clear();
+                typed = true;
+                None
+            }
+            (Key::Char('w'), true) => {
+                let kept = folio_editor::before_last_word(&self.settings_query);
+                self.settings_query.truncate(kept);
+                typed = true;
+                None
+            }
+            (Key::Char(c), false) if !press.alt => {
+                self.settings_query.push(c);
+                typed = true;
+                None
+            }
             _ => None,
         };
-        self.settings_at = page.selected;
-        match (change, page.row().map(|row| row.what)) {
+        // What is typed finds settings afresh, the first of them chosen.
+        if typed {
+            if self.settings_query.len() != typed_before {
+                self.settings_at = None;
+                self.overlay = Overlay::Settings(self.settings_page());
+            }
+            return Flow::Continue;
+        }
+        self.settings_at = page.row().map(|row| row.what);
+        match (change, self.settings_at) {
             (Some(change), Some(what)) => self.change_setting(what, change),
             _ => Flow::Continue,
         }
@@ -4440,7 +4657,7 @@ impl Workspace {
         };
         let what = clicked.what;
         page.selected = row;
-        self.settings_at = row;
+        self.settings_at = Some(what);
         match change {
             Some(change) => self.change_setting(what, change),
             None => Flow::Continue,
@@ -4453,7 +4670,7 @@ impl Workspace {
             && row < page.len()
         {
             page.selected = row;
-            self.settings_at = row;
+            self.settings_at = page.row().map(|row| row.what);
         }
     }
 
@@ -4461,7 +4678,7 @@ impl Workspace {
     pub fn settings_scroll(&mut self, rows: isize) {
         if let Overlay::Settings(page) = &mut self.overlay {
             page.move_selection(rows);
-            self.settings_at = page.selected;
+            self.settings_at = page.row().map(|row| row.what);
         }
     }
 

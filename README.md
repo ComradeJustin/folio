@@ -113,11 +113,11 @@ the menu rather than said beside everything it could be pressed on.
 |---|---|
 | Find or create a note | `Space f` or Ctrl-P, type a few letters, Enter |
 | New note from a preset | `Space n n`: choose what it starts from, then name it |
-| All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-T) or delete (Delete); Right goes into a folder, Left back out; typing finds a note anywhere |
-| Move this note | `Space n m`: choose the folder it goes in |
+| All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-M), label (Ctrl-L) or delete (Del); Right goes into a folder, Left back out; typing finds a note anywhere |
+| This note | `Space n`, then `r` rename, `m` move, `l` labels, `d` delete: the letters that, with Ctrl, do the same to any note in the list above |
 | Another vault | `Space v`: the vaults there are; open another, or make one |
 | What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
-| Settings | `Space ,`: a page of everything that can be switched or chosen. `j` `k` go from row to row, Enter or Space changes one, `h` `l` go to what is before or after, Esc leaves |
+| Settings | `Space ,`, or the gear: a list of everything that can be switched or chosen. Type to find one, Up and Down choose, Enter changes it, Left and Right go to what is before or after, Esc leaves |
 | Full screen | F11, or `Space w f` |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
@@ -439,8 +439,8 @@ C family, shell, SQL, Lua, Ruby, and JSON, TOML and YAML.
   Solarized (each dark and light), Nord, Dracula, One Dark, Tokyo Night,
   Catppuccin (Mocha and Latte), Monokai, Rosé Pine, Everforest, Kanagawa,
   and GitHub (dark and light). In the list of them, the one being looked
-  at is shown at once, before it is chosen; on the settings page `h` and
-  `l` go through them without the list. A file in `.folio/themes` adds
+  at is shown at once, before it is chosen; in the settings, Left and
+  Right go through them without the list. A file in `.folio/themes` adds
   one: `paper.json` there is the theme `paper`. It says which of those
   that come it starts from (`"base": "nord"`) and the colours that differ,
   such as `{ "base": "light", "background": "#fbf7ee" }`.
@@ -498,7 +498,12 @@ as soon as there is somewhere to put one, and narrow as you type.
 **Text is sharp, and names have pictures.** Every character is a whole
 number of pixels wide, at any text size and any scaling of the display: the
 size asked for is taken to the nearest at which that is so, since letters
-set between pixels look soft. Where a Nerd Font is installed (any typeface
+set between pixels look soft. The soft edges of letters are mixed with
+what is behind them in the way that suits the theme: a dark theme as
+light is mixed, a light theme as colours are (the way browsers do it), so
+that dark letters on a light ground are as full as light ones on a dark
+ground, and not thin and grey. What can be pressed has rounded corners:
+the buttons, the switches, the boxes of lists, the labels. Where a Nerd Font is installed (any typeface
 with "Nerd Font" in its name), commands, notes, folders and the rest have a
 small picture beside their names in the Space menu, in lists and in the side
 panel; where none is, they have their names alone.
@@ -522,8 +527,11 @@ vault by its path. From there:
   New folder" makes a folder in it, which can be several deep at once
   (`projects/2026/q3`).
 - A note is renamed where it is or moved by giving it another path
-  (Ctrl-R), or put in a folder chosen from a list (Ctrl-T; `Space n m` does
-  the same for the note being shown).
+  (Ctrl-R), or put in a folder chosen from a list (Ctrl-M); and its labels
+  are put on it and taken off it from a list of the labels there are
+  (Ctrl-L), without the note being opened. The row that is chosen shows
+  these as buttons too, and the line under the list says the keys for
+  what can be done to that row.
 - A folder is renamed or moved the same way, and takes with it every note
   in it, the folders in it, and anything else that is there.
 - Deleting asks first, and the question is answered rather than searched:
@@ -533,6 +541,18 @@ vault by its path. From there:
   deleted, and the folder itself goes if nothing else is left in it.
   Deleting the only note that is open, the inbox included, leaves a new
   inbox to write in.
+
+**What is done to a note is done one way.** Renaming, moving, labelling
+and deleting are the same four things wherever they are asked for, by the
+same letters: `r`, `m`, `l` and `d`. In the Space menu's Note group they
+are done to the note being shown (`Space n r`, and so on); in the list of
+all notes, with Ctrl, to the note that is chosen there. Each asks the same
+question the same way, and each goes back to where it was asked from when
+it is done or given up with Esc: to the note, or to the list as it was
+left, with what was typed there and the same row chosen. (If the row has
+gone, because the note was deleted or is somewhere else now, the list
+shows its folder again.) In a list of labels, the label that was just
+chosen stays the one chosen, so that Enter again puts it back as it was.
 
 Pictures stay in view through all of this: when a note moves, or a folder
 with pictures in it does, the paths written in the notes that show them are
@@ -549,21 +569,27 @@ it is over. The pointer shows what a press would do: a text cursor over the
 note, a hand over what can be clicked, arrows on the window's edges. Tabs can be clicked, and `Menu` at the end of the status line
 opens the quick actions without a key.
 
-**Settings have a page of their own**, `Space ,`, shown in place of the note
-and as a tab after the notes' tabs. It is in sections (Appearance, Window,
-Writing, Code, Agent, Vault), a row to a setting, with what the setting is
-now at the row's right-hand end: a switch, one of a few choices, a number,
-or a name. `j` and `k` (or the arrows, or the wheel) go from row to row,
-and `{` and `}` from section to section. Enter or Space puts a switch over,
-goes on to the next of a few choices, or lists what a name could be (the
-themes, the typefaces, the presets, the agents), and the page comes back
-when one is chosen or none is. `h` and `l` put a switch off or on, make a
-number smaller or larger, and go to the theme, typeface or preset before
-or after without the list. The row that is chosen says what it does.
-Everything on the page can be clicked, each part of a control by itself.
-Esc or `q` puts the page away.
+**Settings are a list like the others**, `Space ,`: a box over the note
+with a line to type in, as the lists of notes and of commands are, and the
+same keys. What is typed narrows the settings down, by their names, by the
+section they are in, or by what they say of themselves (`spell`, `code`,
+`size`). Up and Down (or Tab, or Ctrl-N and Ctrl-P) go from one to the
+next, Enter does what the chosen one does, and Esc puts the list away. A
+gear at the end of the status line, beside the menu, opens it for a
+pointer, and so does the gear in the side panel.
 
-On it: the theme; the typeface the note is set in (any installed one whose
+The rows are in sections (Appearance, Window, Writing, Code, Agent,
+Vault), each with what the setting is now at its right-hand end: a switch,
+one of a few choices, a number, or a name. Enter puts a switch over, goes
+on to the next of a few choices, or lists what a name could be (the
+themes, the typefaces, the presets, the agents), and the settings come
+back as they were left when one is chosen or none is. Left and Right
+change the chosen row where it stands: a switch off or on, a number
+smaller or larger, a theme, typeface or preset to the one before or after.
+The row that is chosen says what it does. Everything can be clicked, each
+part of a control by itself.
+
+In it: the theme; the typeface the note is set in (any installed one whose
 characters are all one width) and the size of its text, which the line
 numbers follow; line numbers; the rendered view; smooth scrolling; the
 whole screen; the side panel and the Typst preview; spell check, spelling

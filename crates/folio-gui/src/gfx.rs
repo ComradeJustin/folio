@@ -6,8 +6,8 @@ use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
 use anyhow::{Context, anyhow};
 use glyphon::{
-    Cache, FontSystem, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
-    Viewport,
+    Cache, ColorMode, FontSystem, Resolution, SwashCache, TextArea, TextAtlas, TextBounds,
+    TextRenderer, Viewport,
 };
 
 use folio_typst::Picture;
@@ -57,25 +57,49 @@ impl Gpu {
 struct Vertex {
     position: [f32; 2],
     color: [f32; 4],
+    /// Where in its rectangle this is, in pixels from the middle of it;
+    /// half the rectangle's size; and how round its corners are.
+    local: [f32; 2],
+    half: [f32; 2],
+    radius: f32,
 }
 
+/// Rectangles, with corners that may be rounded: each pixel is as opaque as
+/// it is far inside the shape, so that a curve has a smooth edge.
 const QUAD_SHADER: &str = r#"
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) local: vec2<f32>,
+    @location(2) half: vec2<f32>,
+    @location(3) radius: f32,
 };
 
 @vertex
-fn vs_main(@location(0) position: vec2<f32>, @location(1) color: vec4<f32>) -> VertexOutput {
+fn vs_main(
+    @location(0) position: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) local: vec2<f32>,
+    @location(3) half: vec2<f32>,
+    @location(4) radius: f32,
+) -> VertexOutput {
     var out: VertexOutput;
     out.position = vec4<f32>(position, 0.0, 1.0);
     out.color = color;
+    out.local = local;
+    out.half = half;
+    out.radius = radius;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return in.color;
+    let radius = min(in.radius, min(in.half.x, in.half.y));
+    let corner = abs(in.local) - in.half + vec2<f32>(radius, radius);
+    let outside = length(max(corner, vec2<f32>(0.0, 0.0)));
+    let inside = min(max(corner.x, corner.y), 0.0);
+    let covered = clamp(0.5 - (outside + inside - radius), 0.0, 1.0);
+    return vec4<f32>(in.color.rgb, in.color.a * covered);
 }
 "#;
 
@@ -121,7 +145,7 @@ struct Held {
 
 /// Draws scenes into targets of one texture format.
 pub struct Painter {
-    format: wgpu::TextureFormat,
+    pub format: wgpu::TextureFormat,
     quad_pipeline: wgpu::RenderPipeline,
     quad_buffer: wgpu::Buffer,
     /// How many vertices `quad_buffer` holds.
@@ -155,7 +179,9 @@ impl Painter {
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x2, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32
+            ],
         };
         let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("quad pipeline"),
@@ -258,7 +284,14 @@ impl Painter {
 
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
-        let atlas = TextAtlas::new(device, &gpu.queue, &cache, format);
+        // Where the target is not one that turns light into colours itself,
+        // text is blended as colours, the way browsers and most programs
+        // blend it: see [`target_format`].
+        let mode = match format.is_srgb() {
+            true => ColorMode::Accurate,
+            false => ColorMode::Web,
+        };
+        let atlas = TextAtlas::with_color_mode(device, &gpu.queue, &cache, format, mode);
 
         Painter {
             format,
@@ -403,21 +436,34 @@ impl Painter {
         let mut quad_ranges: Vec<Range<u32>> = Vec::with_capacity(scene.layers.len());
         for layer in &scene.layers {
             let start = self.vertices.len() as u32;
-            for quad in layer.quads {
+            let mut rounds = layer.rounds.iter().peekable();
+            for (index, quad) in layer.quads.iter().enumerate() {
                 let color = self.color(quad.color);
                 let left = quad.x / w * 2.0 - 1.0;
                 let right = (quad.x + quad.w) / w * 2.0 - 1.0;
                 let top = 1.0 - quad.y / h * 2.0;
                 let bottom = 1.0 - (quad.y + quad.h) / h * 2.0;
-                for position in [
-                    [left, top],
-                    [right, top],
-                    [left, bottom],
-                    [left, bottom],
-                    [right, top],
-                    [right, bottom],
+                // How round its corners are, if they are.
+                while rounds.next_if(|(at, _)| *at < index).is_some() {}
+                let radius = rounds
+                    .next_if(|(at, _)| *at == index)
+                    .map_or(0.0, |(_, radius)| *radius);
+                let half = [quad.w / 2.0, quad.h / 2.0];
+                for (position, corner) in [
+                    ([left, top], [-1.0, -1.0]),
+                    ([right, top], [1.0, -1.0]),
+                    ([left, bottom], [-1.0, 1.0]),
+                    ([left, bottom], [-1.0, 1.0]),
+                    ([right, top], [1.0, -1.0]),
+                    ([right, bottom], [1.0, 1.0]),
                 ] {
-                    self.vertices.push(Vertex { position, color });
+                    self.vertices.push(Vertex {
+                        position,
+                        color,
+                        local: [corner[0] * half[0], corner[1] * half[1]],
+                        half,
+                        radius,
+                    });
                 }
             }
             quad_ranges.push(start..self.vertices.len() as u32);
@@ -574,8 +620,33 @@ impl Painter {
     }
 }
 
-/// Format of the off-screen target used for screenshots.
-pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The format to draw a frame in, of those a target can have: its usual one
+/// (which holds colours, and is given light to turn into them), or its
+/// plain one (which is given the colours as they are), if it has one.
+///
+/// Which it is decides how the soft edges of letters are mixed with what is
+/// behind them: as light, or as colours. Mixed as light, light letters on a
+/// dark ground come out full and dark letters on a light ground come out
+/// thin and grey, which is why the same text looked well in a dark theme
+/// and weak in a light one. So a light theme is drawn the plain way, as
+/// browsers draw everything, and a dark theme the way it always was.
+pub fn target_format(
+    light: bool,
+    usual: wgpu::TextureFormat,
+    plain: Option<wgpu::TextureFormat>,
+) -> wgpu::TextureFormat {
+    match (light, plain) {
+        (true, Some(plain)) => plain,
+        _ => usual,
+    }
+}
+
+/// The formats of the off-screen target used for screenshots: the usual
+/// one, and the plain one.
+pub const OFFSCREEN_FORMATS: (wgpu::TextureFormat, wgpu::TextureFormat) = (
+    wgpu::TextureFormat::Rgba8UnormSrgb,
+    wgpu::TextureFormat::Rgba8Unorm,
+);
 
 /// Draw one frame off-screen and save it as a PNG.
 pub fn render_to_png(
@@ -597,7 +668,7 @@ pub fn render_to_png(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: OFFSCREEN_FORMAT,
+        format: painter.format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });

@@ -106,6 +106,7 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Options => "\u{f1de}",
         Icon::New => "\u{f067}",
         Icon::Move => "\u{f047}",
+        Icon::Rename => "\u{f040}",
         Icon::Tag => "\u{f02b}",
         Icon::History => "\u{f1da}",
         Icon::Trash => "\u{f1f8}",
@@ -505,6 +506,8 @@ enum FrameGlyph {
     Maximize,
     Restore,
     Close,
+    /// Not one of the window's: the mark of the settings.
+    Gear,
 }
 
 /// Draw the mark of one of the window's buttons: `size` pixels each way,
@@ -536,6 +539,20 @@ fn frame_glyph(glyph: FrameGlyph, size: u32, stroke: u32, ink: Rgba) -> Picture 
             let half = thick * 0.85;
             (x - y).abs() <= half || (x + y - whole).abs() <= half
         }
+        FrameGlyph::Gear => {
+            // A wheel with a hole in the middle and eight teeth round it:
+            // further out where a tooth is, and each tooth as wide as the
+            // gap beside it.
+            let (across, down) = (x - whole / 2.0, y - whole / 2.0);
+            let out = (across * across + down * down).sqrt();
+            let turn = down.atan2(across) / std::f32::consts::TAU * 8.0;
+            let tooth = (turn - turn.floor() - 0.5).abs() < 0.25;
+            let rim = match tooth {
+                true => whole * 0.5,
+                false => whole * 0.37,
+            };
+            out <= rim && out >= whole * 0.17
+        }
     };
     // Each pixel is as opaque as the part of it the mark covers.
     const SAMPLES: u32 = 4;
@@ -560,6 +577,12 @@ fn frame_glyph(glyph: FrameGlyph, size: u32, stroke: u32, ink: Rgba) -> Picture 
         rgba,
         baseline: None,
     }
+}
+
+/// Put a rectangle with rounded corners on a layer, over what is on it.
+fn round_quad(quads: &mut Vec<Quad>, rounds: &mut Vec<(usize, f32)>, quad: Quad, radius: f32) {
+    rounds.push((quads.len(), radius));
+    quads.push(quad);
 }
 
 /// The part of one rectangle that is inside another.
@@ -731,8 +754,16 @@ pub struct Ui {
     font_size: f32,
     advance_em: f32,
     quads: Vec<Quad>,
+    /// Which of those have rounded corners: see [`Layer::rounds`]. Each of
+    /// the three lists of rectangles has such a list beside it.
+    rounds: Vec<(usize, f32)>,
+    float_rounds: Vec<(usize, f32)>,
+    overlay_rounds: Vec<(usize, f32)>,
     /// Typeset pieces of the note, and pages of a preview.
     images: Vec<Image>,
+    /// The marks on the window's own buttons, and the gear that is the way
+    /// into the settings: drawn over the bars they are on.
+    chrome_images: Vec<Image>,
     /// The menu or picker: its rectangles, and its text with positions.
     overlay_quads: Vec<Quad>,
     overlay_images: Vec<Image>,
@@ -854,7 +885,11 @@ impl Ui {
             font_size: 15.0,
             advance_em: ADVANCE_EM,
             quads: Vec::new(),
+            rounds: Vec::new(),
+            float_rounds: Vec::new(),
+            overlay_rounds: Vec::new(),
             images: Vec::new(),
+            chrome_images: Vec::new(),
             overlay_quads: Vec::new(),
             overlay_images: Vec::new(),
             overlay_text: Vec::new(),
@@ -903,6 +938,13 @@ impl Ui {
         self.height = height.max(1) as f32;
         self.scale = scale;
         self.body_key = None;
+    }
+
+    /// Whether the colours are dark on light: such a theme is drawn in
+    /// another way than a dark one (see `gfx::target_format`).
+    pub fn is_light(&self) -> bool {
+        let Rgba(red, green, blue, _) = self.theme.background;
+        (red as u32 * 299 + green as u32 * 587 + blue as u32 * 114) / 1000 > 140
     }
 
     /// Say that the bar across the top is the window's own, with its
@@ -1368,7 +1410,9 @@ impl Ui {
         editor.set_view(self.top_line, rows);
 
         self.quads.clear();
+        self.rounds.clear();
         self.images.clear();
+        self.chrome_images.clear();
         let (left, top) = (self.body_left, self.text_top());
         let visual = matches!(editor.mode(), Mode::Visual | Mode::VisualLine);
 
@@ -1390,6 +1434,7 @@ impl Ui {
         // (The picture of a piece being edited does not float: it has room
         // of its own, made when the text was laid out.)
         self.float_quads.clear();
+        self.float_rounds.clear();
         self.float_images.clear();
         self.float_text.clear();
         let floats = matches!(view.overlay, Overlay::None) && editor.prompt().is_none();
@@ -1454,11 +1499,7 @@ impl Ui {
             editor,
             view.path,
             view.problem,
-            (
-                view.connected,
-                view.agent.is_some_and(|talk| talk.focused),
-                matches!(view.overlay, Overlay::Settings(_)),
-            ),
+            (view.connected, view.agent.is_some_and(|talk| talk.focused)),
             pad,
             status_height,
         );
@@ -1466,11 +1507,12 @@ impl Ui {
         self.layout_agent(fonts, view.agent, status_height);
 
         self.overlay_quads.clear();
+        self.overlay_rounds.clear();
         self.overlay_images.clear();
         self.overlay_text.clear();
         self.overlay_targets.clear();
         self.overlay_frame = None;
-        self.overlay_modal = !matches!(view.overlay, Overlay::Settings(_));
+        self.overlay_modal = true;
         match view.overlay {
             Overlay::None => {}
             Overlay::Menu(menu) => self.layout_menu(fonts, menu, pad, status_height),
@@ -1628,10 +1670,18 @@ impl Ui {
         // the foot of its last.
         let mut spans: Vec<(usize, f32, f32)> = Vec::new();
         for run in self.body.layout_runs() {
+            let end = run.line_top + run.line_height;
             let Some(line) = self.line_of(run.line_i) else {
+                // A row that is not a line of the note goes with the line
+                // it is under: the picture of the piece the cursor is in,
+                // which the view is held to as it is to the cursor's line,
+                // so that a line whose picture is out of sight is not one
+                // the cursor can be left on.
+                if let Some((_, _, foot)) = spans.last_mut() {
+                    *foot = end;
+                }
                 continue;
             };
-            let end = run.line_top + run.line_height;
             match spans.last_mut() {
                 Some((last, _, foot)) if *last == line => *foot = end,
                 _ => spans.push((line, run.line_top, end)),
@@ -2313,13 +2363,18 @@ impl Ui {
                     } else {
                         3.0 * scale
                     };
-                    self.quads.push(Quad {
-                        x: left + x - pad,
-                        y: y + inset,
-                        w: w + 2.0 * pad,
-                        h: h - 2.0 * inset,
-                        color: self.theme.labels[*color as usize % self.theme.labels.len()].1,
-                    });
+                    round_quad(
+                        &mut self.quads,
+                        &mut self.rounds,
+                        Quad {
+                            x: left + x - pad,
+                            y: y + inset,
+                            w: w + 2.0 * pad,
+                            h: h - 2.0 * inset,
+                            color: self.theme.labels[*color as usize % self.theme.labels.len()].1,
+                        },
+                        (4.0 * scale).round(),
+                    );
                 }
             }
             if let (Some(bytes), LineKind::Task { checked }) = (&line.checkbox, line.kind)
@@ -3141,56 +3196,137 @@ impl Ui {
             color: self.theme.status_background,
         });
 
-        // Along the top, what is done most: one click each.
+        // Along the top, what is done most: one click each. Notes are named;
+        // the settings are a gear, which needs no name. Where the panel is
+        // too narrow for the names, pictures do (if there are pictures),
+        // and what still does not fit is left out rather than run over.
         let pictures = icon_font().is_some();
-        let buttons = [
+        let named = [
             (if pictures { "New" } else { "+ New" }, Command::NewNote),
             ("Notes", Command::ManageNotes),
-            ("Settings", Command::Settings),
         ];
-        let tools_top = (top + inner * 0.8).round();
-        let mut text = String::new();
-        let mut spans = Vec::new();
-        let mut across = inner;
-        for (label, command) in buttons {
+        let said = |name: &str, command: Command, bare: bool| {
             let picture = iconed(command.icon());
-            let label = format!("{picture}{label}");
-            let start = text.len();
-            text.push_str(&format!(" {label}  "));
-            spans.push((start..text.len(), self.theme.text));
-            // (A picture is two characters wide.)
-            let wide = label.chars().count() + usize::from(!picture.is_empty());
-            let w = (wide as f32 + 2.0) * cell;
-            let rect = [
-                across,
-                tools_top - 3.0 * scale,
-                across + w,
-                tools_top + row - 3.0 * scale,
-            ];
+            match bare {
+                true => picture.trim_end().to_owned(),
+                false => format!("{picture}{name}"),
+            }
+        };
+        let mut tries: Vec<Vec<(String, Command)>> = Vec::new();
+        tries.push(
+            named
+                .map(|(name, command)| (said(name, command, false), command))
+                .to_vec(),
+        );
+        if pictures {
+            tries.push(
+                named
+                    .map(|(name, command)| (said(name, command, true), command))
+                    .to_vec(),
+            );
+        }
+        tries.push(Vec::new());
+        let gear = (3.0 * cell).round();
+        let edge = width - border - (4.0 * scale).round();
+        let tools_top = (top + inner * 0.8).round();
+        let round = (5.0 * scale).round();
+        // Each is laid out and then measured, a picture being as wide as
+        // its typeface makes it: the button is put round what is there,
+        // with as much to the left of it as to the right, and as much
+        // above as below.
+        let mut placed: Vec<(Rect, Command)> = Vec::new();
+        for labels in tries {
+            let mut text = " ".to_owned();
+            let (mut spans, mut ranges) = (Vec::new(), Vec::new());
+            for (label, command) in &labels {
+                let start = text.len();
+                text.push_str(label);
+                spans.push((start..text.len(), self.theme.text));
+                ranges.push((start..text.len(), *command));
+                text.push_str("   ");
+            }
+            let line = styled_line(text, &attrs, &spans);
+            set_lines(
+                &mut self.side_tools,
+                fonts,
+                metrics,
+                None,
+                Wrap::None,
+                vec![line],
+            );
+            placed.clear();
+            for (range, command) in ranges {
+                if let Some((x, w)) = span_extent(&self.side_tools, range) {
+                    let rect = [
+                        (inner + x - cell).round(),
+                        tools_top,
+                        (inner + x + w + cell).round(),
+                        tools_top + row,
+                    ];
+                    placed.push((rect, command));
+                }
+            }
+            let end = placed.last().map_or(inner, |(rect, _)| rect[2] + cell);
+            if end + gear <= edge || labels.is_empty() {
+                break;
+            }
+        }
+        let mut across = inner;
+        for (rect, command) in placed {
             let color = if self.pointed(&rect) {
                 self.theme.panel_selected
             } else {
                 self.theme.panel
             };
-            self.quads.push(Quad {
-                x: rect[0],
-                y: rect[1],
-                w,
-                h: rect[3] - rect[1],
-                color,
-            });
+            round_quad(
+                &mut self.quads,
+                &mut self.rounds,
+                Quad {
+                    x: rect[0],
+                    y: rect[1],
+                    w: rect[2] - rect[0],
+                    h: rect[3] - rect[1],
+                    color,
+                },
+                round,
+            );
             self.chrome_targets.push((rect, Target::Command(command)));
-            across += w + cell;
+            across = rect[2] + cell;
         }
-        let line = styled_line(text, &attrs, &spans);
-        set_lines(
-            &mut self.side_tools,
-            fonts,
-            metrics,
-            None,
-            Wrap::None,
-            vec![line],
-        );
+        if across + gear <= edge {
+            let rect = [across, tools_top, across + gear, tools_top + row];
+            let hot = self.pointed(&rect);
+            let (color, ink) = match hot {
+                true => (self.theme.panel_selected, self.theme.text),
+                false => (self.theme.panel, self.theme.status_text),
+            };
+            round_quad(
+                &mut self.quads,
+                &mut self.rounds,
+                Quad {
+                    x: rect[0],
+                    y: rect[1],
+                    w: gear,
+                    h: rect[3] - rect[1],
+                    color,
+                },
+                round,
+            );
+            let size = (15.0 * scale).round().max(9.0) as u32;
+            let picture = self
+                .frame_glyphs
+                .entry((FrameGlyph::Gear, size, ink))
+                .or_insert_with(|| Arc::new(frame_glyph(FrameGlyph::Gear, size, 1, ink)))
+                .clone();
+            self.chrome_images.push(Image {
+                picture,
+                x: (rect[0] + (gear - size as f32) / 2.0).round(),
+                y: (rect[1] + (rect[3] - rect[1] - size as f32) / 2.0).round(),
+                clip: rect,
+            });
+            self.chrome_targets
+                .push((rect, Target::Command(Command::Settings)));
+        }
 
         // The rows under them, a section at a time.
         let mut rows: Vec<SideRow> = Vec::new();
@@ -3303,7 +3439,14 @@ impl Ui {
                     chip,
                 } => {
                     let clickable = target.is_some() && showing && rect[3] > list_top;
-                    let clipped = [rect[0], rect[1].max(list_top), rect[2], rect[3]];
+                    // (No further down than the panel goes: under it is the
+                    // status line, which is not a row of this.)
+                    let clipped = [
+                        rect[0],
+                        rect[1].max(list_top),
+                        rect[2],
+                        rect[3].min(top + height),
+                    ];
                     if *current && showing {
                         self.quads.push(Quad {
                             x: 0.0,
@@ -3329,14 +3472,21 @@ impl Ui {
                         });
                     }
                     if let (Some(back), true) = (chip, showing && y >= list_top) {
-                        let w = text.chars().count() as f32 * cell;
-                        self.quads.push(Quad {
-                            x: inner + cell,
-                            y: y + 2.0 * scale,
-                            w,
-                            h: row - 5.0 * scale,
-                            color: *back,
-                        });
+                        // (As wide as the label, or as the panel has room.)
+                        let most = rect[2] - (inner + cell) - (4.0 * scale).round();
+                        let w = (text.chars().count() as f32 * cell).min(most.max(0.0));
+                        round_quad(
+                            &mut self.quads,
+                            &mut self.rounds,
+                            Quad {
+                                x: inner + cell,
+                                y: y + 2.0 * scale,
+                                w,
+                                h: row - 5.0 * scale,
+                                color: *back,
+                            },
+                            (4.0 * scale).round(),
+                        );
                     }
                     if let (Some(target), true) = (target, clickable) {
                         self.chrome_targets.push((clipped, target.clone()));
@@ -3366,7 +3516,7 @@ impl Ui {
         editor: &Editor,
         path: &str,
         problem: Option<&str>,
-        (connected, talking, paged): (bool, bool, bool),
+        (connected, talking): (bool, bool),
         pad: f32,
         height: f32,
     ) {
@@ -3390,8 +3540,6 @@ impl Ui {
 
         // Left: the prompt being typed, or a message, or mode and path.
         let (label, label_color) = match (talking, editor.keymap(), editor.mode()) {
-            // The page of settings has the keys.
-            _ if paged => (" SETTINGS ", theme.accent),
             // The keys are an agent's: the note is not what is typed in.
             (true, ..) => (" AGENT ", theme.accent),
             (_, Keymap::Plain, _) => ("", theme.mode_insert),
@@ -3419,7 +3567,6 @@ impl Ui {
             match (editor.message(), problem) {
                 (Some(message), _) => push(message, theme.warning, &mut left),
                 // What is wrong where the cursor is.
-                (None, _) if paged => {}
                 (None, Some(problem)) => push(problem, theme.warning, &mut left),
                 (None, None) => push(path, theme.status_text, &mut left),
             }
@@ -3462,23 +3609,21 @@ impl Ui {
         let count = |number: usize, one: &str| {
             format!("{number} {one}{}", if number == 1 { "" } else { "s" })
         };
-        // (The page of settings is not a note, and has none of these.)
-        if !paged {
-            push(
-                &format!("{}  {}   ", count(words, "word"), count(lines, "line")),
-                theme.dim,
-                &mut right,
-            );
-            push(
-                &format!("{}:{}", line + 1, col + 1),
-                theme.status_text,
-                &mut right,
-            );
-        }
-        // At the far end, the way into everything for a pointer.
+        push(
+            &format!("{}  {}   ", count(words, "word"), count(lines, "line")),
+            theme.dim,
+            &mut right,
+        );
+        push(
+            &format!("{}:{}", line + 1, col + 1),
+            theme.status_text,
+            &mut right,
+        );
+        // At the far end, the way into everything for a pointer; and
+        // before it, room for the gear that is the way into the settings.
         let menu = match icon_font() {
-            Some(_) => format!("   {}Menu", iconed(Icon::Menu)),
-            None => "   \u{2261} Menu".to_owned(),
+            Some(_) => format!("       {}Menu", iconed(Icon::Menu)),
+            None => "       \u{2261} Menu".to_owned(),
         };
         push(&menu, theme.status_text, &mut right);
         set_lines(
@@ -3519,16 +3664,52 @@ impl Ui {
             });
         }
         self.chrome_targets.push((button, Target::Menu));
+        // Beside it, the settings: a gear.
+        let cell = ADVANCE_EM * font_px;
+        let slot = [button[0] - 3.5 * cell, bar_top, button[0], bar_top + height];
+        let hot = self.pointed(&slot);
+        if hot {
+            self.quads.push(Quad {
+                x: slot[0],
+                y: slot[1],
+                w: slot[2] - slot[0],
+                h: height,
+                color: theme.panel_selected,
+            });
+        }
+        let size = (15.0 * self.scale).round().max(9.0) as u32;
+        let ink = match hot {
+            true => theme.text,
+            false => theme.status_text,
+        };
+        let picture = self
+            .frame_glyphs
+            .entry((FrameGlyph::Gear, size, ink))
+            .or_insert_with(|| Arc::new(frame_glyph(FrameGlyph::Gear, size, 1, ink)))
+            .clone();
+        self.chrome_images.push(Image {
+            picture,
+            x: (slot[0] + (slot[2] - slot[0] - size as f32) / 2.0).round(),
+            y: (bar_top + (height - size as f32) / 2.0).round(),
+            clip: slot,
+        });
+        self.chrome_targets
+            .push((slot, Target::Command(Command::Settings)));
 
         if let Some((x, w)) = span_extent(&self.status_left, badge) {
             // The mode label sits on a block of its colour.
-            self.quads.push(Quad {
-                x: self.status_left_x + x,
-                y: self.status_text_y - 2.0 * self.scale,
-                w,
-                h: line_px + 4.0 * self.scale,
-                color: label_color,
-            });
+            round_quad(
+                &mut self.quads,
+                &mut self.rounds,
+                Quad {
+                    x: self.status_left_x + x,
+                    y: self.status_text_y - 2.0 * self.scale,
+                    w,
+                    h: line_px + 4.0 * self.scale,
+                    color: label_color,
+                },
+                (3.0 * self.scale).round(),
+            );
         }
         if editor.prompt().is_some() {
             // A caret at the end of the prompt.
@@ -4186,13 +4367,18 @@ impl Ui {
                 let y = top + inner + row * (at + head) as f32;
                 let rect = [x - 4.0 * self.scale, y, x + column_width - font_px, y + row];
                 if self.pointed(&rect) {
-                    self.overlay_quads.push(Quad {
-                        x: rect[0],
-                        y,
-                        w: rect[2] - rect[0],
-                        h: row,
-                        color: self.theme.panel_selected,
-                    });
+                    round_quad(
+                        &mut self.overlay_quads,
+                        &mut self.overlay_rounds,
+                        Quad {
+                            x: rect[0],
+                            y,
+                            w: rect[2] - rect[0],
+                            h: row,
+                            color: self.theme.panel_selected,
+                        },
+                        (5.0 * self.scale).round(),
+                    );
                 }
                 self.overlay_targets.push((rect, Target::MenuEntry(index)));
             }
@@ -4262,7 +4448,7 @@ impl Ui {
                 .entry((glyph, size, ink))
                 .or_insert_with(|| Arc::new(frame_glyph(glyph, size, stroke, ink)))
                 .clone();
-            self.images.push(Image {
+            self.chrome_images.push(Image {
                 picture,
                 x: (x + (wide - size as f32) / 2.0).round(),
                 y: ((height - size as f32) / 2.0).round(),
@@ -4312,9 +4498,10 @@ impl Ui {
         self.overlay_text.push((buffer, Placed { x, y, clip }));
     }
 
-    /// The page of settings, in place of the note: sections of rows, each
-    /// with what it is called on the left and what changes it on the right.
-    /// The row that is chosen says what it does.
+    /// The settings, as a list over the note: a line to type in, which
+    /// narrows them down, and under it sections of rows, each with what it
+    /// is called on the left and what changes it on the right. The row that
+    /// is chosen says what it does.
     fn layout_settings(
         &mut self,
         fonts: &mut FontSystem,
@@ -4326,39 +4513,16 @@ impl Ui {
         let font_px = self.small_px();
         let line = self.small_line_px();
         let cell = ADVANCE_EM * font_px;
-        let row = (line + 14.0 * scale).round();
+        let row = (line + 12.0 * scale).round();
         let head = (line + 12.0 * scale).round();
-        let gap = (20.0 * scale).round();
         let border = scale.round().max(1.0);
-        let (top, bottom) = (self.tab_bar_height, self.height - status_height);
-        let region = [0.0, top, self.width, bottom.max(top)];
-        self.overlay_frame = Some(region);
-        self.overlay_quads.push(Quad {
-            x: 0.0,
-            y: top,
-            w: self.width,
-            h: region[3] - top,
-            color: self.theme.background,
-        });
-
-        let inner = (12.0 * scale).round();
-        let column = (720.0 * scale)
-            .min(self.width - 2.0 * pad)
-            .max(cell * 24.0)
-            .round();
-        let left = ((self.width - column) / 2.0).round().max(inner);
-        let right = left + column;
-        let clip = meet([left - inner, top, right + inner, bottom], region);
         let metrics = Metrics::new(font_px, line);
-        let title_px = snapped(20.0 * scale, ADVANCE_EM);
-        let title_line = (title_px * 1.5).round();
 
-        // Where everything goes down the page, from its top.
-        let mut down = pad + title_line;
+        // Where everything goes down the list, from its top.
+        let mut down = 0.0;
         let mut heads = Vec::with_capacity(page.sections.len());
         let mut rows = Vec::with_capacity(page.len());
         for section in &page.sections {
-            down += gap;
             heads.push(down);
             down += head;
             for _ in &section.rows {
@@ -4366,32 +4530,36 @@ impl Ui {
                 down += row;
             }
         }
-        let tall = down + pad;
-        let room = (bottom - top).max(0.0);
-        // The page moves just far enough for the chosen row to be in view.
-        if let Some(at) = rows.get(page.selected) {
-            let margin = row.min(room / 4.0);
-            let above = (at - head - gap).min(at - margin);
-            if above < self.page_scroll {
-                self.page_scroll = above;
-            }
-            if at + row + margin - self.page_scroll > room {
-                self.page_scroll = at + row + margin - room;
-            }
-        }
-        self.page_scroll = self.page_scroll.clamp(0.0, (tall - room).max(0.0));
-        let origin = (top - self.page_scroll).round();
+        let tall = down.max(row);
 
-        // What the page is, and whose settings these are.
-        let spans = [(0..8, self.theme.heading)];
-        self.page_text(
+        // As much of it as fits down the window is shown at once, in the
+        // box that lists and questions have. (How tall the box's own rows
+        // are, and where what is in it starts, are the box's to say: they
+        // are worked out here the same way, to know how much will fit.)
+        let box_row = (line + 6.0 * scale).round();
+        let inner = (14.0 * scale).round();
+        let top = (self.tab_bar_height + pad * 1.4).round();
+        let content_top = top + inner + box_row * 2.0 + inner * 0.5;
+        let foot = self.height - status_height - pad * 0.5 - inner;
+        let room = (foot - content_top).max(row).min(tall);
+        let frame = self.layout_box(
             fonts,
             "Settings".to_owned(),
-            &spans,
-            (Metrics::new(title_px, title_line), true),
-            (left, origin + pad),
-            clip,
+            Some(&page.query),
+            room / box_row,
+            pad,
         );
+        let area = [
+            frame.left + frame.inner * 0.5,
+            frame.content_top,
+            frame.left + frame.width - frame.inner * 0.5,
+            frame.content_top + room,
+        ];
+        let (left, right) = (frame.text_left, frame.left + frame.width - frame.inner);
+        let clip = meet(frame.clip, area);
+
+        // Whose settings these are, at the end of the line that says what
+        // this is.
         let vault = page.vault.clone();
         let wide = vault.chars().count() as f32 * cell;
         let spans = [(0..vault.len(), self.theme.dim)];
@@ -4399,13 +4567,41 @@ impl Ui {
             fonts,
             vault,
             &spans,
-            (metrics, false),
-            (
-                (right - wide).round(),
-                origin + pad + (title_line - line) * 0.6,
-            ),
-            clip,
+            (Metrics::new(font_px, frame.row), false),
+            ((right - wide).round(), top + frame.inner),
+            frame.clip,
         );
+
+        // The list moves just far enough for the chosen row to be in view,
+        // and with the first row of a section the section's name.
+        if let Some(at) = rows.get(page.selected) {
+            let first = heads
+                .iter()
+                .any(|head_at| (head_at + head - at).abs() < 0.5);
+            let above = if first { at - head } else { *at };
+            if above < self.page_scroll {
+                self.page_scroll = above;
+            }
+            if at + row - self.page_scroll > room {
+                self.page_scroll = at + row - room;
+            }
+        }
+        self.page_scroll = self.page_scroll.clamp(0.0, (tall - room).max(0.0));
+        let origin = (area[1] - self.page_scroll).round();
+
+        if page.is_empty() {
+            let text = "No matches".to_owned();
+            let spans = [(0..text.len(), self.theme.dim)];
+            let down = ((row - line) / 2.0).round();
+            self.page_text(
+                fonts,
+                text,
+                &spans,
+                (metrics, false),
+                (left, origin + down),
+                clip,
+            );
+        }
 
         let text_down = ((row - line) / 2.0).round();
         let mut index = 0;
@@ -4418,33 +4614,31 @@ impl Ui {
                 title,
                 &spans,
                 (metrics, false),
-                (left, y + ((head - line) / 2.0).round()),
+                (left, y + head - line - (5.0 * scale).round()),
                 clip,
             );
-            if let Some(rule) = clipped_quad([left, y + head - border, right, y + head], region) {
+            if let Some(rule) = clipped_quad([left, y + head - border, right, y + head], area) {
                 self.overlay_quads.push(Quad {
-                    color: self.theme.rule,
+                    color: self.theme.panel_border,
                     ..rule
                 });
             }
             for setting in &section.rows {
                 let y = origin + rows[index];
-                let rect = [left - inner, y, right + inner, y + row];
+                let rect = [area[0], y, area[2], y + row];
                 let chosen = index == page.selected;
-                if chosen && let Some(ground) = clipped_quad(rect, region) {
-                    self.overlay_quads.push(Quad {
-                        color: self.theme.panel,
-                        ..ground
-                    });
-                    let mark = [rect[0], y, rect[0] + (3.0 * scale).round(), y + row];
-                    if let Some(mark) = clipped_quad(mark, region) {
-                        self.overlay_quads.push(Quad {
-                            color: self.theme.accent,
-                            ..mark
-                        });
-                    }
+                if chosen && let Some(ground) = clipped_quad(rect, area) {
+                    round_quad(
+                        &mut self.overlay_quads,
+                        &mut self.overlay_rounds,
+                        Quad {
+                            color: self.theme.panel_selected,
+                            ..ground
+                        },
+                        (5.0 * scale).round(),
+                    );
                 }
-                let reach = meet(rect, region);
+                let reach = meet(rect, area);
                 if reach[3] > reach[1] {
                     self.overlay_targets.push((reach, Target::Setting(index)));
                 }
@@ -4453,7 +4647,7 @@ impl Ui {
                     &setting.control,
                     (index, chosen),
                     (right, y, row),
-                    region,
+                    area,
                 );
                 // What it is called; and, for the one chosen, what it does.
                 let mut text = setting.name.to_owned();
@@ -4462,7 +4656,7 @@ impl Ui {
                     let from = text.len();
                     text.push_str("   ");
                     text.push_str(setting.about);
-                    spans.push((from..text.len(), self.theme.dim));
+                    spans.push((from..text.len(), self.theme.status_text));
                 }
                 let space = [clip[0], clip[1], control_left - cell, clip[3]];
                 self.page_text(
@@ -4478,8 +4672,8 @@ impl Ui {
         }
     }
 
-    /// What a row of the page of settings is changed with, at the row's
-    /// right-hand end. Returns where it starts, across the window.
+    /// What a row of the settings is changed with, at the row's right-hand
+    /// end. Returns where it starts, across the window.
     fn layout_control(
         &mut self,
         fonts: &mut FontSystem,
@@ -4494,6 +4688,8 @@ impl Ui {
         let cell = ADVANCE_EM * font_px;
         let metrics = Metrics::new(font_px, line);
         let text_y = y + ((row - line) / 2.0).round();
+        let inset = (4.0 * scale).round();
+        let round = (5.0 * scale).round();
         // A stretch of text with something to press under it.
         let part = |ui: &mut Ui,
                     fonts: &mut FontSystem,
@@ -4502,17 +4698,14 @@ impl Ui {
                     ground: Option<Rgba>,
                     target: Option<usize>| {
             let wide = text.chars().count() as f32 * cell;
-            let place = meet(
-                [
-                    x,
-                    y + (4.0 * scale).round(),
-                    x + wide,
-                    y + row - (4.0 * scale).round(),
-                ],
-                region,
-            );
+            let place = meet([x, y + inset, x + wide, y + row - inset], region);
             if let (Some(color), Some(quad)) = (ground, clipped_quad(place, region)) {
-                ui.overlay_quads.push(Quad { color, ..quad });
+                round_quad(
+                    &mut ui.overlay_quads,
+                    &mut ui.overlay_rounds,
+                    Quad { color, ..quad },
+                    round,
+                );
             }
             let spans = [(0..text.len(), ink)];
             ui.page_text(fonts, text, &spans, (metrics, false), (x, text_y), place);
@@ -4527,33 +4720,45 @@ impl Ui {
         };
         match control {
             Control::Switch(on) => {
-                let (wide, tall) = ((32.0 * scale).round(), (16.0 * scale).round());
-                let knob = tall - 2.0 * (3.0 * scale).round();
+                // A track with a knob in it: at the right-hand end, and in
+                // the colour of what is chosen, when it is on.
+                let (wide, tall) = ((34.0 * scale).round(), (18.0 * scale).round());
+                let gap = (3.0 * scale).round();
+                let knob = tall - 2.0 * gap;
                 let x = right - wide;
                 let top = y + ((row - tall) / 2.0).round();
                 let (track, button) = match on {
-                    true => (self.theme.accent, self.theme.background),
+                    true => (self.theme.accent, self.theme.panel),
                     false => (self.theme.panel_border, self.theme.status_text),
                 };
                 let at = match on {
-                    true => x + wide - knob - (3.0 * scale).round(),
-                    false => x + (3.0 * scale).round(),
+                    true => x + wide - knob - gap,
+                    false => x + gap,
                 };
                 let pieces = [
-                    ([x, top, x + wide, top + tall], track),
+                    ([x, top, x + wide, top + tall], track, tall / 2.0),
                     (
-                        [
-                            at,
-                            top + (3.0 * scale).round(),
-                            at + knob,
-                            top + (3.0 * scale).round() + knob,
-                        ],
+                        [at, top + gap, at + knob, top + gap + knob],
                         button,
+                        knob / 2.0,
                     ),
                 ];
-                for (rect, color) in pieces {
-                    if let Some(quad) = clipped_quad(rect, region) {
-                        self.overlay_quads.push(Quad { color, ..quad });
+                // (Cut by the edge of the list, it is not drawn: a part of
+                // a round thing is not round.)
+                for (rect, color, radius) in pieces {
+                    if meet(rect, region) == rect {
+                        round_quad(
+                            &mut self.overlay_quads,
+                            &mut self.overlay_rounds,
+                            Quad {
+                                x: rect[0],
+                                y: rect[1],
+                                w: rect[2] - rect[0],
+                                h: rect[3] - rect[1],
+                                color,
+                            },
+                            radius,
+                        );
                     }
                 }
                 x
@@ -4562,19 +4767,37 @@ impl Ui {
                 options,
                 chosen: on,
             } => {
+                // All of them on one field, the one that is chosen marked.
+                let chars: usize = options
+                    .iter()
+                    .map(|option| option.chars().count() + 2)
+                    .sum();
+                let start = right - chars as f32 * cell;
+                let field = [start, y + inset, right, y + row - inset];
+                if let Some(quad) = clipped_quad(field, region) {
+                    round_quad(
+                        &mut self.overlay_quads,
+                        &mut self.overlay_rounds,
+                        Quad {
+                            color: self.theme.background,
+                            ..quad
+                        },
+                        round,
+                    );
+                }
                 let mut x = right;
                 for (at, option) in options.iter().enumerate().rev() {
                     let text = format!(" {option} ");
                     let chars = text.chars().count();
                     x -= chars as f32 * cell;
                     let (ground, ink) = match (at == *on, hot(self, x, chars)) {
-                        (true, _) => (self.theme.accent, self.theme.background),
-                        (false, true) => (self.theme.panel_selected, self.theme.text),
-                        (false, false) => (self.theme.status_background, self.theme.status_text),
+                        (true, _) => (Some(self.theme.accent), self.theme.background),
+                        (false, true) => (Some(self.theme.panel_selected), self.theme.text),
+                        (false, false) => (None, self.theme.status_text),
                     };
-                    part(self, fonts, text, (x, ink), Some(ground), Some(at));
+                    part(self, fonts, text, (x, ink), ground, Some(at));
                 }
-                x
+                start
             }
             Control::Value(_) | Control::Number(_) => {
                 let (now, less, more) = match control {
@@ -4583,7 +4806,7 @@ impl Ui {
                     _ => unreachable!("matched above"),
                 };
                 let ends = |ui: &Ui, x: f32| match hot(ui, x, 3) {
-                    true => (ui.theme.accent, Some(ui.theme.panel_selected)),
+                    true => (ui.theme.accent, Some(ui.theme.background)),
                     false if chosen => (ui.theme.status_text, None),
                     false => (ui.theme.dim, None),
                 };
@@ -4601,7 +4824,7 @@ impl Ui {
             Control::Go(now) => {
                 // The end of it, if it is long: that is the part that tells
                 // one place from another.
-                let most = 44;
+                let most = 36;
                 let count = now.chars().count();
                 let shown: String = match count > most {
                     true => {
@@ -4650,20 +4873,31 @@ impl Ui {
             + if body_rows > 0.0 { inner * 0.5 } else { 0.0 };
         self.overlay_frame = Some([left, top, left + width, top + height]);
 
-        self.overlay_quads.push(Quad {
-            x: left - border,
-            y: top - border,
-            w: width + 2.0 * border,
-            h: height + 2.0 * border,
-            color: self.theme.panel_border,
-        });
-        self.overlay_quads.push(Quad {
-            x: left,
-            y: top,
-            w: width,
-            h: height,
-            color: self.theme.panel,
-        });
+        let round = (8.0 * self.scale).round();
+        round_quad(
+            &mut self.overlay_quads,
+            &mut self.overlay_rounds,
+            Quad {
+                x: left - border,
+                y: top - border,
+                w: width + 2.0 * border,
+                h: height + 2.0 * border,
+                color: self.theme.panel_border,
+            },
+            round + border,
+        );
+        round_quad(
+            &mut self.overlay_quads,
+            &mut self.overlay_rounds,
+            Quad {
+                x: left,
+                y: top,
+                w: width,
+                h: height,
+                color: self.theme.panel,
+            },
+            round,
+        );
 
         let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
         let metrics = Metrics::new(font_px, row);
@@ -4703,13 +4937,18 @@ impl Ui {
         };
         // The line being typed, on a darker field, with a caret.
         let query_top = top + inner + row;
-        self.overlay_quads.push(Quad {
-            x: left + inner * 0.5,
-            y: query_top - 2.0 * self.scale,
-            w: width - inner,
-            h: row,
-            color: self.theme.background,
-        });
+        round_quad(
+            &mut self.overlay_quads,
+            &mut self.overlay_rounds,
+            Quad {
+                x: left + inner * 0.5,
+                y: query_top,
+                w: width - inner,
+                h: row,
+                color: self.theme.background,
+            },
+            (5.0 * self.scale).round(),
+        );
         let line = format!("> {typed}");
         let spans = [(0..line.len(), self.theme.text), (0..1, self.theme.accent)];
         let mut query = Buffer::new(fonts, metrics);
@@ -4724,7 +4963,7 @@ impl Ui {
         let typed_width = query.layout_runs().next().map_or(0.0, |run| run.line_w);
         self.overlay_quads.push(Quad {
             x: text_left + typed_width,
-            y: query_top + row * 0.12,
+            y: query_top + row * 0.19,
             w: ADVANCE_EM * font_px,
             h: row * 0.62,
             color: self.theme.cursor,
@@ -4816,7 +5055,7 @@ impl Ui {
             }));
             lines.push(styled_line(text, &attrs, &spans));
 
-            let y = frame.content_top + (at - first) as f32 * frame.row - 2.0 * self.scale;
+            let y = frame.content_top + (at - first) as f32 * frame.row;
             let rect = [
                 frame.left + frame.inner * 0.5,
                 y,
@@ -4824,13 +5063,18 @@ impl Ui {
                 y + frame.row,
             ];
             if at == picker.selected {
-                self.overlay_quads.push(Quad {
-                    x: rect[0],
-                    y,
-                    w: rect[2] - rect[0],
-                    h: frame.row,
-                    color: self.theme.panel_selected,
-                });
+                round_quad(
+                    &mut self.overlay_quads,
+                    &mut self.overlay_rounds,
+                    Quad {
+                        x: rect[0],
+                        y,
+                        w: rect[2] - rect[0],
+                        h: frame.row,
+                        color: self.theme.panel_selected,
+                    },
+                    (5.0 * self.scale).round(),
+                );
             }
             self.overlay_targets.push((rect, Target::Row(at)));
 
@@ -4856,13 +5100,18 @@ impl Ui {
                     } else {
                         self.theme.status_text
                     };
-                    self.overlay_quads.push(Quad {
-                        x: place[0],
-                        y: place[1],
-                        w,
-                        h: place[3] - place[1],
-                        color,
-                    });
+                    round_quad(
+                        &mut self.overlay_quads,
+                        &mut self.overlay_rounds,
+                        Quad {
+                            x: place[0],
+                            y: place[1],
+                            w,
+                            h: place[3] - place[1],
+                            color,
+                        },
+                        (4.0 * self.scale).round(),
+                    );
                     let text = format!(" {} ", button.label);
                     let spans = [(0..text.len(), ink)];
                     let mut label = Buffer::new(fonts, frame.metrics);
@@ -5052,16 +5301,25 @@ impl Ui {
             layers: vec![
                 Layer {
                     quads: &self.quads,
+                    rounds: &self.rounds,
                     images: &self.images,
                     texts: base,
                 },
                 Layer {
+                    quads: &[],
+                    rounds: &[],
+                    images: &self.chrome_images,
+                    texts: Vec::new(),
+                },
+                Layer {
                     quads: &self.float_quads,
+                    rounds: &self.float_rounds,
                     images: &self.float_images,
                     texts: placed(&self.float_text),
                 },
                 Layer {
                     quads: &self.overlay_quads,
+                    rounds: &self.overlay_rounds,
                     images: &self.overlay_images,
                     texts: placed(&self.overlay_text),
                 },
@@ -6858,7 +7116,7 @@ mod tests {
         let (x, y) = middle(close);
         assert_eq!(ui.hit(x, y, &rope), Some(Target::Window(Frame::Close)));
         // Each has its mark, and the tab is still a tab.
-        assert_eq!(ui.images.len(), 3);
+        assert_eq!(ui.chrome_images.len(), 4, "and the gear of the settings");
         let tab = find(&ui, &rope, &Target::Tab(0)).expect("the note's tab");
         assert!(tab.0 < away[0]);
         // The rest of the bar is what the window is moved by.
@@ -6873,13 +7131,13 @@ mod tests {
 
         // As large as it can be, the middle button puts it back as it was:
         // another mark.
-        let before = ui.images[1].picture.clone();
+        let before = ui.chrome_images[1].picture.clone();
         ui.set_chrome(Some(Chrome {
             maximized: true,
             fullscreen: false,
         }));
         ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
-        assert_ne!(ui.images[1].picture.rgba, before.rgba);
+        assert_ne!(ui.chrome_images[1].picture.rgba, before.rgba);
         // A mark is drawn in whole lines: the one for putting the window
         // away is one row of pixels, wholly opaque.
         let mark = frame_glyph(FrameGlyph::Minimize, 10, 1, Rgba::rgb(9, 9, 9));
@@ -6909,7 +7167,7 @@ mod tests {
     }
 
     #[test]
-    fn the_page_of_settings_is_laid_out_to_be_clicked() {
+    fn the_settings_are_a_list_over_the_note_to_be_clicked() {
         use folio_app::page::{Row, Section, What};
 
         let row = |what, name, control| Row {
@@ -6925,6 +7183,7 @@ mod tests {
         let many = (0..30).map(|_| row(What::Spelling, "Spell check", Control::Switch(true)));
         let page = SettingsPage {
             vault: "notes".to_owned(),
+            query: String::new(),
             sections: vec![
                 Section {
                     title: "Appearance",
@@ -6950,20 +7209,22 @@ mod tests {
         ui.set_chrome(Some(Chrome::default()));
         let rope = editor.rope().clone();
         let mut shown = View {
-            tabs: vec!["a".to_owned(), "Settings".to_owned()],
-            active: 1,
             overlay: &overlay,
             ..view(&mut editor, &mut top, true)
         };
         ui.layout(&mut fonts, &mut shown);
 
-        // The page has the whole of where the note was, and every row of
-        // it that is in view can be clicked.
+        // A box over the note, as a list of notes is: within the window,
+        // under the bar and over the status line, however many rows there
+        // are to show.
         let status = ui.bar_height();
-        assert_eq!(
-            ui.overlay_frame,
-            Some([0.0, ui.tab_bar_height, 900.0, 500.0 - status])
+        let frame = ui.overlay_frame.expect("the list is up");
+        assert!(frame[0] > 0.0 && frame[2] < 900.0, "{frame:?}");
+        assert!(
+            frame[1] > ui.tab_bar_height && frame[3] <= 500.0 - status,
+            "{frame:?}"
         );
+        // Every row of it that is in view can be clicked.
         let theme = find(&ui, &rope, &Target::Setting(0)).expect("the first row");
         assert!(find(&ui, &rope, &Target::Setting(3)).is_some());
         // What changes a row is at its right-hand end, in parts: back and
@@ -6980,6 +7241,7 @@ mod tests {
         };
         let (back, on) = (part(&ui, 0, 0), part(&ui, 0, 1));
         assert!(theme.0 < back[0] && back[2] < on[0], "{back:?} {on:?}");
+        assert!(on[2] <= frame[2], "inside the box");
         let (x, y) = ((on[0] + on[2]) / 2.0, (on[1] + on[3]) / 2.0);
         assert_eq!(ui.hit(x, y, &rope), Some(Target::SettingPart(0, 1)));
         assert!(part(&ui, 1, 0)[0] < part(&ui, 1, 1)[0]);
@@ -6991,17 +7253,21 @@ mod tests {
                 .iter()
                 .any(|(_, t)| *t == Target::SettingPart(3, 0))
         );
+        // A switch is a track with a knob in it, both of them round.
+        assert!(ui.overlay_rounds.len() >= 4, "{}", ui.overlay_rounds.len());
 
-        // Between rows the page is still the page; around it, the bar and
-        // the status line are themselves, and the note is not there.
-        assert_eq!(ui.hit(20.0, 200.0, &rope), Some(Target::Inside));
+        // Between rows the box is still the box, and a click anywhere else
+        // is a click away from it; the bar is still what moves the window.
+        assert_eq!(
+            ui.hit(frame[0] + 2.0, frame[1] + 2.0, &rope),
+            Some(Target::Inside)
+        );
+        assert_eq!(ui.hit(4.0, 300.0, &rope), None);
         assert_eq!(ui.hit(450.0, 6.0, &rope), Some(Target::Window(Frame::Drag)));
-        assert!(find(&ui, &rope, &Target::Tab(0)).is_some());
-        assert_eq!(ui.hit(880.0, 495.0, &rope), Some(Target::Menu));
 
         // A row that is out of sight is not there to click; choosing it
         // brings it into view, and what has gone out at the top with it
-        // does not reach up into the window's bar.
+        // does not reach up out of the list.
         assert!(
             !ui.overlay_targets
                 .iter()
@@ -7009,31 +7275,212 @@ mod tests {
         );
         let overlay = Overlay::Settings(SettingsPage {
             selected: 30,
-            ..page
+            ..page.clone()
         });
         let mut shown = View {
-            tabs: vec!["a".to_owned(), "Settings".to_owned()],
-            active: 1,
             overlay: &overlay,
             ..view(&mut editor, &mut top, true)
         };
         ui.layout(&mut fonts, &mut shown);
         assert!(ui.page_scroll > 0.0);
+        let frame = ui.overlay_frame.expect("the list is up");
         let chosen = ui
             .overlay_targets
             .iter()
             .find(|(_, t)| *t == Target::Setting(30));
         let (rect, _) = chosen.expect("the row chosen is in view");
         assert!(
-            rect[1] >= ui.tab_bar_height && rect[3] <= 500.0 - status,
-            "{rect:?}"
+            rect[1] >= frame[1] && rect[3] <= frame[3],
+            "{rect:?} in {frame:?}"
         );
+        let rows = ui
+            .overlay_targets
+            .iter()
+            .filter(|(_, t)| matches!(t, Target::Setting(_)));
+        assert!(rows.clone().all(|(rect, _)| rect[1] > frame[1] + status));
+        assert!(rows.count() < 31, "not all of them at once");
+
+        // With nothing found there is still a box, which says so.
+        let overlay = Overlay::Settings(SettingsPage {
+            query: "zzz".to_owned(),
+            sections: Vec::new(),
+            selected: 0,
+            ..page
+        });
+        let mut shown = View {
+            overlay: &overlay,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout(&mut fonts, &mut shown);
+        assert!(ui.overlay_frame.is_some());
         assert!(
-            ui.overlay_targets
+            !ui.overlay_targets
                 .iter()
-                .all(|(rect, _)| rect[1] >= ui.tab_bar_height)
+                .any(|(_, t)| matches!(t, Target::Setting(_)))
         );
-        assert_eq!(ui.hit(450.0, 6.0, &rope), Some(Target::Window(Frame::Drag)));
+    }
+
+    #[test]
+    fn the_settings_have_a_gear_and_the_side_panels_buttons_keep_inside_it() {
+        let mut fonts = fonts();
+        let mut editor = editor();
+        let rope = editor.rope().clone();
+        let panel = Panel::default();
+        let tool = |target: &Target| {
+            let command = Command::NewNote;
+            let _ = command;
+            matches!(
+                target,
+                Target::Command(Command::NewNote | Command::ManageNotes | Command::Settings)
+            )
+        };
+        for (width, height, scale) in [
+            (1040, 760, 1.0),
+            (1040, 760, 2.0),
+            (1040, 760, 1.5),
+            (460, 400, 1.0),
+            (420, 300, 2.0),
+        ] {
+            let mut top = 0;
+            let mut ui = window(&mut fonts, width, height, scale);
+            let mut beside = View {
+                panel: Some(&panel),
+                ..view(&mut editor, &mut top, true)
+            };
+            ui.layout(&mut fonts, &mut beside);
+            let side = ui.side_width;
+            assert!(side > 0.0);
+            // Whatever is in the row of buttons along its top is inside it.
+            let tools: Vec<&(Rect, Target)> = (ui.chrome_targets.iter())
+                .filter(|(rect, target)| tool(target) && rect[0] < side)
+                .collect();
+            assert!(!tools.is_empty(), "{width}x{height} at {scale}");
+            for (rect, target) in &tools {
+                assert!(
+                    rect[0] >= 0.0 && rect[2] <= side,
+                    "{target:?} at {rect:?} in a panel {side} wide ({width}x{height} at {scale})"
+                );
+            }
+            // The gear at the end of the status line is the settings too,
+            // beside the menu and not over it.
+            let on_bar = |target: &Target| {
+                let found = (ui.chrome_targets.iter()).find(|(rect, has)| {
+                    has == target && rect[1] >= height as f32 - ui.bar_height()
+                });
+                found.map(|(rect, _)| *rect).expect("on the status line")
+            };
+            let gear = on_bar(&Target::Command(Command::Settings));
+            let menu = on_bar(&Target::Menu);
+            assert!(gear[2] <= menu[0] && gear[0] >= 0.0, "{gear:?} {menu:?}");
+            let (x, y) = ((gear[0] + gear[2]) / 2.0, (gear[1] + gear[3]) / 2.0);
+            assert_eq!(
+                ui.hit(x, y, &rope),
+                Some(Target::Command(Command::Settings))
+            );
+            // Each gear is a picture, drawn over its bar.
+            let gears = ui.chrome_images.len();
+            assert!(gears >= 1, "{gears}");
+        }
+        // At the usual size all three are there: two named, and a gear.
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 1040, 760, 1.0);
+        let mut beside = View {
+            panel: Some(&panel),
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout(&mut fonts, &mut beside);
+        let in_panel = |wanted: Command| {
+            let found = (ui.chrome_targets.iter())
+                .find(|(rect, has)| *has == Target::Command(wanted) && rect[2] <= ui.side_width);
+            found.map(|(rect, _)| *rect)
+        };
+        let (new, notes, gear) = (
+            in_panel(Command::NewNote).expect("New"),
+            in_panel(Command::ManageNotes).expect("Notes"),
+            in_panel(Command::Settings).expect("the gear"),
+        );
+        assert!(new[2] <= notes[0] && notes[2] <= gear[0]);
+        assert_eq!(
+            ui.chrome_images.len(),
+            2,
+            "one in the panel, one on the status line"
+        );
+        // The mark is a wheel: a hole in its middle, and teeth round it.
+        let mark = frame_glyph(FrameGlyph::Gear, 16, 1, Rgba::rgb(9, 9, 9));
+        let at = |x: u32, y: u32| mark.rgba[((y * 16 + x) * 4 + 3) as usize];
+        assert_eq!(at(8, 8), 0, "the hole");
+        assert_eq!(at(4, 8), 255, "the wheel");
+        assert_eq!(at(0, 0), 0, "outside it");
+    }
+
+    #[test]
+    fn the_wheel_goes_up_past_a_picture_the_cursor_is_on() {
+        // A vault with one tall picture in it.
+        let vault = std::env::temp_dir().join(format!("folio-gui-wheel-{}", std::process::id()));
+        std::fs::create_dir_all(vault.join("assets")).unwrap();
+        let file = std::fs::File::create(vault.join("assets/tall.png")).unwrap();
+        let mut encoder = png::Encoder::new(file, 60, 220);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[90u8, 160, 240, 255].repeat(60 * 220))
+            .unwrap();
+        writer.finish().unwrap();
+
+        // A note with the picture in the middle of it, and the cursor on
+        // the picture's line: the line is shown as written, with the
+        // picture in a row of its own under it.
+        let mut text = String::new();
+        (0..40).for_each(|at| text.push_str(&format!("line {at}\n")));
+        text.push_str("![tall](../assets/tall.png)\n");
+        (0..40).for_each(|at| text.push_str(&format!("after {at}\n")));
+        let mut fonts = fonts();
+        let mut ui = Ui::new(
+            &mut fonts,
+            Renderer::new(Some(&vault), || {}),
+            700,
+            420,
+            1.0,
+        );
+        let mut editor = editor_with(&text);
+        editor.feed("41G");
+        assert_eq!(editor.line_col().0, 40);
+        let mut top = 0;
+        let still = |editor: &mut Editor, top: &mut usize| -> (String, usize) {
+            let _ = (&editor, &top);
+            (String::new(), 0)
+        };
+        let _ = still;
+        ui.layout_complete(
+            &mut fonts,
+            &mut View {
+                smooth: false,
+                ..view_of("notes/a.md", &mut editor, &mut top)
+            },
+        );
+        assert!(ui.room.as_ref().is_some_and(|room| room.picture.is_some()));
+        let before = ui.top_line;
+        assert!(before > 20, "{before}");
+
+        // The wheel, turned up the note: the view goes up, and stays up.
+        for _ in 0..8 {
+            let mut shown = View {
+                smooth: false,
+                ..view_of("notes/a.md", &mut editor, &mut top)
+            };
+            ui.scroll_lines(&mut fonts, &mut shown, -2);
+            ui.layout_complete(&mut fonts, &mut shown);
+        }
+        std::fs::remove_dir_all(&vault).ok();
+        assert!(
+            ui.top_line + 10 < before,
+            "the view went from line {before} to line {}",
+            ui.top_line
+        );
+        // The cursor came along, off the line whose picture went out of
+        // sight at the foot of the window.
+        assert!(editor.line_col().0 < 40, "{}", editor.line_col().0);
     }
 
     #[test]

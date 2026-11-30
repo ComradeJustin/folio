@@ -311,7 +311,7 @@ fn the_colours_of_the_window_are_chosen_in_the_settings() {
         Some("#2e3440")
     );
     // Left and Right on the row go from one to the next without the list.
-    ws.feed("l");
+    ws.feed("<Right>");
     assert_eq!(ws.settings().theme, "dracula");
 
     ws.feed("<CR>paper<CR><Esc>");

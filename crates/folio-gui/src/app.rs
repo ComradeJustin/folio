@@ -111,6 +111,9 @@ struct Screen {
     own_frame: bool,
     /// What the pointer looks like at present.
     cursor: CursorIcon,
+    /// The formats the window can be drawn in: its usual one, and its plain
+    /// one if it has one, which a light theme is drawn in.
+    formats: (wgpu::TextureFormat, Option<wgpu::TextureFormat>),
     // Declared last so that it is dropped after the surface that draws to it.
     window: Arc<Window>,
 }
@@ -265,6 +268,13 @@ impl App {
             .find(wgpu::TextureFormat::is_srgb)
             .or_else(|| capabilities.formats.first().copied())
             .context("the surface supports no texture formats")?;
+        // The same without the turning of light into colours, where there is
+        // such a one: see `gfx::target_format`.
+        let plain = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(|plain| !plain.is_srgb() && plain.add_srgb_suffix() == format);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -311,6 +321,7 @@ impl App {
             gpu,
             own_frame,
             cursor: CursorIcon::Default,
+            formats: (format, plain),
             window,
         })
     }
@@ -462,8 +473,19 @@ impl App {
             config,
             gpu,
             window,
+            formats,
             ..
         } = screen;
+
+        // What is to be drawn is worked out first, since the theme says
+        // which format it is drawn in.
+        ui.layout(&mut self.fonts, &mut self.workspace.view());
+        let wanted = crate::gfx::target_format(ui.is_light(), formats.0, formats.1);
+        if wanted != config.format {
+            config.format = wanted;
+            surface.configure(&gpu.device, config);
+            *painter = Painter::new(gpu, wanted);
+        }
 
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
@@ -486,7 +508,6 @@ impl App {
             }
         };
 
-        ui.layout(&mut self.fonts, &mut self.workspace.view());
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());

@@ -52,6 +52,9 @@ pub struct TextBlock<'a> {
 
 pub struct Layer<'a> {
     pub quads: &'a [Quad],
+    /// Which of the rectangles have their corners rounded, and by how
+    /// much: where each is among them, in order, and the radius in pixels.
+    pub rounds: &'a [(usize, f32)],
     pub images: &'a [Image],
     pub texts: Vec<TextBlock<'a>>,
 }

@@ -1,5 +1,7 @@
-//! The page of settings: everything that can be switched or chosen, in
-//! sections, each with what it is now and a control to change it by.
+//! The settings: everything that can be switched or chosen, in sections,
+//! each with what it is now and a control to change it by. They are shown
+//! as a list over the note, with a line to type in that narrows them down,
+//! as the lists of notes and of commands are.
 //!
 //! The page is a picture of the settings as they stand. It changes nothing
 //! itself: the workspace does what a control asks, and makes the page
@@ -67,6 +69,9 @@ pub struct Section {
 pub struct SettingsPage {
     /// The vault whose settings these are.
     pub vault: String,
+    /// What has been typed to find a setting by. The sections hold only
+    /// the rows it finds.
+    pub query: String,
     pub sections: Vec<Section>,
     /// The row chosen, counting through every section.
     pub selected: usize,

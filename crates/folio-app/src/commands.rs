@@ -42,6 +42,10 @@ pub enum Command {
     Vaults,
     /// Put the note being shown in another folder.
     MoveNote,
+    /// Give the note being shown another name.
+    RenameNote,
+    /// Delete the note being shown. It is kept in the trash.
+    DeleteNote,
     /// The notes that have been deleted, to bring one back.
     Trash,
     /// What the note being shown was before, to bring that back.
@@ -108,6 +112,7 @@ pub enum Icon {
     Options,
     New,
     Move,
+    Rename,
     Tag,
     History,
     Trash,
@@ -171,6 +176,8 @@ impl Command {
             Command::ToggleSmoothScroll => Icon::Scroll,
             Command::Vaults => Icon::Vault,
             Command::MoveNote => Icon::Move,
+            Command::RenameNote => Icon::Rename,
+            Command::DeleteNote => Icon::Trash,
             Command::Trash => Icon::Trash,
             Command::History => Icon::History,
             Command::Agent => Icon::Agent,
@@ -290,9 +297,13 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::ChooseModel, "am", "Agent: model", ""),
     info(Command::AgentOptions, "ao", "Agent: options", ""),
     // Notes.
+    // (What is done to a note has the same letter here, for the note being
+    // shown, as it has with Ctrl in the list of notes, for any of them.)
     info(Command::NewNote, "nn", "Note: new", ""),
+    info(Command::RenameNote, "nr", "Note: rename", ""),
     info(Command::MoveNote, "nm", "Note: move", ""),
     info(Command::Labels, "nl", "Note: labels", ""),
+    info(Command::DeleteNote, "nd", "Note: delete", ""),
     info(Command::History, "nh", "Note: history", ""),
     info(Command::Trash, "nt", "Note: trash", ""),
     // Code.

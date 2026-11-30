@@ -117,8 +117,14 @@ fn labels_are_put_on_and_taken_off_with_the_picker() {
     let on_disk = fs::read_to_string(dir.path().join("index.md")).unwrap();
     assert!(on_disk.starts_with("---\ntags: [work, side-project]\n---\n"));
 
-    // Taking both off again removes the front matter that was added for them.
-    ws.feed("<Space>nl<CR><CR><Esc>");
+    // Taking both off again removes the front matter that was added for
+    // them. (The one that is chosen stays the one chosen when it moves down
+    // among those the note has not: a second Enter would put it back.)
+    ws.feed("<Space>nl<CR>");
+    assert_eq!(ws.view().labels, ["side-project"]);
+    ws.feed("<CR>");
+    assert_eq!(ws.view().labels, ["side-project", "work"], "put back");
+    ws.feed("<CR><Up><CR><Esc>");
     assert!(ws.view().labels.is_empty());
     assert!(ws.tab().editor.text().starts_with("# Index\n"));
 

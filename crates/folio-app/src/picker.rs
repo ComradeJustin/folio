@@ -88,10 +88,16 @@ pub(crate) enum Action {
     EditPreset(String),
     /// Make a preset the one new notes usually start from.
     SetPreset(String),
-    /// Ask where a note should move to.
+    /// Ask what a note should be called.
     RenameNote {
         path: String,
     },
+    /// List the labels there are, to put on a note or take off it.
+    LabelNote {
+        path: String,
+    },
+    /// Leave things as they are, and go back to where this was asked from.
+    Back,
     /// Ask whether a note should really be deleted.
     DeleteNote {
         path: String,
@@ -228,7 +234,10 @@ impl Item {
                 _ => Icon::List,
             },
             Action::EditPreset(_) | Action::SetPreset(_) => Icon::Note,
-            Action::RenameNote { .. } | Action::MoveNote { .. } => Icon::Move,
+            Action::RenameNote { .. } => Icon::Rename,
+            Action::MoveNote { .. } => Icon::Move,
+            Action::LabelNote { .. } => Icon::Tag,
+            Action::Back => Icon::Back,
             Action::DeleteNote { .. }
             | Action::ConfirmDelete { .. }
             | Action::DeleteFolder { .. }
@@ -337,11 +346,23 @@ impl Picker {
 
     /// What can be done here beyond choosing a row, to say under the list.
     pub fn hint(&self) -> &'static str {
+        // (What can be done to a row is said while a row it can be done to
+        // is the one chosen.)
+        let can = |wanted: &str| {
+            let chosen = self.items.get(self.selected);
+            chosen.is_some_and(|item| item.buttons.iter().any(|button| button.label == wanted))
+        };
         match self.kind {
-            PickerKind::Manage => "Ctrl-R rename   Ctrl-T move   Del delete",
+            PickerKind::Manage if can("labels") => {
+                "Ctrl-R rename   Ctrl-M move   Ctrl-L labels   Del delete"
+            }
+            PickerKind::Manage if can("move") => "Ctrl-R rename   Ctrl-M move   Del delete",
+            PickerKind::Manage if can("rename") => "Ctrl-R rename   Del delete",
+            PickerKind::Manage => "",
             PickerKind::Presets => "Ctrl-E edit",
-            PickerKind::History => "Enter restore   u undoes it",
-            PickerKind::Vaults => "Del forget",
+            PickerKind::History => "Enter restore",
+            PickerKind::Vaults if can("forget") => "Del forget",
+            PickerKind::Vaults => "",
             PickerKind::Confirm => "y yes   n no",
             _ => "",
         }

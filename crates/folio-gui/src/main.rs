@@ -257,7 +257,11 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let gpu = runtime.block_on(gfx::Gpu::new(instance, None))?;
     let mut fonts = load_fonts();
-    let mut painter = gfx::Painter::new(&gpu, gfx::OFFSCREEN_FORMAT);
+    // (Drawn in the format that suits the theme, once that is known.)
+    let painter = |ui: &view::Ui| {
+        let (usual, plain) = gfx::OFFSCREEN_FORMATS;
+        gfx::Painter::new(&gpu, gfx::target_format(ui.is_light(), usual, Some(plain)))
+    };
     // A frame is drawn as the window would draw it: with its own bar across
     // the top, where the window has one.
     let chrome = (cfg!(windows) && !args.system_frame).then(view::Chrome::default);
@@ -309,6 +313,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             ui.scroll(scroll);
         }
         ui.layout_complete(&mut fonts, &mut workspace.view());
+        let mut painter = painter(&ui);
         let drawn = gfx::render_to_png(
             &gpu,
             &mut painter,
@@ -377,6 +382,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             smooth: false,
         };
         ui.layout_complete(&mut fonts, &mut view);
+        let mut painter = painter(&ui);
         gfx::render_to_png(
             &gpu,
             &mut painter,
