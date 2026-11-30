@@ -89,6 +89,9 @@ pub struct Settings {
     /// A Typst package that a note imports, and that is not on the machine,
     /// fetched from Typst's registry of them.
     pub fetch_packages: bool,
+    /// Code run in a Jupyter kernel for its language, where the machine has
+    /// one. When this is off, code is run as it was before there were any.
+    pub kernels: bool,
     /// The folders shown closed in the side panel.
     pub folded: Vec<String>,
     /// The colours of the window: `dark`, `light`, or the name of a theme
@@ -136,6 +139,7 @@ impl Default for Settings {
             run_on_open: false,
             smooth_scroll: true,
             fetch_packages: true,
+            kernels: true,
             folded: Vec::new(),
             theme: "dark".to_owned(),
             commands: Vec::new(),
@@ -295,6 +299,8 @@ pub const OWN: &[&str] = &[
     // (Which shell there is to run is about the machine, not the notes.)
     "shell",
     "fetch_packages",
+    // (Which kernels there are is a thing about the machine.)
+    "kernels",
 ];
 
 impl Settings {
@@ -479,6 +485,23 @@ mod tests {
         std::fs::write(&file, r#"{"spelling": false, "font_size": 3}"#).unwrap();
         let (settings, said) = Settings::read(dir.path());
         assert_eq!((settings.font_size, said), (9, None));
+    }
+
+    #[test]
+    fn whether_kernels_are_used_is_the_users_to_say() {
+        // They are, until it is said that they are not: a file from before
+        // there were any says nothing of them.
+        assert!(Settings::default().kernels);
+        assert!(Settings::parse(r#"{"spelling": false}"#).0.kernels);
+        assert!(!Settings::parse(r#"{"kernels": false}"#).0.kernels);
+        // It is about the machine, so it holds in every vault.
+        let folder = tempfile::tempdir().unwrap();
+        let off = Settings {
+            kernels: false,
+            ..Settings::default()
+        };
+        off.save_own(folder.path(), None).unwrap();
+        assert!(!Settings::default().with_own(folder.path()).kernels);
     }
 
     #[test]

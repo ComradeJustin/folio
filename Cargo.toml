@@ -17,6 +17,7 @@ folio-typst = { path = "crates/folio-typst" }
 
 anyhow = "1"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
+base64 = "0.22"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
@@ -24,6 +25,7 @@ betamax-fonts = "0.4"
 futures = "0.3"
 glyphon = "0.12"
 harper-core = { version = "3", default-features = false }
+hmac = "0.12"
 interprocess = { version = "2.4", features = ["tokio"] }
 loro = "1.19"
 notify = "9"
@@ -35,6 +37,7 @@ ropey = { version = "1.6", default-features = false, features = ["simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal"] }
@@ -53,6 +56,9 @@ uuid = { version = "1", features = ["v7", "serde"] }
 vt100 = "0.18"
 wgpu = "30"
 winit = "0.30"
+# ZeroMQ written in Rust: Jupyter kernels are spoken to over it, and nothing
+# in C has to be built or installed for that on any system.
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
 
 [profile.dev.package."*"]
 opt-level = 1

@@ -238,6 +238,8 @@ the menu rather than said beside everything it could be pressed on.
 | Run code | `Space r r` runs the code block the cursor is in, `Space r a` every block in the note, `Space r s` stops it |
 | Keep output, or not | `Space r k`: whether what this block prints is written into the note or only shown |
 | Clear output | `Space r c` takes away what the block the cursor is in printed, and `Space r x` what every block of the note printed. The code stays, and `u` puts back what was written in the note |
+| Start code afresh | `Space r t` ends what the note's code runs in (its Jupyter kernel, or the session kept for it): what its blocks had defined is forgotten, and the next block that is run starts again |
+| Output in the browser | `Space r o` opens what the block the cursor is in showed that can only be shown as HTML (a table, a plot that can be turned), in the system's browser |
 | Problems in code | `Space r p` lists them; `]d` `[d` go to the next and the one before |
 | Line numbers | `Space t n` goes round: on, relative to the cursor, off |
 | Spell check | `Space t s` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
@@ -365,7 +367,10 @@ done
 ````
 
 The output is ordinary text in the note: it is there next time, other tools
-and other writers see it, and running the block again replaces it. Python
+and other writers see it, and running the block again replaces it. While a
+block is still running, what it has printed so far is shown under it, a line
+as it comes, and is written into the note when the block has finished;
+stopping a block (`Space r s`) keeps what it had printed by then. Python
 runs in a session that lasts while the note is open, so a block can use what
 an earlier one defined; the value of a block's last line is shown, as at a
 prompt; and figures drawn with matplotlib are picked up without being saved
@@ -387,6 +392,34 @@ would rather it were there whenever a note is opened, the settings have
 "Code run when a note opens", which runs such blocks then (and the note's
 other Python before them, so that they have what they build on). It is off
 unless you turn it on, because it means that opening a note runs its code.
+
+**Jupyter kernels are used where there are any.** If the machine has a
+Jupyter kernel for the language a block is in (`jupyter kernelspec list`
+names the ones there are), the block is run in that. Every such language
+then keeps what one block defines for the next, and can show what it shows
+in a notebook:
+
+- What is printed appears under the block as it is printed.
+- A picture (PNG, JPEG, GIF or SVG, as a figure drawn with matplotlib is)
+  is saved in the vault and linked under the output, like any other.
+- What goes wrong is shown as its traceback.
+- What can only be shown as HTML, a table or a plot that can be turned, is
+  shown as the text the kernel sends with it. The HTML is saved as a page
+  beside the pictures and linked under the output, and `Space r o` opens it
+  in the browser.
+
+Each open note has a kernel to itself, started by the first block that is
+run in it and ended when its tab is closed, the vault is left or the window
+quits. `Space r s` tells the kernel to leave off what it is doing: it is
+still there afterwards, with all it had defined. Told a second time, or if
+it has not left off in five seconds, it is ended instead. `Space r t` ends
+it on purpose, so that the next block starts afresh. A block can name the
+kernel it wants instead of a language (` ```ir `, ` ```python3 `).
+
+A command named for a language in the vault's settings (`"run"`, below) is
+used whatever kernels there are, and "Jupyter kernels" in the settings
+switches them off altogether: code then runs as it does on a machine that
+has none.
 
 **Code is looked over as you write it.** Python that will not parse is
 underlined in red, where it stops making sense; a name that nothing in the
@@ -446,6 +479,8 @@ How the window looks, and what it does as you type, is yours and not a
 vault's: the theme, the typeface and its size, line numbers, the rendered
 view, the Typst preview, the side panel, spell check and correction,
 suggestions, the checking of code, and whether the view glides. So is
+whether Jupyter kernels are used, which is about the machine and what is
+installed on it. So is
 whether code runs by itself when its note is opened, which a vault is never
 let say for you: a vault that came from someone else does not get its code
 run by being opened. Those are
@@ -809,9 +844,9 @@ numbers follow; line numbers; the rendered view; smooth scrolling; the
 whole screen; the side panel and the Typst preview; spell check, spelling
 corrected while typing, and suggestions; whether Typst packages are
 fetched; the preset new notes start from;
-the checking of code, whether what code prints is kept in the note, and
-whether code runs when a note opens; the agent; and the vault, since these
-are the vault's settings.
+the checking of code, whether what code prints is kept in the note,
+whether code runs when a note opens, and whether Jupyter kernels are used;
+the agent; and the vault, since these are the vault's settings.
 
 **The window has a frame of its own** (on Windows). The bar across its top
 is the tabs at one end and the window's buttons at the other, in the
@@ -999,16 +1034,37 @@ A terminal frontend would replace only `folio-gui`.
 
 - There is no sandbox: a block runs as you, with everything you can reach.
   It only ever runs when you ask it to.
-- Python, JavaScript (Node) and the shell (bash) keep what one block defines
-  for the next; every other language starts afresh with each block. There
-  are no Jupyter kernels, and output is text and still pictures: nothing
-  interactive.
+- Where there is no Jupyter kernel for them, Python, JavaScript (Node) and
+  the shell (bash) keep what one block defines for the next, and every
+  other language starts afresh with each block.
+- Output in the window is text and still pictures: nothing interactive.
+  What a kernel shows as HTML is a page to open in the browser, and what in
+  such a page needs a notebook around it (widgets, some plots) does not
+  work there. Mathematics a kernel sends as LaTeX is shown as its text.
+- A kernel is told to leave off in the way it says it is to be. A kernel
+  for Python on Windows does not hear that while it is waiting in the
+  system (one long `time.sleep`, something read from the network): such a
+  block is stopped by ending the kernel, after five seconds, and what it
+  had defined is lost. Jupyter's own programs cannot interrupt it there
+  either.
+- A kernel draws its figures its own way: matplotlib in a kernel makes them
+  half the size that folio's own Python session does, unless it is told
+  otherwise (`%config InlineBackend.figure_format = 'retina'` in a block
+  makes them the same).
+- In a kernel, what a block's own threads print after the block has
+  finished is not shown, `input()` is not answered, and there is no
+  `FOLIO_OUT`: a picture is shown by showing it. A kernel is spoken to over
+  the machine's own network address, with every message signed, and nothing
+  is encrypted.
 - In JavaScript a name declared at the top of a block (`const`, `let`,
   `class`, at the start of a line) can be declared again, so that a block
   can be run twice; `await` at the top of a block is not understood.
-- Output appears when the block has finished, not as it is printed, and one
-  block runs at a time in a note. More than 200 lines are cut down to the
-  first and last hundred.
+- One block runs at a time in a note. More than 200 lines of output are cut
+  down to the first and last hundred, while the block runs as when it has
+  finished. Output is shown as it reaches folio: a program that holds on to
+  what it prints until it has a good deal of it, as many do when they are
+  not printing to a terminal, is shown when it lets go. Pictures are shown
+  when the block has finished.
 - Compiled languages (C, Rust, Java) are not run.
 - Output that is only shown is not part of the note, so it cannot be
   scrolled through line by line or selected: at most sixteen lines of it
