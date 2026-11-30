@@ -126,6 +126,7 @@ the menu rather than said beside everything it could be pressed on.
 | Full screen | F11, or `Space w f` |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
+| Another agent | `Space a c` lists the agents, each with what it is doing. Enter shows the conversation with one; the one that was shown goes on working |
 | A new conversation | `Space a n` puts away what has been said with the agent, and starts afresh |
 | Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
 | Go to a heading | `Space h` |
@@ -370,18 +371,28 @@ lists, quotations, and code in the colours of its language.
 The top of the panel says which agent it is and which model is answering.
 `Space a m` lists the agent's models and `Space a o` whatever else it lets
 be chosen about a session (how hard it thinks, how freely it acts); both are
-whatever the agent offers, by the names it gives them. `Space a c` chooses
-another of the agents the settings list, which ends this conversation and
-starts one with that. The name and the model at the top of the panel can be
-clicked for the same lists. What is chosen for an agent is kept, and chosen
-again the next time it is started.
+whatever the agent offers, by the names it gives them. The name and the
+model at the top of the panel can be clicked for the same lists. What is
+chosen for an agent is kept, and chosen again the next time it is started.
+
+**Several agents can be at work at once.** `Space a c` lists the agents the
+settings name, each with what it is doing: working, asking, idle. Choosing
+another shows the conversation with that one, and starts it if it is not
+going. The one that was being talked to is not ended. It keeps its session
+and goes on with what it was told to do, out of sight, with the vault's
+tools as before; choosing it again shows its conversation as it stands. The
+panel shows one conversation at a time, and its top says whose. When an
+agent that cannot be seen asks leave for something (another is being
+shown, or the panel is hidden), the status line says which agent and what
+for until it is answered.
 
 While the panel has the keys the status line says AGENT. Esc gives them back
 to the note, in Normal mode whatever the note was left in, and `Space a a`
 takes them to the agent again. `Space a h` (or Ctrl-W in the panel, or
 "Hide" at its top) puts the panel out of sight while the agent goes on with
 what it is doing; `Space a e` (or "End") ends the session, and with it every
-program the agent started.
+program the agent started. If another agent is going, its conversation is
+then the one shown, the one that is asking something before any other.
 
 What is said with an agent is kept with the vault, a file to a conversation
 (`.folio/talks`). The next time the agent is talked to there, on another day
@@ -890,7 +901,7 @@ A terminal frontend would replace only `folio-gui`.
   that is wholly in view, and a row taller than the window (a very tall
   picture) leaves it where it was.
 - One vault at a time in a window. Going to another closes this one's
-  tabs, ends its agent's session, and stops any code it was running.
+  tabs, ends its agents' sessions, and stops any code it was running.
 - The dialog for choosing a vault's folder is the system's, asked for
   through a program the system has for it (PowerShell on Windows, `zenity`
   or `kdialog` on Linux, `osascript` on a Mac): where there is none,
@@ -933,7 +944,10 @@ A terminal frontend would replace only `folio-gui`.
   are files in `.folio/talks/kept`, and nothing in the window lists them.
 - A session is taken up again only where the agent says it can do that
   (`session/load`). What the agent says over while it does is not shown:
-  the conversation is shown as folio kept it. One agent at a time.
+  the conversation is shown as folio kept it.
+- The panel shows one conversation at a time. What the other agents are
+  doing is a word each in the list of them, and a line on the status line
+  when one asks leave.
 - An agent that needs signing in has to be signed in once in a terminal,
   with its own program: folio cannot do it from the panel.
 - What another writer changed can be put back only while the note was open

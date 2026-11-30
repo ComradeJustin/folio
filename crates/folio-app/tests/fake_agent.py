@@ -10,6 +10,7 @@ standard input and output, and does a few fixed things when told to.
     which      says which model and effort are chosen
     markdown   answers in Markdown
     remember   says what it was told earlier in the session
+    later      waits a moment, then adds a line to `note.md` without asking
 
 It keeps what it was told in each session in the folder it works in, and
 takes a session up again when asked to (`session/load`), saying it over as
@@ -21,6 +22,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 # What can be chosen about a session, and what is. Given `older`, it is said
@@ -159,6 +161,12 @@ def turn(ident, params):
             say(session, "Wrote it" if "result" in wrote else "Could not write it")
             say(session, "; first line: " + first["result"]["content"].strip())
             say(session, "; outside: " + ("refused" if "error" in beyond else "written"))
+    elif text == "later":
+        time.sleep(0.5)
+        path = os.path.join(cwd, "note.md")
+        was = ask("fs/read_text_file", {"sessionId": session, "path": path})["result"]["content"]
+        ask("fs/write_text_file", {"sessionId": session, "path": path, "content": was + "Added later.\n"})
+        say(session, "Wrote it later")
     elif text == "spawn":
         idle = [sys.executable, "-c", "import time; time.sleep(120)"]
         other = subprocess.Popen(idle, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)

@@ -751,13 +751,10 @@ fn models_said_the_older_way_are_chosen_the_same() {
     ws.shutdown();
 }
 
-#[test]
-fn another_agent_is_another_conversation() {
-    let Some(python) = python() else {
-        return;
-    };
+/// Have a vault know two agents, both the stand-in: `One`, which is the
+/// one talked to, and `Other`.
+fn with_two_agents(dir: &TempDir, python: &str) {
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
-    let dir = vault(&[("note.md", "# Note\n")]);
     let settings = serde_json::json!({
         "agent": "One",
         "agents": [
@@ -770,37 +767,229 @@ fn another_agent_is_another_conversation() {
         settings.to_string(),
     )
     .unwrap();
-    let mut ws = open(&dir, "note.md");
-    ws.feed("<Space>aahello<CR>");
-    wait(&mut ws, "it answers", |ws| !said(ws).is_empty());
-    assert_eq!(ws.agent().unwrap().spec, "One");
+}
 
-    // Space a c lists the agents there are; choosing another ends this
-    // conversation and starts one with that.
+/// The list of agents that is up: what each is called, what it is doing,
+/// and whether it is the one chosen.
+fn agents_listed(ws: &Workspace) -> Vec<(String, String, bool)> {
+    let listed = rows(ws).into_iter();
+    listed
+        .map(|(name, doing, marked)| (name, doing, marked == Some(true)))
+        .collect()
+}
+
+/// The conversation with one of the agents, shown or not.
+fn talk_with<'a>(ws: &'a Workspace, spec: &str) -> Option<&'a folio_app::talk::Talk> {
+    ws.agents().find(|talk| talk.spec == spec)
+}
+
+#[test]
+fn another_agent_is_another_conversation_and_both_go_on() {
+    let Some(python) = python() else {
+        return;
+    };
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_two_agents(&dir, python);
+    let mut ws = open(&dir, "note.md");
+    // The list of agents says what each is doing, and goes on saying it
+    // as that changes.
+    ws.feed("<Space>aa<Esc><Space>ac");
+    assert_eq!(agents_listed(&ws)[0].1, "starting");
+    wait(&mut ws, "it is ready", |ws| {
+        agents_listed(ws)[0].1 == "idle"
+    });
+    assert_eq!(agents_listed(&ws)[1].1, "");
+    ws.feed("<Esc><Space>aahello<CR>");
+    wait(&mut ws, "it answers", answered);
+    assert_eq!(ws.agent().unwrap().spec, "One");
+    // It is set to something that takes a while,
+    ws.feed("slow<CR>");
+    wait(
+        &mut ws,
+        "it starts thinking",
+        |ws| matches!(spoken(ws).last(), Some(line) if line.starts_with("thought: ")),
+    );
+
+    // and meanwhile another is chosen. Space a c lists the agents there
+    // are, the one chosen marked, each with what it is doing.
     ws.feed("<Esc><Space>ac");
-    let listed: Vec<(String, Option<bool>)> = rows(&ws)
-        .into_iter()
-        .map(|(name, _, marked)| (name, marked))
-        .collect();
     assert_eq!(
-        listed,
+        agents_listed(&ws),
         [
-            ("One".to_owned(), Some(true)),
-            ("Other".to_owned(), Some(false))
+            ("One".to_owned(), "working".to_owned(), true),
+            ("Other".to_owned(), String::new(), false)
         ]
     );
     ws.feed("other<CR>");
+    // The other has the panel and the keys, with nothing said yet;
     let talk = ws.agent().expect("a panel");
     assert_eq!((talk.spec.as_str(), talk.entries.len()), ("Other", 0));
     assert!(talk.focused && ws.settings().agent == "Other");
+    assert!(ws.view().agent.is_some_and(|talk| talk.spec == "Other"));
+    // and the first goes on with what it was doing, out of sight.
+    assert_eq!(ws.agents().count(), 2);
+    let first = talk_with(&ws, "One").unwrap();
+    assert_eq!(first.status, Status::Working);
+    assert!(!first.focused);
+
+    ws.feed("again<CR>");
+    wait(&mut ws, "the other answers", answered);
+    assert_eq!(
+        spoken(&ws),
+        ["you: again", "agent: You said: again (about note.md)"]
+    );
+    // Choosing the one that is being talked to changes nothing.
+    ws.feed("<Esc><Space>ac");
+    assert_eq!(
+        agents_listed(&ws),
+        [
+            ("One".to_owned(), "working".to_owned(), false),
+            ("Other".to_owned(), "idle".to_owned(), true)
+        ]
+    );
+    ws.feed("other<CR>");
+    assert_eq!(spoken(&ws).len(), 2, "the conversation is as it was");
+
+    // Choosing one that is already going shows its conversation as it
+    // stands: it is the same session, still at what it was told to do.
+    ws.feed("<Esc><Space>acone<CR>");
+    let talk = ws.agent().unwrap();
+    assert_eq!((talk.spec.as_str(), talk.status), ("One", Status::Working));
+    assert!(talk.focused && ws.settings().agent == "One");
+    assert_eq!(
+        spoken(&ws)[..3],
+        [
+            "you: hello",
+            "agent: You said: hello (about note.md)",
+            "you: slow"
+        ]
+    );
+    // What is laid out for the panel is told apart from what was laid
+    // out for the other, whatever number each had got to.
+    assert_ne!(
+        talk.version >> 32,
+        talk_with(&ws, "Other").unwrap().version >> 32
+    );
+    // The keys are its own again: Ctrl-C stops it.
+    ws.feed("<C-c>");
+    wait(&mut ws, "it stops", |ws| status(ws) == Some(Status::Ready));
+    assert_eq!(spoken(&ws).last().unwrap(), "note: Stopped.");
+
+    // Ending the session ends the one that is shown, and shows another
+    // that is going: that one is then the one talked to.
+    ws.feed("<Esc><Space>ae");
+    assert_eq!(message(&ws), "Ended the session with One");
+    let talk = ws.agent().expect("the other");
+    assert_eq!(talk.spec, "Other");
+    assert!(!talk.focused && !talk.hidden);
+    assert_eq!(ws.settings().agent, "Other");
+    assert_eq!(ws.agents().count(), 1);
+    assert_eq!(spoken(&ws).len(), 2);
+    ws.feed("<Space>aa");
+    assert!(
+        ws.agent()
+            .is_some_and(|talk| talk.focused && talk.spec == "Other")
+    );
+    // With none left, there is no panel.
+    ws.feed("<Esc><Space>ae");
+    assert!(ws.agent().is_none() && ws.agents().count() == 0);
+    ws.shutdown();
+
+    // Each conversation was kept, in a file of its own.
+    for kept in ["one.json", "other.json"] {
+        assert!(
+            dir.path().join(".folio/talks").join(kept).is_file(),
+            "{kept}"
+        );
+    }
+}
+
+#[test]
+fn an_agent_that_is_out_of_sight_has_the_vault_and_is_not_missed_when_it_asks() {
+    let Some(python) = python() else {
+        return;
+    };
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_two_agents(&dir, python);
+    let mut ws = open(&dir, "note.md");
+
+    // One agent is told to do something to the note in a while, and the
+    // other is chosen before it has.
+    ws.feed("<Space>aalater<CR>");
+    ws.focus_agent(false);
+    ws.feed("<Space>acother<CR>");
+    assert_eq!(ws.agent().unwrap().spec, "Other");
+    // What it asks of the vault is answered all the same: it reads the
+    // note and writes it, as itself.
+    wait(&mut ws, "the first has written", |ws| {
+        talk_with(ws, "One").is_some_and(|talk| talk.status == Status::Ready)
+            && ws.tab().editor.text().ends_with("Added later.\n")
+    });
+    let first = talk_with(&ws, "One").unwrap();
+    assert!(
+        matches!(first.entries.last(), Some(Entry::Agent(said)) if said == "Wrote it later"),
+        "{:?}",
+        first.entries
+    );
+    assert!(
+        message(&ws).starts_with("fake-agent changed "),
+        "{}",
+        message(&ws)
+    );
+    assert!(ws.view().problem.is_none());
+
+    // Now it wants leave for something, while the other is the one shown.
+    ws.feed("<Esc><Space>acone<CR>edit<CR>");
+    ws.focus_agent(false);
+    ws.feed("<Space>acother<CR>");
+    wait(&mut ws, "the first asks leave", |ws| {
+        talk_with(ws, "One").is_some_and(|talk| talk.asking.is_some())
+    });
+    // The status line says so, for as long as it is waiting,
+    assert_eq!(ws.view().problem, Some("One asks: Edit note.md"));
+    ws.feed("<Esc>jk");
+    assert_eq!(ws.view().problem, Some("One asks: Edit note.md"));
+    // and so does the list of agents.
     wait(&mut ws, "the other is ready", |ws| {
         status(ws) == Some(Status::Ready)
     });
-    // Choosing the one that is being talked to changes nothing.
-    ws.feed("again<CR>");
-    wait(&mut ws, "it answers", |ws| !said(ws).is_empty());
-    ws.feed("<Esc><Space>acother<CR>");
-    assert!(!said(&ws).is_empty(), "the conversation is as it was");
+    ws.feed("<Space>ac");
+    assert_eq!(
+        agents_listed(&ws),
+        [
+            ("One".to_owned(), "asking".to_owned(), false),
+            ("Other".to_owned(), "idle".to_owned(), true)
+        ]
+    );
+    // Chosen, it is there with its question, which is answered as ever.
+    ws.feed("one<CR>");
+    assert!(ws.agent().is_some_and(|talk| talk.asking.is_some()));
+    assert!(ws.view().problem.is_none(), "it can be seen to be asking");
+    ws.feed("y");
+    wait(&mut ws, "it finishes", |ws| {
+        status(ws) == Some(Status::Ready)
+    });
+    assert!(
+        ws.tab()
+            .editor
+            .text()
+            .ends_with("Added later.\nAdded by the agent.\n")
+    );
+
+    // One whose panel has been put out of sight is not missed either.
+    ws.feed("edit<CR>");
+    ws.run_command(Command::HideAgent);
+    wait(&mut ws, "it asks leave", |ws| {
+        ws.agent().is_some_and(|talk| talk.asking.is_some())
+    });
+    assert_eq!(ws.view().problem, Some("One asks: Edit note.md"));
+    // Ending the other's session shows the one that is asking.
+    ws.feed("<Space>acother<CR>");
+    ws.run_command(Command::StopAgent);
+    let talk = ws.agent().expect("the one that is going");
+    assert_eq!(talk.spec, "One");
+    assert!(talk.asking.is_some() && !talk.hidden);
+    assert!(ws.view().problem.is_none());
     ws.shutdown();
 }
 

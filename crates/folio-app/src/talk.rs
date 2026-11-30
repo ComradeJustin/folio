@@ -231,6 +231,15 @@ impl Talk {
             Ok(kept) => {
                 let read = |entry: Value| serde_json::from_value::<Entry>(entry).ok();
                 talk.entries = kept.entries.into_iter().filter_map(read).collect();
+                // What the agent was in the middle of when it was last
+                // heard from, it never finished.
+                for entry in &mut talk.entries {
+                    if let Entry::Tool { status, .. } = entry
+                        && matches!(status.as_str(), "pending" | "in_progress")
+                    {
+                        *status = "failed".to_owned();
+                    }
+                }
                 talk.session = kept.session.filter(|session| !session.is_empty());
                 if !kept.agent.is_empty() {
                     talk.agent = kept.agent;
@@ -245,6 +254,12 @@ impl Talk {
             }
         }
         talk
+    }
+
+    /// It is shown again, after another conversation was: whoever lays it
+    /// out has that one laid out, and has to be able to tell.
+    pub(crate) fn shown_anew(&mut self) {
+        self.version = fresh_version();
     }
 
     /// The agent has been started, for the first time or again.
@@ -570,6 +585,18 @@ mod tests {
         assert!(to.starts_with(root.join(".folio/talks/kept")) && to.is_file());
         assert!(Talk::open(root, "Some Agent".to_owned()).entries.is_empty());
         assert_eq!(put_away(root, "Some Agent").unwrap(), None);
+
+        // What an agent was in the middle of when it was last heard from
+        // is not shown as still being done.
+        let mut busy = Talk::open(root, "Busy".to_owned());
+        busy.take(Event::Tool(tool("in_progress")));
+        busy.keep(root, true);
+        let again = Talk::open(root, "Busy".to_owned());
+        assert!(
+            matches!(&again.entries[0], Entry::Tool { status, .. } if status == "failed"),
+            "{:?}",
+            again.entries
+        );
     }
 
     #[test]

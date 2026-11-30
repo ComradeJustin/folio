@@ -4160,7 +4160,9 @@ impl Ui {
             Status::Stopped => ("not running", warning),
         };
         let model = talk.setting("model").map_or("", |model| model.value_name());
-        let mut header = talk.agent.clone();
+        // (By the name it has in the settings, which is what it is chosen
+        // by: two of them may be the same program, calling itself the same.)
+        let mut header = talk.spec.clone();
         let named = header.len();
         if !model.is_empty() {
             header.push_str(&format!("  {model}"));
@@ -4195,9 +4197,9 @@ impl Ui {
             ];
             (rect, Target::Command(command))
         };
-        let mut choices = vec![choose(0, talk.agent.chars().count(), Command::ChooseAgent)];
+        let mut choices = vec![choose(0, talk.spec.chars().count(), Command::ChooseAgent)];
         if !model.is_empty() {
-            let start = talk.agent.chars().count() + 2;
+            let start = talk.spec.chars().count() + 2;
             let end = start + model.chars().count();
             choices.push(choose(start, end, Command::ChooseModel));
         }

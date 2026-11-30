@@ -342,7 +342,9 @@ pub struct View<'a> {
     /// line of each stretch.
     pub others: Vec<(usize, usize)>,
     /// What was found wrong with the note's code, when it is being checked;
-    /// and what is wrong where the cursor is, to say so.
+    /// and what is wrong where the cursor is, to say so. (An agent that is
+    /// out of sight and asking leave for something is said there too, and
+    /// before anything else: it is waiting.)
     pub problems: &'a [Problem],
     pub problem: Option<&'a str>,
     /// What code printed that is shown under it and is not in the note; and
@@ -425,8 +427,15 @@ pub struct Workspace {
     new_in: Option<String>,
     /// When to try next to find the vault's daemon again, while it is gone.
     retry: Option<Instant>,
-    /// The conversation with an agent, once one has been started.
+    /// The conversation with an agent, once one has been started: the one
+    /// that is shown, which is with the agent the settings choose.
     talk: Option<Talk>,
+    /// The conversations with the other agents that have been chosen: each
+    /// keeps its session, and goes on with its work out of sight.
+    away: Vec<Talk>,
+    /// What an agent that is out of sight is asking leave for, to say so
+    /// where it will be seen.
+    asks: Option<String>,
     /// The colours of the window, as the vault's settings choose them.
     colours: Colours,
     /// The vault's own commands that have finished, and what they printed.
@@ -500,6 +509,8 @@ impl Workspace {
             new_in: None,
             retry: None,
             talk: None,
+            away: Vec::new(),
+            asks: None,
             colours: Colours::default(),
             customs: channel(),
             registry: None,
@@ -609,6 +620,7 @@ impl Workspace {
         self.speller();
         self.ask_check();
         self.show_theme();
+        self.asks = self.who_asks();
         let paths: Vec<&str> = self.tabs.iter().map(|tab| tab.path.as_str()).collect();
         let tabs = tab_labels(&paths);
         let active = self.active;
@@ -626,6 +638,8 @@ impl Workspace {
             .filter(|problem| problem.line == line)
             .min_by_key(|problem| !(problem.columns.start..=problem.columns.end).contains(&column))
             .map(|problem| problem.message.as_str());
+        // (An agent that is waiting to be answered is said first.)
+        let problem = self.asks.as_deref().or(problem);
         View {
             tabs,
             active,
@@ -1990,9 +2004,75 @@ impl Workspace {
 
     // ---- an agent ----------------------------------------------------------
 
-    /// The conversation with an agent, if one has been started.
+    /// The conversation with an agent, if one has been started: the one
+    /// that is shown.
     pub fn agent(&self) -> Option<&Talk> {
         self.talk.as_ref()
+    }
+
+    /// Every conversation there is: the one that is shown, and then those
+    /// that are going on out of sight.
+    pub fn agents(&self) -> impl Iterator<Item = &Talk> {
+        self.talk.iter().chain(&self.away)
+    }
+
+    /// Have the conversation with one of the agents be the one that is
+    /// shown. The one that was goes on with what it is doing, out of
+    /// sight. If that agent has not been talked to since the vault was
+    /// opened, nothing is shown until it is.
+    fn show_agent(&mut self, name: &str) {
+        if let Some(mut shown) = self.talk.take_if(|talk| talk.spec != name) {
+            shown.focused = false;
+            shown.keep(self.session.root(), true);
+            self.away.push(shown);
+        }
+        if let Some(at) = self.away.iter().position(|talk| talk.spec == name) {
+            let mut talk = self.away.remove(at);
+            talk.shown_anew();
+            self.talk = Some(talk);
+        }
+    }
+
+    /// What an agent is doing, in a word, for the list of them: nothing,
+    /// for one that is not running.
+    fn agent_doing(&self, name: &str) -> &'static str {
+        match self.agents().find(|talk| talk.spec == name) {
+            Some(talk) if talk.asking.is_some() => "asking",
+            Some(talk) => match talk.status {
+                Status::Starting => "starting",
+                Status::Working => "working",
+                Status::Ready => "idle",
+                Status::Stopped => "",
+            },
+            None => "",
+        }
+    }
+
+    /// The agents there are to talk to, the one that is chosen marked, each
+    /// with what it is doing.
+    fn agent_items(&self) -> Vec<Item> {
+        let current = &self.settings.agent;
+        let row = |spec: &crate::agent::Spec| {
+            let doing = self.agent_doing(&spec.name);
+            Item::new(
+                spec.name.clone(),
+                doing,
+                Action::SetAgent(spec.name.clone()),
+            )
+            .checked(spec.name == *current)
+        };
+        self.settings.agents.iter().map(row).collect()
+    }
+
+    /// What an agent that cannot be seen is asking leave for: one that is
+    /// not the one shown, or whose panel is out of sight. Nobody would
+    /// know it was waiting.
+    fn who_asks(&self) -> Option<String> {
+        let hidden = self.talk.iter().filter(|talk| talk.hidden);
+        hidden.chain(&self.away).find_map(|talk| {
+            let asking = talk.asking.as_ref()?;
+            Some(format!("{} asks: {}", talk.spec, asking.title))
+        })
     }
 
     /// Whether the keys are going to the agent rather than to the note.
@@ -2135,6 +2215,9 @@ impl Workspace {
     /// is not running.
     fn open_agent(&mut self) {
         self.leave_typing();
+        // (The agent that is chosen is the one whose conversation is shown.)
+        let chosen = self.settings.agent.clone();
+        self.show_agent(&chosen);
         let keys = self.agent_keys();
         if let Some(talk) = self.talk.as_mut() {
             talk.hidden = false;
@@ -2263,11 +2346,29 @@ impl Workspace {
         talk.say(text.to_owned(), blocks);
     }
 
-    /// Take in what the agent has said, done and asked since the last look.
+    /// Take in what the agents have said, done and asked since the last
+    /// look: the one that is shown, and those going on out of sight.
     fn pump_agent(&mut self) {
-        let Some(talk) = self.talk.as_mut() else {
-            return;
-        };
+        if let Some(talk) = self.talk.take() {
+            self.talk = Some(self.pump_talk(talk));
+        }
+        let away = std::mem::take(&mut self.away);
+        self.away = (away.into_iter())
+            .map(|talk| self.pump_talk(talk))
+            .collect();
+        // The list of agents, while it is up, says what each is doing now.
+        let listed = |picker: &Picker| picker.kind == PickerKind::Agents;
+        if matches!(&self.overlay, Overlay::Picker(picker) if listed(picker)) {
+            let items = self.agent_items();
+            if let Overlay::Picker(picker) = &mut self.overlay {
+                picker.replace_source(items);
+            }
+        }
+    }
+
+    /// The same for one of them. (It is taken out of where it is kept
+    /// while this is done, so that the vault can answer what it asks.)
+    fn pump_talk(&mut self, mut talk: Talk) -> Talk {
         // (One that has stopped has nothing new to say.)
         let events = talk.link.as_ref().map_or(Vec::new(), Agent::take);
         let mut asked = Vec::new();
@@ -2303,20 +2404,20 @@ impl Workspace {
                     serde_json::json!({ "content": wanted })
                 }),
                 Asked::Write { path, content, .. } => self
-                    .write_for_agent(path, content)
+                    .write_for_agent(&slug(&talk.agent), path, content)
                     .map(|()| serde_json::json!({})),
                 _ => continue,
             };
             let (Asked::Read { request, .. } | Asked::Write { request, .. }) = &ask else {
                 continue;
             };
-            let link = self.talk.as_ref().and_then(|talk| talk.link.as_ref());
-            match (link, answer) {
+            match (&talk.link, answer) {
                 (Some(link), Ok(result)) => link.respond(request, result),
                 (Some(link), Err(e)) => link.refuse(request, &format!("{e:#}")),
                 (None, _) => {}
             }
         }
+        talk
     }
 
     /// The text of a file of the vault, for an agent that asks: what is in
@@ -2336,7 +2437,7 @@ impl Workspace {
     /// Write a file of the vault for an agent. A note is written through
     /// the vault, as the agent's own change: it merges with what is being
     /// typed, and is in the note's history under the agent's name.
-    fn write_for_agent(&mut self, path: &str, content: &str) -> anyhow::Result<()> {
+    fn write_for_agent(&mut self, agent: &str, path: &str, content: &str) -> anyhow::Result<()> {
         let root = self.session.root().to_path_buf();
         let inside = vault_path(&root, Path::new(path)).ok_or_else(|| {
             anyhow::anyhow!("{path} is not in the vault, and folio writes only what is")
@@ -2349,13 +2450,11 @@ impl Workspace {
             }
             return Ok(std::fs::write(file, content)?);
         }
-        let agent =
-            (self.talk.as_ref()).map_or_else(|| "agent".to_owned(), |talk| slug(&talk.agent));
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == inside) {
             // Open here: the change is made on a copy of the note and taken
             // in as another writer's, so that the cursor keeps its place.
             let copy = folio_core::NoteDoc::from_bytes(&tab.note.doc().snapshot()?)?;
-            let update = copy.set_text(&agent, content)?;
+            let update = copy.set_text(agent, content)?;
             take_in(tab, std::slice::from_ref(&update));
             tab.note.push_update(update);
             if tab.editor.take_needs_sync() {
@@ -2363,11 +2462,12 @@ impl Workspace {
             }
             return Ok(());
         }
-        let (note, created) = self.session.open(&inside, || content.to_owned())?;
-        if !created {
-            let update = note.doc().set_text(&agent, content)?;
-            note.push_update(update);
-        }
+        // (A note that is not there yet is made with nothing in it, so
+        // that what is written in it is the agent's writing, in its
+        // history as elsewhere, and not this window's.)
+        let (note, _) = self.session.open(&inside, String::new)?;
+        let update = note.doc().set_text(agent, content)?;
+        note.push_update(update);
         self.session.close(note);
         self.session.flush()
     }
@@ -2564,8 +2664,8 @@ impl Workspace {
     pub fn shutdown(mut self) {
         // Where this vault was left is where it is taken up again.
         self.remember_vault();
-        // And what was said with an agent is there to go on from.
-        if let Some(talk) = self.talk.as_mut() {
+        // And what was said with each agent is there to go on from.
+        for talk in self.talk.iter_mut().chain(&mut self.away) {
             talk.keep(self.session.root(), true);
         }
         for tab in &self.tabs {
@@ -2927,7 +3027,8 @@ impl Workspace {
                     }
                     // (What was said is kept, to go on from another time.)
                     talk.keep(self.session.root(), true);
-                    self.message(format!("Ended the session with {}", talk.agent));
+                    self.message(format!("Ended the session with {}", talk.spec));
+                    self.show_another();
                 }
                 None => self.message("No agent running"),
             },
@@ -3532,16 +3633,7 @@ impl Workspace {
             | PickerKind::Reference
             | PickerKind::Folders
             | PickerKind::Confirm => Vec::new(),
-            PickerKind::Agents => {
-                let current = &self.settings.agent;
-                let agents = self.settings.agents.iter();
-                agents
-                    .map(|spec| {
-                        Item::new(spec.name.clone(), "", Action::SetAgent(spec.name.clone()))
-                            .checked(spec.name == *current)
-                    })
-                    .collect()
-            }
+            PickerKind::Agents => self.agent_items(),
             PickerKind::Problems => self.problem_items(),
             PickerKind::Vaults => self.vault_items(),
             // (The values of one are listed by what chooses it.)
@@ -5167,8 +5259,9 @@ impl Workspace {
                 }
             }
             (What::Preset, _) => return self.list_for_setting(PickerKind::DefaultPreset),
-            // (Another agent is the end of the conversation with this one,
-            // so it is chosen from the list, not gone past on the way.)
+            // (Another agent is another conversation, and the list says
+            // what each is doing: it is chosen there, not gone past on the
+            // way.)
             (What::Agent, _) => return self.list_for_setting(PickerKind::Agents),
             (What::Vault, Change::Press) => return self.list_for_setting(PickerKind::Vaults),
             (What::Vault, _) => {}
@@ -5211,17 +5304,31 @@ impl Workspace {
     }
 
     /// Have another agent be the one that is talked to. Another agent is
-    /// another conversation: the one that was being talked to is done with.
+    /// another conversation: the one that was being talked to goes on with
+    /// what it is doing, and the other's is shown as it stands.
     fn set_agent(&mut self, name: String) {
-        let another = (self.talk.as_ref()).is_some_and(|talk| talk.spec != name);
-        if let Some(mut talk) = self.talk.take_if(|_| another) {
-            if let Some(link) = &talk.link {
-                link.stop();
-            }
-            talk.keep(self.session.root(), true);
-        }
+        self.show_agent(&name);
         self.settings.agent = name;
         self.save_settings();
+    }
+
+    /// The conversation that was shown is over: show one of those that
+    /// are going on out of sight, if there is one, the one that is asking
+    /// something before any other. Its agent is then the one talked to.
+    fn show_another(&mut self) {
+        let going = |talk: &Talk| talk.link.is_some();
+        let asking = |talk: &Talk| going(talk) && talk.asking.is_some();
+        let found = (self.away.iter().rposition(asking)).or(self.away.iter().rposition(going));
+        let Some(at) = found else {
+            return;
+        };
+        let name = self.away[at].spec.clone();
+        self.set_agent(name);
+        let keys = self.agent_keys();
+        if let Some(talk) = self.talk.as_mut() {
+            talk.hidden = false;
+            talk.keys = keys;
+        }
     }
 
     /// Show the colours of the theme that is chosen; or, while the list of
