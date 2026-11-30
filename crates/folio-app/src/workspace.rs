@@ -468,7 +468,42 @@ pub struct Workspace {
     theme_shown: String,
     /// Folders chosen in the system's dialog, on their way back from it.
     browsed: (Sender<PathBuf>, Receiver<PathBuf>),
+    /// The PDF that has been asked for of a Typst note, until the frontend
+    /// takes it to make it; how those that were taken came out, on their
+    /// way back; and how many have yet to come back.
+    export: Option<Export>,
+    exported: (Sender<Exported>, Receiver<Exported>),
+    exporting: usize,
 }
+
+/// A PDF to be made of a Typst note. It is asked for here and made by the
+/// frontend, which is what typesets: the frontend takes it
+/// ([`Workspace::take_export`]), has the file written off to one side, and
+/// says how that went ([`Export::done`]).
+pub struct Export {
+    /// The note, by its path in the vault, and its text as it is now.
+    pub path: String,
+    pub text: String,
+    /// The file to write: beside the note, by the note's name.
+    pub file: PathBuf,
+    /// The file as it is said, from the top of the vault.
+    name: String,
+    results: Sender<Exported>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Export {
+    /// Say that the file has been written; or why it could not be, which
+    /// for a text with errors is the first of them. From any thread.
+    pub fn done(self, written: Result<(), String>) {
+        if self.results.send((self.name, written)).is_ok() {
+            (self.waker)();
+        }
+    }
+}
+
+/// A PDF that was asked for, as it is said, and how making it went.
+type Exported = (String, Result<(), String>);
 
 /// One of the vault's own commands, run: the note it was run on, what is to
 /// be done with what it printed, where in the note what it was given was,
@@ -534,6 +569,9 @@ impl Workspace {
             fullscreen: false,
             theme_shown: String::new(),
             browsed: channel(),
+            export: None,
+            exported: channel(),
+            exporting: 0,
         };
         // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
@@ -776,6 +814,40 @@ impl Workspace {
     /// A change of view the editor asked for (`zz`, Ctrl-E, ...), once.
     pub fn take_scroll(&mut self) -> Option<Scroll> {
         self.scroll.take()
+    }
+
+    /// Ask for the PDF of the note being shown, to be written beside it by
+    /// the same name. Typesetting is the frontend's, so the frontend makes
+    /// it: what is asked for waits here until it is taken.
+    fn export_pdf(&mut self) {
+        let tab = self.tab();
+        let Some(stem) = tab.path.strip_suffix(".typ") else {
+            return self.message("Only a Typst note can be exported");
+        };
+        let name = format!("{stem}.pdf");
+        let export = Export {
+            path: tab.path.clone(),
+            text: tab.editor.text(),
+            file: self.session.root().join(&name),
+            name: name.clone(),
+            results: self.exported.0.clone(),
+            waker: self.options.waker.clone(),
+        };
+        // (One that was never taken is not one that will come back.)
+        if self.export.replace(export).is_none() {
+            self.exporting += 1;
+        }
+        self.message(format!("Writing {name}\u{2026}"));
+    }
+
+    /// The PDF that was last asked for, once: for the frontend to make.
+    pub fn take_export(&mut self) -> Option<Export> {
+        self.export.take()
+    }
+
+    /// Whether a PDF has been asked for and has yet to be written.
+    pub fn is_exporting(&self) -> bool {
+        self.exporting > 0
     }
 
     // ---- input ---------------------------------------------------------
@@ -1046,6 +1118,28 @@ impl Workspace {
         self.place_cursor(|editor| editor.jump_to(line, 0));
         self.scroll = Some(Scroll::Top);
         self.refresh_completion();
+    }
+
+    /// Put the cursor where a byte of a note's text is, and bring that into
+    /// view: as a click does on what the text became, on a page of a Typst
+    /// note's preview. Where that is, is the frontend's to find out, and it
+    /// may be a moment about it: so nothing is done if another note is
+    /// being shown by now, or something is up over the note. Returns
+    /// whether the cursor was put there.
+    pub fn show_written(&mut self, path: &str, byte: usize) -> bool {
+        self.pump();
+        if !matches!(self.overlay, Overlay::None) || self.tab().path != path {
+            return false;
+        }
+        let rope = self.tab().editor.rope();
+        let pos = rope.byte_to_char(byte.min(rope.len_bytes()));
+        // (Somewhere to come back from, as from any other going.)
+        self.remember_here();
+        self.place_cursor(|editor| editor.set_cursor(pos));
+        // The keys are for the note again.
+        self.focus_agent(false);
+        self.refresh_completion();
+        true
     }
 
     /// Show a note, as choosing it in a list does.
@@ -1892,6 +1986,7 @@ impl Workspace {
             (Command::TogglePanel, settings.panel),
             (Command::ToggleRendered, settings.rendered),
             (Command::TogglePreview, settings.preview),
+            (Command::ToggleFetchPackages, settings.fetch_packages),
             (Command::ToggleNumbers, settings.numbers != Numbers::Off),
             (Command::ToggleSpelling, settings.spelling),
             (Command::ToggleSuggestions, settings.suggestions),
@@ -2900,6 +2995,13 @@ impl Workspace {
         while let Ok(done) = self.customs.1.try_recv() {
             self.finish_custom(done);
         }
+        while let Ok((file, written)) = self.exported.1.try_recv() {
+            self.exporting = self.exporting.saturating_sub(1);
+            self.message(match written {
+                Ok(()) => format!("Wrote {file}"),
+                Err(why) => why,
+            });
+        }
         let current = self.tab().note.id();
         while let Ok((doc, backlinks, notes, folders)) = self.surroundings.1.try_recv() {
             if let Some(panel) = self.panel.as_mut() {
@@ -3230,6 +3332,7 @@ impl Workspace {
             Command::Problems => self.open_picker(PickerKind::Problems),
             Command::Trash => self.open_picker(PickerKind::Trash),
             Command::History => self.open_picker(PickerKind::History),
+            Command::ExportPdf => self.export_pdf(),
             Command::Agent => self.open_agent(),
             Command::Terminal => self.open_terminal(),
             Command::UndoOthers => self.undo_others(),
@@ -3363,6 +3466,15 @@ impl Workspace {
                     "Typst preview on"
                 } else {
                     "Typst preview off"
+                });
+            }
+            Command::ToggleFetchPackages => {
+                self.settings.fetch_packages = !self.settings.fetch_packages;
+                self.save_settings();
+                self.message(if self.settings.fetch_packages {
+                    "Typst packages are fetched"
+                } else {
+                    "Typst packages are not fetched"
                 });
             }
             Command::ToggleSuggestions => {
@@ -5234,6 +5346,12 @@ impl Workspace {
                         "Notes, labels, math and code, while typing",
                         settings.suggestions,
                     ),
+                    switch(
+                        What::FetchPackages,
+                        "Fetch Typst packages",
+                        "From packages.typst.org, when a note imports one",
+                        settings.fetch_packages,
+                    ),
                     value(
                         What::Preset,
                         "New notes start from",
@@ -5558,6 +5676,7 @@ impl Workspace {
                     What::Spelling => (settings.spelling, Command::ToggleSpelling),
                     What::Autocorrect => (settings.autocorrect, Command::ToggleAutocorrect),
                     What::Suggestions => (settings.suggestions, Command::ToggleSuggestions),
+                    What::FetchPackages => (settings.fetch_packages, Command::ToggleFetchPackages),
                     What::Checking => (settings.checking, Command::ToggleChecking),
                     What::KeepOutput => (settings.keep_output, Command::ToggleKeepOutput),
                     _ => (settings.run_on_open, Command::ToggleRunOnOpen),

@@ -376,8 +376,25 @@ impl App {
         let Some(screen) = &mut self.screen else {
             return;
         };
+        // Where a click on a page of a Typst note's preview was written,
+        // now that it has been found: the cursor goes there, and the pages
+        // stay as they were clicked.
+        if let Some((path, byte)) = screen.ui.take_written()
+            && self.workspace.show_written(&path, byte)
+        {
+            let cursor = self.workspace.tab().editor.cursor();
+            screen.ui.hold_preview(cursor);
+        }
         if let Some(scroll) = self.workspace.take_scroll() {
             screen.ui.scroll(scroll);
+        }
+        // Typst packages are fetched, or not, as the settings now say.
+        let fetched = self.workspace.settings().fetch_packages;
+        screen.ui.set_fetching(fetched);
+        // A PDF that was asked for is made by what typesets, off to one
+        // side; the workspace is told when it is written.
+        if let Some(export) = self.workspace.take_export() {
+            screen.ui.export(export);
         }
         let typing = self.workspace.in_field() || self.workspace.tab().editor.wants_text();
         let typing = typing || self.workspace.in_terminal();
@@ -805,6 +822,8 @@ impl ApplicationHandler<UserEvent> for App {
                 // In the text there is nothing to show for it.
                 let over =
                     over.filter(|target| !matches!(target, Target::Text(_) | Target::Checkbox(_)));
+                // (Nor on a page of a Typst note's preview.)
+                let over = over.filter(|target| !matches!(target, Target::Page(..)));
                 if over != self.hovered {
                     match over {
                         Some(Target::Row(row) | Target::RowButton(row, _)) => {
@@ -873,6 +892,13 @@ impl ApplicationHandler<UserEvent> for App {
                     (self.press_point, self.dragging) = (self.mouse, false);
                     click = Some(this);
                 }
+                // A click on a page of a Typst note's preview goes to where
+                // what is there was written. Where that is has to be asked
+                // of what typeset it; the cursor is put there when the
+                // answer has come.
+                if let (Some(Target::Page(page, x, y)), Some(screen)) = (&hit, &self.screen) {
+                    screen.ui.find_written(*page, *x, *y);
+                }
                 // A click on something does that thing; a click away from a
                 // menu or list that is up puts it away.
                 if overlay_open || hit.is_some() {
@@ -890,6 +916,8 @@ impl ApplicationHandler<UserEvent> for App {
                                 return workspace.settings_click(row, Some(part));
                             }
                             Some(Target::Inside | Target::Window(_)) => {}
+                            // (Asked after above; nothing is done till then.)
+                            Some(Target::Page(..)) => {}
                             // (A list that is up has every click, so what is
                             // under it is not found: this is a click away.)
                             None => workspace.click(None),

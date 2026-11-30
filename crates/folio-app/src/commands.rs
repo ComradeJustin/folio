@@ -25,6 +25,8 @@ pub enum Command {
     TogglePanel,
     ToggleRendered,
     TogglePreview,
+    /// Whether a Typst package that is not on the machine is fetched.
+    ToggleFetchPackages,
     ToggleNumbers,
     ToggleSpelling,
     ToggleSuggestions,
@@ -56,6 +58,8 @@ pub enum Command {
     Trash,
     /// What the note being shown was before, to bring that back.
     History,
+    /// Write the PDF of the Typst note being shown, beside it.
+    ExportPdf,
     /// Talk to an agent, in a panel beside the note.
     Agent,
     /// Say which agent is talked to.
@@ -178,6 +182,7 @@ impl Command {
             Command::TogglePanel => Icon::Panel,
             Command::ToggleRendered => Icon::Markdown,
             Command::TogglePreview => Icon::Eye,
+            Command::ToggleFetchPackages => Icon::Inbox,
             Command::ToggleNumbers => Icon::Numbers,
             Command::ToggleSpelling => Icon::Spell,
             Command::ToggleSuggestions => Icon::Suggest,
@@ -194,6 +199,7 @@ impl Command {
             Command::DeleteNote => Icon::Trash,
             Command::Trash => Icon::Trash,
             Command::History => Icon::History,
+            Command::ExportPdf => Icon::Save,
             Command::Agent => Icon::Agent,
             Command::ChooseAgent => Icon::Agent,
             Command::ChooseModel => Icon::Model,
@@ -333,6 +339,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Labels, "nl", "Note: labels", ""),
     info(Command::DeleteNote, "nd", "Note: delete", ""),
     info(Command::History, "nh", "Note: history", ""),
+    info(Command::ExportPdf, "ne", "Note: export PDF", ""),
     // (Not "trash", which beside "delete" reads as something done to the
     // note.)
     info(Command::Trash, "nt", "Note: deleted notes", ""),
@@ -357,6 +364,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         "",
     ),
     info(Command::TogglePreview, "tv", "Toggle: Typst preview", ""),
+    info(
+        Command::ToggleFetchPackages,
+        "tp",
+        "Toggle: fetch Typst packages",
+        "",
+    ),
     info(Command::ToggleNumbers, "tn", "Toggle: line numbers", ""),
     info(
         Command::ToggleSpelling,

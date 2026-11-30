@@ -706,7 +706,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
         titles,
         ["Appearance", "Window", "Writing", "Code", "Agent", "Vault"]
     );
-    assert_eq!(listed(&ws).len(), 18);
+    assert_eq!(listed(&ws).len(), 19);
 
     // What is typed narrows them down, as it does notes and commands: a
     // setting is found by its name,
@@ -747,7 +747,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(page(&ws).is_empty());
     ws.feed("<CR><Left><Down>");
     ws.feed("<C-w>");
-    assert_eq!(listed(&ws).len(), 18);
+    assert_eq!(listed(&ws).len(), 19);
 
     // Text size goes down and up with Left and Right, or by its ends.
     ws.feed("size");
@@ -822,7 +822,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.feed("<Space>,");
     assert_eq!((chosen(&ws), page(&ws).query.as_str()), ("Theme", ""));
-    assert_eq!(listed(&ws).len(), 18);
+    assert_eq!(listed(&ws).len(), 19);
     // And a click away from it puts it away, as it does any list.
     ws.click(None);
     assert!(matches!(ws.overlay(), Overlay::None));

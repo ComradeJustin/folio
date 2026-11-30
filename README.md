@@ -234,6 +234,7 @@ the menu rather than said beside everything it could be pressed on.
 | Side panel | `Space e`: buttons for new note, notes and settings; the outline, labels, what links here and every note. All of it can be clicked |
 | Rendered or source | `Space t m` |
 | Typst preview | `Space t v` shows or hides the pages beside a `.typ` note |
+| Export a PDF | `Space n e` writes the PDF of a `.typ` note beside it, by the same name |
 | Run code | `Space r r` runs the code block the cursor is in, `Space r a` every block in the note, `Space r s` stops it |
 | Keep output, or not | `Space r k`: whether what this block prints is written into the note or only shown |
 | Clear output | `Space r c` takes away what the block the cursor is in printed, and `Space r x` what every block of the note printed. The code stays, and `u` puts back what was written in the note |
@@ -322,8 +323,29 @@ the right, typeset again as you type. The pages follow the cursor, with a mark
 beside the line you are on; the mouse wheel scrolls them. An error is reported
 under the pages with its line, and the last good pages stay up meanwhile.
 Files it includes or imports are found in the vault, relative to the note.
-Packages (`@preview/...`) work if the Typst command line has already fetched
-them on this machine.
+A click on a page puts the cursor where what was clicked on is written, to
+the letter, and brings that into view; the pages stay as they were clicked.
+`Space n e` writes the document as a PDF beside the
+note (`work/paper.typ` as `work/paper.pdf`), from the text as it is on
+screen, and the status line says when it is written; a text that cannot be
+typeset is not exported, and the status line says what is wrong with it.
+
+**Typst packages are fetched when they are wanted.** `#import
+"@preview/cetz:0.3.4"` in a `.typ` note, a block of Typst or a piece of
+math works whether or not the package is on the machine: one that is not
+is fetched from Typst's registry, `packages.typst.org`, into the folder the
+Typst command line keeps its downloads in, so that folio and the command
+line each find what the other has fetched. While it is on its way, the
+pages (or the status line, for a block in a note) say `Fetching
+@preview/cetz:0.3.4…` and nothing is marked as wrong; when it has arrived,
+what was waiting for it is typeset by itself. If it cannot be fetched,
+what went wrong is said where an error would be: that there is no such
+package, or no such version (and which is the latest), or that the registry
+could not be reached. Nothing is asked of anywhere but the registry, over
+HTTPS, and nothing is sent but the request for the package. "Fetch Typst
+packages" in the settings (or `Space t p`) switches it off; a package that
+is not on the machine is then not found, and says so. The switch is yours
+and not a vault's: as it is set in one vault, so it is in the next.
 
 **Code runs where it stands.** With the cursor in a code block, `Space r r`
 runs it. What it prints is written into the note, in a block marked `output`
@@ -785,7 +807,8 @@ In it: the theme; the typeface the note is set in (any installed one whose
 characters are all one width) and the size of its text, which the line
 numbers follow; line numbers; the rendered view; smooth scrolling; the
 whole screen; the side panel and the Typst preview; spell check, spelling
-corrected while typing, and suggestions; the preset new notes start from;
+corrected while typing, and suggestions; whether Typst packages are
+fetched; the preset new notes start from;
 the checking of code, whether what code prints is kept in the note, and
 whether code runs when a note opens; the agent; and the vault, since these
 are the vault's settings.
@@ -846,7 +869,8 @@ undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
 for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab.
 
 Mouse: click to place the cursor, drag to select, tick a checkbox, click
-anything in the side panel, a list or the menu; right-click a misspelled
+anything in the side panel, a list or the menu; click a page of a Typst
+note to go to where it was written; right-click a misspelled
 word for other spellings, and anywhere else for the menu; wheel to scroll;
 drop a picture to put it in the note.
 
@@ -1053,11 +1077,22 @@ A terminal frontend would replace only `folio-gui`.
   (fractions, sums, matrices, cases, aligned equations, the usual symbols);
   rarer commands and packages may not, and an unknown command is reported as
   an unknown variable.
-- Packages are not downloaded. A package the Typst command line has already
-  fetched is found; any other is an error.
-- The preview cannot be clicked to go to the source, has no zoom, and there
-  is no export to PDF from inside folio (`typst compile note.typ` on the file
-  does that).
+- Only packages of the registry's own namespace (`@preview/...`) are
+  fetched; one of any other namespace has to be on the machine, where the
+  Typst command line keeps them. A fetch that failed is not tried again for
+  half a minute, and then only when what wants the package is typeset
+  again: a document as it is typed in, a block in a note when it is changed
+  (or when fetching is switched off and on). A fetch cannot be stopped, and
+  there is no saying how far along it is. A proxy is used if the usual
+  environment variables name one.
+- The preview has no zoom. A click on a page leads to the note's own text
+  only: what a package put there, or a file the note includes, leads
+  nowhere, and nor does a link or a reference, which is not followed
+  either. The pages follow the cursor to where the stretch of text it is in
+  begins, which for a long line of the source may be a line or two above
+  where the cursor's own words are on the page.
+- A PDF is written as Typst writes one unasked: every page, with no choice
+  of PDF standard. A file a PDF reader holds open may not be written over.
 - The preview is half the window and only appears when there is room for it.
 - Typst source is not syntax-highlighted beyond its headings.
 - The first build takes a long while: the compiler is a large dependency.

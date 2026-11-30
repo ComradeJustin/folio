@@ -46,6 +46,7 @@ typst = "0.15"
 typst-ide = "0.15"
 typst-kit = { version = "0.15", features = ["datetime", "embedded-fonts", "scan-fonts", "system-packages"] }
 typst-layout = "0.15"
+typst-pdf = "0.15"
 typst-render = "0.15"
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
