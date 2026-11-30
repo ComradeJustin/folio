@@ -129,6 +129,7 @@ the menu rather than said beside everything it could be pressed on.
 | Another agent | `Space a c` lists the agents, each with what it is doing. Enter shows the conversation with one; the one that was shown goes on working |
 | A new conversation | `Space a n` puts away what has been said with the agent, and starts afresh |
 | Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
+| What others changed | `Space a w`: the notes anyone else has changed, each with who and how long ago. Enter opens one with the change marked; Ctrl-Z puts it back without opening it |
 | Go to a heading | `Space h` |
 | Labels on this note | `Space n l`; Enter puts one on or takes it off, typing a new name makes it |
 | Labels of the vault | `Space #`: every label, with how many notes have it. Enter lists those notes; Ctrl-R gives it another name in all of them (the name of another label makes the two one); Del takes it off them all |
@@ -450,6 +451,20 @@ line says who changed how much, and the lines have a bar in the margin for
 a few minutes. `Space a u` puts back the last such change, if it is still as
 they left it; that is then a change of your own, which `u` undoes. Your own
 `u` never undoes anyone else's writing.
+
+An agent often changes notes that are not open. `Space a w` lists every
+note that someone else has changed since this window opened the vault and
+that is still as they left it, the last changed first, each with who it was
+and how long ago. Enter opens the note with what they changed marked, as
+above, and the cursor on it. Ctrl-Z, or "undo" on the row, puts the note
+back as it was before they changed it, all of what they did to it at once,
+without opening it. That is one change of your own in the note's history,
+which `Space n h` shows like any other. A note they made, which was not
+there before, is listed as new, and is put back by deleting it (Del, which
+asks first). Where two writers changed a note one after the other, the
+later is put back first, and the note is then listed as the earlier left
+it. While the list is up it is made again whenever an agent finishes what
+it was doing.
 
 **Deleted notes are kept**, and the page of all notes has a row for them,
 to bring them back from: to where they were, with their history, or beside
@@ -950,8 +965,15 @@ A terminal frontend would replace only `folio-gui`.
   when one asks leave.
 - An agent that needs signing in has to be signed in once in a terminal,
   with its own program: folio cannot do it from the panel.
-- What another writer changed can be put back only while the note was open
-  here when they changed it, and only until it is changed again.
+- What another writer changed can be put back only until the note is
+  changed again: after that it is part of the note, to be edited, or gone
+  back past in the note's history.
+- What others changed is listed from when this window opened the vault.
+  What an agent did while no window was open is in each note's history,
+  and nothing lists it. A change made in the very second the window opened
+  is taken to have been there already.
+- In a note opened from that list, what is marked is one stretch: from the
+  first character they changed to the last, with whatever is between.
 - Starting Claude Code this way fetches its adapter with `npx`, which needs
   Node and, the first time, the network.
 

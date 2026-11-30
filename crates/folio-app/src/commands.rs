@@ -66,6 +66,8 @@ pub enum Command {
     AgentOptions,
     /// Put back what another writer (an agent, say) last changed here.
     UndoOthers,
+    /// The notes that other writers have changed, wherever they are.
+    TheirChanges,
     /// Put the agent's panel out of sight, or bring it back.
     HideAgent,
     /// End the agent's session.
@@ -194,6 +196,7 @@ impl Command {
             Command::ChooseModel => Icon::Model,
             Command::AgentOptions => Icon::Options,
             Command::UndoOthers => Icon::Undo,
+            Command::TheirChanges => Icon::History,
             Command::HideAgent => Icon::Hide,
             Command::StopAgent => Icon::Stop,
             Command::NewConversation => Icon::New,
@@ -313,6 +316,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         "",
     ),
     info(Command::UndoOthers, "au", "Agent: undo their change", ""),
+    info(Command::TheirChanges, "aw", "Agent: what they changed", ""),
     info(Command::ChooseAgent, "ac", "Agent: choose agent", ""),
     info(Command::ChooseModel, "am", "Agent: model", ""),
     info(Command::AgentOptions, "ao", "Agent: options", ""),

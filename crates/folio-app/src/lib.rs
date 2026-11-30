@@ -29,6 +29,7 @@ mod session;
 mod settings;
 pub mod spell;
 pub mod talk;
+mod theirs;
 pub mod theme;
 pub mod vaults;
 mod workspace;

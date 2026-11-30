@@ -436,6 +436,9 @@ pub struct Workspace {
     /// What an agent that is out of sight is asking leave for, to say so
     /// where it will be seen.
     asks: Option<String>,
+    /// When this window opened the vault, in seconds since the Unix epoch:
+    /// what others have changed since is what there is to show of theirs.
+    began: i64,
     /// The colours of the window, as the vault's settings choose them.
     colours: Colours,
     /// The vault's own commands that have finished, and what they printed.
@@ -511,6 +514,7 @@ impl Workspace {
             talk: None,
             away: Vec::new(),
             asks: None,
+            began: crate::theirs::now(),
             colours: Colours::default(),
             customs: channel(),
             registry: None,
@@ -2211,6 +2215,113 @@ impl Workspace {
         self.message(format!("Put back what {who} changed"));
     }
 
+    /// What someone else last did to a note since this window opened the
+    /// vault, if the note is still as they left it: whether or not the
+    /// note is open here.
+    fn theirs_in(&self, id: DocId) -> anyhow::Result<Option<crate::theirs::Theirs>> {
+        let (me, since) = (&self.options.actor, self.began);
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.note.id() == id) {
+            return Ok(crate::theirs::last(&tab.note.doc(), me, since)?);
+        }
+        let note = self.session.open_id(id)?;
+        let found = crate::theirs::last(&note.doc(), me, since);
+        self.session.close(note);
+        Ok(found?)
+    }
+
+    /// The notes that someone else has changed since this window opened
+    /// the vault and that are still as they left them, the last changed
+    /// first: each with who it was and how long ago, and what can be done
+    /// about it. A note of theirs that was not there before is one of
+    /// them.
+    fn changed_items(&self) -> anyhow::Result<Vec<Item>> {
+        // What has been changed has been written down by now: a note
+        // whose file is older than this window's time here is as it was.
+        let _ = self.session.flush();
+        let root = self.session.root();
+        let written = |path: &str| {
+            let file = std::fs::metadata(root.join(path)).ok()?;
+            let since = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH);
+            Some(since.ok()?.as_secs() as i64)
+        };
+        let now = crate::theirs::now();
+        let mut found = Vec::new();
+        for note in self.session.overview()? {
+            let path = note.path.to_string();
+            let open = self.tabs.iter().any(|tab| tab.note.id() == note.id);
+            // (To within what a clock, or a kind of disk, can be out by.)
+            let lately = written(&path).is_some_and(|at| at + 2 >= self.began);
+            if !open && !lately {
+                continue;
+            }
+            // (A note that cannot be read just now is passed over.)
+            if let Ok(Some(theirs)) = self.theirs_in(note.id) {
+                found.push((path, theirs));
+            }
+        }
+        found.sort_by(|(one, a), (other, b)| b.when.cmp(&a.when).then_with(|| one.cmp(other)));
+        let row = |(path, theirs): (String, crate::theirs::Theirs)| {
+            let when = ago(now - theirs.when);
+            let open = Action::ShowChange { path: path.clone() };
+            match theirs.before {
+                Some(_) => Item::new(path.clone(), format!("{}  {when}", theirs.who), open)
+                    .button("undo", Action::UndoChange { path }),
+                // What was not there before is put back by deleting it,
+                // which is asked about like any deleting.
+                None => Item::new(path.clone(), format!("{}  {when}  new", theirs.who), open)
+                    .button("delete", Action::DeleteNote { path }),
+            }
+        };
+        Ok(found.into_iter().map(row).collect())
+    }
+
+    /// Show a note that someone else has changed, with what they changed
+    /// marked as it is when a note is changed while it is open, and the
+    /// cursor on it: `Space a u` then puts it back.
+    fn show_change(&mut self, path: &str) {
+        self.remember_here();
+        if !self.open_note(path, None) {
+            return;
+        }
+        let id = self.tab().note.id();
+        let before = match self.theirs_in(id) {
+            Ok(Some(theirs)) => theirs.before.map(|before| (theirs.who, before)),
+            Ok(None) => None,
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        // (A note they made is all theirs: there is nothing in it to mark.)
+        let Some((who, before)) = before else {
+            return;
+        };
+        let line = mark_theirs(&mut self.tabs[self.active], who, &before);
+        if let Some(line) = line {
+            self.place_cursor(|editor| editor.jump_to(line, 0));
+        }
+    }
+
+    /// Put a note back as it was before what someone else last changed in
+    /// it, without its having to be open: as one change of one's own, which
+    /// is in the note's history like any other.
+    fn undo_change(&mut self, path: &str) {
+        let found = self.note_id(path).and_then(|id| {
+            let theirs = self.theirs_in(id)?;
+            Ok(theirs.map(|theirs| (id, theirs)))
+        });
+        let (id, who, before) = match found {
+            Ok(Some((id, theirs))) => match theirs.before {
+                Some(before) => (id, theirs.who, before),
+                None => return self.message(format!("{} made {path}", theirs.who)),
+            },
+            Ok(None) => return self.message(format!("{path} is not as anyone else left it")),
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        let edits = |text: &str| crate::theirs::back_to(&before, text);
+        match self.edit_note(id, edits) {
+            Ok(_) => self.message(format!("Put back what {who} changed in {path}")),
+            Err(e) => self.message(format!("Could not change {path}: {e:#}")),
+        }
+    }
+
     /// Bring up the conversation with the agent, starting the agent if it
     /// is not running.
     fn open_agent(&mut self) {
@@ -2349,6 +2460,11 @@ impl Workspace {
     /// Take in what the agents have said, done and asked since the last
     /// look: the one that is shown, and those going on out of sight.
     fn pump_agent(&mut self) {
+        let working = |all: &Workspace| {
+            let at_work = |talk: &&Talk| talk.status == Status::Working;
+            all.agents().filter(at_work).count()
+        };
+        let before = working(self);
         if let Some(talk) = self.talk.take() {
             self.talk = Some(self.pump_talk(talk));
         }
@@ -2356,13 +2472,23 @@ impl Workspace {
         self.away = (away.into_iter())
             .map(|talk| self.pump_talk(talk))
             .collect();
-        // The list of agents, while it is up, says what each is doing now.
-        let listed = |picker: &Picker| picker.kind == PickerKind::Agents;
-        if matches!(&self.overlay, Overlay::Picker(picker) if listed(picker)) {
-            let items = self.agent_items();
-            if let Overlay::Picker(picker) = &mut self.overlay {
-                picker.replace_source(items);
+        // The list of agents, while it is up, says what each is doing now;
+        // and the list of what others have changed is made again when an
+        // agent has finished what it was at, which may have been changing
+        // notes.
+        let finished = working(self) < before;
+        let items = match &self.overlay {
+            Overlay::Picker(picker) if picker.kind == PickerKind::Agents => self.agent_items(),
+            Overlay::Picker(picker) if picker.kind == PickerKind::Changed && finished => {
+                match self.changed_items() {
+                    Ok(items) => items,
+                    Err(_) => return,
+                }
             }
+            _ => return,
+        };
+        if let Overlay::Picker(picker) = &mut self.overlay {
+            picker.replace_source(items);
         }
     }
 
@@ -2403,8 +2529,11 @@ impl Workspace {
                     let wanted: String = lines.take(limit.unwrap_or(usize::MAX)).collect();
                     serde_json::json!({ "content": wanted })
                 }),
+                // (Under the name it has in the settings, as what it writes
+                // with the vault's tools is: each agent has one name in a
+                // note's history, and no two agents the same.)
                 Asked::Write { path, content, .. } => self
-                    .write_for_agent(&slug(&talk.agent), path, content)
+                    .write_for_agent(&slug(&talk.spec), path, content)
                     .map(|()| serde_json::json!({})),
                 _ => continue,
             };
@@ -2972,6 +3101,7 @@ impl Workspace {
             Command::History => self.open_picker(PickerKind::History),
             Command::Agent => self.open_agent(),
             Command::UndoOthers => self.undo_others(),
+            Command::TheirChanges => self.open_picker(PickerKind::Changed),
             Command::HideAgent => match self.talk.as_mut() {
                 Some(talk) => {
                     talk.hidden = !talk.hidden;
@@ -3662,6 +3792,10 @@ impl Workspace {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
             },
+            PickerKind::Changed => match self.changed_items() {
+                Ok(items) => items,
+                Err(e) => return self.message(format!("{e:#}")),
+            },
             PickerKind::Manage => match self.manage_items() {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
@@ -3938,6 +4072,8 @@ impl Workspace {
             (Key::Char('m' | 't'), true) => return self.press_button("move"),
             (Key::Char('l'), true) => return self.press_button("labels"),
             (Key::Char('e'), true) => return self.press_button("edit"),
+            // (And what is taken back has the letter it has everywhere.)
+            (Key::Char('z'), true) => return self.press_button("undo"),
             (Key::Up, _) | (Key::Char('p' | 'k'), true) => picker.move_selection(-1),
             (Key::Tab, _) if press.shift => picker.move_selection(-1),
             (Key::Down | Key::Tab, _) | (Key::Char('n' | 'j'), true) => picker.move_selection(1),
@@ -4401,6 +4537,18 @@ impl Workspace {
                 }
             }
             Action::RestoreVersion { peer, counter } => self.restore_version(peer, counter),
+            Action::ShowChange { path } => self.show_change(&path),
+            Action::UndoChange { path } => {
+                // The list stays up, for the next of them, with the row
+                // that has taken this one's place chosen.
+                self.undo_change(&path);
+                self.open_picker(PickerKind::Changed);
+                if let Overlay::Picker(list) = &mut self.overlay {
+                    list.query = picker.query.clone();
+                    list.refilter();
+                    list.selected = picker.selected.min(list.items.len().saturating_sub(1));
+                }
+            }
             Action::Restore(id) => match self.session.restore(id) {
                 Ok(path) => {
                     self.remember_here();
@@ -5609,6 +5757,32 @@ fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
     if tab.others.len() > 50 {
         tab.others.remove(0);
     }
+}
+
+/// Mark what another writer changed in a note while it was not being
+/// shown, as what is changed in a note that is open is marked: `was` is the
+/// note as it was before they changed it. All of what they did is one
+/// change, to be put back as one. Returns the line it starts on.
+fn mark_theirs(tab: &mut Tab, who: String, was: &str) -> Option<usize> {
+    let is = tab.editor.text();
+    let (changed, old) = crate::theirs::stretch(was, &is)?;
+    let anchor = tab.editor.anchor(changed.start)?;
+    let now: Vec<char> = is.chars().collect();
+    let end = (changed.end < now.len())
+        .then(|| tab.editor.anchor(changed.end))
+        .flatten();
+    // (What was marked of it as it arrived is the same change, in pieces.)
+    tab.others.clear();
+    tab.others.push(Foreign {
+        who,
+        at: Instant::now(),
+        start: anchor,
+        end,
+        was: old,
+        is: now[changed.clone()].iter().collect(),
+    });
+    let rope = tab.editor.rope();
+    Some(rope.char_to_line(changed.start.min(rope.len_chars())))
 }
 
 /// The lines of a note that other writers have lately changed and that are

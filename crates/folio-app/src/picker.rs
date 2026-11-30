@@ -54,6 +54,9 @@ pub enum PickerKind {
     AgentSettings,
     /// The values one of those can have: its models, say.
     AgentValues,
+    /// The notes that someone else has changed, to look at what they did
+    /// or to put it back.
+    Changed,
 }
 
 /// What choosing an item does.
@@ -183,6 +186,15 @@ pub(crate) enum Action {
         id: String,
         value: String,
     },
+    /// Open a note that someone else has changed, with what they changed
+    /// marked.
+    ShowChange {
+        path: String,
+    },
+    /// Put a note back as it was before someone else changed it.
+    UndoChange {
+        path: String,
+    },
 }
 
 /// When a row is listed.
@@ -277,6 +289,8 @@ impl Item {
             Action::OpenVault(_) | Action::ForgetVault(_) => Icon::Vault,
             Action::AgentSetting(_) => Icon::Options,
             Action::SetAgentValue { .. } => Icon::Model,
+            Action::ShowChange { .. } => Icon::Note,
+            Action::UndoChange { .. } => Icon::Undo,
         }
     }
 
@@ -368,6 +382,7 @@ impl Picker {
             PickerKind::History => "History",
             PickerKind::AgentSettings => "Agent options",
             PickerKind::AgentValues => "Agent option",
+            PickerKind::Changed => "What they changed",
         }
     }
 
@@ -424,6 +439,8 @@ impl Picker {
             PickerKind::VaultLabels if can("rename") => "Ctrl-R rename   Del delete",
             PickerKind::Vaults if can("forget") => "Del forget",
             PickerKind::Vaults => "",
+            PickerKind::Changed if can("undo") => "Ctrl-Z undo",
+            PickerKind::Changed if can("delete") => "Del delete",
             PickerKind::Confirm => "y yes   n no",
             _ => "",
         }
@@ -438,6 +455,7 @@ impl Picker {
             (PickerKind::Problems, _, 0) => "Nothing was found wrong",
             (PickerKind::Trash, _, 0) => "Nothing has been deleted",
             (PickerKind::VaultLabels, _, 0) => "No note has a label",
+            (PickerKind::Changed, _, 0) => "Nobody else has changed anything",
             _ => "No matches",
         }
     }

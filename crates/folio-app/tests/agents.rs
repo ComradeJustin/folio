@@ -931,11 +931,7 @@ fn an_agent_that_is_out_of_sight_has_the_vault_and_is_not_missed_when_it_asks() 
         "{:?}",
         first.entries
     );
-    assert!(
-        message(&ws).starts_with("fake-agent changed "),
-        "{}",
-        message(&ws)
-    );
+    assert!(message(&ws).starts_with("one changed "), "{}", message(&ws));
     assert!(ws.view().problem.is_none());
 
     // Now it wants leave for something, while the other is the one shown.
@@ -1040,5 +1036,223 @@ fn a_note_can_be_made_what_it_was() {
     assert_eq!(message(&ws), "The note is as it was then");
     other.close(theirs);
     other.shutdown();
+    ws.shutdown();
+}
+
+/// Let the clock go on to another second. What others have changed is told
+/// from what was there when the window opened the vault by the second it
+/// was changed in.
+fn a_second_later() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+/// What is said under the list that is up.
+fn hint(ws: &Workspace) -> &'static str {
+    match ws.overlay() {
+        folio_app::Overlay::Picker(picker) => picker.hint(),
+        _ => "",
+    }
+}
+
+/// The rows of the list that is up, by what each is, and what is said of it.
+fn changed(ws: &Workspace) -> Vec<(String, String)> {
+    let mut listed: Vec<(String, String)> = rows(ws)
+        .into_iter()
+        .map(|(path, said, _)| (path, said))
+        .collect();
+    listed.sort();
+    listed
+}
+
+fn on_disk(dir: &TempDir, path: &str) -> String {
+    fs::read_to_string(dir.path().join(path)).unwrap_or_default()
+}
+
+#[test]
+fn what_others_changed_in_notes_that_are_not_open_is_listed_and_put_back() {
+    let dir = vault(&[
+        ("note.md", "# Note\n"),
+        ("a.md", "# A\n\nfirst\nsecond\n"),
+        ("work/b.md", "# B\n\nalpha\nbeta\n"),
+        ("mine.md", "# Mine\n"),
+    ]);
+    let mut ws = open(&dir, "note.md");
+    // What was there when the window opened is nobody's change.
+    ws.feed("<Space>aw");
+    assert_eq!(heading(&ws), "What they changed");
+    assert!(rows(&ws).is_empty(), "{:?}", rows(&ws));
+    ws.feed("<Esc>");
+    a_second_later();
+
+    // Two other writers change notes that are not open here, one of them
+    // in two goes; and one makes a note.
+    let ana = Session::connect(dir.path(), "ana").unwrap();
+    let (a, _) = ana.open("a.md", String::new).unwrap();
+    ana.runtime().block_on(a.append("third\n")).unwrap();
+    ana.runtime().block_on(a.append("fourth\n")).unwrap();
+    ana.close(a);
+    let (made, created) = ana.open("made.md", || "# Made\n".to_owned()).unwrap();
+    assert!(created);
+    ana.close(made);
+    let bot = Session::connect(dir.path(), "bot").unwrap();
+    let (b, _) = bot.open("work/b.md", String::new).unwrap();
+    let at = "# B\n\n".chars().count();
+    bot.runtime()
+        .block_on(b.splice(at, "alpha".chars().count(), "ALPHA"))
+        .unwrap();
+    bot.close(b);
+    bot.shutdown();
+    // What is written here is one's own, and is not listed.
+    ws.open_path("mine.md", None);
+    ws.feed("Gomore<Esc>");
+    ws.open_path("note.md", None);
+    assert_eq!(ws.tabs().len(), 2);
+
+    // Space a w lists the notes they changed, each with who and how long
+    // ago; and what can be done to the row that is chosen is said under it.
+    ws.feed("<Space>aw");
+    assert_eq!(
+        changed(&ws),
+        [
+            ("a.md".to_owned(), "ana  just now".to_owned()),
+            ("made.md".to_owned(), "ana  just now  new".to_owned()),
+            ("work/b.md".to_owned(), "bot  just now".to_owned()),
+        ]
+    );
+    ws.feed("a.md");
+    assert_eq!(rows(&ws)[0].0, "a.md");
+    assert_eq!(hint(&ws), "Ctrl-Z undo");
+
+    // Ctrl-Z puts the note back as it was before they changed it, all of
+    // what they did at once, without opening it. The list stays up, with
+    // what was typed there, for the next.
+    ws.feed("<C-z>");
+    assert_eq!(message(&ws), "Put back what ana changed in a.md");
+    assert_eq!(ws.tabs().len(), 2, "it was not opened");
+    assert_eq!(changed(&ws).len(), 1, "{:?}", changed(&ws));
+    wait(&mut ws, "it is written down", |_| {
+        on_disk(&dir, "a.md") == "# A\n\nfirst\nsecond\n"
+    });
+    ws.feed("<C-u>");
+    assert_eq!(changed(&ws).len(), 2);
+
+    // Enter opens the note with what they changed marked, as it is in a
+    // note that was open when it was changed, and the cursor on it;
+    ws.feed("b.md<CR>");
+    assert_eq!(ws.tab().path, "work/b.md");
+    assert_eq!(ws.tab().editor.text(), "# B\n\nALPHA\nbeta\n");
+    assert_eq!(ws.view().others, [(2, 2)]);
+    assert_eq!(ws.tab().editor.line_col().0, 2);
+    // and Space a u puts it back there, as a change of one's own.
+    ws.feed("<Space>au");
+    assert_eq!(ws.tab().editor.text(), "# B\n\nalpha\nbeta\n");
+    assert_eq!(message(&ws), "Put back what bot changed");
+    ws.feed("u");
+    assert_eq!(ws.tab().editor.text(), "# B\n\nALPHA\nbeta\n");
+    ws.feed("<C-r>");
+
+    // A note that was not there before is put back by deleting it, which
+    // is asked about as deleting is.
+    ws.feed("<Space>aw");
+    assert_eq!(
+        changed(&ws),
+        [("made.md".to_owned(), "ana  just now  new".to_owned())]
+    );
+    assert_eq!(hint(&ws), "Del delete");
+    ws.feed("<Del>");
+    assert_eq!(heading(&ws), "Are you sure?");
+    ws.feed("y");
+    assert_eq!(message(&ws), "Deleted made.md (kept in deleted notes)");
+    ws.feed("<Space>aw");
+    assert!(rows(&ws).is_empty(), "{:?}", rows(&ws));
+    ws.feed("<Esc>");
+
+    // Putting a note back is one change in its history, under one's own
+    // name, like any other.
+    ws.open_path("a.md", None);
+    assert_eq!(ws.tab().editor.text(), "# A\n\nfirst\nsecond\n");
+    ws.feed("<Space>nh");
+    let listed = rows(&ws);
+    assert_eq!(listed[0].0, "just now  me", "{listed:?}");
+    assert_eq!(listed[0].1, "\u{2212}2", "two lines went");
+    assert!(listed[1].0.ends_with("ana"), "{listed:?}");
+    ws.feed("<Esc>");
+
+    // A note that is open here, but is not the one being shown, is listed
+    // when it is changed; and is put back through its tab, where `u`
+    // undoes that like anything else done there.
+    let (mine, _) = ana.open("mine.md", String::new).unwrap();
+    ana.runtime().block_on(mine.append("theirs\n")).unwrap();
+    let tab = |ws: &Workspace| {
+        let found = ws.tabs().iter().find(|tab| tab.path == "mine.md");
+        found.map_or(String::new(), |tab| tab.editor.text())
+    };
+    wait(&mut ws, "their line arrives", |ws| {
+        tab(ws).ends_with("theirs\n")
+    });
+    ws.feed("<Space>aw");
+    assert_eq!(
+        changed(&ws),
+        [("mine.md".to_owned(), "ana  just now".to_owned())]
+    );
+    ws.feed("<C-z><Esc>");
+    assert_eq!(tab(&ws), "# Mine\nmore\n");
+    ws.open_path("mine.md", None);
+    ws.feed("u");
+    assert_eq!(tab(&ws), "# Mine\nmore\ntheirs\n");
+    ana.close(mine);
+    ana.shutdown();
+
+    // Another program that writes a note's file is someone else too.
+    fs::write(dir.path().join("a.md"), "# A\n\nfirst\nsecond\nby hand\n").unwrap();
+    wait(&mut ws, "what it wrote is taken in", |ws| {
+        ws.run_command(Command::TheirChanges);
+        changed(ws).contains(&("a.md".to_owned(), "fs  just now".to_owned()))
+    });
+    ws.shutdown();
+}
+
+#[test]
+fn what_an_agent_changed_in_other_notes_is_listed_under_its_name() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n"), ("other.md", "# Other\n")]);
+    with_agent(&dir, python, &[agent]);
+    let mut ws = open(&dir, "note.md");
+    // The agent is set to change a note that is not open, and to make
+    // another (which it takes its time over); and what others have
+    // changed is asked for while it is still at it.
+    ws.feed("<Space>aaelsewhere<CR><Esc><Space>aw");
+    assert!(rows(&ws).is_empty(), "{:?}", rows(&ws));
+    // When it has finished, the list says what it did.
+    wait(&mut ws, "it has finished", |ws| {
+        answered(ws) && !rows(ws).is_empty()
+    });
+    assert_eq!(ws.tabs().len(), 1);
+    assert_eq!(
+        changed(&ws),
+        [
+            ("made.md".to_owned(), "stand-in  just now  new".to_owned()),
+            ("other.md".to_owned(), "stand-in  just now".to_owned()),
+        ]
+    );
+    // What it changed is put back from the list, by the key or the button.
+    ws.feed("other");
+    let folio_app::Overlay::Picker(picker) = ws.overlay() else {
+        panic!("the list is up");
+    };
+    let buttons: Vec<&str> = (picker.items[0].buttons.iter())
+        .map(|button| button.label)
+        .collect();
+    assert_eq!(buttons, ["undo"]);
+    ws.picker_click(0, Some(0));
+    assert_eq!(message(&ws), "Put back what stand-in changed in other.md");
+    wait(&mut ws, "it is written down", |_| {
+        on_disk(&dir, "other.md") == "# Other\n"
+    });
+    assert_eq!(ws.tabs().len(), 1, "it was not opened");
+    assert!(matches!(ws.overlay(), folio_app::Overlay::Picker(_)));
     ws.shutdown();
 }

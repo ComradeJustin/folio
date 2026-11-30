@@ -11,6 +11,8 @@ standard input and output, and does a few fixed things when told to.
     markdown   answers in Markdown
     remember   says what it was told earlier in the session
     later      waits a moment, then adds a line to `note.md` without asking
+    elsewhere  after a while, adds a line to `other.md` and makes `made.md`,
+               without asking
 
 It keeps what it was told in each session in the folder it works in, and
 takes a session up again when asked to (`session/load`), saying it over as
@@ -167,6 +169,16 @@ def turn(ident, params):
         was = ask("fs/read_text_file", {"sessionId": session, "path": path})["result"]["content"]
         ask("fs/write_text_file", {"sessionId": session, "path": path, "content": was + "Added later.\n"})
         say(session, "Wrote it later")
+    elif text == "elsewhere":
+        # (After a while: what is changed in the second a window opens in
+        # is taken to have been there when it opened.)
+        time.sleep(1.5)
+        other = os.path.join(cwd, "other.md")
+        was = ask("fs/read_text_file", {"sessionId": session, "path": other})["result"]["content"]
+        ask("fs/write_text_file", {"sessionId": session, "path": other, "content": was + "Added elsewhere.\n"})
+        made = os.path.join(cwd, "made.md")
+        ask("fs/write_text_file", {"sessionId": session, "path": made, "content": "# Made\n"})
+        say(session, "Changed other.md and made made.md")
     elif text == "spawn":
         idle = [sys.executable, "-c", "import time; time.sleep(120)"]
         other = subprocess.Popen(idle, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
