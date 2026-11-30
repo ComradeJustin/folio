@@ -1,88 +1,181 @@
 # folio
 
-A keyboard-first note-taking environment: plain Markdown and Typst files on
-disk, conflict-free editing by any number of writers (editor windows, agents,
-other programs, later other devices), with agents as first-class participants.
+A keyboard-first notebook for people who write in Markdown and edit with Vim
+keys. Your notes are plain `.md` and `.typ` files in a folder. folio shows
+them rendered while you edit them, typesets the math, runs the code, and lets
+AI agents and other programs work in the same notes at the same time without
+anyone's changes being lost.
 
-`folio` is a working name.
+![A note in folio: rendered Markdown with math, tasks, code and its output, beside the side panel](docs/note.png)
+
+`folio` is a working name. It is built and used on Windows; it has not been
+run on Linux or macOS yet (see [Status](#status)).
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Status](#status)
+- [Install](#install)
+- [First steps](#first-steps)
+- [The command line](#the-command-line)
+- [Using the window](#using-the-window): every key, and what the window does in detail
+- [Editing keys](#editing-keys): what of Neovim is there, and what is not
+- [How it works](#how-it-works)
+- [Known limits](#known-limits)
+- [Roadmap](#roadmap)
+- [Development](#development)
+
+## What it does
+
+**Writing**
+
+- **Neovim's keys.** Motions, operators, text objects, counts, registers,
+  marks, `.`, Visual and Replace modes, `/` search and `:s`. Undo only ever
+  undoes your own edits. There is a plain keymap without modes too
+  (`folio-gui --plain`).
+- **Markdown rendered as you write.** Headings, emphasis, links, task boxes,
+  tables, quotations and code are shown as they read; the line the cursor is
+  on is shown as it is written.
+- **Math typeset in place,** written as LaTeX (`$E = mc^2$`) or as Typst, by
+  the Typst compiler built into the program. A `.typ` note has its pages
+  beside it.
+- **Code blocks that run where they stand.** Python keeps what it has
+  defined from one block to the next; other languages run by their usual
+  commands. What a block prints, and the pictures it makes, go under it. Code
+  is checked for mistakes as it is typed.
+- **Help with the writing itself:** spell check, slips put right as you type
+  if you ask for that, suggestions for links, labels, LaTeX commands and
+  names in code, and pictures pasted or dropped into a note.
+
+**Finding and organising**
+
+- **A vault is a folder.** Find a note by a few letters, search every note,
+  follow `[[links]]`, see what links to a note, go back and forward.
+- **Labels** (`tags:` in a note's front matter, or `#label` in its text):
+  list the notes that have one, and rename, merge or remove a label across
+  the whole vault.
+- **Folders, and one page for all the notes,** where any note is renamed,
+  moved, labelled or deleted. Deleted notes are kept and can be brought back;
+  every note has a history, and any version of it can be restored.
+- **Today's note, quick capture** to an inbox, and presets that new notes
+  start from.
+- **Tabs, a side panel** (outline, labels, backlinks, every note), and a menu
+  on Space that shows what every key does, so nothing has to be memorised.
+
+**Working alongside programs and agents**
+
+- **Every note is a CRDT.** Any number of windows, command-line calls, agents
+  and ordinary programs that write the file can change the same note at once,
+  and the changes merge.
+- **An agent in a panel beside the note,** over the Agent Client Protocol
+  (Claude Code, among others). Conversations are kept between sessions,
+  several agents can be at work at once, and what an agent changes is marked
+  and can be put back with a key.
+- **The vault as an MCP server** (`folio mcp`) for any agent, and a command
+  line for scripts: `folio append`, `grep`, `backlinks`, `labels`, `mv`.
+
+**Making it yours**
+
+- Eighteen themes (Gruvbox, Solarized, Nord, Dracula, Tokyo Night, Catppuccin
+  and more) or a vault's own; the typeface and its size; settings in a list
+  that is searched by typing.
+- A vault's own commands (programs run on the note), plugins that bring
+  commands, and keys that do what the vault says.
+
+| The menu on Space | A Typst note with its pages |
+|---|---|
+| ![The Space menu, listing what each key does](docs/menu.png) | ![A Typst note with its typeset pages beside it](docs/typst.png) |
 
 ## Status
 
-Five milestones are done, and the sixth is under way:
+folio is usable day to day on Windows 11, where all of it is built and
+tested (about 400 automated tests, and the window is checked by drawing
+frames to pictures).
 
-1. **The vault layer**: engine, daemon and command-line client. Several
-   writers can change the same note at once without losing anything.
-2. **The window**: a GPU-rendered editor with Neovim-style modal editing (and
-   a plain, non-modal keymap), working on a live replica of the note.
-3. **Notes as a graph**: links between notes and backlinks, search across the
-   vault, tabs, a fuzzy picker, and a Space menu of quick actions. Splits are
-   not done yet.
-4. **A notebook, not just an editor**: Markdown shown rendered while you
-   write, labels on notes, a side panel, lists and checkboxes that look after
-   themselves, today's note and quick capture.
-5. **Typst**: math in notes typeset in place (written as LaTeX or as Typst),
-   blocks of Typst in a note, and `.typ` notes with their pages beside them,
-   all by the Typst compiler built in.
-6. **Code and help with writing** (in progress): code blocks that run where
-   they stand, with their output and pictures written into the note;
-   pictures pasted, dropped and shown; line numbers, spell check, and
-   suggestions and a reference for how things are written; a page of all
-   the notes, presets for new ones, a settings page, and a pointer that can
-   do what the keys do; folders to keep notes in; code looked over for
-   mistakes as it is written, and names suggested while typing it; output
-   that can be shown without being written into the note; and spelling put
-   right as it is typed, for those who ask. Still to come: Jupyter kernels
-   and interactive output.
-7. **Agents** (in progress): an agent talked to in a panel of the window,
-   over the Agent Client Protocol; the vault served to any agent over the
-   Model Context Protocol; what another writer changes marked in the note,
-   and put back with a key. Still to come: a terminal pane, and
-   conversations that are kept.
+- **Not run anywhere else yet.** Nothing in it is written for one platform
+  except the window's own title bar, and the vault, daemon, editor,
+  application layer and command line type-check for Linux; but the window
+  has never been built or run on Linux or macOS.
+- **In progress:** fetching Typst packages, PDF export, Jupyter kernels and
+  output shown as it is printed, a terminal pane, and two notes side by side.
+- **Not started:** sync between machines, and a terminal frontend.
 
-And along the way, the things that make it one's own: themes, commands that
-run a vault's own programs, plugins that bring some, and keys that do what
-the vault says.
+The [roadmap](#roadmap) has the detail, and [Known limits](#known-limits)
+says what does not work the way you might expect.
 
-Built and tested on Windows only, and not yet run on Linux. The vault, the
-daemon, the editor, the application layer and the command line type-check for
-Linux from here (`cargo check --target x86_64-unknown-linux-gnu`). The window
-and the typesetting crate no longer can be checked that way: the Typst
-compiler depends on a crate with assembly in it (`psm`), which needs a C
-compiler for Linux that a Windows machine does not have. Nothing in them is
-written for one platform, but until they are built on Linux that is untested.
+## Install
 
-## Try it
+You need a recent stable [Rust](https://rustup.rs) (the 2024 edition). To run
+Python blocks you need Python on your PATH; to talk to an agent you need the
+agent's own program (Claude Code, say).
+
+On Windows, from a clone of this repository:
+
+```powershell
+.\install.ps1
+```
+
+That builds both programs, puts them in `%LOCALAPPDATA%\Programs\folio`,
+adds that folder to your PATH and adds folio to the Start menu. After that
+`folio` in any terminal, or folio in the Start menu, brings the window up.
+`.\install.ps1 -Remove` takes it away again and leaves your notes alone.
+
+Anywhere, without installing:
 
 ```sh
-cargo build
+cargo build --release -j 3
+target/release/folio-gui            # the window
+target/release/folio --help         # the command line
+```
+
+(`-j 3` because compiling the dependencies in parallel takes a great deal of
+memory.)
+
+## First steps
+
+```sh
 folio                          # the window: the vault that was open last, where it was left
 folio open ~/notes             # a folder, as a vault
 folio open ~/notes/today.md    # open (or create) a note in the vault it is in
-folio-gui ~/notes/today.md     # the window by its own name: the same
 ```
 
-Started by itself, the window opens the vault that was open last, at the
-note it was left at; the first time, it asks where your notes are (see
-Vaults, below). The window runs the vault's daemon itself if none is
-running, so that is all you need. It needs no file or folder named to it,
-and no terminal: `folio-gui` is a program of its own, with its own picture,
-that can be double-clicked or started from a shortcut, and that says what
-went wrong in a box of the system's if it cannot open. If it ever stops
-when it should not, it says why the same way, and adds it to `crash.log`
-beside the list of vaults (`%APPDATA%\folio` on Windows), to be looked
-at afterwards. What it only warns of is printed where it was started
-from; started from a shortcut, with nowhere to print, it is added to
-`folio.log` in the same place.
+The first time, folio asks where your notes are: any folder of Markdown
+files will do, and nothing in it is changed until you change it. folio keeps
+its own files in a `.folio` folder inside the vault, which can be deleted at
+the cost of the notes' history and never of their text.
 
-On Windows, `.\install.ps1` makes it a program like any other: it builds
-both programs, puts them in `%LOCALAPPDATA%\Programs\folio`, adds that to
-your PATH and adds folio to the Start menu. After that `folio` in any
-terminal, or folio in the Start menu, brings the window up.
-`.\install.ps1 -Remove` takes it away again, and leaves your notes alone.
+Then, in the window, press **Space** for the menu. The keys worth knowing
+first:
 
-`folio init ~/notes` makes a folder a vault from the command line. While
-the window is open, change the same note from anywhere else and the change
-appears in the window, merged:
+| | |
+|---|---|
+| `Space f` | Find a note by a few letters, or make one by that name |
+| `Space s` | Search the text of every note |
+| `Space g` | All the notes and folders: open, rename, move, label, delete |
+| `Space n n` | A new note, from a preset |
+| `Space c` | Capture a thought to the inbox without leaving where you are |
+| `Space e` | The side panel: outline, labels, backlinks, every note |
+| Enter on a link | Follow it; Ctrl-O comes back |
+| `Space r r` | Run the code block the cursor is in |
+| `Space a a` | Talk to an agent |
+| `Space #` | Every label in the vault |
+| `Space ,` | Settings |
+| `Space p` | Every command there is, with its keys |
+
+Everything else is under [Using the window](#using-the-window).
+
+The window needs no terminal: `folio-gui` can be double-clicked or started
+from a shortcut. If it cannot open, it says why in a box of the system's.
+If it ever stops when it should not, it says why the same way and adds it to
+`crash.log` beside the list of vaults (`%APPDATA%\folio` on Windows). What it
+only warns of is printed where it was started from, or, started from a
+shortcut, added to `folio.log` in the same place.
+
+## The command line
+
+`folio init ~/notes` makes a folder a vault. While the window is open, change
+the same note from anywhere else and the change appears in the window,
+merged:
 
 ```sh
 folio --as claude append today.md "- added by an agent"   # through the daemon
@@ -94,10 +187,11 @@ folio labels                                               # every label, with c
 folio labels project                                       # notes with that label
 ```
 
-`folio daemon` runs the daemon on its own, without a window. Other commands:
-`ls`, `new`, `cat`, `insert`, `replace`, `write`, `mv` (a note, or a folder
-with all that is in it; links follow), `rm`, `trash`, `restore`, `watch`,
-and `mcp`, which serves the vault to an agent (see Agents, below).
+`folio daemon` runs the vault's daemon on its own, without a window (the
+window runs it itself if none is running). Other commands: `ls`, `new`,
+`cat`, `insert`, `replace`, `write`, `mv` (a note, or a folder with all that
+is in it; links follow), `rm`, `trash`, `restore`, `watch`, and `mcp`, which
+serves the vault to an agent (see Agents, below).
 
 ## Using the window
 
@@ -166,7 +260,7 @@ will go, in such a line as in the note.
 Links are written `[[Note name]]` (found anywhere in the vault, whatever its
 case or folder) or as ordinary Markdown `[label](relative/path.md)`.
 
-### What the window does for you
+### What the window does, in detail
 
 **Markdown is shown rendered.** Headings are larger, `**bold**` is bold,
 links show only their text, tasks have boxes to tick, `~~struck~~` has a
@@ -1014,10 +1108,10 @@ A terminal frontend would replace only `folio-gui`.
    (X11 and Wayland).
 7. **Agents, in progress.** Done: the vault as an MCP server; an agent
    panel over the Agent Client Protocol, with the vault's tools handed to
-   the agent; what another writer changed marked and put back; windows that
-   outlive the daemon they were using. Still to come: an embedded terminal
-   pane, conversations that are kept, several agents at once, and undoing a
-   writer's changes in notes that were not open.
+   the agent; what another writer changed marked and put back, in notes
+   that are open and in notes that are not; conversations that are kept;
+   several agents at once; windows that outlive the daemon they were using.
+   Still to come: an embedded terminal pane.
 8. **Sync.** Self-hosted relay speaking the same update protocol, device
    pairing, encryption.
 9. **Terminal frontend.** Same daemon, editor core and application layer,
@@ -1026,8 +1120,8 @@ A terminal frontend would replace only `folio-gui`.
 ## Development
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo test --workspace -j 3
+cargo clippy --workspace --all-targets -j 3
 ```
 
 To check rendering without opening a window, draw one frame to a PNG, after
@@ -1055,3 +1149,7 @@ cargo run -p folio-typst --example typeset -- out.png latex 'E = mc^2'
 
 If a build dies with no error message, the machine ran out of memory compiling
 dependencies in parallel; add `-j 3`.
+
+## License
+
+MIT or Apache-2.0, at your option.
