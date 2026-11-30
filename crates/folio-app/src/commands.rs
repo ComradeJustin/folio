@@ -82,6 +82,9 @@ pub enum Command {
     Settings,
     /// The window over the whole screen, or back as it was.
     ToggleFullscreen,
+    /// A shell in a pane of the window: open it, give it the keys, or put
+    /// it out of sight.
+    Terminal,
     Quit,
 }
 
@@ -207,6 +210,7 @@ impl Command {
             Command::AllCommands => Icon::List,
             Command::Settings => Icon::Gear,
             Command::ToggleFullscreen => Icon::Window,
+            Command::Terminal => Icon::Terminal,
             Command::Quit => Icon::Quit,
         }
     }
@@ -372,6 +376,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Window: full screen",
         "F11",
     ),
+    info(Command::Terminal, "wt", "Window: terminal", ""),
     info(Command::Save, "ww", "Window: save", ":w"),
     info(Command::Quit, "wq", "Window: quit", ":qa"),
 ];

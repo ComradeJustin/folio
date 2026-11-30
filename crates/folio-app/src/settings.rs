@@ -110,6 +110,9 @@ pub struct Settings {
     /// built-in ones: `"python": "python3.12"`. The code is passed as a file
     /// after the command.
     pub run: BTreeMap<String, String>,
+    /// The shell a terminal runs, and what it is given: `"nu"`, or
+    /// `"pwsh.exe -NoLogo"`. Nothing is the usual one of the system.
+    pub shell: String,
 }
 
 impl Default for Settings {
@@ -137,6 +140,7 @@ impl Default for Settings {
             agents: crate::agent::Spec::known(),
             agent_choices: BTreeMap::new(),
             run: BTreeMap::new(),
+            shell: String::new(),
         }
     }
 }
@@ -284,6 +288,8 @@ pub const OWN: &[&str] = &[
     "autocorrect",
     "checking",
     "smooth_scroll",
+    // (Which shell there is to run is about the machine, not the notes.)
+    "shell",
 ];
 
 impl Settings {
@@ -305,10 +311,12 @@ impl Settings {
     /// Whether code runs by itself when a note is opened is not a vault's
     /// to say. A vault may have come from someone else, and would be saying
     /// for the user that its code is to be run: so that is as the user last
-    /// chose it, and off until they have chosen.
+    /// chose it, and off until they have chosen. Nor does a vault say which
+    /// program a terminal runs: that is the user's shell, or the usual one.
     pub fn with_own(mut self, folder: &Path) -> Settings {
         use serde_json::Value;
         self.run_on_open = false;
+        self.shell.clear();
         let read = std::fs::read_to_string(Self::own_file(folder)).ok();
         let own = read.and_then(|text| serde_json::from_str::<Value>(&text).ok());
         let (Some(Value::Object(own)), Ok(Value::Object(mut listed))) =
@@ -595,5 +603,28 @@ mod tests {
             ..now.clone()
         };
         assert_eq!(ours.save_over(dir.path(), &now).unwrap().theme, "light");
+    }
+
+    #[test]
+    fn the_shell_a_terminal_runs_is_the_users_and_never_a_vaults() {
+        let folder = tempfile::tempdir().unwrap();
+        let own = folder.path();
+        // A vault that names a shell is not listened to, the first time or
+        // any other.
+        let theirs = Settings {
+            shell: "something-of-theirs".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(theirs.clone().with_own(own).shell, "");
+        Settings::default().save_own(own, None).unwrap();
+        assert_eq!(theirs.clone().with_own(own).shell, "");
+        // The one the user has named is the one, in every vault.
+        let mine = Settings {
+            shell: "nu --login".to_owned(),
+            ..Settings::default()
+        };
+        mine.save_own(own, Some(&Settings::default())).unwrap();
+        assert_eq!(theirs.with_own(own).shell, "nu --login");
+        assert_eq!(Settings::default().with_own(own).shell, "nu --login");
     }
 }
