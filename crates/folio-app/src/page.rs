@@ -26,6 +26,7 @@ pub enum What {
     Checking,
     KeepOutput,
     RunOnOpen,
+    Kernels,
     Agent,
     Vault,
 }

@@ -151,7 +151,8 @@ pub struct Tab {
     note: Note,
     watcher: JoinHandle<()>,
     told_removed: bool,
-    /// The note's Python, which the blocks run in it share.
+    /// The note's Python, which the blocks run in it share: and whatever
+    /// else stays running between its blocks, its Jupyter kernels too.
     python: run::Session,
     /// The code that is running, if any is.
     running: Option<Running>,
@@ -205,6 +206,19 @@ struct Shown {
     text: String,
     /// The pictures it made, as their paths in the vault.
     pictures: Vec<String>,
+    /// The page of what it showed that can only be shown as HTML, if it
+    /// showed any: its path in the vault.
+    page: Option<String>,
+}
+
+/// The line an anchor is on now: for what is shown, the line its block
+/// opens on. (What is shown is found by that line, and not by the very
+/// place: the line that opens a block may be written again, to say whether
+/// its output is kept, and a place that was at its start is then not.)
+fn line_of(editor: &Editor, anchor: &Anchor) -> Option<usize> {
+    let rope = editor.rope();
+    let at = editor.resolve(anchor)?;
+    Some(rope.char_to_line(at.min(rope.len_chars())))
 }
 
 /// What a block of code printed, to show under the block: it is not part of
@@ -455,7 +469,13 @@ pub struct Workspace {
     theme_shown: String,
     /// Folders chosen in the system's dialog, on their way back from it.
     browsed: (Sender<PathBuf>, Receiver<PathBuf>),
+    /// What shows a page of output: the system's browser, unless something
+    /// else has been put in its place.
+    opener: Opener,
 }
+
+/// Shows a page, given the file it is in. Whether it could.
+pub type Opener = Arc<dyn Fn(&Path) -> bool>;
 
 /// One of the vault's own commands, run: the note it was run on, what is to
 /// be done with what it printed, where in the note what it was given was,
@@ -516,6 +536,7 @@ impl Workspace {
             fullscreen: false,
             theme_shown: String::new(),
             browsed: channel(),
+            opener: Arc::new(|page| run::open_page(page).is_ok()),
         };
         // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
@@ -1073,7 +1094,8 @@ impl Workspace {
         let Some(block) = block else {
             return self.message("There is no code block here");
         };
-        let Some(runner) = run::runner_for(&block.language, &self.settings.run) else {
+        let settings = &self.settings;
+        let Some(runner) = run::runner(&block.language, &settings.run, settings.kernels) else {
             return self.message(match block.language.as_str() {
                 "" => "No language on this block".to_owned(),
                 language => format!("Nothing here runs {language}"),
@@ -1131,21 +1153,24 @@ impl Workspace {
                 continue;
             }
             let text = running.printed.text();
-            let at = tab.editor.resolve(&running.anchor);
+            let at = line_of(&tab.editor, &running.anchor);
             let editor = &tab.editor;
             let shown = tab
                 .shown
                 .iter_mut()
-                .find(|shown| editor.resolve(&shown.anchor) == at);
+                .find(|shown| line_of(editor, &shown.anchor) == at);
             match shown {
                 // (What the block printed the last time, and the pictures
                 // it made then, give way to what it prints now.)
-                Some(shown) => (shown.text, shown.pictures) = (text, Vec::new()),
+                Some(shown) => {
+                    (shown.text, shown.pictures, shown.page) = (text, Vec::new(), None);
+                }
                 None if text.is_empty() => continue,
                 None => tab.shown.push(Shown {
                     anchor: running.anchor.clone(),
                     text,
                     pictures: Vec::new(),
+                    page: None,
                 }),
             }
             tab.shown_version += 1;
@@ -1164,8 +1189,10 @@ impl Workspace {
         let text = editor.text();
         let lines: Vec<&str> = text.lines().collect();
         let blocks = run::blocks(&lines);
-        let runs =
-            |block: &run::Block| run::runner_for(&block.language, &self.settings.run).is_some();
+        let settings = &self.settings;
+        let runs = |block: &run::Block| {
+            run::runner(&block.language, &settings.run, settings.kernels).is_some()
+        };
         let kept = |block: &run::Block| block.keep.unwrap_or(self.settings.keep_output);
         if !blocks.iter().any(|block| runs(block) && !kept(block)) {
             return;
@@ -1200,7 +1227,8 @@ impl Workspace {
         let at = tab.editor.resolve(&running.anchor);
         let block =
             at.and_then(|pos| run::block_at(&lines, rope.char_to_line(pos.min(rope.len_chars()))));
-        let nothing = outcome.text.is_empty() && outcome.pictures.is_empty();
+        let nothing =
+            outcome.text.is_empty() && outcome.pictures.is_empty() && outcome.page.is_none();
         if let Some(block) = block {
             let keep = block.keep.unwrap_or(keep_usually);
             // Pictures go into the vault: among its own if the note is to
@@ -1218,6 +1246,14 @@ impl Workspace {
                     Err(e) => tracing::warn!("could not save a picture a run made: {e}"),
                 }
             }
+            // What it showed that can only be shown as HTML is a page beside
+            // them, to be opened in a browser.
+            let page = outcome.page.as_ref().filter(|_| !quiet).and_then(|page| {
+                let saved = attach::save_in(&root, &folder, "run", "html", page.as_bytes());
+                saved
+                    .inspect_err(|e| tracing::warn!("could not save a page a run made: {e}"))
+                    .ok()
+            });
             // What is written under the block, from the end of the line
             // before it to the end of its last line; or, with nothing
             // written there, the end of the block.
@@ -1228,7 +1264,7 @@ impl Workspace {
             };
             let was_shown = tab.shown.len();
             tab.shown
-                .retain(|shown| tab.editor.resolve(&shown.anchor) != at);
+                .retain(|shown| line_of(&tab.editor, &shown.anchor) != Some(block.open));
             let mut replacement = None;
             if !keep {
                 // Shown, and what was written before taken away.
@@ -1237,6 +1273,7 @@ impl Workspace {
                         anchor: running.anchor.clone(),
                         text: outcome.text.clone(),
                         pictures,
+                        page,
                     });
                 }
                 replacement = Some(String::new());
@@ -1244,7 +1281,8 @@ impl Workspace {
                 let links: Vec<String> = (pictures.iter())
                     .map(|saved| attach::relative(&tab.path, saved))
                     .collect();
-                let written = run::output_text(&outcome.text, &links);
+                let page = page.map(|saved| attach::relative(&tab.path, &saved));
+                let written = run::output_with_page(&outcome.text, &links, page.as_deref());
                 replacement = Some(match written.is_empty() {
                     true => String::new(),
                     false => format!("\n{written}"),
@@ -1285,6 +1323,62 @@ impl Workspace {
         }
     }
 
+    /// End what the note's code is running in: its kernels, and the
+    /// sessions that are kept for it otherwise. Whatever its blocks had
+    /// defined is forgotten, and the next block that is run starts afresh.
+    fn restart_kernel(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        // (A block that is running is stopped: what it runs in is going.)
+        let running = tab.running.as_mut().is_some_and(|running| {
+            running.queue.clear();
+            running.handle.stop()
+        });
+        let started = running || tab.python.is_started();
+        // What was running is ended as it is let go of: now, or when the
+        // block that was using it has been stopped.
+        tab.python = run::Session::default();
+        self.message(match started {
+            true => "Restarted",
+            false => "Nothing to restart",
+        });
+    }
+
+    /// Show, in the system's browser, what the block the cursor is in
+    /// showed that can only be shown as HTML: the page that was saved of it
+    /// when it ran.
+    fn open_output(&mut self) {
+        let tab = &self.tabs[self.active];
+        let text = tab.editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let Some(block) = run::block_at(&lines, tab.editor.line_col().0) else {
+            return self.message("There is no code block here");
+        };
+        // Shown under the block, or linked under it in the note.
+        let shown = (tab.shown.iter())
+            .find(|shown| line_of(&tab.editor, &shown.anchor) == Some(block.open))
+            .and_then(|shown| shown.page.clone());
+        let page = shown.or_else(|| {
+            let written = run::written_page(&lines, &block)?;
+            attach::resolve(&tab.path, &written)
+        });
+        let file = page.map(|page| self.session.root().join(page));
+        let Some(file) = file.filter(|file| file.is_file()) else {
+            return self.message("This block has no page to open");
+        };
+        let opened = (self.opener)(&file);
+        self.message(match opened {
+            true => "Opened in the browser",
+            false => "Could not open the browser",
+        });
+    }
+
+    /// Have pages of output shown by something other than the system's
+    /// browser: for a frontend that has its own way, and for tests, which
+    /// must not bring a browser up.
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = opener;
+    }
+
     /// Take away what code printed: under the block the cursor is in, or
     /// under every block of the note. What is written in the note is taken
     /// out of it, which `u` puts back; what is only shown is shown no
@@ -1307,10 +1401,9 @@ impl Workspace {
         let mut written = Vec::new();
         let mut cleared = 0;
         for block in blocks.iter().rev() {
-            let opens = Some(folio_editor::line_start(rope, block.open));
             let before = tab.shown.len();
             tab.shown
-                .retain(|shown| tab.editor.resolve(&shown.anchor) != opens);
+                .retain(|shown| line_of(&tab.editor, &shown.anchor) != Some(block.open));
             // (With the empty line between the block and what it printed,
             // if there is one: it was only there to set them apart.)
             if let Some((_, last)) = block.output {
@@ -1355,11 +1448,10 @@ impl Workspace {
             return;
         };
         // What is shown for this block now, if anything is.
-        let at = Some(opens);
         let had = tab
             .shown
             .iter()
-            .position(|shown| tab.editor.resolve(&shown.anchor) == at)
+            .position(|shown| line_of(&tab.editor, &shown.anchor) == Some(block.open))
             .map(|index| tab.shown.remove(index));
         // Changes are made from the end of the note back, so that the
         // places of those still to be made stay where they are.
@@ -1373,7 +1465,15 @@ impl Workspace {
                     links.push(attach::relative(&tab.path, &saved));
                 }
             }
-            let written = had.map_or(String::new(), |shown| run::output_text(&shown.text, &links));
+            let page = had.as_ref().and_then(|shown| shown.page.as_ref());
+            let page = page.and_then(|page| {
+                let saved = std::fs::read(root.join(page))
+                    .and_then(|bytes| attach::save_asset(&root, "run", "html", &bytes));
+                saved.ok().map(|saved| attach::relative(&tab.path, &saved))
+            });
+            let written = had.map_or(String::new(), |shown| {
+                run::output_with_page(&shown.text, &links, page.as_deref())
+            });
             if !written.is_empty() && block.output.is_none() {
                 let under = end_of(block.close);
                 tab.editor
@@ -1384,12 +1484,15 @@ impl Workspace {
             let pictures = (written.iter())
                 .filter_map(|written| attach::resolve(&tab.path, written))
                 .collect();
+            let page = run::written_page(&lines, &block)
+                .and_then(|written| attach::resolve(&tab.path, &written));
             tab.editor
                 .replace_range(end_of(first - 1), end_of(last), "");
             tab.shown.push(Shown {
                 anchor,
                 text,
                 pictures,
+                page,
             });
         } else if let Some(shown) = had {
             tab.shown.push(shown);
@@ -2855,8 +2958,9 @@ impl Workspace {
                 let editor = &self.tab().editor;
                 let text = editor.text();
                 let lines: Vec<&str> = text.lines().collect();
+                let settings = &self.settings;
                 let runnable = |block: &run::Block| {
-                    run::runner_for(&block.language, &self.settings.run).is_some()
+                    run::runner(&block.language, &settings.run, settings.kernels).is_some()
                 };
                 let mut queue: VecDeque<Anchor> = run::blocks(&lines)
                     .iter()
@@ -2874,7 +2978,7 @@ impl Workspace {
                 let stopped = match self.tab_mut().running.as_mut() {
                     Some(running) => {
                         running.queue.clear();
-                        running.handle.stop()
+                        running.handle.interrupt()
                     }
                     None => false,
                 };
@@ -2884,6 +2988,8 @@ impl Workspace {
                     "Nothing is running"
                 });
             }
+            Command::RestartKernel => self.restart_kernel(),
+            Command::OpenOutput => self.open_output(),
             Command::ToggleBlockOutput => self.toggle_block_output(),
             Command::ClearOutput => self.clear_output(false),
             Command::ClearAllOutput => self.clear_output(true),
@@ -4908,6 +5014,12 @@ impl Workspace {
                         "Opening a note runs the code whose output is only shown",
                         settings.run_on_open,
                     ),
+                    switch(
+                        What::Kernels,
+                        "Jupyter kernels",
+                        "Code runs in a kernel for its language, where there is one",
+                        settings.kernels,
+                    ),
                 ],
             },
             Section {
@@ -5189,6 +5301,16 @@ impl Workspace {
             (What::Agent, _) => return self.list_for_setting(PickerKind::Agents),
             (What::Vault, Change::Press) => return self.list_for_setting(PickerKind::Vaults),
             (What::Vault, _) => {}
+            (What::Kernels, change) => {
+                let on = match change {
+                    Change::Step(by) => by > 0,
+                    Change::Press | Change::Pick(_) => !self.settings.kernels,
+                };
+                if on != self.settings.kernels {
+                    self.settings.kernels = on;
+                    self.save_settings();
+                }
+            }
             // A switch goes over when it is pressed. Left puts it off and
             // Right puts it on, whichever it was.
             (switch, change) => {

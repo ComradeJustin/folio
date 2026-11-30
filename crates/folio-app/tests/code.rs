@@ -20,6 +20,13 @@ use tempfile::TempDir;
 fn vault(notes: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();
     Vault::init(dir.path()).unwrap();
+    // These are about code as folio runs it by itself, whether or not the
+    // machine has Jupyter kernels: `kernels.rs` is about those.
+    fs::write(
+        dir.path().join(".folio/settings.json"),
+        r#"{"kernels": false}"#,
+    )
+    .unwrap();
     for (path, text) in notes {
         let file = dir.path().join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -257,9 +264,11 @@ fn what_a_block_prints_is_shown_while_it_runs() {
     ws.feed("<Space>rr");
     wait(&mut ws, "the first line is shown", |ws| shows(ws, "first"));
     assert!(ws.is_running());
+    assert_eq!(shown(&mut ws).len(), 1, "in place of what was shown before");
     fs::write(dir.path().join("lab/go"), "").unwrap();
     wait(&mut ws, "the code finishes", |ws| !ws.is_running());
     assert!(shows(&mut ws, "first\nsecond"));
+    assert_eq!(shown(&mut ws).len(), 1);
     assert!(!ws.tab().editor.text().contains("```output"));
     ws.shutdown();
 }
@@ -274,7 +283,9 @@ fn stopping_a_block_keeps_what_it_had_printed() {
     let (_dir, mut ws) = workspace(&note);
     // Only shown, it stays shown.
     ws.feed("gg<Space>rr");
-    wait(&mut ws, "the first line is shown", |ws| shows(ws, "started"));
+    wait(&mut ws, "the first line is shown", |ws| {
+        shows(ws, "started")
+    });
     let text = run(&mut ws, "<Space>rs");
     assert_eq!(text, note);
     let outputs = shown(&mut ws);
@@ -287,12 +298,16 @@ fn stopping_a_block_keeps_what_it_had_printed() {
 
     // Kept, it is written in the note.
     ws.feed("G<Space>rr");
-    wait(&mut ws, "the first line is shown", |ws| shows(ws, "started"));
+    wait(&mut ws, "the first line is shown", |ws| {
+        shows(ws, "started")
+    });
     let text = run(&mut ws, "<Space>rs");
-    let written = text.split_once("```\n```output\n").map(|(_, written)| written);
+    let written = text
+        .split_once("```\n```output\n")
+        .map(|(_, written)| written);
     assert!(
-        written.is_some_and(|written| written.starts_with("started\n")
-            && !written.contains("never")),
+        written
+            .is_some_and(|written| written.starts_with("started\n") && !written.contains("never")),
         "{text}"
     );
     ws.shutdown();
@@ -306,7 +321,7 @@ fn what_a_plain_command_prints_is_shown_while_it_runs() {
     // A language of the vault's own, run by a command a block at a time:
     // Python again, as any program might be, told not to hold back what it
     // prints.
-    let settings = format!(r#"{{"run": {{"slow": "{program} -u"}}}}"#);
+    let settings = format!(r#"{{"kernels": false, "run": {{"slow": "{program} -u"}}}}"#);
     let note = format!("```slow nosave\n{TWO_LINES}\n```\n");
     let dir = vault(&[
         (".folio/settings.json", settings.as_str()),
@@ -356,7 +371,9 @@ fn a_block_that_prints_a_great_deal_does_not_flood_the_window() {
     // No more lines are shown meanwhile than are kept at the end.
     let mut most = 0;
     wait(&mut ws, "the code finishes", |ws| {
-        let lines = shown(ws).first().map_or(0, |output| output.text.lines().count());
+        let lines = shown(ws)
+            .first()
+            .map_or(0, |output| output.text.lines().count());
         most = most.max(lines);
         !ws.is_running()
     });

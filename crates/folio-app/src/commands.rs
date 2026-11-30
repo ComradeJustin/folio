@@ -22,6 +22,12 @@ pub enum Command {
     RunBlock,
     RunAll,
     StopRun,
+    /// End what the note's code is running in, so that the next block
+    /// starts afresh, with nothing defined.
+    RestartKernel,
+    /// Show what the block the cursor is in showed that can only be shown
+    /// as HTML, in the system's browser.
+    OpenOutput,
     TogglePanel,
     ToggleRendered,
     TogglePreview,
@@ -168,6 +174,8 @@ impl Command {
             Command::RunBlock => Icon::Play,
             Command::RunAll => Icon::PlayAll,
             Command::StopRun => Icon::Stop,
+            Command::RestartKernel => Icon::Undo,
+            Command::OpenOutput => Icon::Open,
             Command::TogglePanel => Icon::Panel,
             Command::ToggleRendered => Icon::Markdown,
             Command::TogglePreview => Icon::Eye,
@@ -323,6 +331,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::RunBlock, "rr", "Run: block", ""),
     info(Command::RunAll, "ra", "Run: all blocks", ""),
     info(Command::StopRun, "rs", "Run: stop", ""),
+    info(Command::RestartKernel, "rt", "Run: restart", ""),
+    info(Command::OpenOutput, "ro", "Run: open output in browser", ""),
     info(
         Command::ToggleBlockOutput,
         "rk",

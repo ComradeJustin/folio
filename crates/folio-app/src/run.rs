@@ -28,6 +28,10 @@
 //! block can use what an earlier one defined, and figures drawn with
 //! matplotlib are picked up without being saved by hand. Other languages run
 //! a block at a time, each on its own.
+//!
+//! Where the machine has a Jupyter kernel for a block's language, the block
+//! is run in that instead (see [`crate::kernel`]): every such language then
+//! keeps what its blocks define, and can show pictures.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -36,10 +40,12 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+
+use crate::kernel;
 
 /// What a block's output is marked with: the language of its code block, and
 /// the alternative text of its pictures.
@@ -48,6 +54,10 @@ pub const OUTPUT: &str = "output";
 /// Most lines of output kept. A block that prints more keeps its first and
 /// last lines.
 const MOST_LINES: usize = 200;
+
+/// What a run calls the page it leaves, in the folder it leaves pictures
+/// in, of what it showed that can only be shown as HTML.
+pub(crate) const PAGE: &str = "page.html";
 
 /// A code block in a note.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,10 +139,9 @@ pub fn written_output(lines: &[&str], block: &Block) -> (String, Vec<String>) {
             continue;
         }
         if is_output_picture(line)
-            && let Some((_, rest)) = line.split_once("](")
+            && let Some(path) = linked(line)
         {
-            let path = rest.trim_end().trim_end_matches(')');
-            pictures.push(path.trim_matches(['<', '>']).to_owned());
+            pictures.push(path.to_owned());
         }
         at += 1;
     }
@@ -172,6 +181,29 @@ fn closing(lines: &[&str], open: usize) -> Option<usize> {
 /// Whether a line is a picture that a run put there.
 fn is_output_picture(line: &str) -> bool {
     line.trim_start().starts_with(&format!("![{OUTPUT}]("))
+}
+
+/// Whether a line is the link to a page that a run put there: what the
+/// block showed that can only be shown as HTML.
+fn is_output_page(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with(&format!("[{OUTPUT}](")) && line.ends_with(')')
+}
+
+/// What a link that a run wrote leads to, as it is written.
+fn linked(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("](")?;
+    let path = rest.trim_end().trim_end_matches(')');
+    Some(path.trim_matches(['<', '>']))
+}
+
+/// The page linked under a block, as its path is written there: what the
+/// block showed, the last time it ran, that can only be shown as HTML.
+pub fn written_page(lines: &[&str], block: &Block) -> Option<String> {
+    let (first, last) = block.output?;
+    let mut lines = lines.iter().take(last + 1).skip(first);
+    let page = lines.find(|line| is_output_page(line))?;
+    linked(page).map(str::to_owned)
 }
 
 /// The first line of a note that is past its front matter, which is not
@@ -246,7 +278,7 @@ pub fn blocks(lines: &[&str]) -> Vec<Block> {
                 };
                 last = Some(end);
                 next = end + 1;
-            } else if is_output_picture(line) {
+            } else if is_output_picture(line) || is_output_page(line) {
                 last = Some(next);
                 next += 1;
             } else {
@@ -299,6 +331,59 @@ pub fn output_text(text: &str, pictures: &[String]) -> String {
         }
     }));
     lines.join("\n")
+}
+
+/// What to write under a block that showed, besides, what can only be
+/// shown as HTML: its output as [`output_text`] has it, and under that a
+/// link to the page that was saved of it (given as what to link to, from
+/// the note).
+pub fn output_with_page(text: &str, pictures: &[String], page: Option<&str>) -> String {
+    let written = output_text(text, pictures);
+    let Some(page) = page else {
+        return written;
+    };
+    let link = match page.contains(' ') {
+        true => format!("[{OUTPUT}](<{page}>)"),
+        false => format!("[{OUTPUT}]({page})"),
+    };
+    match written.is_empty() {
+        true => link,
+        false => format!("{written}\n{link}"),
+    }
+}
+
+/// Show a page in the system's browser.
+pub fn open_page(file: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut open = {
+        use std::os::windows::process::CommandExt;
+        // `start` takes the first thing in quotation marks for a title.
+        // And the page is named in quotation marks whatever its name is,
+        // and not only where there is a space in it: a `&` in the name of
+        // a folder would otherwise be the end of this command, and the
+        // start of another.
+        let mut open = quiet("cmd");
+        open.raw_arg(format!("/C start \"\" \"{}\"", file.display()));
+        open
+    };
+    #[cfg(not(windows))]
+    let mut open = {
+        let mut open = quiet(match cfg!(target_os = "macos") {
+            true => "open",
+            false => "xdg-open",
+        });
+        open.arg(file);
+        open
+    };
+    open.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // (It is not waited for here: it is, or it starts, the browser.)
+    let mut opening = open.spawn()?;
+    std::thread::spawn(move || {
+        let _ = opening.wait();
+    });
+    Ok(())
 }
 
 /// Text without the escape sequences a terminal would have acted on:
@@ -411,12 +496,7 @@ struct Woken {
 }
 
 /// Keep a line among the first and last of them, as [`tidy`] would.
-fn keep_line<Line>(
-    line: Line,
-    first: &mut Vec<Line>,
-    last: &mut VecDeque<Line>,
-    cut: &mut usize,
-) {
+fn keep_line<Line>(line: Line, first: &mut Vec<Line>, last: &mut VecDeque<Line>, cut: &mut usize) {
     if first.len() < MOST_LINES / 2 {
         first.push(line);
         return;
@@ -597,6 +677,25 @@ pub enum Runner {
         args: Vec<String>,
         extension: String,
     },
+    /// In a Jupyter kernel, which keeps what blocks define.
+    Kernel(kernel::Spec),
+}
+
+/// What runs a language, if anything does: the user's own command for it;
+/// or, where kernels are wanted, a Jupyter kernel for it if the machine has
+/// one; or what runs it as it comes.
+pub fn runner(
+    language: &str,
+    overrides: &BTreeMap<String, String>,
+    kernels: bool,
+) -> Option<Runner> {
+    if kernels
+        && !overrides.contains_key(language)
+        && let Some(spec) = kernel::find(language)
+    {
+        return Some(Runner::Kernel(spec));
+    }
+    runner_for(language, overrides)
 }
 
 /// What runs a language, if anything does. `overrides` are the user's own
@@ -659,21 +758,90 @@ pub fn runner_for(language: &str, overrides: &BTreeMap<String, String>) -> Optio
 
 /// A way to reach the process that is running, to stop it.
 #[derive(Clone, Default)]
-pub struct Handle(Arc<Mutex<Option<Child>>>);
+pub struct Handle {
+    child: Arc<Mutex<Option<Child>>>,
+    /// Whether what is running can leave off what it is doing and still be
+    /// there, and whether it has been asked to.
+    leave_off: Arc<AtomicU8>,
+    /// Whether the run has been stopped: it may be, before there is a
+    /// process to stop.
+    stopped: Arc<AtomicBool>,
+}
+
+/// What is running can be told to leave off; and it has been.
+const CAN_LEAVE_OFF: u8 = 1;
+const ASKED_TO_LEAVE_OFF: u8 = 2;
 
 impl Handle {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
-        self.0
+    /// A way to reach a process.
+    fn holding(child: Child) -> Self {
+        Handle {
+            child: Arc::new(Mutex::new(Some(child))),
+            leave_off: Arc::default(),
+            stopped: Arc::default(),
+        }
+    }
+
+    /// Have this be the way to reach a process that has been started for
+    /// the run. A run that was stopped before it had anything to stop is
+    /// stopped now: the process is ended as it is taken.
+    pub(crate) fn hold(&self, mut child: Child) {
+        let mut held = self.lock();
+        if self.stopped.load(Ordering::Acquire) {
+            let _ = child.kill();
+        }
+        *held = Some(child);
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Stop what is running. Returns whether anything was.
     pub fn stop(&self) -> bool {
-        match self.lock().as_mut() {
+        let mut held = self.lock();
+        self.stopped.store(true, Ordering::Release);
+        match held.as_mut() {
             Some(child) => child.kill().is_ok(),
             None => false,
         }
+    }
+
+    /// Have what is running leave off what it is doing. A kernel does, and
+    /// is still there afterwards with all it had defined; anything else is
+    /// stopped, and so is a kernel that has been asked once already.
+    /// Returns whether anything was running.
+    pub fn interrupt(&self) -> bool {
+        let asked = self.leave_off.compare_exchange(
+            CAN_LEAVE_OFF,
+            ASKED_TO_LEAVE_OFF,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        asked.is_ok() || self.stop()
+    }
+
+    /// What is running can from now on leave off without being stopped.
+    pub(crate) fn can_leave_off(&self) {
+        self.leave_off.store(CAN_LEAVE_OFF, Ordering::Release);
+    }
+
+    /// Whether what is running has been asked to leave off.
+    pub(crate) fn asked_to_leave_off(&self) -> bool {
+        self.leave_off.load(Ordering::Acquire) == ASKED_TO_LEAVE_OFF
+    }
+
+    /// Whether the process that was running has ended, or there is none.
+    pub(crate) fn exited(&self) -> bool {
+        let ended = |child: &mut Child| !matches!(child.try_wait(), Ok(None));
+        self.lock().as_mut().is_none_or(ended)
+    }
+
+    /// Whether the run has been stopped.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 }
 
@@ -712,9 +880,30 @@ impl Drop for Running {
     }
 }
 
-/// The sessions of one note, by what they are of: each started by the
-/// first block of its kind that is run, and gone once it is stopped or dies.
-pub type Session = Arc<Mutex<std::collections::HashMap<Kept, Running>>>;
+/// What stays running for one note between its blocks. The sessions, by
+/// what they are of: each started by the first block of its kind that is
+/// run, and gone once it is stopped or dies. And its Jupyter kernels, the
+/// same way. All of it is ended when the last of this is let go of.
+#[derive(Clone, Default)]
+pub struct Session {
+    kept: Arc<Mutex<Sessions>>,
+    kernels: kernel::Kernels,
+}
+
+type Sessions = std::collections::HashMap<Kept, Running>;
+
+impl Session {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Sessions>> {
+        self.kept.lock()
+    }
+
+    /// Whether anything has been started for the note and is still there.
+    /// (What is in use just now is.)
+    pub fn is_started(&self) -> bool {
+        let sessions = self.kept.try_lock().map_or(true, |kept| !kept.is_empty());
+        sessions || (self.kernels.try_lock()).map_or(true, |kernels| !kernels.is_empty())
+    }
+}
 
 /// What a session of Node runs: it reads a block of code a line at a time
 /// (as JSON), runs it where the last one ran, and marks the end of what it
@@ -812,6 +1001,8 @@ pub struct Outcome {
     /// The pictures made, as the bytes of their files, with what kind of
     /// file each is.
     pub pictures: Vec<(String, Vec<u8>)>,
+    /// A page of what was shown that can only be shown as HTML, if any was.
+    pub page: Option<String>,
     pub ok: bool,
     pub took: Duration,
 }
@@ -821,6 +1012,7 @@ impl Outcome {
         Outcome {
             text: why,
             pictures: Vec::new(),
+            page: None,
             ok: false,
             took,
         }
@@ -887,22 +1079,23 @@ pub fn execute(job: &Job, session: &Session, handle: &Handle, printed: &Printed)
             kept(job, Kept::Python, programs, session, handle, &out, printed)
         }
         Runner::Node(programs) => kept(job, Kept::Node, programs, session, handle, &out, printed),
-        Runner::Shell(programs) => {
-            kept(job, Kept::Shell, programs, session, handle, &out, printed)
-        }
+        Runner::Shell(programs) => kept(job, Kept::Shell, programs, session, handle, &out, printed),
         Runner::Command {
             program,
             args,
             extension,
         } => command(job, program, args, extension, handle, &out, printed),
+        Runner::Kernel(spec) => kernel::execute(job, spec, &session.kernels, handle, printed, &out),
     };
     let pictures = pictures_in(&out);
+    let page = std::fs::read_to_string(out.join(PAGE)).ok();
     let _ = std::fs::remove_dir_all(&out);
     *handle.lock() = None;
     match result {
         Ok(ok) => Outcome {
             text: tidy(&printed.raw()),
             pictures,
+            page,
             ok,
             took: started.elapsed(),
         },
@@ -910,7 +1103,7 @@ pub fn execute(job: &Job, session: &Session, handle: &Handle, printed: &Printed)
     }
 }
 
-fn not_found(program: &str, error: &std::io::Error) -> String {
+pub(crate) fn not_found(program: &str, error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => {
             format!("{program} was not found: is it installed, and on the PATH?")
@@ -943,7 +1136,7 @@ fn command(
         .spawn()
         .map_err(|e| not_found(program, &e))?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    *handle.lock() = Some(child);
+    handle.hold(child);
 
     // Both streams into one, as they come.
     let collect = |stream: Option<Box<dyn Read + Send>>| {
@@ -1014,7 +1207,7 @@ fn kept(
                     else {
                         continue;
                     };
-                    let child = Handle(Arc::new(Mutex::new(Some(child))));
+                    let child = Handle::holding(child);
                     sessions.insert(
                         kind,
                         Running {
@@ -1036,7 +1229,10 @@ fn kept(
         return Err(format!("no {} to run", kind.name()));
     };
     // Stopping the run stops the session: it is the same process.
-    *handle.lock() = running.child.lock().take();
+    let child = running.child.lock().take();
+    if let Some(child) = child {
+        handle.hold(child);
+    }
     let give_back = |running: &mut Running| *running.child.lock() = handle.lock().take();
 
     let request = match kind {
@@ -1229,6 +1425,104 @@ mod tests {
         let note = format!("```python\nx\n```\n{fenced}\n![output](a.png)\nend");
         let lines = lines(&note);
         assert_eq!(blocks(&lines)[0].output, Some((3, 8)));
+    }
+
+    #[test]
+    fn a_page_is_linked_under_the_output_and_read_back() {
+        // With no page there is nothing more than there was.
+        assert_eq!(output_with_page("42", &[], None), output_text("42", &[]));
+        assert_eq!(
+            output_with_page("a table", &["a/x.png".into()], Some("a/run-1.html")),
+            "```output\na table\n```\n![output](a/x.png)\n[output](a/run-1.html)"
+        );
+        assert_eq!(
+            output_with_page("", &[], Some("my assets/p.html")),
+            "[output](<my assets/p.html>)"
+        );
+
+        // The link is part of the block's output, and says where the page
+        // is; a link further down is the note's own.
+        let note = [
+            "```python",
+            "table",
+            "```",
+            "```output",
+            "a table",
+            "```",
+            "[output](../assets/run-1.html)",
+            "",
+            "[output](not/this.html)",
+        ];
+        let block = &blocks(&note)[0];
+        assert_eq!(block.output, Some((3, 6)));
+        assert_eq!(
+            written_page(&note, block).as_deref(),
+            Some("../assets/run-1.html")
+        );
+        assert_eq!(
+            written_output(&note, block),
+            ("a table".to_owned(), Vec::new())
+        );
+        let spaced = ["```r", "x", "```", "[output](<my assets/p.html>)"];
+        let block = &blocks(&spaced)[0];
+        assert_eq!(block.output, Some((3, 3)));
+        assert_eq!(
+            written_page(&spaced, block).as_deref(),
+            Some("my assets/p.html")
+        );
+        let plain = ["```python", "1", "```", "```output", "1", "```"];
+        assert_eq!(written_page(&plain, &blocks(&plain)[0]), None);
+    }
+
+    #[test]
+    fn what_is_running_is_asked_to_leave_off_before_it_is_stopped() {
+        // With nothing running there is nothing to ask, and nothing to stop.
+        let handle = Handle::default();
+        assert!(!handle.interrupt() && !handle.stop());
+        assert!(handle.exited() && !handle.asked_to_leave_off());
+        // What can leave off is asked to, and is not stopped for it.
+        handle.can_leave_off();
+        assert!(handle.interrupt());
+        assert!(handle.asked_to_leave_off());
+        // Asked a second time, it is stopped instead: and here there is
+        // nothing to stop.
+        assert!(!handle.interrupt());
+
+        // A run that is stopped before its process has been started is
+        // stopped when it is: the process is ended as it is taken.
+        let (program, args): (&str, &[&str]) = match cfg!(windows) {
+            true => ("ping", &["-n", "60", "127.0.0.1"]),
+            false => ("sleep", &["60"]),
+        };
+        let long = || quiet(program).args(args).stdout(Stdio::null()).spawn();
+        let Ok(child) = long() else { return };
+        let handle = Handle::default();
+        handle.hold(child);
+        assert!(!handle.exited(), "left to run until it is stopped");
+        assert!(handle.stop());
+        let ended = |handle: &Handle| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !handle.exited() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            handle.exited()
+        };
+        assert!(ended(&handle));
+        let (early, child) = (Handle::default(), long().unwrap());
+        assert!(!early.stop(), "there is nothing to stop yet");
+        early.hold(child);
+        assert!(ended(&early), "it ran on, though the run had been stopped");
+
+        // Kernels are not looked for when they are not wanted, nor for a
+        // language the user has named a command for.
+        let none = BTreeMap::new();
+        assert_eq!(runner("python", &none, false), runner_for("python", &none));
+        let own = BTreeMap::from([("python".to_owned(), "python3.12".to_owned())]);
+        assert_eq!(
+            runner("python", &own, true),
+            Some(Runner::Python(vec!["python3.12".into()]))
+        );
+        assert_eq!(runner("", &none, true), None);
     }
 
     #[test]

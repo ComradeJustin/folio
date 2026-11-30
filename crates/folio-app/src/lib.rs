@@ -20,6 +20,7 @@ pub mod extend;
 pub mod field;
 pub mod folders;
 pub mod highlight;
+pub mod kernel;
 pub mod markdown;
 pub mod page;
 mod picker;
@@ -39,6 +40,6 @@ pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};
 pub use spell::Speller;
 pub use workspace::{
-    ClipboardFactory, Completion, Flow, InputBox, Options, Output, Overlay, Panel, Tab, View,
-    Workspace,
+    ClipboardFactory, Completion, Flow, InputBox, Opener, Options, Output, Overlay, Panel, Tab,
+    View, Workspace,
 };
