@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
     },
     time::{Duration, Instant},
@@ -50,6 +50,9 @@ const GRACE: Duration = Duration::from_millis(400);
 /// A shell that ends this soon after it started, and badly, never worked:
 /// that is said, since the pane closing by itself says nothing.
 const AT_ONCE_ENDED: Duration = Duration::from_secs(2);
+
+/// Where the next terminal's versions start.
+static FIRST: AtomicU64 = AtomicU64::new(0);
 
 /// How a shell is: running, or how it ended.
 const RUNNING: u8 = 0;
@@ -100,6 +103,16 @@ pub struct Run {
     pub columns: u16,
     pub text: String,
     pub style: Style,
+    alone: bool,
+}
+
+impl Run {
+    /// Whether it is a single character by itself, with all of the
+    /// stretch's columns to itself, rather than characters of a column
+    /// each.
+    pub fn is_alone(&self) -> bool {
+        self.alone
+    }
 }
 
 /// A key that a terminal has and the editor has no name for.
@@ -200,25 +213,31 @@ impl Shell {
         drop(typed);
         drop(printed);
         // The terminal is closed. On Windows that ends every program that
-        // was attached to it; elsewhere, whatever still has it open is
-        // hung up on when the shell is gone.
+        // was attached to it.
         drop(master);
-        // A shell that takes no notice of being hung up on is ended all
-        // the same, and what is in its group with it.
+        // Elsewhere, what the shell had running is in a session that the
+        // shell was the first of, and known by its number: all of it is
+        // hung up on, whether the shell is still there to pass that on or
+        // went before what it had started. And a shell that takes no
+        // notice of being hung up on is ended all the same, with what is
+        // in its group.
         if cfg!(unix)
             && let Some(pid) = pid
         {
+            let quietly = |program: &str, args: &[&str]| {
+                let mut command = crate::run::quiet(program);
+                command.args(args).stdin(std::process::Stdio::null());
+                command.stdout(std::process::Stdio::null());
+                command.stderr(std::process::Stdio::null());
+                let _ = command.status();
+            };
+            quietly("pkill", &["-HUP", "-s", &pid.to_string()]);
             let patience = Instant::now() + GRACE;
             while state.running() && Instant::now() < patience {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if state.running() {
-                let mut kill = crate::run::quiet("kill");
-                kill.args(["-KILL", "--", &format!("-{pid}")]);
-                kill.stdin(std::process::Stdio::null());
-                kill.stdout(std::process::Stdio::null());
-                kill.stderr(std::process::Stdio::null());
-                let _ = kill.status();
+                quietly("kill", &["-KILL", "--", &format!("-{pid}")]);
             }
         }
     }
@@ -344,7 +363,9 @@ impl Terminal {
             focused: false,
             hidden: false,
             held: false,
-            version: 0,
+            // (One terminal's is never another's: what was laid out for
+            // one that has closed is not taken for the next one's.)
+            version: FIRST.fetch_add(1 << 32, Ordering::Relaxed),
         }
     }
 
@@ -379,9 +400,9 @@ impl Terminal {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let pair = native_pty_system().openpty(size).map_err(&failed)?;
-        let reader = pair.master.try_clone_reader().map_err(&failed)?;
-        let writer = pair.master.take_writer().map_err(&failed)?;
+        let pair = native_pty_system().openpty(size).map_err(failed)?;
+        let reader = pair.master.try_clone_reader().map_err(failed)?;
+        let writer = pair.master.take_writer().map_err(failed)?;
         let mut command = CommandBuilder::new(&program);
         command.args(&words);
         command.cwd(folder);
@@ -392,7 +413,7 @@ impl Terminal {
         }
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "folio");
-        let child = pair.slave.spawn_command(command).map_err(&failed)?;
+        let child = pair.slave.spawn_command(command).map_err(failed)?;
         // The shell has its end of the terminal, and that end is not kept
         // here: while it was, the shell's going would not be the end of
         // what there is to read, nor would closing this end close it.
@@ -511,6 +532,7 @@ impl Terminal {
                     columns: 1 + u16::from(cell.is_wide()),
                     text: text.to_owned(),
                     style,
+                    alone,
                 }),
             }
             open = !alone;
@@ -867,7 +889,10 @@ mod tests {
         assert_eq!(sent("<Up><Left><Home>", true), "\x1bOA\x1bOD\x1bOH");
         assert_eq!(sent("<Del>", true), "\x1b[3~");
         // With Shift, Alt or Ctrl, a number says which; in either form.
-        assert_eq!(sent("<C-Right><S-Up><A-Left>", false), "\x1b[1;5C\x1b[1;2A\x1b[1;3D");
+        assert_eq!(
+            sent("<C-Right><S-Up><A-Left>", false),
+            "\x1b[1;5C\x1b[1;2A\x1b[1;3D"
+        );
         assert_eq!(sent("<C-Right>", true), "\x1b[1;5C");
         assert_eq!(sent("<C-Del><C-S-PageUp>", false), "\x1b[3;5~\x1b[5;6~");
     }

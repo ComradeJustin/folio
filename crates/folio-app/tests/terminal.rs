@@ -119,7 +119,8 @@ fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> 
 
 /// What the terminal's screen holds.
 fn screen(ws: &Workspace) -> String {
-    ws.terminal().map_or(String::new(), |terminal| terminal.text())
+    ws.terminal()
+        .map_or(String::new(), |terminal| terminal.text())
 }
 
 /// Wait until the screen holds something.
@@ -169,7 +170,11 @@ fn a_shell_runs_in_the_terminal_and_has_every_key_until_it_is_left() {
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.feed("<Esc>");
     assert!(ws.in_terminal());
-    assert_eq!(ws.tab().editor.text(), "# Note\n", "none of it is the note's");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Note\n",
+        "none of it is the note's"
+    );
     // (Backspace takes back what it took back, on the shell's own line.)
     ws.feed("one twx<BS>o<CR>");
     wait_for(&mut ws, "got one two");
@@ -228,7 +233,11 @@ fn a_shell_runs_in_the_terminal_and_has_every_key_until_it_is_left() {
     // mode; the terminal stays in sight, with its shell.
     ws.feed("<C-\\><C-n>");
     assert!(!ws.in_terminal());
-    assert!(ws.view().terminal.is_some_and(|terminal| !terminal.focused()));
+    assert!(
+        ws.view()
+            .terminal
+            .is_some_and(|terminal| !terminal.focused())
+    );
     ws.feed("Goin the note<Esc>");
     assert_eq!(ws.tab().editor.text(), "# Note\nin the note\n");
     // The command gives them to the terminal again, and typing in the note
@@ -315,7 +324,10 @@ fn a_shell_is_ended_when_its_vault_is_left_for_another() {
     ws.open_vault(other.path());
     assert!(ws.session().root() != dir.path());
     assert!(ws.terminal().is_none() && !ws.in_terminal());
-    assert!(stopped(&shell), "the shell went on in a vault that was left");
+    assert!(
+        stopped(&shell),
+        "the shell went on in a vault that was left"
+    );
     ws.shutdown();
 }
 

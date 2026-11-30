@@ -127,6 +127,7 @@ the menu rather than said beside everything it could be pressed on.
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
 | Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
+| A terminal | `Space w t`: a shell in a pane along the bottom, which has every key. Ctrl-\ then Ctrl-N gives the keys back to the note, and `Space w t` gives them to the terminal again; Ctrl-\ then Ctrl-W puts the pane out of sight |
 | Go to a heading | `Space h` |
 | Labels on this note | `Space n l`; Enter puts one on or takes it off, typing a new name makes it |
 | Labels of the vault | `Space #`: every label, with how many notes have it. Enter lists those notes; Ctrl-R gives it another name in all of them (the name of another label makes the two one); Del takes it off them all |
@@ -409,6 +410,34 @@ as it is written, merges with what you are typing, and is in the note's
 history under the agent's name. It reads and writes only inside the vault
 through folio; what it does with tools of its own is its own affair, and it
 asks before it does it.
+
+**A terminal is a pane of the window.** `Space w t` opens one along the
+bottom, under the note and whatever is beside it: a shell, started in the
+vault's folder, so that command-line programs (agents among them) are used
+without leaving the window. While it has the keys the status line says
+TERMINAL, and every key is the shell's: Esc, Ctrl-C, Ctrl-W, Space, Tab,
+the arrows and the function keys go to whatever is running there, so that
+an editor, or an agent's own interface, works in it. Two things are kept
+back. Ctrl-\ and then Ctrl-N gives the keys to the note again, in Normal
+mode, as it leaves terminal mode in Neovim; and Ctrl-\ and then Ctrl-W
+puts the pane out of sight, as Ctrl-W does an agent's panel. `Space w t`
+gives the keys to a terminal that has not got them, in sight or out of it,
+and puts one that has them out of sight. A click on the note, or on the
+pane, says which of them the keys are for. Out of sight, the shell goes on
+running. It ends when it is told to (`exit`), which closes the pane; when
+the window closes; and when another vault is gone to. What is running in
+it ends with it.
+
+Ctrl-Shift-V and Shift-Insert put in what has been copied. The wheel goes
+back through what has gone off the top of the pane, and typing comes back
+to the latest. The colours are the theme's: the sixteen that programs ask
+for by name are made from the theme's own, and what is written in them is
+kept readable on whatever it is written on, in a light theme as in a dark
+one. The shell is PowerShell on Windows (`pwsh` where that is installed)
+and `$SHELL` elsewhere; `"shell": "nu"` in your own `settings.json`, beside
+the list of vaults, names another, with what it is to be given after it. A
+vault's own file is not asked: a vault that came from someone else does not
+say which program a terminal runs.
 
 **Any agent can use the vault, with or without the window.** `folio mcp`
 serves it over the Model Context Protocol: listing, reading and searching
@@ -926,6 +955,33 @@ A terminal frontend would replace only `folio-gui`.
   here when they changed it, and only until it is changed again.
 - Starting Claude Code this way fetches its adapter with `npx`, which needs
   Node and, the first time, the network.
+
+**Terminal**
+
+- Nothing can be selected in the terminal, or copied out of it; and the
+  mouse is not reported to programs that ask for it. A click gives the pane
+  the keys, and the wheel goes back through what has scrolled away (in a
+  program that has the whole screen, which has nothing above it, the wheel
+  is sent as the arrow keys).
+- One terminal, along the bottom, a third of the window tall: it cannot be
+  made taller, moved, or split. What was on it is not kept when the window
+  closes, and the shell is not started again where it was left.
+- Text is plain, bold, dim, italic, underlined or turned round, in any
+  colour. What is struck through or blinking is shown without that, the
+  cursor is always a block, and a program cannot name the window or ring a
+  bell.
+- A character the note's typeface has not got comes from another, and is
+  set at the size at which it fits its cell or its two cells: smaller or
+  larger than its neighbours.
+- Keys are sent as xterm sends them, so what has no such form is sent
+  without what it has not: Ctrl-Shift with a letter is Ctrl with it, and
+  Ctrl-Enter is Enter. F11 is the window's own there as anywhere.
+- Where folio itself was started with Ctrl-C switched off (`start /b` does
+  that on Windows), programs in the terminal do not hear Ctrl-C either.
+- The shell is named in the settings file; it has no row in the list of
+  settings.
+- It has been run on Windows only. On Linux and macOS it is the same code
+  on the system's own pseudo-terminals, and has not been tried.
 
 **Vault**
 
