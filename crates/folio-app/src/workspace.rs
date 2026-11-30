@@ -265,6 +265,12 @@ struct Running {
     /// Run because the note was opened, to have something to show: what is
     /// written in the note is left as it is.
     opening: bool,
+    /// What it has printed so far, how much of that has been shown under
+    /// the block, and whether any of it is to be: not what a block prints
+    /// that was run only for the blocks after it to build on.
+    printed: run::Printed,
+    seen: u64,
+    silent: bool,
 }
 
 /// A run that has finished: the note it was in, which run, and how it went.
@@ -1092,8 +1098,10 @@ impl Workspace {
         let handle = run::Handle::default();
         let (session, stopper) = (tab.python.clone(), handle.clone());
         let (results, waker) = (self.runs.0.clone(), self.options.waker.clone());
+        let printed = run::Printed::new(waker.clone());
+        let printing = printed.clone();
         std::thread::spawn(move || {
-            let outcome = run::execute(&job, &session, &stopper);
+            let outcome = run::execute(&job, &session, &stopper, &printing);
             let _ = results.send((doc, id, outcome));
             waker();
         });
@@ -1104,7 +1112,44 @@ impl Workspace {
             handle,
             queue,
             opening,
+            printed,
+            seen: 0,
+            silent: opening && block.keep.unwrap_or(self.settings.keep_output),
         });
+    }
+
+    /// Show what the code that is running has printed so far under its
+    /// block, as what is only shown is. It is not in the note until the run
+    /// is over, if it is to be there at all.
+    fn show_printed(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(running) = tab.running.as_mut().filter(|running| !running.silent) else {
+                continue;
+            };
+            let version = running.printed.version();
+            if std::mem::replace(&mut running.seen, version) == version {
+                continue;
+            }
+            let text = running.printed.text();
+            let at = tab.editor.resolve(&running.anchor);
+            let editor = &tab.editor;
+            let shown = tab
+                .shown
+                .iter_mut()
+                .find(|shown| editor.resolve(&shown.anchor) == at);
+            match shown {
+                // (What the block printed the last time, and the pictures
+                // it made then, give way to what it prints now.)
+                Some(shown) => (shown.text, shown.pictures) = (text, Vec::new()),
+                None if text.is_empty() => continue,
+                None => tab.shown.push(Shown {
+                    anchor: running.anchor.clone(),
+                    text,
+                    pictures: Vec::new(),
+                }),
+            }
+            tab.shown_version += 1;
+        }
     }
 
     /// A note has just been opened in a tab. If code is to be run when that
@@ -2514,6 +2559,7 @@ impl Workspace {
                 picker.set_items(found.collect());
             }
         }
+        self.show_printed();
         while let Ok((doc, id, outcome)) = self.runs.1.try_recv() {
             self.finish_run(doc, id, outcome);
         }

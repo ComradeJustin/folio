@@ -46,19 +46,24 @@ fn workspace(note: &str) -> (TempDir, Workspace) {
     (dir, workspace)
 }
 
-/// Whether there is a Python to start.
-fn python() -> bool {
+/// The Python there is to start, if there is one.
+fn python_program() -> Option<&'static str> {
     let programs: &[&str] = if cfg!(windows) {
         &["python", "py"]
     } else {
         &["python3", "python"]
     };
-    programs.iter().any(|program| {
+    programs.iter().copied().find(|program| {
         let ran = std::process::Command::new(program)
             .arg("--version")
             .output();
         ran.is_ok_and(|ran| ran.status.success())
     })
+}
+
+/// Whether there is a Python to start.
+fn python() -> bool {
+    python_program().is_some()
 }
 
 /// Type keys, then wait for whatever they set running to finish.
@@ -207,6 +212,166 @@ fn what_a_block_prints_can_be_shown_without_being_kept() {
     // A block that is deleted takes what it showed with it.
     ws.feed("4Gd3j");
     assert!(shown(&mut ws).is_empty());
+    ws.shutdown();
+}
+
+/// Code that prints a line, waits until there is a file called `go` beside
+/// the note, and prints another: so that what it has printed can be looked
+/// at while it is known to be still running.
+const TWO_LINES: &str = "import os, time\nprint('first')\nwhile not os.path.exists('go'):\n    time.sleep(0.02)\nprint('second')";
+
+/// Whether what is shown under a block is exactly this.
+fn shows(ws: &mut Workspace, text: &str) -> bool {
+    shown(ws).iter().any(|output| output.text == text)
+}
+
+#[test]
+fn what_a_block_prints_is_shown_while_it_runs() {
+    if !python() {
+        return;
+    }
+    let note = format!("# Lab\n\n```python\n{TWO_LINES}\n```\n\nAfter.\n");
+    let (dir, mut ws) = workspace(&note);
+    ws.feed("4G<Space>rr");
+    wait(&mut ws, "the first line is shown", |ws| shows(ws, "first"));
+    assert!(ws.is_running(), "it is shown before the block has finished");
+    assert_eq!(shown(&mut ws)[0].after, 8, "under the block");
+    assert_eq!(ws.tab().editor.text(), note, "and is not in the note yet");
+
+    // When the block has finished, what it printed is written in the note,
+    // as it would have been, and shown no longer.
+    fs::write(dir.path().join("lab/go"), "").unwrap();
+    wait(&mut ws, "the code finishes", |ws| !ws.is_running());
+    let text = ws.tab().editor.text();
+    assert!(
+        text.contains("```\n```output\nfirst\nsecond\n```\n\nAfter."),
+        "{text}"
+    );
+    assert!(shown(&mut ws).is_empty());
+
+    // A block whose output is only shown has it shown as it comes, and
+    // then all of it. What it showed the last time gives way to it.
+    fs::remove_file(dir.path().join("lab/go")).unwrap();
+    ws.feed("3G<Space>rk");
+    assert!(shows(&mut ws, "first\nsecond"));
+    ws.feed("<Space>rr");
+    wait(&mut ws, "the first line is shown", |ws| shows(ws, "first"));
+    assert!(ws.is_running());
+    fs::write(dir.path().join("lab/go"), "").unwrap();
+    wait(&mut ws, "the code finishes", |ws| !ws.is_running());
+    assert!(shows(&mut ws, "first\nsecond"));
+    assert!(!ws.tab().editor.text().contains("```output"));
+    ws.shutdown();
+}
+
+#[test]
+fn stopping_a_block_keeps_what_it_had_printed() {
+    if !python() {
+        return;
+    }
+    let code = "import time\nprint('started')\ntime.sleep(600)\nprint('never')";
+    let note = format!("```python nosave\n{code}\n```\n\n```python\n{code}\n```\n");
+    let (_dir, mut ws) = workspace(&note);
+    // Only shown, it stays shown.
+    ws.feed("gg<Space>rr");
+    wait(&mut ws, "the first line is shown", |ws| shows(ws, "started"));
+    let text = run(&mut ws, "<Space>rs");
+    assert_eq!(text, note);
+    let outputs = shown(&mut ws);
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    let printed = &outputs[0].text;
+    assert!(
+        printed.starts_with("started\n") && !printed.contains("never"),
+        "{printed}"
+    );
+
+    // Kept, it is written in the note.
+    ws.feed("G<Space>rr");
+    wait(&mut ws, "the first line is shown", |ws| shows(ws, "started"));
+    let text = run(&mut ws, "<Space>rs");
+    let written = text.split_once("```\n```output\n").map(|(_, written)| written);
+    assert!(
+        written.is_some_and(|written| written.starts_with("started\n")
+            && !written.contains("never")),
+        "{text}"
+    );
+    ws.shutdown();
+}
+
+#[test]
+fn what_a_plain_command_prints_is_shown_while_it_runs() {
+    let Some(program) = python_program() else {
+        return;
+    };
+    // A language of the vault's own, run by a command a block at a time:
+    // Python again, as any program might be, told not to hold back what it
+    // prints.
+    let settings = format!(r#"{{"run": {{"slow": "{program} -u"}}}}"#);
+    let note = format!("```slow nosave\n{TWO_LINES}\n```\n");
+    let dir = vault(&[
+        (".folio/settings.json", settings.as_str()),
+        ("lab/book.md", note.as_str()),
+    ]);
+    let mut ws = open(&dir, "lab/book.md");
+    ws.feed("<Space>rr");
+    wait(&mut ws, "the first line is shown", |ws| shows(ws, "first"));
+    assert!(ws.is_running());
+    fs::write(dir.path().join("lab/go"), "").unwrap();
+    wait(&mut ws, "the code finishes", |ws| !ws.is_running());
+    assert!(shows(&mut ws, "first\nsecond"));
+
+    // Stopped, what it had printed by then is still shown.
+    fs::remove_file(dir.path().join("lab/go")).unwrap();
+    ws.feed("<Space>rr");
+    wait(&mut ws, "the first line is shown", |ws| shows(ws, "first"));
+    run(&mut ws, "<Space>rs");
+    assert!(shows(&mut ws, "first"), "{:?}", shown(&mut ws));
+    ws.shutdown();
+}
+
+#[test]
+fn a_block_that_prints_a_great_deal_does_not_flood_the_window() {
+    if !python() {
+        return;
+    }
+    let note = "```python nosave\nfor n in range(40000):\n    print('line', n)\n```\n";
+    let dir = vault(&[("lab/book.md", note)]);
+    // How often the window is woken, which is how often it draws.
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = woken.clone();
+    let options = Options {
+        actor: "test".into(),
+        keymap: Keymap::Modal,
+        waker: Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
+        clipboard: None,
+        own: None,
+    };
+    let session = Session::connect(dir.path(), "test").unwrap();
+    let mut ws = Workspace::open(session, "lab/book.md", options).unwrap();
+    let before = woken.load(std::sync::atomic::Ordering::Relaxed);
+    let started = Instant::now();
+    ws.feed("<Space>rr");
+    // No more lines are shown meanwhile than are kept at the end.
+    let mut most = 0;
+    wait(&mut ws, "the code finishes", |ws| {
+        let lines = shown(ws).first().map_or(0, |output| output.text.lines().count());
+        most = most.max(lines);
+        !ws.is_running()
+    });
+    let took = started.elapsed().as_millis() as usize;
+    let outputs = shown(&mut ws);
+    let text = &outputs[0].text;
+    assert_eq!(text.lines().count(), 201, "{text}");
+    assert!(text.contains("\n... 39800 more lines ...\n"), "{text}");
+    assert!(text.starts_with("line 0\n") && text.ends_with("line 39999"));
+    assert!(most <= 201, "{most} lines were shown at once");
+    // It is woken every so often while lines come, not once for each. (And
+    // a few times besides, for what else goes on: the code being looked
+    // over, the dictionary read.)
+    let woken = woken.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(woken <= took / 50 + 12, "woken {woken} times in {took} ms");
     ws.shutdown();
 }
 

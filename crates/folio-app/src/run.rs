@@ -30,7 +30,7 @@
 //! a block at a time, each on its own.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -301,11 +301,9 @@ pub fn output_text(text: &str, pictures: &[String]) -> String {
     lines.join("\n")
 }
 
-/// Make what a program printed fit for a note: no colour codes, lines as
-/// they would have looked on a terminal, and not too many of them.
-pub fn tidy(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    // Escape sequences: colours, cursor movement, window titles.
+/// Text without the escape sequences a terminal would have acted on:
+/// colours, cursor movement, window titles.
+fn without_escapes(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -331,13 +329,22 @@ pub fn tidy(raw: &[u8]) -> String {
             _ => {}
         }
     }
-    // A carriage return goes back to the start of the line: what was there
-    // is written over, as a progress bar does.
-    let mut lines: Vec<&str> = plain
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .map(|line| line.rsplit('\r').next().unwrap_or(line).trim_end())
-        .collect();
+    plain
+}
+
+/// A line as it would have looked on a terminal. A carriage return goes
+/// back to the start of the line: what was there is written over, as a
+/// progress bar does.
+fn as_seen(line: &str) -> &str {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    line.rsplit('\r').next().unwrap_or(line).trim_end()
+}
+
+/// Make what a program printed fit for a note: no colour codes, lines as
+/// they would have looked on a terminal, and not too many of them.
+pub fn tidy(raw: &[u8]) -> String {
+    let plain = without_escapes(&String::from_utf8_lossy(raw));
+    let mut lines: Vec<&str> = plain.split('\n').map(as_seen).collect();
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
@@ -352,6 +359,226 @@ pub fn tidy(raw: &[u8]) -> String {
         return kept.join("\n");
     }
     lines.join("\n")
+}
+
+/// How often, at most, the window is woken for what a run has printed: a
+/// program that prints a great deal is shown now and then, not at every
+/// line of it.
+const WAKE_EVERY: Duration = Duration::from_millis(50);
+
+/// What a run has printed so far, to show while it is still going. The
+/// thread that reads what the program prints puts it in, and the window
+/// reads it.
+///
+/// All of it is kept as it came, to be tidied as a whole when the run is
+/// over. Meanwhile it is tidied a line at a time, as the lines are
+/// finished, and no more of them are kept than a finished run keeps: showing
+/// what there is so far costs the same however much has been printed.
+#[derive(Clone)]
+pub struct Printed(Arc<Printing>);
+
+struct Printing {
+    so_far: Mutex<SoFar>,
+    /// A number that changes whenever more is printed.
+    version: AtomicU64,
+    /// Called when there is more to show, but not too often.
+    waker: Arc<dyn Fn() + Send + Sync>,
+    woken: Mutex<Woken>,
+}
+
+#[derive(Default)]
+struct SoFar {
+    /// Everything, as it came.
+    raw: Vec<u8>,
+    /// Where in that the line that is not finished yet starts.
+    line: usize,
+    /// The lines that are finished, tidied: the first of them, the last of
+    /// them, and how many between the two were let go.
+    first: Vec<String>,
+    last: VecDeque<String>,
+    cut: usize,
+    /// Empty lines that nothing has come after yet. They are kept once
+    /// something does: empty lines at the end of everything are not.
+    blank: usize,
+}
+
+/// When the window was last woken for what a run printed, and whether it is
+/// about to be.
+#[derive(Default)]
+struct Woken {
+    last: Option<Instant>,
+    pending: bool,
+}
+
+/// Keep a line among the first and last of them, as [`tidy`] would.
+fn keep_line<Line>(
+    line: Line,
+    first: &mut Vec<Line>,
+    last: &mut VecDeque<Line>,
+    cut: &mut usize,
+) {
+    if first.len() < MOST_LINES / 2 {
+        first.push(line);
+        return;
+    }
+    last.push_back(line);
+    if last.len() > MOST_LINES / 2 {
+        last.pop_front();
+        *cut += 1;
+    }
+}
+
+impl SoFar {
+    fn take(&mut self, bytes: &[u8]) {
+        // (Only what is new is looked through for the ends of lines: a
+        // program that prints a long line a character at a time does not
+        // have the whole of it read again for each.)
+        let mut from = self.raw.len();
+        self.raw.extend_from_slice(bytes);
+        while let Some(end) = self.raw[from..].iter().position(|&byte| byte == b'\n') {
+            let end = from + end;
+            let text = String::from_utf8_lossy(&self.raw[self.line..end]);
+            let line = as_seen(&without_escapes(&text)).to_owned();
+            (self.line, from) = (end + 1, end + 1);
+            if line.is_empty() {
+                self.blank += 1;
+                continue;
+            }
+            let blank = std::iter::repeat_n(String::new(), std::mem::take(&mut self.blank));
+            for line in blank.chain([line]) {
+                keep_line(line, &mut self.first, &mut self.last, &mut self.cut);
+            }
+        }
+        // What a carriage return will have written over is not part of the
+        // line any more: a progress bar that never ends its line does not
+        // grow the line it is on.
+        let from = from.saturating_sub(1).max(self.line);
+        let before_last = self.raw.len().saturating_sub(1).max(from);
+        let back = self.raw[from..before_last]
+            .iter()
+            .rposition(|&byte| byte == b'\r');
+        if let Some(back) = back {
+            self.line = from + back + 1;
+        }
+    }
+}
+
+impl Default for Printed {
+    fn default() -> Self {
+        Printed::new(Arc::new(|| {}))
+    }
+}
+
+impl Printed {
+    /// Somewhere to put what a run prints. `waker` is called, from another
+    /// thread, when there is more to show.
+    pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Printed(Arc::new(Printing {
+            so_far: Mutex::default(),
+            version: AtomicU64::new(0),
+            waker,
+            woken: Mutex::default(),
+        }))
+    }
+
+    fn so_far(&self) -> std::sync::MutexGuard<'_, SoFar> {
+        let so_far = self.0.so_far.lock();
+        so_far.unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// More has been printed.
+    pub fn push(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.so_far().take(bytes);
+        self.changed();
+    }
+
+    /// What was printed is to be forgotten: the program has said to clear
+    /// its output, to print something in its place.
+    pub fn clear(&self) {
+        *self.so_far() = SoFar::default();
+        self.changed();
+    }
+
+    /// A number that is another whenever what has been printed is.
+    pub fn version(&self) -> u64 {
+        self.0.version.load(Ordering::Acquire)
+    }
+
+    /// Everything printed so far, as it came.
+    pub fn raw(&self) -> Vec<u8> {
+        self.so_far().raw.clone()
+    }
+
+    /// What has been printed so far, tidied as [`tidy`] would tidy it.
+    pub fn text(&self) -> String {
+        let so_far = self.so_far();
+        // The line that is being printed is shown as far as it has got; but
+        // not half a character, where it stops in the middle of one.
+        let rest = &so_far.raw[so_far.line..];
+        let whole = match std::str::from_utf8(rest) {
+            Err(e) if e.error_len().is_none() => &rest[..e.valid_up_to()],
+            _ => rest,
+        };
+        let rest = without_escapes(&String::from_utf8_lossy(whole));
+        let rest = as_seen(&rest);
+        let mut first: Vec<&str> = so_far.first.iter().map(String::as_str).collect();
+        let mut last: VecDeque<&str> = so_far.last.iter().map(String::as_str).collect();
+        let mut cut = so_far.cut;
+        if !rest.is_empty() {
+            for line in std::iter::repeat_n("", so_far.blank).chain([rest]) {
+                keep_line(line, &mut first, &mut last, &mut cut);
+            }
+        }
+        let note = format!("... {cut} more lines ...");
+        if cut > 0 {
+            first.push(&note);
+        }
+        first.extend(last);
+        first.join("\n")
+    }
+
+    /// Note that what has been printed has changed, and have the window
+    /// woken for it: now, if it has not been woken for a while; and
+    /// otherwise once, when a while has passed.
+    fn changed(&self) {
+        self.0.version.fetch_add(1, Ordering::AcqRel);
+        let woken = || {
+            let woken = self.0.woken.lock();
+            woken.unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let wait = {
+            let mut woken = woken();
+            if woken.pending {
+                return;
+            }
+            match woken.last.map(|last| last.elapsed()) {
+                Some(since) if since < WAKE_EVERY => {
+                    woken.pending = true;
+                    Some(WAKE_EVERY - since)
+                }
+                _ => {
+                    woken.last = Some(Instant::now());
+                    None
+                }
+            }
+        };
+        let Some(wait) = wait else {
+            return (self.0.waker)();
+        };
+        let printing = self.0.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            {
+                let woken = printing.woken.lock();
+                let mut woken = woken.unwrap_or_else(|poisoned| poisoned.into_inner());
+                (woken.pending, woken.last) = (false, Some(Instant::now()));
+            }
+            (printing.waker)();
+        });
+    }
 }
 
 /// How a language is run.
@@ -643,7 +870,8 @@ fn pictures_in(folder: &Path) -> Vec<(String, Vec<u8>)> {
 ///
 /// `session` is the note's Python, used and kept if the job is Python.
 /// `handle` is given the process while it runs, so that it can be stopped.
-pub fn execute(job: &Job, session: &Session, handle: &Handle) -> Outcome {
+/// `printed` is given what it prints as it prints it, to be shown meanwhile.
+pub fn execute(job: &Job, session: &Session, handle: &Handle, printed: &Printed) -> Outcome {
     let started = Instant::now();
     let out = match scratch() {
         Ok(out) => out,
@@ -655,21 +883,25 @@ pub fn execute(job: &Job, session: &Session, handle: &Handle) -> Outcome {
         }
     };
     let result = match &job.runner {
-        Runner::Python(programs) => kept(job, Kept::Python, programs, session, handle, &out),
-        Runner::Node(programs) => kept(job, Kept::Node, programs, session, handle, &out),
-        Runner::Shell(programs) => kept(job, Kept::Shell, programs, session, handle, &out),
+        Runner::Python(programs) => {
+            kept(job, Kept::Python, programs, session, handle, &out, printed)
+        }
+        Runner::Node(programs) => kept(job, Kept::Node, programs, session, handle, &out, printed),
+        Runner::Shell(programs) => {
+            kept(job, Kept::Shell, programs, session, handle, &out, printed)
+        }
         Runner::Command {
             program,
             args,
             extension,
-        } => command(job, program, args, extension, handle, &out),
+        } => command(job, program, args, extension, handle, &out, printed),
     };
     let pictures = pictures_in(&out);
     let _ = std::fs::remove_dir_all(&out);
     *handle.lock() = None;
     match result {
-        Ok((raw, ok)) => Outcome {
-            text: tidy(&raw),
+        Ok(ok) => Outcome {
+            text: tidy(&printed.raw()),
             pictures,
             ok,
             took: started.elapsed(),
@@ -695,7 +927,8 @@ fn command(
     extension: &str,
     handle: &Handle,
     out: &Path,
-) -> Result<(Vec<u8>, bool), String> {
+    printed: &Printed,
+) -> Result<bool, String> {
     let file = out.join(format!("block.{extension}"));
     std::fs::write(&file, &job.code)
         .map_err(|e| format!("could not write the code to a file: {e}"))?;
@@ -712,18 +945,14 @@ fn command(
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     *handle.lock() = Some(child);
 
-    // Both streams into one buffer, as they come.
-    let printed = Arc::new(Mutex::new(Vec::new()));
+    // Both streams into one, as they come.
     let collect = |stream: Option<Box<dyn Read + Send>>| {
         let printed = printed.clone();
         std::thread::spawn(move || {
             let Some(mut stream) = stream else { return };
             let mut chunk = [0u8; 4096];
             while let Ok(read @ 1..) = stream.read(&mut chunk) {
-                printed
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .extend_from_slice(&chunk[..read]);
+                printed.push(&chunk[..read]);
             }
         })
     };
@@ -736,8 +965,7 @@ fn command(
     }
     let status = handle.lock().as_mut().and_then(|child| child.wait().ok());
     let _ = std::fs::remove_file(&file);
-    let raw = std::mem::take(&mut *printed.lock().unwrap_or_else(|p| p.into_inner()));
-    Ok((raw, status.is_some_and(|status| status.success())))
+    Ok(status.is_some_and(|status| status.success()))
 }
 
 /// A path as a shell takes it, in single quotes: with the strokes leaning
@@ -756,7 +984,8 @@ fn kept(
     session: &Session,
     handle: &Handle,
     out: &Path,
-) -> Result<(Vec<u8>, bool), String> {
+    printed: &Printed,
+) -> Result<bool, String> {
     let mut sessions = session
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -827,11 +1056,9 @@ fn kept(
         _ => serde_json::json!({ "code": job.code, "out": out.to_string_lossy() }).to_string(),
     };
     let sent = writeln!(running.stdin, "{request}").and_then(|()| running.stdin.flush());
-    let mut printed = Vec::new();
     let mut verdict = Vec::new();
     let ended = sent.is_ok()
-        && running.stdout.read_until(0x1e, &mut printed).is_ok()
-        && printed.pop() == Some(0x1e)
+        && until_mark(&mut running.stdout, printed)
         && running.stdout.read_until(b'\n', &mut verdict).is_ok();
     if !ended {
         // It died or was stopped; the next block starts another.
@@ -840,15 +1067,34 @@ fn kept(
             let _ = child.wait();
         }
         sessions.remove(&kind);
-        printed.extend_from_slice(format!("\n(the {} session ended)", kind.name()).as_bytes());
-        return Ok((printed, false));
+        printed.push(format!("\n(the {} session ended)", kind.name()).as_bytes());
+        return Ok(false);
     }
     give_back(running);
     let ok = serde_json::from_slice::<serde_json::Value>(&verdict)
         .ok()
         .and_then(|verdict| verdict["ok"].as_bool())
         .unwrap_or(false);
-    Ok((printed, ok))
+    Ok(ok)
+}
+
+/// Read what a session prints as far as the mark that ends what a block
+/// printed, passing it on as it comes. Whether the mark was come to: it is
+/// not if the session ends first.
+fn until_mark(from: &mut impl BufRead, printed: &Printed) -> bool {
+    loop {
+        let chunk = match from.fill_buf() {
+            Ok(chunk) if !chunk.is_empty() => chunk,
+            _ => return false,
+        };
+        let mark = chunk.iter().position(|&byte| byte == 0x1e);
+        let before = mark.unwrap_or(chunk.len());
+        printed.push(&chunk[..before]);
+        from.consume(before + usize::from(mark.is_some()));
+        if mark.is_some() {
+            return true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -998,6 +1244,84 @@ mod tests {
         assert_eq!(kept.lines().count(), MOST_LINES + 1);
         assert!(kept.starts_with("line 0\n") && kept.ends_with("line 499"));
         assert!(kept.contains("... 300 more lines ..."));
+    }
+
+    #[test]
+    fn what_is_printed_can_be_read_while_more_is_coming() {
+        let printed = Printed::default();
+        assert_eq!((printed.version(), printed.text()), (0, String::new()));
+        // A line is shown as far as it has got.
+        printed.push(b"one\ntw");
+        assert_eq!(printed.text(), "one\ntw");
+        assert_eq!(printed.version(), 1);
+        // Empty lines are kept once something comes after them.
+        printed.push(b"o\r\n\n\n");
+        assert_eq!(printed.text(), "one\ntwo");
+        printed.push(b"three");
+        assert_eq!(printed.text(), "one\ntwo\n\n\nthree");
+        // A progress bar is where it has got to, and colours are left out.
+        printed.push(b"\n10%\r50%");
+        assert!(printed.text().ends_with("three\n50%"));
+        printed.push(b"\r");
+        assert!(printed.text().ends_with("three\n50%"));
+        printed.push(b"100%\r\n\x1b[31mred");
+        assert!(printed.text().ends_with("three\n100%\nred"));
+        printed.push(b"\x1b[0m\n");
+        assert!(printed.text().ends_with("three\n100%\nred"));
+        // Half a character waits for the other half.
+        printed.push(b"caf\xc3");
+        assert!(printed.text().ends_with("\ncaf"));
+        printed.push(b"\xa9");
+        assert!(printed.text().ends_with("\ncaf\u{e9}"));
+        assert_eq!(printed.text(), tidy(&printed.raw()));
+
+        // In whatever pieces it comes, it is what the whole of it would be
+        // tidied to: no more lines are kept than a finished run keeps.
+        let lines: String = (0..500).map(|n| format!("line {n}\r\n")).collect();
+        let all = format!("{lines}\n\n\x1b[1mthe end\x1b[0m  ");
+        for size in [1, 7, 4096] {
+            let printed = Printed::default();
+            for piece in all.as_bytes().chunks(size) {
+                printed.push(piece);
+            }
+            assert_eq!(printed.text(), tidy(all.as_bytes()));
+            assert_eq!(printed.text().lines().count(), MOST_LINES + 1);
+            assert_eq!(printed.raw(), all.as_bytes());
+        }
+
+        // It can be cleared, to start again.
+        printed.clear();
+        assert_eq!((printed.text(), printed.raw()), (String::new(), Vec::new()));
+        printed.push(b"again");
+        assert_eq!(printed.text(), "again");
+    }
+
+    #[test]
+    fn a_great_deal_printed_wakes_the_window_only_now_and_then() {
+        let woken = Arc::new(AtomicU64::new(0));
+        let count = woken.clone();
+        let printed = Printed::new(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let started = Instant::now();
+        let mut lines = 0;
+        while started.elapsed() < WAKE_EVERY * 4 {
+            printed.push(b"a line\n");
+            lines += 1;
+        }
+        let during = woken.load(Ordering::Relaxed);
+        // At once for the first of it, and then every so often.
+        assert!(lines > 100, "{lines}");
+        assert!((2..=6).contains(&during), "woken {during} times");
+        // The last of it is woken for too, a little later.
+        let (seen, before) = (printed.version(), during);
+        std::thread::sleep(WAKE_EVERY * 3);
+        let after = woken.load(Ordering::Relaxed);
+        assert!(after <= before + 1 && after >= 2, "woken {after} times");
+        assert_eq!(printed.version(), seen);
+        // After a quiet while, the next line wakes it at once.
+        printed.push(b"another\n");
+        assert_eq!(woken.load(Ordering::Relaxed), after + 1);
     }
 
     #[test]

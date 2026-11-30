@@ -245,7 +245,10 @@ done
 ````
 
 The output is ordinary text in the note: it is there next time, other tools
-and other writers see it, and running the block again replaces it. Python
+and other writers see it, and running the block again replaces it. While a
+block is still running, what it has printed so far is shown under it, a line
+as it comes, and is written into the note when the block has finished;
+stopping a block (`Space r s`) keeps what it had printed by then. Python
 runs in a session that lasts while the note is open, so a block can use what
 an earlier one defined; the value of a block's last line is shown, as at a
 prompt; and figures drawn with matplotlib are picked up without being saved
@@ -823,9 +826,12 @@ A terminal frontend would replace only `folio-gui`.
 - In JavaScript a name declared at the top of a block (`const`, `let`,
   `class`, at the start of a line) can be declared again, so that a block
   can be run twice; `await` at the top of a block is not understood.
-- Output appears when the block has finished, not as it is printed, and one
-  block runs at a time in a note. More than 200 lines are cut down to the
-  first and last hundred.
+- One block runs at a time in a note. More than 200 lines of output are cut
+  down to the first and last hundred, while the block runs as when it has
+  finished. Output is shown as it reaches folio: a program that holds on to
+  what it prints until it has a good deal of it, as many do when they are
+  not printing to a terminal, is shown when it lets go. Pictures are shown
+  when the block has finished.
 - Compiled languages (C, Rust, Java) are not run.
 - Output that is only shown is not part of the note, so it cannot be
   scrolled through line by line or selected: at most sixteen lines of it
