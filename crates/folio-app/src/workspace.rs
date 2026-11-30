@@ -449,7 +449,42 @@ pub struct Workspace {
     theme_shown: String,
     /// Folders chosen in the system's dialog, on their way back from it.
     browsed: (Sender<PathBuf>, Receiver<PathBuf>),
+    /// The PDF that has been asked for of a Typst note, until the frontend
+    /// takes it to make it; how those that were taken came out, on their
+    /// way back; and how many have yet to come back.
+    export: Option<Export>,
+    exported: (Sender<Exported>, Receiver<Exported>),
+    exporting: usize,
 }
+
+/// A PDF to be made of a Typst note. It is asked for here and made by the
+/// frontend, which is what typesets: the frontend takes it
+/// ([`Workspace::take_export`]), has the file written off to one side, and
+/// says how that went ([`Export::done`]).
+pub struct Export {
+    /// The note, by its path in the vault, and its text as it is now.
+    pub path: String,
+    pub text: String,
+    /// The file to write: beside the note, by the note's name.
+    pub file: PathBuf,
+    /// The file as it is said, from the top of the vault.
+    name: String,
+    results: Sender<Exported>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Export {
+    /// Say that the file has been written; or why it could not be, which
+    /// for a text with errors is the first of them. From any thread.
+    pub fn done(self, written: Result<(), String>) {
+        if self.results.send((self.name, written)).is_ok() {
+            (self.waker)();
+        }
+    }
+}
+
+/// A PDF that was asked for, as it is said, and how making it went.
+type Exported = (String, Result<(), String>);
 
 /// One of the vault's own commands, run: the note it was run on, what is to
 /// be done with what it printed, where in the note what it was given was,
@@ -510,6 +545,9 @@ impl Workspace {
             fullscreen: false,
             theme_shown: String::new(),
             browsed: channel(),
+            export: None,
+            exported: channel(),
+            exporting: 0,
         };
         // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
@@ -748,6 +786,40 @@ impl Workspace {
     /// A change of view the editor asked for (`zz`, Ctrl-E, ...), once.
     pub fn take_scroll(&mut self) -> Option<Scroll> {
         self.scroll.take()
+    }
+
+    /// Ask for the PDF of the note being shown, to be written beside it by
+    /// the same name. Typesetting is the frontend's, so the frontend makes
+    /// it: what is asked for waits here until it is taken.
+    fn export_pdf(&mut self) {
+        let tab = self.tab();
+        let Some(stem) = tab.path.strip_suffix(".typ") else {
+            return self.message("Only a Typst note can be exported");
+        };
+        let name = format!("{stem}.pdf");
+        let export = Export {
+            path: tab.path.clone(),
+            text: tab.editor.text(),
+            file: self.session.root().join(&name),
+            name: name.clone(),
+            results: self.exported.0.clone(),
+            waker: self.options.waker.clone(),
+        };
+        // (One that was never taken is not one that will come back.)
+        if self.export.replace(export).is_none() {
+            self.exporting += 1;
+        }
+        self.message(format!("Writing {name}\u{2026}"));
+    }
+
+    /// The PDF that was last asked for, once: for the frontend to make.
+    pub fn take_export(&mut self) -> Option<Export> {
+        self.export.take()
+    }
+
+    /// Whether a PDF has been asked for and has yet to be written.
+    pub fn is_exporting(&self) -> bool {
+        self.exporting > 0
     }
 
     // ---- input ---------------------------------------------------------
@@ -2520,6 +2592,13 @@ impl Workspace {
         while let Ok(done) = self.customs.1.try_recv() {
             self.finish_custom(done);
         }
+        while let Ok((file, written)) = self.exported.1.try_recv() {
+            self.exporting = self.exporting.saturating_sub(1);
+            self.message(match written {
+                Ok(()) => format!("Wrote {file}"),
+                Err(why) => why,
+            });
+        }
         let current = self.tab().note.id();
         while let Ok((doc, backlinks, notes, folders)) = self.surroundings.1.try_recv() {
             if let Some(panel) = self.panel.as_mut() {
@@ -2844,6 +2923,7 @@ impl Workspace {
             Command::Problems => self.open_picker(PickerKind::Problems),
             Command::Trash => self.open_picker(PickerKind::Trash),
             Command::History => self.open_picker(PickerKind::History),
+            Command::ExportPdf => self.export_pdf(),
             Command::Agent => self.open_agent(),
             Command::UndoOthers => self.undo_others(),
             Command::HideAgent => match self.talk.as_mut() {

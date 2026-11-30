@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -75,7 +75,19 @@ enum Task {
         scale: u32,
     },
     Forget(String),
+    /// Write the PDF of a document, as its text is given, to a file; and
+    /// say how that went.
+    Export {
+        path: String,
+        text: String,
+        file: PathBuf,
+        done: Done,
+    },
 }
+
+/// What is called when a PDF has been written, or could not be: with why
+/// not. It is called on the typesetting thread.
+type Done = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 struct Slot<T> {
     /// `None` while it is being made.
@@ -150,13 +162,17 @@ impl Renderer {
             .outstanding
             .lock()
             .unwrap_or_else(|p| p.into_inner()) += 1;
-        if self.tasks.send(task).is_err() {
+        if let Err(SendError(task)) = self.tasks.send(task) {
             // The thread is gone; nothing will come of this.
             *self
                 .state
                 .outstanding
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) -= 1;
+            // (Whoever is waiting to hear of a PDF is told so.)
+            if let Task::Export { done, .. } = task {
+                done(Err("typesetting has stopped".to_owned()));
+            }
         }
     }
 
@@ -246,6 +262,25 @@ impl Renderer {
         cache.previews.remove(path);
         drop(cache);
         self.send(Task::Forget(path.to_owned()));
+    }
+
+    /// Write the PDF of a `.typ` note to `file`: the note at `path` in the
+    /// vault, as its `text` is. `done` is called, on another thread, when
+    /// the file has been written; or with why it could not be, which for a
+    /// text with errors is the first of them.
+    pub fn export(
+        &self,
+        path: &str,
+        text: String,
+        file: PathBuf,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        self.send(Task::Export {
+            path: path.to_owned(),
+            text,
+            file,
+            done: Box::new(done),
+        });
     }
 
     /// Goes up each time something new is ready.
@@ -387,6 +422,22 @@ fn work(root: Option<PathBuf>, inbox: Receiver<Task>, state: Arc<State>) {
                 }
                 Task::Forget(path) => {
                     documents.remove(&path);
+                }
+                Task::Export {
+                    path,
+                    text,
+                    file,
+                    done,
+                } => {
+                    // Compiled apart from the pages being shown, which are
+                    // left as they are; what the two have in common is
+                    // remembered by the compiler, and is not done twice.
+                    let written = engine.pdf(&path, text).and_then(|pdf| {
+                        std::fs::write(&file, pdf)
+                            .map_err(|e| format!("could not write {}: {e}", file.display()))
+                    });
+                    done(written);
+                    typst::comemo::evict(30);
                 }
             }
             state.generation.fetch_add(1, Ordering::AcqRel);

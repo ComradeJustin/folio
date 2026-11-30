@@ -38,6 +38,7 @@ pub use picker::{Button, Item, Picker, PickerKind};
 pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};
 pub use spell::Speller;
+pub use workspace::Export;
 pub use workspace::{
     ClipboardFactory, Completion, Flow, InputBox, Options, Output, Overlay, Panel, Tab, View,
     Workspace,

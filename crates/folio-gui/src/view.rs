@@ -1320,6 +1320,18 @@ impl Ui {
         self.preview_scroll = (self.preview_scroll + lines * self.line_px()).max(0.0);
     }
 
+    /// Have the PDF of a Typst note made, off to one side: the workspace
+    /// that asked for it is told when the file is written, or why not.
+    pub fn export(&self, export: folio_app::Export) {
+        let (path, text, file) = (
+            export.path.clone(),
+            export.text.clone(),
+            export.file.clone(),
+        );
+        self.renderer
+            .export(&path, text, file, move |written| export.done(written));
+    }
+
     /// Wait for everything asked of the renderer so far, for drawing a
     /// frame that must be complete.
     pub fn wait_for_pictures(&self, limit: Duration) {

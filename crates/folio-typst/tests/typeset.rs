@@ -200,6 +200,66 @@ fn a_document_is_compiled_again_as_it_changes() {
 }
 
 #[test]
+fn a_document_is_written_as_a_pdf_or_says_why_not() {
+    let pdf = engine()
+        .pdf("notes/paper.typ", "= Title\n\nSome text.\n".to_owned())
+        .unwrap();
+    assert!(pdf.starts_with(b"%PDF-"), "{:?}", &pdf[..8.min(pdf.len())]);
+    // A text with errors has none: the first of them is why, with its line.
+    let why = engine()
+        .pdf(
+            "notes/paper.typ",
+            "= Title\n\nSome #nothing text.\n".to_owned(),
+        )
+        .unwrap_err();
+    assert!(
+        why.starts_with("line 3: ") && why.contains("unknown variable"),
+        "{why}"
+    );
+
+    // The renderer writes the file off to one side, and says when it has.
+    let vault = tempfile::tempdir().unwrap();
+    std::fs::create_dir(vault.path().join("work")).unwrap();
+    std::fs::write(vault.path().join("work/part.typ"), "Included text.").unwrap();
+    let renderer = Renderer::new(Some(vault.path()), || {});
+    let (told, results) = std::sync::mpsc::channel();
+    let export = |name: &str, text: &str| {
+        let file = vault.path().join(format!("work/{name}.pdf"));
+        let told = told.clone();
+        let path = format!("work/{name}.typ");
+        renderer.export(&path, text.to_owned(), file.clone(), move |written| {
+            told.send(written).unwrap();
+        });
+        file
+    };
+    let wait = Duration::from_secs(120);
+    // (What the note includes is found in the vault, beside it.)
+    let file = export("paper", "= Paper\n\n#include \"part.typ\"\n");
+    assert_eq!(results.recv_timeout(wait), Ok(Ok(())));
+    let written = std::fs::read(&file).unwrap();
+    assert!(written.starts_with(b"%PDF-") && written.len() > 1000);
+
+    // Nothing is written of a text that cannot be typeset, and a file that
+    // cannot be written says so.
+    let broken = export("broken", "Some #nothing text.");
+    let why = results.recv_timeout(wait).unwrap().unwrap_err();
+    assert!(why.contains("unknown variable"), "{why}");
+    assert!(!broken.exists());
+    let nowhere = vault.path().join("no/such/folder/paper.pdf");
+    let told_of = told.clone();
+    renderer.export(
+        "work/paper.typ",
+        "Text.".to_owned(),
+        nowhere,
+        move |written| {
+            told_of.send(written).unwrap();
+        },
+    );
+    let why = results.recv_timeout(wait).unwrap().unwrap_err();
+    assert!(why.starts_with("could not write "), "{why}");
+}
+
+#[test]
 fn files_come_from_the_vault_and_nowhere_else() {
     let vault = tempfile::tempdir().unwrap();
     std::fs::create_dir(vault.path().join("notes")).unwrap();

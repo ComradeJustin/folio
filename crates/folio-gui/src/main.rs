@@ -326,6 +326,10 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             workspace.set_registry(Registry::user());
         }
         workspace.feed(&args.keys);
+        // (A PDF the keys asked for is made as the window would make it.)
+        if let Some(export) = workspace.take_export() {
+            ui.export(export);
+        }
         // Let a search that the keys started, what the side panel asked the
         // vault for, or code that was set running, come back.
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -337,6 +341,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading)
                 || workspace.panel().is_some_and(|panel| panel.is_loading())
                 || workspace.is_running()
+                || workspace.is_exporting()
                 || workspace.is_checking()
                 || workspace.agent().is_some_and(|talk| {
                     use folio_app::talk::Status;

@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+use typst::foundations::Datetime;
 use typst_layout::PagedDocument;
+use typst_pdf::{PdfOptions, Timestamp};
 
 use crate::latex;
 use crate::picture::{MARK_PT, Picture, rasterize};
@@ -202,6 +204,29 @@ impl Engine {
             pages: None,
         })
     }
+
+    /// The PDF of a whole document: a `.typ` note at `path` in the vault,
+    /// as its text is. A text with errors has no PDF: the first of them is
+    /// why not, with its line.
+    pub fn pdf(&self, path: &str, text: String) -> Result<Vec<u8>, String> {
+        let mut document = self.document(path)?;
+        let problems = document.update(text);
+        if let Some(problem) = problems.iter().find(|problem| !problem.warning) {
+            let line = problem
+                .at
+                .map_or(String::new(), |(line, _)| format!("line {}: ", line + 1));
+            return Err(format!("{line}{}", describe(problem)));
+        }
+        let pages = document.pages.as_ref().ok_or("nothing to export")?;
+        let options = PdfOptions {
+            timestamp: now(),
+            ..PdfOptions::default()
+        };
+        typst_pdf::pdf(pages, &options).map_err(|errors| {
+            let first = errors.first().map(|error| error.message.to_string());
+            first.unwrap_or_else(|| "could not be made a PDF".to_owned())
+        })
+    }
 }
 
 fn describe(problem: &Problem) -> String {
@@ -209,6 +234,22 @@ fn describe(problem: &Problem) -> String {
         Some(hint) => format!("{} ({hint})", problem.message),
         None => problem.message.clone(),
     }
+}
+
+/// The time now, for a PDF to say when it was made.
+fn now() -> Option<Timestamp> {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Utc::now();
+    let small = |part: u32| u8::try_from(part).ok();
+    let datetime = Datetime::from_ymd_hms(
+        now.year(),
+        small(now.month())?,
+        small(now.day())?,
+        small(now.hour())?,
+        small(now.minute())?,
+        small(now.second())?,
+    )?;
+    Some(Timestamp::new_utc(datetime))
 }
 
 /// A Typst document being edited: compiled again each time its text changes,

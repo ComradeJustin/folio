@@ -136,6 +136,7 @@ the menu rather than said beside everything it could be pressed on.
 | Side panel | `Space e`: buttons for new note, notes and settings; the outline, labels, what links here and every note. All of it can be clicked |
 | Rendered or source | `Space t m` |
 | Typst preview | `Space t v` shows or hides the pages beside a `.typ` note |
+| Export a PDF | `Space n e` writes the PDF of a `.typ` note beside it, by the same name |
 | Run code | `Space r r` runs the code block the cursor is in, `Space r a` every block in the note, `Space r s` stops it |
 | Keep output, or not | `Space r k`: whether what this block prints is written into the note or only shown |
 | Clear output | `Space r c` takes away what the block the cursor is in printed, and `Space r x` what every block of the note printed. The code stays, and `u` puts back what was written in the note |
@@ -225,7 +226,10 @@ beside the line you are on; the mouse wheel scrolls them. An error is reported
 under the pages with its line, and the last good pages stay up meanwhile.
 Files it includes or imports are found in the vault, relative to the note.
 Packages (`@preview/...`) work if the Typst command line has already fetched
-them on this machine.
+them on this machine. `Space n e` writes the document as a PDF beside the
+note (`work/paper.typ` as `work/paper.pdf`), from the text as it is on
+screen, and the status line says when it is written; a text that cannot be
+typeset is not exported, and the status line says what is wrong with it.
 
 **Code runs where it stands.** With the cursor in a code block, `Space r r`
 runs it. What it prints is written into the note, in a block marked `output`
@@ -896,9 +900,9 @@ A terminal frontend would replace only `folio-gui`.
   an unknown variable.
 - Packages are not downloaded. A package the Typst command line has already
   fetched is found; any other is an error.
-- The preview cannot be clicked to go to the source, has no zoom, and there
-  is no export to PDF from inside folio (`typst compile note.typ` on the file
-  does that).
+- The preview cannot be clicked to go to the source, and has no zoom.
+- A PDF is written as Typst writes one unasked: every page, with no choice
+  of PDF standard. A file a PDF reader holds open may not be written over.
 - The preview is half the window and only appears when there is room for it.
 - Typst source is not syntax-highlighted beyond its headings.
 - The first build takes a long while: the compiler is a large dependency.

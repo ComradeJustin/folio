@@ -379,6 +379,11 @@ impl App {
         if let Some(scroll) = self.workspace.take_scroll() {
             screen.ui.scroll(scroll);
         }
+        // A PDF that was asked for is made by what typesets, off to one
+        // side; the workspace is told when it is written.
+        if let Some(export) = self.workspace.take_export() {
+            screen.ui.export(export);
+        }
         let typing = self.workspace.in_field() || self.workspace.tab().editor.wants_text();
         screen.window.set_ime_allowed(typing);
         screen.window.set_title(&title(&self.workspace));
