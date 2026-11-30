@@ -70,6 +70,8 @@ pub enum Command {
     HideAgent,
     /// End the agent's session.
     StopAgent,
+    /// Put away what has been said with the agent, and start afresh.
+    NewConversation,
     FollowLink,
     Back,
     Forward,
@@ -194,6 +196,7 @@ impl Command {
             Command::UndoOthers => Icon::Undo,
             Command::HideAgent => Icon::Hide,
             Command::StopAgent => Icon::Stop,
+            Command::NewConversation => Icon::New,
             Command::FollowLink => Icon::Link,
             Command::Back => Icon::Back,
             Command::Forward => Icon::Forward,
@@ -303,6 +306,12 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Agent, "aa", "Agent: talk", ""),
     info(Command::HideAgent, "ah", "Agent: hide panel", ""),
     info(Command::StopAgent, "ae", "Agent: end session", ""),
+    info(
+        Command::NewConversation,
+        "an",
+        "Agent: new conversation",
+        "",
+    ),
     info(Command::UndoOthers, "au", "Agent: undo their change", ""),
     info(Command::ChooseAgent, "ac", "Agent: choose agent", ""),
     info(Command::ChooseModel, "am", "Agent: model", ""),

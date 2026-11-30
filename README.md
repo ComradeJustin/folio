@@ -126,6 +126,7 @@ the menu rather than said beside everything it could be pressed on.
 | Full screen | F11, or `Space w f` |
 | Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
 | Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
+| A new conversation | `Space a n` puts away what has been said with the agent, and starts afresh |
 | Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
 | Go to a heading | `Space h` |
 | Labels on this note | `Space n l`; Enter puts one on or takes it off, typing a new name makes it |
@@ -381,6 +382,15 @@ takes them to the agent again. `Space a h` (or Ctrl-W in the panel, or
 "Hide" at its top) puts the panel out of sight while the agent goes on with
 what it is doing; `Space a e` (or "End") ends the session, and with it every
 program the agent started.
+
+What is said with an agent is kept with the vault, a file to a conversation
+(`.folio/talks`). The next time the agent is talked to there, on another day
+or after its session was ended, the conversation is as it was left, and the
+agent is asked for the session it had. One that can take a session up again
+goes on knowing what was said in it. One that cannot is given a new session
+under the old conversation, with a line there to say where what it
+remembers begins. `Space a n` puts the conversation away and starts with
+nothing said; what is put away is kept, in `.folio/talks/kept`.
 
 folio speaks the Agent Client Protocol to the agent, so any agent that
 speaks it can be used. Which there are is in the vault's settings, each with
@@ -918,8 +928,12 @@ A terminal frontend would replace only `folio-gui`.
 - An agent's models and options are those it says it has, in the way the
   protocol has for saying so (or the way it had before); one that says
   nothing has nothing to choose.
-- A conversation lasts as long as the window: it is not kept, and cannot be
-  taken up again. One agent at a time.
+- A conversation is kept whole, in one file that is written again as it
+  grows; nothing cuts a long one short. Conversations that were put away
+  are files in `.folio/talks/kept`, and nothing in the window lists them.
+- A session is taken up again only where the agent says it can do that
+  (`session/load`). What the agent says over while it does is not shown:
+  the conversation is shown as folio kept it. One agent at a time.
 - An agent that needs signing in has to be signed in once in a terminal,
   with its own program: folio cannot do it from the panel.
 - What another writer changed can be put back only while the note was open

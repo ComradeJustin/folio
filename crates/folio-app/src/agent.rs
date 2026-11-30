@@ -20,7 +20,7 @@ use std::{
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
 };
@@ -231,6 +231,13 @@ pub struct ToolUpdate {
 /// Something an agent said, did or asked.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// It has a session: what the agent calls it, to ask for it again
+    /// another day; and whether it is one that was asked for again, with
+    /// what was said in it remembered, rather than a new one.
+    Session {
+        id: String,
+        resumed: bool,
+    },
     /// It is ready to be talked to. What it calls itself, if it said.
     Ready(Option<String>),
     /// More of what it is saying.
@@ -275,11 +282,19 @@ pub enum Event {
 
 /// What was asked of the agent, to know what its answer is an answer to.
 enum Asked {
-    /// The session to ask for once it has said hello.
+    /// The session to ask for once it has said hello; and the one it had
+    /// before, to ask for again if it can do that.
     Hello {
         session: Value,
+        resume: Option<String>,
     },
     Session,
+    /// A session it had before, by what it called it; and the session to
+    /// ask for if it no longer has that one.
+    Load {
+        session: Value,
+        id: String,
+    },
     Prompt,
     /// A setting, to have this value.
     Set {
@@ -304,6 +319,10 @@ struct Link {
     said: Mutex<VecDeque<String>>,
     /// What can be chosen about the session, as last heard.
     settings: Mutex<Vec<Setting>>,
+    /// Whether a session it had before is being taken up again: until it
+    /// is, what the agent tells of is that session said over, which the
+    /// conversation that was kept here has already.
+    loading: AtomicBool,
 }
 
 impl Link {
@@ -345,7 +364,7 @@ impl Link {
             (Asked::Hello { .. }, Some(why)) => {
                 self.emit(Event::Failed(format!("Could not start: {why}")))
             }
-            (Asked::Hello { session }, None) => {
+            (Asked::Hello { session, resume }, None) => {
                 if result["protocolVersion"].as_u64() != Some(PROTOCOL) {
                     let theirs = &result["protocolVersion"];
                     return self.emit(Event::Failed(format!(
@@ -365,7 +384,34 @@ impl Link {
                         })
                     })
                     .collect();
+                // The session it had before is asked for again, where the
+                // agent says it can do that; and a new one where it cannot.
+                let can = result["agentCapabilities"]["loadSession"] == true;
+                match resume.filter(|_| can) {
+                    Some(id) => {
+                        let mut again = session.clone();
+                        again["sessionId"] = json!(id);
+                        self.loading.store(true, Ordering::SeqCst);
+                        self.request("session/load", again, Asked::Load { session, id });
+                    }
+                    None => {
+                        self.request("session/new", session, Asked::Session);
+                    }
+                }
+            }
+            // A session it no longer has is not the end of anything: a new
+            // one is asked for, and the conversation goes on in that.
+            (Asked::Load { session, .. }, Some(_)) => {
+                self.loading.store(false, Ordering::SeqCst);
                 self.request("session/new", session, Asked::Session);
+            }
+            (Asked::Load { id, .. }, None) => {
+                self.loading.store(false, Ordering::SeqCst);
+                *self.session.lock().unwrap() = Some(id.clone());
+                self.heard(settings(result), true);
+                self.emit(Event::Session { id, resumed: true });
+                let name = self.name.lock().unwrap().clone();
+                self.emit(Event::Ready(name));
             }
             (Asked::Session, Some(why)) => {
                 // folio keeps no account of its own with anyone: an agent
@@ -383,6 +429,10 @@ impl Link {
                 Some(id) => {
                     *self.session.lock().unwrap() = Some(id.to_owned());
                     self.heard(settings(result), true);
+                    self.emit(Event::Session {
+                        id: id.to_owned(),
+                        resumed: false,
+                    });
                     let name = self.name.lock().unwrap().clone();
                     self.emit(Event::Ready(name));
                 }
@@ -439,6 +489,10 @@ impl Link {
     /// The agent told of something, without asking anything.
     fn told(&self, method: &str, params: &Value) {
         if method != "session/update" {
+            return;
+        }
+        // (A session being taken up again is said over from its start.)
+        if self.loading.load(Ordering::SeqCst) {
             return;
         }
         let update = &params["update"];
@@ -640,10 +694,16 @@ impl Agent {
     /// Start an agent to work in `folder`, with `tools` to hand it. `waker`
     /// is called, from another thread, whenever there is an [`Event`] to
     /// take. An agent that cannot be started says so as its first event.
+    ///
+    /// `resume` is a session the agent had before, by what it called it:
+    /// that one is taken up again if the agent can do that and still has
+    /// it, and otherwise a new one is opened. Which it was is said by
+    /// [`Event::Session`].
     pub fn start(
         spec: &Spec,
         folder: &Path,
         tools: Option<Tools>,
+        resume: Option<String>,
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> Agent {
         let (events, taken) = channel();
@@ -658,6 +718,7 @@ impl Agent {
             waker,
             said: Mutex::new(VecDeque::new()),
             settings: Mutex::new(Vec::new()),
+            loading: AtomicBool::new(false),
         });
         let child = Arc::new(Mutex::new(None));
         let agent = Agent {
@@ -755,7 +816,7 @@ impl Agent {
             },
             "clientInfo": { "name": "folio", "title": "folio", "version": env!("CARGO_PKG_VERSION") },
         });
-        link.request("initialize", hello, Asked::Hello { session });
+        link.request("initialize", hello, Asked::Hello { session, resume });
         agent
     }
 

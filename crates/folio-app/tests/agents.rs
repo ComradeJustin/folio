@@ -518,9 +518,208 @@ fn an_agents_model_is_chosen_and_stays_chosen() {
     // anything is said to it.
     let mut ws = open(&dir, "note.md");
     ws.feed("<Space>aawhich<CR>");
-    wait(&mut ws, "it says which", |ws| !said(ws).is_empty());
-    assert_eq!(said(&ws), "model big, effort high");
+    wait(&mut ws, "it says which", answered);
+    assert_eq!(
+        spoken(&ws).last().map(String::as_str),
+        Some("agent: model big, effort high")
+    );
     assert_eq!(chosen(&ws, "model").as_deref(), Some("Big"));
+    ws.shutdown();
+}
+
+/// What has been said in the conversation: who said each thing, and what.
+fn spoken(ws: &Workspace) -> Vec<String> {
+    let entries = ws.agent().map_or(&[][..], |talk| &talk.entries[..]);
+    let line = |entry: &Entry| match entry {
+        Entry::You(text) => format!("you: {text}"),
+        Entry::Agent(text) => format!("agent: {text}"),
+        Entry::Thought(text) => format!("thought: {text}"),
+        Entry::Tool { title, .. } => format!("tool: {title}"),
+        Entry::Note(text) => format!("note: {text}"),
+    };
+    entries.iter().map(line).collect()
+}
+
+/// Whether the agent has answered what was last said to it, and is waiting
+/// to be told something else.
+fn answered(ws: &mut Workspace) -> bool {
+    let last = ws.agent().and_then(|talk| talk.entries.last());
+    status(ws) == Some(Status::Ready) && matches!(last, Some(Entry::Agent(_)))
+}
+
+#[test]
+fn a_conversation_is_kept_and_the_agent_takes_its_session_up_again() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, python, &[agent]);
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aafirst<CR>");
+    wait(&mut ws, "it answers", answered);
+    let before = spoken(&ws);
+    assert_eq!(
+        before,
+        ["you: first", "agent: You said: first (about note.md)"]
+    );
+    ws.shutdown();
+    // It is with the vault, a file to a conversation.
+    assert!(dir.path().join(".folio/talks/stand-in.json").is_file());
+
+    // Another day there is no panel until the agent is talked to; and then
+    // the conversation is as it was, before the agent has so much as said
+    // that it is there.
+    let mut ws = open(&dir, "note.md");
+    assert!(ws.agent().is_none());
+    ws.feed("<Space>aa");
+    assert_eq!(spoken(&ws), before);
+    assert_eq!(status(&ws), Some(Status::Starting));
+    assert_eq!(ws.agent().unwrap().agent, "Fake Agent");
+
+    // The agent has the session it had: it knows what it was told in it.
+    // What it says over on the way is not said here a second time, and
+    // nothing has to be said about where its memory begins.
+    ws.feed("remember<CR>");
+    wait(&mut ws, "it answers", answered);
+    let mut after = before.clone();
+    after.extend(["you: remember", "agent: I was told: first"].map(str::to_owned));
+    assert_eq!(spoken(&ws), after);
+
+    // Ending the session is not the end of the conversation either.
+    ws.run_command(Command::StopAgent);
+    assert!(ws.agent().is_none());
+    ws.feed("<Space>aaremember<CR>");
+    wait(&mut ws, "it answers", answered);
+    assert_eq!(spoken(&ws).len(), after.len() + 2);
+    assert_eq!(
+        spoken(&ws).last().map(String::as_str),
+        Some("agent: I was told: first; remember")
+    );
+    ws.shutdown();
+}
+
+#[test]
+fn an_agent_that_cannot_take_a_session_up_again_starts_one_under_the_old_conversation() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, python, &[agent, "forgetful"]);
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aafirst<CR>");
+    wait(&mut ws, "it answers", answered);
+    ws.shutdown();
+
+    // The conversation is shown as it was, and a line of folio's own marks
+    // where what the agent remembers begins: above what is said next.
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aaremember<CR>");
+    wait(&mut ws, "it answers", answered);
+    assert_eq!(
+        spoken(&ws),
+        [
+            "you: first",
+            "agent: You said: first (about note.md)",
+            "note: The agent remembers from here.",
+            "you: remember",
+            "agent: I was told nothing",
+        ]
+    );
+    // Started again with nothing said in between, it is marked once.
+    let marks = |ws: &Workspace| {
+        let all = spoken(ws);
+        all.iter().filter(|line| line.starts_with("note: ")).count()
+    };
+    for _ in 0..2 {
+        ws.run_command(Command::StopAgent);
+        ws.feed("<Space>aa");
+        wait(&mut ws, "it is ready", |ws| {
+            status(ws) == Some(Status::Ready)
+        });
+        assert_eq!(marks(&ws), 2, "{:?}", spoken(&ws));
+    }
+    ws.shutdown();
+}
+
+#[test]
+fn a_new_conversation_puts_the_old_one_away() {
+    let Some(python) = python() else {
+        return;
+    };
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, python, &[agent]);
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aafirst<CR>");
+    wait(&mut ws, "it answers", answered);
+
+    // Space a n starts afresh: nothing said, and the keys in the panel.
+    ws.feed("<Esc><Space>an");
+    let talk = ws.agent().expect("a panel");
+    assert!(talk.entries.is_empty() && talk.focused);
+    // What was said is put away where it can be found, not thrown away.
+    let talks = dir.path().join(".folio/talks");
+    let put_away: Vec<_> = fs::read_dir(talks.join("kept"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(put_away.len(), 1, "{put_away:?}");
+    let kept = fs::read_to_string(&put_away[0]).unwrap();
+    assert!(kept.contains("You said: first"), "{kept}");
+    assert!(!talks.join("stand-in.json").exists());
+
+    // The agent starts afresh as well: a session with nothing in it.
+    ws.feed("second<CR>");
+    wait(&mut ws, "it answers", answered);
+    ws.feed("remember<CR>");
+    wait(&mut ws, "it answers", answered);
+    assert_eq!(
+        spoken(&ws).last().map(String::as_str),
+        Some("agent: I was told: second")
+    );
+    ws.shutdown();
+    // And that is the conversation there is the next time.
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aa");
+    assert_eq!(spoken(&ws)[0], "you: second");
+    // With nothing kept and nobody being talked to, it is only a start.
+    ws.run_command(Command::StopAgent);
+    fs::remove_file(talks.join("stand-in.json")).unwrap();
+    ws.run_command(Command::NewConversation);
+    assert!(ws.agent().is_some_and(|talk| talk.entries.is_empty()));
+    ws.shutdown();
+}
+
+#[test]
+fn a_kept_conversation_that_cannot_be_read_is_passed_over() {
+    let dir = vault(&[("note.md", "# Note\n")]);
+    with_agent(&dir, "no-such-agent-program", &[]);
+    let talks = dir.path().join(".folio/talks");
+    fs::create_dir_all(&talks).unwrap();
+    fs::write(talks.join("stand-in.json"), "{ this is not a conversation").unwrap();
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aa");
+    assert!(ws.agent().is_some_and(|talk| talk.entries.is_empty()));
+    // It is left beside where it was, for whoever wants to look at it.
+    assert_eq!(
+        fs::read_to_string(talks.join("stand-in.unreadable.json")).unwrap(),
+        "{ this is not a conversation"
+    );
+    ws.shutdown();
+
+    // One with something in it that cannot be read keeps the rest.
+    let kept = serde_json::json!({
+        "agent": "Somebody",
+        "session": "s1",
+        "entries": [{ "you": "hello" }, { "something_new": 3 }, { "agent": "Hello." }],
+    });
+    fs::write(talks.join("stand-in.json"), kept.to_string()).unwrap();
+    let mut ws = open(&dir, "note.md");
+    ws.feed("<Space>aa");
+    assert_eq!(spoken(&ws)[..2], ["you: hello", "agent: Hello."]);
+    assert_eq!(ws.agent().unwrap().agent, "Somebody");
     ws.shutdown();
 }
 

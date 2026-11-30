@@ -2164,22 +2164,43 @@ impl Workspace {
                 "mcp".to_owned(),
             ],
         });
-        let link = Agent::start(&spec, &root, tools, self.options.waker.clone());
-        match self.talk.as_mut() {
-            Some(talk) => {
-                talk.link = Some(link);
-                talk.status = Status::Starting;
-                talk.spec = spec.name.clone();
-                talk.agent = spec.name;
-                talk.settings.clear();
-                talk.note("Started again.");
+        // What was said with it before, here or another day, is where the
+        // conversation goes on from; and the agent is asked for the session
+        // it had then, so that it goes on from there as well.
+        let mut talk = match self.talk.take() {
+            Some(talk) => talk,
+            None => Talk::open(&root, spec.name.clone()),
+        };
+        let waker = self.options.waker.clone();
+        talk.start(Agent::start(
+            &spec,
+            &root,
+            tools,
+            talk.session.clone(),
+            waker,
+        ));
+        talk.keys = keys;
+        self.talk = Some(talk);
+    }
+
+    /// Put away what has been said with the agent that is talked to, and
+    /// start with it afresh. What was said is kept where it was put.
+    fn new_conversation(&mut self) {
+        let root = self.session.root().to_path_buf();
+        let spec = match self.talk.take() {
+            Some(mut talk) => {
+                if let Some(link) = &talk.link {
+                    link.stop();
+                }
+                talk.keep(&root, true);
+                talk.spec
             }
-            None => {
-                let mut talk = Talk::new(spec.name, link);
-                talk.keys = keys;
-                self.talk = Some(talk);
-            }
+            None => self.settings.agent.clone(),
+        };
+        if let Err(e) = crate::talk::put_away(&root, &spec) {
+            return self.message(format!("Could not put the conversation away: {e}"));
         }
+        self.open_agent();
     }
 
     /// A key while the agent's panel has the keys.
@@ -2247,10 +2268,8 @@ impl Workspace {
         let Some(talk) = self.talk.as_mut() else {
             return;
         };
-        let events = match &talk.link {
-            Some(link) => link.take(),
-            None => return,
-        };
+        // (One that has stopped has nothing new to say.)
+        let events = talk.link.as_ref().map_or(Vec::new(), Agent::take);
         let mut asked = Vec::new();
         for event in events {
             // What was chosen for this agent before is chosen again, ahead
@@ -2269,6 +2288,9 @@ impl Workspace {
             }
             asked.extend(talk.take(event));
         }
+        // What has been said since it was last written down is written
+        // down, to be there another day.
+        talk.keep(self.session.root(), false);
         // What it asks of the vault, the vault answers.
         for ask in asked {
             let answer = match &ask {
@@ -2539,9 +2561,13 @@ impl Workspace {
         self.refresh_panel();
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(mut self) {
         // Where this vault was left is where it is taken up again.
         self.remember_vault();
+        // And what was said with an agent is there to go on from.
+        if let Some(talk) = self.talk.as_mut() {
+            talk.keep(self.session.root(), true);
+        }
         for tab in &self.tabs {
             tab.watcher.abort();
             // What its code was running does not outlive the window, or go
@@ -2895,14 +2921,17 @@ impl Workspace {
                 });
             }
             Command::StopAgent => match self.talk.take() {
-                Some(talk) => {
+                Some(mut talk) => {
                     if let Some(link) = &talk.link {
                         link.stop();
                     }
+                    // (What was said is kept, to go on from another time.)
+                    talk.keep(self.session.root(), true);
                     self.message(format!("Ended the session with {}", talk.agent));
                 }
                 None => self.message("No agent running"),
             },
+            Command::NewConversation => self.new_conversation(),
             Command::MoveNote => self.choose_folder(self.tab().path.clone()),
             Command::RenameNote => self.ask_rename(self.tab().path.clone()),
             Command::DeleteNote => self.ask_delete(self.tab().path.clone()),
@@ -5185,10 +5214,11 @@ impl Workspace {
     /// another conversation: the one that was being talked to is done with.
     fn set_agent(&mut self, name: String) {
         let another = (self.talk.as_ref()).is_some_and(|talk| talk.spec != name);
-        if let Some(talk) = self.talk.take_if(|_| another)
-            && let Some(link) = &talk.link
-        {
-            link.stop();
+        if let Some(mut talk) = self.talk.take_if(|_| another) {
+            if let Some(link) = &talk.link {
+                link.stop();
+            }
+            talk.keep(self.session.root(), true);
         }
         self.settings.agent = name;
         self.save_settings();

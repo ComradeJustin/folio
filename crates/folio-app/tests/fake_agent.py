@@ -9,6 +9,11 @@ standard input and output, and does a few fixed things when told to.
                which it is
     which      says which model and effort are chosen
     markdown   answers in Markdown
+    remember   says what it was told earlier in the session
+
+It keeps what it was told in each session in the folder it works in, and
+takes a session up again when asked to (`session/load`), saying it over as
+the protocol has it. Given `forgetful`, it says it cannot do that.
 """
 import json
 import os
@@ -16,10 +21,12 @@ import queue
 import subprocess
 import sys
 import threading
+import uuid
 
 # What can be chosen about a session, and what is. Given `older`, it is said
 # the way the protocol had it before: the models apart, and nothing else.
 OLDER = "older" in sys.argv[1:]
+FORGETFUL = "forgetful" in sys.argv[1:]
 MODELS = [("small", "Small"), ("big", "Big")]
 EFFORTS = [("low", "Low"), ("high", "High")]
 chosen = {"model": "small", "effort": "low"}
@@ -75,13 +82,46 @@ def say(session, text):
     update(session, {"sessionUpdate": "agent_message_chunk", "content": content})
 
 
+def kept(session):
+    """The file what was said in a session is kept in."""
+    return os.path.join(cwd, ".folio", "stand-in", session + ".json")
+
+
+def heard(session):
+    """What was said to it in a session so far."""
+    try:
+        with open(kept(session), encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return []
+
+
+def opened():
+    """What a session says of itself when it is opened, or taken up again."""
+    result = {}
+    if OLDER:
+        result["models"] = {
+            "currentModelId": chosen["model"],
+            "availableModels": [{"modelId": value, "name": name} for value, name in MODELS],
+        }
+    else:
+        result["configOptions"] = options()
+    return result
+
+
 def turn(ident, params):
     session = params["sessionId"]
     blocks = params["prompt"]
     text = " ".join(b.get("text", "") for b in blocks if b["type"] == "text")
     links = [b["name"] for b in blocks if b["type"] == "resource_link"]
     reason = "end_turn"
-    if text == "edit":
+    earlier = heard(session)
+    os.makedirs(os.path.dirname(kept(session)), exist_ok=True)
+    with open(kept(session), "w", encoding="utf-8") as file:
+        json.dump(earlier + [text], file)
+    if text == "remember":
+        say(session, "I was told: " + "; ".join(earlier) if earlier else "I was told nothing")
+    elif text == "edit":
         path = os.path.join(cwd, "note.md")
         plan = [{"content": "Rewrite the note", "priority": "high", "status": "in_progress"}]
         update(session, {"sessionUpdate": "plan", "entries": plan})
@@ -146,22 +186,30 @@ for line in sys.stdin:
     method = message.get("method")
     if method == "initialize":
         info = {"name": "fake", "title": "Fake Agent", "version": "1"}
-        result = {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": info, "authMethods": []}
+        can = {"loadSession": not FORGETFUL}
+        result = {"protocolVersion": 1, "agentCapabilities": can, "agentInfo": info, "authMethods": []}
         send({"jsonrpc": "2.0", "id": message["id"], "result": result})
     elif method == "session/new":
         cwd = message["params"]["cwd"]
         servers = [server["name"] for server in message["params"]["mcpServers"]]
         sys.stderr.write("tools from: %s\n" % ", ".join(servers))
         sys.stderr.flush()
-        opened = {"sessionId": "session-1"}
-        if OLDER:
-            opened["models"] = {
-                "currentModelId": chosen["model"],
-                "availableModels": [{"modelId": value, "name": name} for value, name in MODELS],
-            }
+        result = opened()
+        result["sessionId"] = "session-" + uuid.uuid4().hex[:8]
+        send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+    elif method == "session/load":
+        cwd = message["params"]["cwd"]
+        session = message["params"]["sessionId"]
+        if FORGETFUL or not os.path.exists(kept(session)):
+            error = {"code": -32002, "message": "Resource not found", "data": "no such session"}
+            send({"jsonrpc": "2.0", "id": message["id"], "error": error})
         else:
-            opened["configOptions"] = options()
-        send({"jsonrpc": "2.0", "id": message["id"], "result": opened})
+            # The session is said over from its start, and then it is open.
+            for text in heard(session):
+                content = {"type": "text", "text": text}
+                update(session, {"sessionUpdate": "user_message_chunk", "content": content})
+                say(session, "(said over) " + text)
+            send({"jsonrpc": "2.0", "id": message["id"], "result": opened()})
     elif method == "session/set_config_option" and not OLDER:
         params = message["params"]
         known = dict(MODELS if params["configId"] == "model" else EFFORTS)
