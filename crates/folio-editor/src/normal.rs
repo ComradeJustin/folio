@@ -16,6 +16,7 @@ use crate::{
         matching_bracket, next_grapheme, prev_grapheme, word_around, word_backward, word_end,
         word_end_backward, word_forward,
     },
+    words::word_objects,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +67,14 @@ pub(crate) enum Motion {
     Search {
         reverse: bool,
     },
+    /// The last of several searches typed as one (`/a/;/b`): it starts
+    /// from where the one before it landed, and takes in the character it
+    /// lands on if any of them was to land at the end of its match.
+    SearchAfter {
+        reverse: bool,
+        from: usize,
+        to_end: bool,
+    },
     MatchingBracket,
     Mark {
         name: char,
@@ -87,6 +96,7 @@ impl Motion {
                 | Motion::ParagraphForward
                 | Motion::ParagraphBackward
                 | Motion::Search { .. }
+                | Motion::SearchAfter { .. }
                 | Motion::MatchingBracket
                 | Motion::Mark { .. }
         )
@@ -150,6 +160,11 @@ impl Editor {
         match press.key {
             Key::Esc => {
                 self.pending = Pending::default();
+                // (Out of a selection, the column kept to is the one the
+                // cursor is left in.)
+                if self.is_visual() {
+                    self.want_col = None;
+                }
                 self.leave_visual();
             }
             Key::Char(c @ '1'..='9') => self.push_count(c),
@@ -283,6 +298,14 @@ impl Editor {
                 let (count, _) = self.take_count();
                 self.pending = Pending::default();
                 self.join_lines(count, false);
+            }
+            // `:%s//~/&`: on every line, what was last searched for gives
+            // way to what was last put in, with the flags of that time.
+            '&' => {
+                self.pending = Pending::default();
+                self.leave_visual();
+                let every_line = (0, self.last_line());
+                self.substitute('s', Some(every_line), "//~/&");
             }
             't' | 'T' | 'd' | 'f' => {
                 let (count, typed) = self.take_count();
@@ -569,9 +592,19 @@ impl Editor {
             return None;
         }
 
+        // A count on a command that starts an insert is how many times what
+        // is typed is typed (`3ix` is `xxx`).
+        if matches!(c, 'i' | 'a' | 'I' | 'A' | 'o' | 'O' | 'R') {
+            self.insert_count = count;
+            self.insert_opens = matches!(c, 'o' | 'O');
+        }
         match c {
             ' ' => return Some(Request::Leader),
             'i' => self.mode = Mode::Insert,
+            'R' => {
+                self.mode = Mode::Insert;
+                self.replacing = true;
+            }
             'a' => {
                 self.mode = Mode::Insert;
                 self.cursor = next_grapheme(&self.rope, self.cursor);
@@ -634,17 +667,42 @@ impl Editor {
                 self.mode = Mode::VisualLine;
                 self.visual_start = self.cursor;
             }
-            ':' => self.open_prompt(':'),
+            ':' => {
+                self.open_prompt(':');
+                // A count is that many lines, from this one.
+                match count {
+                    _ if !typed => {}
+                    1 => self.prompt_insert("."),
+                    count => self.prompt_insert(&format!(".,.+{}", count - 1)),
+                }
+            }
+            '&' => self.substitute_again(typed.then_some(count)),
             'q' | '@' => self.message = Some("Macros are not supported yet".into()),
-            'R' => self.message = Some("Replace mode is not supported yet".into()),
             _ => {}
         }
         // (Starting a selection or a command line moves nothing: going up
-        // and down afterwards still keeps to the column it was keeping to.)
-        if !matches!(c, 'v' | 'V' | ':') {
+        // and down afterwards still keeps to the column it was keeping to.
+        // A substitution sees to the column itself.)
+        if !matches!(c, 'v' | 'V' | ':' | '&') {
             self.want_col = None;
         }
         None
+    }
+
+    /// `&`: the last substitution again, without its flags, on this line;
+    /// with a count, on that many lines from this one. It is `:s` with
+    /// nothing after it.
+    fn substitute_again(&mut self, lines: Option<usize>) {
+        let line = self.line();
+        let range = match lines {
+            Some(lines) if line + lines - 1 > self.last_line() => {
+                self.message = Some("E16: Invalid range".into());
+                return;
+            }
+            Some(lines) => Some((line, line + lines - 1)),
+            None => None,
+        };
+        self.substitute('s', range, "");
     }
 
     // ---- motions ---------------------------------------------------------
@@ -677,7 +735,7 @@ impl Editor {
             let line = line_of(&self.rope, before_last);
             let end_of_line = line_end(&self.rope, line);
             let column = from - line_start(&self.rope, line_of(&self.rope, from));
-            self.want_col = None;
+            let column = self.want_col.take().unwrap_or(column);
             if before_last < end_of_line {
                 let to = word_forward(&self.rope, before_last, big).min(end_of_line);
                 self.operate_span(op, from, to, column);
@@ -699,6 +757,17 @@ impl Editor {
             match motion {
                 // After `$`, moving up and down stays at line ends.
                 Motion::LineEnd => self.want_col = Some(usize::MAX),
+                // The column asked for is the one kept to, on a line too
+                // short to have it as well.
+                Motion::Column => self.want_col = Some(count - 1),
+                // (With nowhere to go nothing is done, to the column kept
+                // to either. Out of a selection the last character of a
+                // line is as far right as there is to go.)
+                Motion::Left if to == from => {}
+                Motion::Right
+                    if to == from
+                        || (!self.is_visual()
+                            && from >= last_char_start(&self.rope, line_of(&self.rope, from))) => {}
                 motion if motion.keeps_column() => {}
                 _ => self.want_col = None,
             }
@@ -725,7 +794,10 @@ impl Editor {
         match (kind, motion) {
             (Kind::Linewise, _) => {
                 let (first, last) = (line_of(&self.rope, lo), line_of(&self.rope, hi));
-                self.operate_lines_from(op, first, last, lo, Some(column));
+                // (The cursor starts on a character, as it is in Normal
+                // mode: going up to a shorter line was aimed past its end.)
+                let top = lo.min(last_char_start(&self.rope, first));
+                self.operate_lines_from(op, first, last, top, Some(column));
             }
             (Kind::Inclusive, _) => {
                 let end = next_grapheme(&self.rope, hi);
@@ -897,35 +969,27 @@ impl Editor {
                     line_target(line_of(rope, pos))
                 }
             }
-            Motion::Search { reverse } => {
-                let Some(search) = self.search.as_ref() else {
-                    self.message = Some("E35: No previous regular expression".into());
-                    return None;
+            Motion::Search { .. } | Motion::SearchAfter { .. } => {
+                let (reverse, from, to_end) = match motion {
+                    Motion::SearchAfter {
+                        reverse,
+                        from,
+                        to_end,
+                    } => (reverse, from, to_end),
+                    Motion::Search { reverse } => (reverse, cursor, false),
+                    _ => return None,
                 };
-                let forward = search.backward == reverse;
+                let (pos, wrapped) = self.search_onward(from, reverse, count)?;
+                let search = self.search.as_ref()?;
                 // What comes after the pattern says what an operator takes.
                 let kind = match search.offset {
-                    Offset::End(_) => Kind::Inclusive,
                     Offset::Lines(_) => Kind::Linewise,
+                    Offset::End(_) => Kind::Inclusive,
+                    Offset::None | Offset::Start(_) if to_end => Kind::Inclusive,
                     Offset::None | Offset::Start(_) => Kind::Exclusive,
                 };
-                let mut pos = cursor;
-                let mut wrapped = false;
-                for _ in 0..count {
-                    match search.land(rope, pos, forward, last) {
-                        Some((found, around)) => {
-                            pos = found;
-                            wrapped |= around;
-                        }
-                        None => {
-                            self.message =
-                                Some(format!("E486: Pattern not found: {}", search.pattern));
-                            return None;
-                        }
-                    }
-                }
                 if wrapped {
-                    let (hit, onward) = if forward {
+                    let (hit, onward) = if search.backward == reverse {
                         ("BOTTOM", "TOP")
                     } else {
                         ("TOP", "BOTTOM")
@@ -936,6 +1000,36 @@ impl Editor {
                 (pos, kind)
             }
         })
+    }
+
+    /// Where the last search lands from `pos`, this many matches on, and
+    /// whether it went round the end of the note to get there. With nothing
+    /// to find it says so.
+    fn search_onward(&mut self, pos: usize, reverse: bool, count: usize) -> Option<(usize, bool)> {
+        let last = self.last_line();
+        let Some(search) = self.search.as_ref() else {
+            self.message = Some("E35: No previous regular expression".into());
+            return None;
+        };
+        let forward = search.backward == reverse;
+        let (mut pos, mut wrapped) = (pos, false);
+        for _ in 0..count {
+            let Some((found, around)) = search.land(&self.rope, pos, forward, last) else {
+                self.message = Some(format!("E486: Pattern not found: {}", search.pattern));
+                return None;
+            };
+            pos = found;
+            wrapped |= around;
+        }
+        Some((pos, wrapped))
+    }
+
+    /// Where the last search lands from `pos`, for a search that another
+    /// follows (`/a/;/b`). A count being typed is for each of them.
+    pub(crate) fn search_landing(&mut self, pos: usize, reverse: bool) -> Option<usize> {
+        let count = self.pending.count.unwrap_or(1) * self.pending.op_count.unwrap_or(1);
+        let (pos, _) = self.search_onward(pos, reverse, count.max(1))?;
+        Some(pos)
     }
 
     /// `*` and `#`: search for the word under the cursor, or failing that
@@ -1141,11 +1235,11 @@ impl Editor {
         let (first, last) = (line_of(&self.rope, lo), line_of(&self.rope, hi));
         if linewise {
             // The cursor goes to the start of the lines, unless it is the
-            // end of the selection that is there already.
-            let top = if anchor < cursor {
-                line_start(&self.rope, first)
-            } else {
+            // end of the selection that is on the first of them already.
+            let top = if cursor < anchor && first < last {
                 cursor
+            } else {
+                line_start(&self.rope, first)
             };
             self.operate_lines_from(op, first, last, top, Some(column));
         } else if matches!(op, Op::Indent | Op::Dedent) {
@@ -1215,6 +1309,13 @@ impl Editor {
                 self.yank(text, true, false);
                 // Keep the first line's indentation.
                 let from = first_non_blank(&self.rope, first).min(content_end);
+                // (Vim takes the lines after the first away with the cursor
+                // on the second of them, in the column it was in: and so
+                // that is where undoing the change brings the cursor back
+                // to.)
+                if last > first {
+                    self.undo_from(first + 1, self.line_col().1);
+                }
                 self.mode = Mode::Insert;
                 self.replace(from, content_end, "");
                 self.cursor = from;
@@ -1228,6 +1329,7 @@ impl Editor {
                         self.replace(at, at, INDENT);
                     }
                 }
+                self.changed_lines(first, last);
                 self.cursor = first_non_blank(&self.rope, first);
             }
             Op::Dedent => {
@@ -1236,6 +1338,7 @@ impl Editor {
                     let width = self.dedent_width(line);
                     self.replace(at, at + width, "");
                 }
+                self.changed_lines(first, last);
                 self.cursor = first_non_blank(&self.rope, first);
             }
             Op::Lower | Op::Upper | Op::ToggleCase => {
@@ -1283,7 +1386,7 @@ impl Editor {
             return;
         }
         let end = line_end(&self.rope, (line + count - 1).min(last));
-        let column = self.column();
+        let column = self.want_col.take().unwrap_or(self.column());
         self.operate_span(op, self.cursor, end, column);
     }
 
@@ -1296,16 +1399,48 @@ impl Editor {
             return self.select_object(around, c, count);
         };
         self.pending = Pending::default();
+        if matches!(c, 'w' | 'W') {
+            return self.operate_on_words(op, around, c == 'W', count);
+        }
         let Some((start, end, linewise)) = self.object(self.cursor, around, c, count) else {
             return;
         };
         let column = self.column();
-        self.want_col = None;
+        // (Lines keep to the column the cursor was keeping to.)
+        let kept = self.want_col.take().unwrap_or(column);
         if linewise {
             let last = line_of(&self.rope, end.max(start + 1) - 1);
-            self.operate_lines_from(op, line_of(&self.rope, start), last, start, Some(column));
+            self.operate_lines_from(op, line_of(&self.rope, start), last, start, Some(kept));
         } else {
             self.operate_range(op, start, end, column);
+        }
+    }
+
+    /// An operator on `iw` or `aw`, this many of them. They may run on over
+    /// the ends of lines; where the text runs out before the count does,
+    /// nothing is done and the cursor is left where the text ran out.
+    fn operate_on_words(&mut self, op: Op, around: bool, big: bool, count: usize) {
+        let rope = &self.rope;
+        let words = word_objects(
+            rope,
+            self.last_line(),
+            self.cursor,
+            None,
+            count,
+            around,
+            big,
+        );
+        let column = self.want_col.take().unwrap_or(self.column());
+        if !words.found {
+            self.cursor = words.end;
+        } else if !words.inclusive {
+            self.operate_range(op, words.start, words.end, column);
+        } else {
+            // With the character the walk ended on, where it ended on one:
+            // the end of a line has none to take.
+            let on_character = words.end < line_end(rope, line_of(rope, words.end));
+            let end = words.end + usize::from(on_character);
+            self.operate_span(op, words.start, end, column);
         }
     }
 
@@ -1318,22 +1453,22 @@ impl Editor {
         let fresh = anchor == cursor;
         let last_line = self.last_line();
         match c {
-            'w' | 'W' if !fresh => {
-                let big = c == 'W';
-                let mut at = cursor;
-                for _ in 0..count {
-                    let next = if cursor > anchor {
-                        self.word_after(at, around, big)
-                    } else {
-                        self.word_before(at, around, big)
-                    };
-                    let Some(next) = next else {
-                        break;
-                    };
-                    at = next;
+            'w' | 'W' => {
+                let words = word_objects(
+                    &self.rope,
+                    last_line,
+                    cursor,
+                    Some(anchor),
+                    count,
+                    around,
+                    c == 'W',
+                );
+                // (Where the text ran out the selection is left as far as
+                // it got, as it is in Vim.)
+                (self.visual_start, self.cursor) = (words.start, words.end);
+                if words.found {
+                    self.mode = Mode::Visual;
                 }
-                self.cursor = at;
-                self.mode = Mode::Visual;
             }
             // More than one line is selected, or the paragraph is the one
             // line that is: take in the paragraphs after it (or before).
@@ -1397,10 +1532,6 @@ impl Editor {
         let rope = &self.rope;
         let line = line_of(rope, pos);
         match c {
-            'w' | 'W' => {
-                let (start, end) = self.word_object(pos, around, c == 'W', count)?;
-                Some((start, end, false))
-            }
             'p' => {
                 let (first, last) = self.paragraph_object(line, around, count)?;
                 Some((
@@ -1448,91 +1579,6 @@ impl Editor {
                 Some(self.bracket_range(pair, around))
             }
         }
-    }
-
-    /// `iw` and `aw` at `pos`, and with a count the words after it: a word,
-    /// or the run of blanks between two. Around a word goes the space after
-    /// it, or failing that the space before (but not a line's indentation);
-    /// around blanks, the word after them.
-    fn word_object(
-        &self,
-        pos: usize,
-        around: bool,
-        big: bool,
-        count: usize,
-    ) -> Option<(usize, usize)> {
-        let rope = &self.rope;
-        let line = line_of(rope, pos);
-        let (line_from, line_to) = (line_start(rope, line), line_end(rope, line));
-        if pos >= line_to {
-            // An empty line has a word of nothing on it, which can be
-            // changed into something.
-            return (!around && line_from == line_to).then_some((pos, pos));
-        }
-        let blank = |i: usize| rope.char(i).is_whitespace();
-        let (mut start, mut end) = word_around(rope, pos, big);
-        if around && blank(pos) {
-            if end < line_to {
-                end = word_around(rope, end, big).1;
-            }
-        } else if around {
-            let word_end_at = end;
-            while end < line_to && blank(end) {
-                end += 1;
-            }
-            if end == word_end_at {
-                let mut before = start;
-                while before > line_from && blank(before - 1) {
-                    before -= 1;
-                }
-                if before > line_from {
-                    start = before;
-                }
-            }
-        }
-        let mut last = end - 1;
-        for _ in 1..count {
-            let Some(next) = self.word_after(last, around, big) else {
-                break;
-            };
-            last = next;
-        }
-        Some((start, last + 1))
-    }
-
-    /// One more word object after a selection that ends with the character
-    /// at `last`: where the selection then ends. It stays on the line.
-    fn word_after(&self, last: usize, around: bool, big: bool) -> Option<usize> {
-        let rope = &self.rope;
-        let line_to = line_end(rope, line_of(rope, last));
-        let next = last + 1;
-        if next >= line_to {
-            return None;
-        }
-        let blank = |i: usize| rope.char(i).is_whitespace();
-        let mut end = word_around(rope, next, big).1;
-        // Around: a word and the blanks after it, or blanks and the word
-        // after them. Inner: whichever of the two comes next.
-        if around && end < line_to && (blank(next) || blank(end)) {
-            end = word_around(rope, end, big).1;
-        }
-        Some(end - 1)
-    }
-
-    /// The same, going back from a selection that starts at `first`.
-    fn word_before(&self, first: usize, around: bool, big: bool) -> Option<usize> {
-        let rope = &self.rope;
-        let line_from = line_start(rope, line_of(rope, first));
-        if first <= line_from {
-            return None;
-        }
-        let blank = |i: usize| rope.char(i).is_whitespace();
-        let prev = first - 1;
-        let mut start = word_around(rope, prev, big).0;
-        if around && start > line_from && (blank(prev) || blank(start - 1)) {
-            start = word_around(rope, start - 1, big).0;
-        }
-        Some(start)
     }
 
     /// `ip` and `ap` on a line: the first and last line of the paragraph, or
@@ -1688,7 +1734,11 @@ impl Editor {
             }
         };
         let other = (0..count).fold(self.cursor, |pos, _| step(pos));
-        self.operate_chars(Op::Delete, self.cursor.min(other), self.cursor.max(other));
+        let (start, end) = (self.cursor.min(other), self.cursor.max(other));
+        // (The cursor is at the start of what goes when it goes, which is
+        // where undoing it brings the cursor back to.)
+        self.cursor = start;
+        self.operate_chars(Op::Delete, start, end);
     }
 
     /// `r`: overwrite characters under the cursor, or the whole selection.
@@ -1713,6 +1763,7 @@ impl Editor {
                 .collect();
             self.leave_visual();
             self.cursor = start;
+            self.want_col = None;
             self.replace(start, end, &replaced);
             return;
         }
@@ -1722,6 +1773,7 @@ impl Editor {
         let start = self.cursor;
         self.replace(start, end, &c.to_string().repeat(count));
         self.cursor = start + count - 1;
+        self.want_col = None;
     }
 
     /// Just past `count` characters from the cursor, if the line has that
@@ -1755,13 +1807,16 @@ impl Editor {
         while end < line_end && matches!(self.rope.char(end), ' ' | '\t') {
             end += 1;
         }
+        // The line's indentation, as much of it as is before the cursor.
         // (Nothing follows: no indentation for nothing.)
+        let start = self.cursor;
         let indent = if end < line_end {
-            self.indent_of(line)
+            let from = line_start(&self.rope, line);
+            let to = first_non_blank(&self.rope, line).min(start);
+            self.rope.slice(from..to).to_string()
         } else {
             String::new()
         };
-        let start = self.cursor;
         self.replace(start, end, &format!("{}{indent}", self.eol));
         // Where Escape would leave the cursor after typing the break.
         let text_start = start + self.eol.len() + indent.chars().count();
@@ -1779,6 +1834,12 @@ impl Editor {
         let last_line = self.last_line();
         // The last line has nothing to join; a count joins what there is.
         if first >= last_line {
+            // (With a count of more than two Vim joins the line to nothing
+            // rather than refuse, which leaves the cursor at its start.)
+            if count > 2 {
+                self.cursor = line_start(&self.rope, first);
+                self.want_col = None;
+            }
             return;
         }
         let last = (first + count.max(2) - 1).min(last_line);
@@ -1819,8 +1880,21 @@ impl Editor {
     /// `J` and `gJ` in Visual mode: join the lines of the selection.
     fn join_selection(&mut self, with_space: bool) {
         let (first, last) = self.selected_lines();
+        let (anchor, cursor) = (self.visual_start, self.cursor);
+        // The cursor is at the start of the selection when its lines are
+        // joined, which is where undoing it brings the cursor back to: for
+        // whole lines, the start of the first, unless it is the cursor that
+        // is on the first of them already.
+        let top = if self.mode == Mode::VisualLine && !(cursor < anchor && first < last) {
+            line_start(&self.rope, first)
+        } else {
+            anchor.min(cursor)
+        };
         self.leave_visual();
-        self.cursor = line_start(&self.rope, first);
+        // (In the column the selection started in, though that be past the
+        // end of the line: the line joined is longer.)
+        self.undo_from(first, top - line_start(&self.rope, first));
+        self.cursor = top.min(last_char_start(&self.rope, first));
         self.join_lines(last - first + 1, with_space);
     }
 

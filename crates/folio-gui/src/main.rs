@@ -99,6 +99,10 @@ struct Args {
     /// Leave the window's title bar and buttons to the system.
     #[arg(long)]
     system_frame: bool,
+
+    /// With --screenshot: what an input method is in the middle of composing.
+    #[arg(long, hide = true, default_value = "", requires = "screenshot")]
+    preedit: String,
 }
 
 fn main() {
@@ -131,6 +135,7 @@ fn run() -> anyhow::Result<()> {
         keymap,
         waker: app::waker(&event_loop.create_proxy()),
         clipboard: Some(Arc::new(app::system_clipboard)),
+        own: vaults::config_dir(),
     };
     let fonts = load_fonts();
     let session = Session::connect(&place.vault, &args.actor)?;
@@ -304,12 +309,14 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
         let renderer = Renderer::new(Some(&root), || {});
         let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
+        ui.set_preedit(&args.preedit);
         ui.set_chrome(chrome);
         let options = Options {
             actor: args.actor.clone(),
             keymap,
             waker: Arc::new(|| {}),
             clipboard: None,
+            own: None,
         };
         let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
         workspace.set_fonts(font_names(&fonts));
@@ -378,6 +385,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         let folder = args.note.as_deref().and_then(Path::parent);
         let renderer = Renderer::new(folder.filter(|folder| folder.is_dir()), || {});
         let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
+        ui.set_preedit(&args.preedit);
         ui.set_chrome(chrome);
         let typst_math = folio_core::structure::front_matter_value(&editor.text(), "math")
             .is_some_and(|value| value.eq_ignore_ascii_case("typst"));

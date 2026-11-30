@@ -27,6 +27,14 @@ pub fn name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
+/// The path that what is typed for a note means. What ends as a note's
+/// path does is that path. Anything else is the name of a note, whatever
+/// is in it, and a note of the kind `extension` says: a dot is part of a
+/// name (`v1.2 plan`), not the start of a kind of file.
+pub fn note_path(typed: &str, extension: &str) -> folio_core::Result<NotePath> {
+    NotePath::parse(typed).or_else(|_| NotePath::parse(&format!("{typed}.{extension}")))
+}
+
 /// The path of something called `name` in `folder`.
 pub fn join(folder: &str, name: &str) -> String {
     if folder.is_empty() {

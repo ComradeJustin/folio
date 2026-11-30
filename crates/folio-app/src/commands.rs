@@ -9,6 +9,8 @@ use crate::extend::Custom;
 pub enum Command {
     FindNote,
     ManageNotes,
+    /// Every label in the vault, to look after them.
+    AllLabels,
     NewNote,
     SearchNotes,
     Outline,
@@ -36,6 +38,10 @@ pub enum Command {
     ToggleKeepOutput,
     /// The same for the block the cursor is in, which then says so.
     ToggleBlockOutput,
+    /// Take away what the block the cursor is in printed.
+    ClearOutput,
+    /// Take away what every block of the note printed.
+    ClearAllOutput,
     ToggleRunOnOpen,
     ToggleSmoothScroll,
     /// The vaults there are: open another, or make one.
@@ -150,6 +156,7 @@ impl Command {
         match self {
             Command::FindNote => Icon::Note,
             Command::ManageNotes => Icon::Folder,
+            Command::AllLabels => Icon::Tag,
             Command::NewNote => Icon::New,
             Command::SearchNotes => Icon::Search,
             Command::Outline => Icon::Heading,
@@ -194,7 +201,9 @@ impl Command {
             Command::PrevTab => Icon::Previous,
             Command::CloseTab => Icon::Close,
             Command::Save => Icon::Save,
-            Command::ClearHighlight => Icon::Eraser,
+            Command::ClearHighlight | Command::ClearOutput | Command::ClearAllOutput => {
+                Icon::Eraser
+            }
             Command::AllCommands => Icon::List,
             Command::Settings => Icon::Gear,
             Command::ToggleFullscreen => Icon::Window,
@@ -273,6 +282,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::FindNote, "f", "Find note", "Ctrl-P"),
     info(Command::SearchNotes, "s", "Search notes", ""),
     info(Command::ManageNotes, "g", "Notes and folders", ""),
+    // (A label is written with this mark.)
+    info(Command::AllLabels, "#", "Labels", ""),
     info(Command::Outline, "h", "Headings", ""),
     info(Command::Backlinks, "b", "Backlinks", ""),
     info(Command::FollowLink, "l", "Follow link", "Enter, gd"),
@@ -305,7 +316,9 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Labels, "nl", "Note: labels", ""),
     info(Command::DeleteNote, "nd", "Note: delete", ""),
     info(Command::History, "nh", "Note: history", ""),
-    info(Command::Trash, "nt", "Note: trash", ""),
+    // (Not "trash", which beside "delete" reads as something done to the
+    // note.)
+    info(Command::Trash, "nt", "Note: deleted notes", ""),
     // Code.
     info(Command::RunBlock, "rr", "Run: block", ""),
     info(Command::RunAll, "ra", "Run: all blocks", ""),
@@ -316,6 +329,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Run: keep this output",
         "",
     ),
+    info(Command::ClearOutput, "rc", "Run: clear output", ""),
+    info(Command::ClearAllOutput, "rx", "Run: clear all output", ""),
     info(Command::Problems, "rp", "Run: problems", "]d [d"),
     // What can be switched on and off.
     info(

@@ -31,6 +31,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         keymap: Keymap::Modal,
         waker: Arc::new(|| {}),
         clipboard: None,
+        own: None,
     };
     Workspace::open(session, note, options).unwrap()
 }

@@ -13,10 +13,10 @@ use folio_typst::Renderer;
 use glyphon::FontSystem;
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key as WinitKey, ModifiersState, NamedKey},
+    keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId},
 };
 
@@ -127,8 +127,16 @@ struct App {
     /// Where in the text the left button went down, while it is still down:
     /// moving the mouse from there selects.
     pressed: Option<usize>,
-    /// The last click on the text: when, where, and how many in a row.
-    clicked: Option<(Instant, usize, u32)>,
+    /// Where in the window it went down, and whether the pointer has since
+    /// gone far enough from there for that to be meant.
+    press_point: (f32, f32),
+    dragging: bool,
+    /// Where an input method was last told the typing is.
+    typing_at: Option<(i32, i32, u32)>,
+    /// What the wheel has turned that was less than a row of a list.
+    wheel_rest: f32,
+    /// The last click on the text.
+    clicked: Option<Click>,
     /// What the pointer was over when it last moved.
     hovered: Option<Target>,
     /// When the bar across the top was last clicked: twice in quick
@@ -170,6 +178,10 @@ pub fn run(
         modifiers: ModifiersState::empty(),
         mouse: (-1.0, -1.0),
         pressed: None,
+        press_point: (0.0, 0.0),
+        dragging: false,
+        typing_at: None,
+        wheel_rest: 0.0,
         clicked: None,
         hovered: None,
         bar_clicked: None,
@@ -226,6 +238,13 @@ pub fn system_clipboard(root: &Path, note: &str) -> Option<Box<dyn Clipboard>> {
 }
 
 impl App {
+    /// How far the pointer may stray, in the pixels of the window, and
+    /// still be where it was.
+    fn slack(&self) -> f32 {
+        let scale = (self.screen.as_ref()).map_or(1.0, |screen| screen.window.scale_factor());
+        4.0 * scale as f32
+    }
+
     fn create_screen(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Screen> {
         // On Windows the window draws its own bar and buttons, in its own
         // colours. Elsewhere the system's frame is what has been tried.
@@ -360,13 +379,7 @@ impl App {
         if let Some(scroll) = self.workspace.take_scroll() {
             screen.ui.scroll(scroll);
         }
-        let talking = (self.workspace.agent()).is_some_and(|talk| talk.focused && !talk.hidden);
-        let typing = talking
-            || self.workspace.tab().editor.wants_text()
-            || matches!(
-                self.workspace.overlay(),
-                Overlay::Picker(_) | Overlay::Input(_)
-            );
+        let typing = self.workspace.in_field() || self.workspace.tab().editor.wants_text();
         screen.window.set_ime_allowed(typing);
         screen.window.set_title(&title(&self.workspace));
         // Over the whole screen, or not, as was last asked for.
@@ -480,6 +493,15 @@ impl App {
         // What is to be drawn is worked out first, since the theme says
         // which format it is drawn in.
         ui.layout(&mut self.fonts, &mut self.workspace.view());
+        // An input method puts what it offers where the typing is.
+        if let Some((x, y, tall)) = ui.typing_at() {
+            let at = (x.round() as i32, y.round() as i32, tall.round() as u32);
+            if self.typing_at != Some(at) {
+                self.typing_at = Some(at);
+                let place = PhysicalPosition::new(at.0, at.1);
+                window.set_ime_cursor_area(place, PhysicalSize::new(1, at.2));
+            }
+        }
         let wanted = crate::gfx::target_format(ui.is_light(), formats.0, formats.1);
         if wanted != config.format {
             config.format = wanted;
@@ -654,11 +676,40 @@ impl ApplicationHandler<UserEvent> for App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
+                // Ctrl-V and Shift-Insert put what has been copied into a
+                // line of the window's own that is being typed in. (In the
+                // note they are the editor's keys, and pasting is `p`.)
+                if self.workspace.in_field() && pastes(&event, self.modifiers) {
+                    if let Some(text) = copied_text() {
+                        self.input(event_loop, |workspace| {
+                            workspace.text_input(&text);
+                            Flow::Continue
+                        });
+                    }
+                    return;
+                }
                 for press in translate(&event, self.modifiers) {
                     self.input(event_loop, |workspace| workspace.key(press));
                 }
             }
+            // What an input method is composing is shown where it will
+            // go, and is not typed until it is done with.
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                if let Some(screen) = &mut self.screen {
+                    screen.ui.set_preedit(&text);
+                    screen.window.request_redraw();
+                }
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                if let Some(screen) = &mut self.screen {
+                    screen.ui.set_preedit("");
+                    screen.window.request_redraw();
+                }
+            }
             WindowEvent::Ime(Ime::Commit(text)) => {
+                if let Some(screen) = &mut self.screen {
+                    screen.ui.set_preedit("");
+                }
                 self.input(event_loop, |workspace| {
                     workspace.text_input(&text);
                     Flow::Continue
@@ -669,6 +720,16 @@ impl ApplicationHandler<UserEvent> for App {
                 // With the button down, the text from where it went down to
                 // here is selected.
                 if let Some(from) = self.pressed {
+                    // A press that has hardly moved is a click, and not the
+                    // start of a selection: no hand is that steady, and the
+                    // line that was clicked on may have changed under the
+                    // pointer, being now the cursor's and shown as written.
+                    if !self.dragging {
+                        if !far(self.press_point, self.mouse, self.slack()) {
+                            return;
+                        }
+                        self.dragging = true;
+                    }
                     let to = self.screen.as_ref().and_then(|s| {
                         let rope = self.workspace.tab().editor.rope();
                         s.ui.hit_text(self.mouse.0, self.mouse.1, rope)
@@ -769,18 +830,14 @@ impl ApplicationHandler<UserEvent> for App {
                 // Clicks in quick succession on one place count up: the
                 // second selects a word, the third a line.
                 let shift = self.modifiers.shift_key();
-                let mut clicks = 1;
+                let mut click = None;
                 self.pressed = None;
                 if let (Some(Target::Text(pos)), false) = (&hit, overlay_open) {
-                    let quick = |(when, at, _): &(Instant, usize, u32)| {
-                        when.elapsed() < Duration::from_millis(450) && at.abs_diff(*pos) <= 1
-                    };
-                    clicks = match self.clicked.filter(quick) {
-                        Some((_, _, count)) => count % 3 + 1,
-                        None => 1,
-                    };
-                    self.clicked = Some((Instant::now(), *pos, clicks));
-                    self.pressed = Some(*pos);
+                    let this = Click::after(self.clicked, *pos, self.mouse, self.slack());
+                    self.clicked = Some(this);
+                    self.pressed = Some(this.pos);
+                    (self.press_point, self.dragging) = (self.mouse, false);
+                    click = Some(this);
                 }
                 // A click on something does that thing; a click away from a
                 // menu or list that is up puts it away.
@@ -802,11 +859,15 @@ impl ApplicationHandler<UserEvent> for App {
                             // (A list that is up has every click, so what is
                             // under it is not found: this is a click away.)
                             None => workspace.click(None),
-                            Some(Target::Text(pos)) => match clicks {
+                            Some(Target::Text(pos)) => match click {
+                                // (The word, or the line, that the first of
+                                // the clicks was on.)
+                                Some(click) if click.count > 1 => {
+                                    workspace.click_again(click.pos, click.count);
+                                }
                                 // With Shift, from the cursor to the click.
-                                1 if shift => workspace.drag(workspace.tab().editor.cursor(), pos),
-                                1 => workspace.click(Some(pos)),
-                                again => workspace.click_again(pos, again),
+                                _ if shift => workspace.drag(workspace.tab().editor.cursor(), pos),
+                                _ => workspace.click(Some(pos)),
                             },
                             Some(Target::Checkbox(pos)) => workspace.toggle_checkbox_at(pos),
                             Some(Target::Heading(line)) => workspace.goto_line(line),
@@ -855,7 +916,15 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => -(y * 3.0),
                     MouseScrollDelta::PixelDelta(position) => -(position.y as f32 / 24.0),
                 };
-                let lines = exactly.round() as isize;
+                // A list moves by whole rows. What a slow turn leaves over
+                // is kept for the next, so that a slow turn moves it too:
+                // a touchpad says a little at a time, and each little
+                // rounded to nothing was nothing at all.
+                let listed = matches!(
+                    self.workspace.overlay(),
+                    Overlay::Picker(_) | Overlay::Settings(_)
+                );
+                let lines = whole_of(&mut self.wheel_rest, if listed { exactly } else { 0.0 });
                 let Some(screen) = &mut self.screen else {
                     return;
                 };
@@ -872,11 +941,11 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if !matches!(self.workspace.overlay(), Overlay::None) {
                     return;
                 } else if screen.ui.over_side(self.mouse.0) {
-                    screen.ui.scroll_side(lines);
+                    screen.ui.scroll_side(exactly);
                 } else if screen.ui.over_agent(self.mouse.0) {
-                    screen.ui.scroll_agent(lines);
+                    screen.ui.scroll_agent(exactly);
                 } else if screen.ui.over_preview(self.mouse.0) {
-                    screen.ui.scroll_preview(lines);
+                    screen.ui.scroll_preview(exactly);
                 } else {
                     screen
                         .ui
@@ -895,14 +964,176 @@ fn title(workspace: &Workspace) -> String {
     format!("{} - {vault} - folio", workspace.tab().path)
 }
 
-/// Turn a key event into editor key presses.
-fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
+/// A click on the note's text: when it was, where in the text and where in
+/// the window, and how many there have been in quick succession.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Click {
+    when: Instant,
+    pos: usize,
+    point: (f32, f32),
+    count: u32,
+}
+
+impl Click {
+    /// The click that a press is, coming after the last one. One soon after
+    /// another in the same place counts up: the second selects a word, the
+    /// third a line.
+    ///
+    /// "The same place" is the same place in the window, and such a click
+    /// is on what the first of them was on. The first click moves the
+    /// cursor to its line, which is then shown as written, and what is
+    /// under the pointer after that may not be what was pointed at.
+    fn after(last: Option<Click>, pos: usize, point: (f32, f32), slack: f32) -> Click {
+        let quick = |last: &Click| {
+            last.when.elapsed() < Duration::from_millis(450) && !far(last.point, point, slack)
+        };
+        match last.filter(quick) {
+            Some(last) if last.count < 3 => Click {
+                when: Instant::now(),
+                count: last.count + 1,
+                ..last
+            },
+            _ => Click {
+                when: Instant::now(),
+                pos,
+                point,
+                count: 1,
+            },
+        }
+    }
+}
+
+/// The whole rows in what the wheel has turned, with what was left over
+/// from before; what is left over now is kept. (Turned by nothing, there is
+/// nothing left over: the wheel is being turned over something else. And
+/// turned the other way, it starts from nothing: what was left over was
+/// on the way to a row that is no longer wanted.)
+fn whole_of(rest: &mut f32, turned: f32) -> isize {
+    if turned == 0.0 || *rest * turned < 0.0 {
+        *rest = 0.0;
+    }
+    *rest += turned;
+    let whole = rest.trunc();
+    *rest -= whole;
+    whole as isize
+}
+
+/// Whether one place in the window is more than a little way from another.
+fn far(from: (f32, f32), to: (f32, f32), slack: f32) -> bool {
+    (to.0 - from.0).hypot(to.1 - from.1) > slack
+}
+
+/// Whether a key is one that pastes: Ctrl-V, or Shift-Insert.
+fn pastes(event: &KeyEvent, modifiers: ModifiersState) -> bool {
     let (ctrl, alt, shift) = (
         modifiers.control_key(),
         modifiers.alt_key(),
         modifiers.shift_key(),
     );
     match &event.logical_key {
+        WinitKey::Named(NamedKey::Insert) => shift && !ctrl && !alt,
+        WinitKey::Named(NamedKey::Paste) => true,
+        WinitKey::Character(text) => ctrl && !alt && text.eq_ignore_ascii_case("v"),
+        _ => false,
+    }
+}
+
+/// The text that has been copied, if what has been copied is text.
+fn copied_text() -> Option<String> {
+    let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+/// Turn a key event into editor key presses.
+fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
+    let held = (
+        modifiers.control_key(),
+        modifiers.alt_key(),
+        modifiers.shift_key(),
+    );
+    let code = match event.physical_key {
+        PhysicalKey::Code(code) => Some(code),
+        PhysicalKey::Unidentified(_) => None,
+    };
+    presses(&event.logical_key, event.text.as_deref(), code, held)
+}
+
+/// The letter that is on a key of a keyboard for English.
+fn latin_of(code: KeyCode) -> Option<char> {
+    use KeyCode::*;
+    let keys = [
+        (KeyA, 'a'),
+        (KeyB, 'b'),
+        (KeyC, 'c'),
+        (KeyD, 'd'),
+        (KeyE, 'e'),
+        (KeyF, 'f'),
+        (KeyG, 'g'),
+        (KeyH, 'h'),
+        (KeyI, 'i'),
+        (KeyJ, 'j'),
+        (KeyK, 'k'),
+        (KeyL, 'l'),
+        (KeyM, 'm'),
+        (KeyN, 'n'),
+        (KeyO, 'o'),
+        (KeyP, 'p'),
+        (KeyQ, 'q'),
+        (KeyR, 'r'),
+        (KeyS, 's'),
+        (KeyT, 't'),
+        (KeyU, 'u'),
+        (KeyV, 'v'),
+        (KeyW, 'w'),
+        (KeyX, 'x'),
+        (KeyY, 'y'),
+        (KeyZ, 'z'),
+        (BracketLeft, '['),
+        (BracketRight, ']'),
+    ];
+    keys.iter()
+        .find(|(key, _)| *key == code)
+        .map(|(_, letter)| *letter)
+}
+
+/// The character that Ctrl makes a command of. A capital is the same
+/// command as its small letter: Caps Lock is no reason for Ctrl-W to stop
+/// working. And where the layout has no Latin letter on the key, it is the
+/// key that is meant: the letter that is on it on a keyboard for English.
+fn command_char(typed: Option<char>, code: Option<KeyCode>) -> Option<char> {
+    match typed {
+        Some(typed) if typed.is_ascii() => Some(typed.to_ascii_lowercase()),
+        other => code.and_then(latin_of).or(other),
+    }
+}
+
+/// The key presses that a key is: what it is on this layout, the text it
+/// types if it types any, which key of the keyboard it is, and whether
+/// Ctrl, Alt and Shift are held.
+fn presses(
+    logical: &WinitKey,
+    text: Option<&str>,
+    code: Option<KeyCode>,
+    (ctrl, alt, shift): (bool, bool, bool),
+) -> Vec<KeyPress> {
+    let typed = |text: &str, alt: bool| -> Vec<KeyPress> {
+        let printed = text.chars().filter(|c| !c.is_control());
+        let press = |c| KeyPress {
+            key: Key::Char(c),
+            ctrl: false,
+            alt,
+            shift: false,
+        };
+        printed.map(press).collect()
+    };
+    match logical {
+        // An accent that waits for a letter, and then Space, is the accent
+        // by itself: the key is Space, and what it types is not a space.
+        WinitKey::Named(NamedKey::Space)
+            if !ctrl && !alt && text.is_some_and(|text| !text.trim().is_empty()) =>
+        {
+            typed(text.unwrap_or_default(), false)
+        }
         WinitKey::Named(named) => {
             let key = match named {
                 NamedKey::Enter => Key::Enter,
@@ -930,9 +1161,7 @@ fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
         }
         // Ctrl with a letter is a command. (Ctrl and Alt together is how
         // AltGr arrives on Windows, and that produces ordinary text.)
-        WinitKey::Character(text) if ctrl && !alt => text
-            .chars()
-            .next()
+        WinitKey::Character(on_key) if ctrl && !alt => command_char(on_key.chars().next(), code)
             .map(|c| KeyPress {
                 key: Key::Char(c),
                 ctrl: true,
@@ -941,13 +1170,137 @@ fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
             })
             .into_iter()
             .collect(),
-        WinitKey::Character(fallback) => {
-            let text = event.text.as_ref().unwrap_or(fallback);
-            text.chars()
-                .filter(|c| !c.is_control())
-                .map(|c| KeyPress::plain(Key::Char(c)))
-                .collect()
-        }
+        // Alt with a key is a key of its own, and not the character that
+        // the key types without it.
+        WinitKey::Character(on_key) => typed(text.unwrap_or(on_key), alt && !ctrl),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicks_in_one_place_count_up_and_are_on_what_the_first_was_on() {
+        let first = Click::after(None, 10, (100.0, 50.0), 4.0);
+        assert_eq!((first.pos, first.count), (10, 1));
+        // The line has been shown as written since, so that another
+        // character is under the pointer; which has moved a hair, too.
+        let second = Click::after(Some(first), 14, (101.0, 51.0), 4.0);
+        assert_eq!((second.pos, second.count), (10, 2));
+        let third = Click::after(Some(second), 14, (101.0, 50.0), 4.0);
+        assert_eq!((third.pos, third.count), (10, 3));
+        // A fourth starts again, where it is.
+        let fourth = Click::after(Some(third), 14, (101.0, 50.0), 4.0);
+        assert_eq!((fourth.pos, fourth.count), (14, 1));
+        // Somewhere else is a click of its own, and so is one long after.
+        let away = Click::after(Some(first), 30, (160.0, 50.0), 4.0);
+        assert_eq!((away.pos, away.count), (30, 1));
+        let long_ago = Click {
+            when: Instant::now() - Duration::from_secs(2),
+            ..first
+        };
+        let late = Click::after(Some(long_ago), 12, (100.0, 50.0), 4.0);
+        assert_eq!((late.pos, late.count), (12, 1));
+        // A press that has hardly moved has not moved.
+        assert!(!far((100.0, 50.0), (102.0, 52.0), 4.0));
+        assert!(far((100.0, 50.0), (104.0, 53.0), 4.0));
+    }
+
+    #[test]
+    fn a_slow_turn_of_the_wheel_moves_a_list_too() {
+        // A touchpad says a third of a row at a time.
+        let mut rest = 0.0;
+        let moved: Vec<isize> = (0..6).map(|_| whole_of(&mut rest, 0.34)).collect();
+        assert_eq!(moved, [0, 0, 1, 0, 0, 1]);
+        // A notch of a wheel is three rows at once, either way.
+        assert_eq!(whole_of(&mut rest, 3.0), 3);
+        assert_eq!(whole_of(&mut rest, -3.0), -3);
+        // Back the other way starts from nothing.
+        let mut rest = 0.0;
+        assert_eq!(whole_of(&mut rest, 0.6), 0);
+        assert_eq!(whole_of(&mut rest, -0.5), 0);
+        assert_eq!(whole_of(&mut rest, -0.9), -1);
+        assert_eq!(whole_of(&mut rest, -0.3), 0);
+        assert_eq!(whole_of(&mut rest, -0.3), -1);
+        // Over something that is not a list, nothing is kept.
+        assert_eq!(whole_of(&mut rest, 0.0), 0);
+        assert_eq!(rest, 0.0);
+    }
+
+    #[test]
+    fn keys_are_what_they_mean_whatever_the_keyboard_is_set_to() {
+        let character = |c: &str| WinitKey::Character(c.into());
+        let plain = |c| vec![KeyPress::plain(Key::Char(c))];
+        let none = (false, false, false);
+        let (ctrl, alt, alt_gr) = (
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+        );
+        let w = Some(KeyCode::KeyW);
+
+        // A letter is the letter, and with Shift or Caps Lock its capital.
+        assert_eq!(presses(&character("w"), Some("w"), w, none), plain('w'));
+        assert_eq!(presses(&character("W"), Some("W"), w, none), plain('W'));
+        // Ctrl with it is one command, whichever of them it is.
+        assert_eq!(
+            presses(&character("w"), None, w, ctrl),
+            [KeyPress::ctrl('w')]
+        );
+        assert_eq!(
+            presses(&character("W"), None, w, ctrl),
+            [KeyPress::ctrl('w')]
+        );
+        // And on a layout with no Latin letter there, it is the key.
+        assert_eq!(
+            presses(&character("\u{446}"), None, w, ctrl),
+            [KeyPress::ctrl('w')]
+        );
+        assert_eq!(
+            presses(
+                &character("\u{445}"),
+                None,
+                Some(KeyCode::BracketLeft),
+                ctrl
+            ),
+            [KeyPress::ctrl('[')]
+        );
+        // (Typed without Ctrl, it is the letter of that layout.)
+        assert_eq!(
+            presses(&character("\u{446}"), Some("\u{446}"), w, none),
+            plain('\u{446}')
+        );
+        // Ctrl with something that is not a letter is as it was.
+        assert_eq!(
+            presses(&character("]"), None, None, ctrl),
+            [KeyPress::ctrl(']')]
+        );
+
+        // Alt with a letter is not the letter typed.
+        let with_alt = presses(&character("w"), Some("w"), w, alt);
+        assert_eq!(with_alt.len(), 1);
+        assert!(with_alt[0].alt && !with_alt[0].ctrl);
+        // AltGr, which is Ctrl and Alt together, types what it types.
+        assert_eq!(
+            presses(&character("q"), Some("@"), None, alt_gr),
+            plain('@')
+        );
+
+        // An accent and then Space is the accent, and Space is a space.
+        let space = WinitKey::Named(NamedKey::Space);
+        assert_eq!(presses(&space, Some("\u{b4}"), None, none), plain('\u{b4}'));
+        assert_eq!(presses(&space, Some(" "), None, none), plain(' '));
+        assert_eq!(presses(&space, None, None, none), plain(' '));
+        // An accent and then a letter is the letter with it.
+        assert_eq!(
+            presses(&character("e"), Some("\u{e9}"), None, none),
+            plain('\u{e9}')
+        );
+        // A key that is not one of the editor's is nothing.
+        assert!(presses(&WinitKey::Named(NamedKey::F5), None, None, none).is_empty());
+        let enter = presses(&WinitKey::Named(NamedKey::Enter), Some("\r"), None, ctrl);
+        assert_eq!((enter[0].key, enter[0].ctrl), (Key::Enter, true));
     }
 }

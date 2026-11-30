@@ -25,6 +25,7 @@ mod prompt;
 mod search;
 mod tables;
 mod text;
+mod words;
 
 pub use editor::{Clipboard, Editor, Keymap, Mode, Request, Scroll};
 pub use key::{Key, KeyPress, parse_keys};

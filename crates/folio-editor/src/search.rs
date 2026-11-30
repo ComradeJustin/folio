@@ -33,13 +33,13 @@ pub(crate) enum Offset {
 }
 
 impl Offset {
-    /// Read what follows the pattern's closing delimiter. Anything that is
-    /// not an offset is no offset.
-    pub fn parse(text: &str) -> Offset {
+    /// Read what follows the pattern's closing delimiter: the offset, and
+    /// what comes after it. Anything that is not an offset is no offset.
+    pub fn parse(text: &str) -> (Offset, &str) {
         let (kind, number) = match text.chars().next() {
             Some(kind @ ('e' | 's' | 'b')) => (kind, &text[1..]),
             Some('+' | '-' | '0'..='9') => ('l', text),
-            _ => return Offset::None,
+            _ => return (Offset::None, text),
         };
         let (sign, digits) = match number.chars().next() {
             Some('+') => (1, &number[1..]),
@@ -55,11 +55,12 @@ impl Offset {
             (Ok(amount), _) => amount,
             (Err(_), sign) => sign,
         };
-        match kind {
+        let offset = match kind {
             'e' => Offset::End(amount),
             'l' => Offset::Lines(amount),
             _ => Offset::Start(amount),
-        }
+        };
+        (offset, &digits[end..])
     }
 }
 
@@ -642,16 +643,20 @@ mod tests {
 
     #[test]
     fn offsets_are_read_as_vim_reads_them() {
-        assert_eq!(Offset::parse(""), Offset::None);
-        assert_eq!(Offset::parse("e"), Offset::End(0));
-        assert_eq!(Offset::parse("e+1"), Offset::End(1));
-        assert_eq!(Offset::parse("e-"), Offset::End(-1));
-        assert_eq!(Offset::parse("s-2"), Offset::Start(-2));
-        assert_eq!(Offset::parse("b+1"), Offset::Start(1));
-        assert_eq!(Offset::parse("+1"), Offset::Lines(1));
-        assert_eq!(Offset::parse("-"), Offset::Lines(-1));
-        assert_eq!(Offset::parse("2"), Offset::Lines(2));
-        assert_eq!(Offset::parse("x"), Offset::None);
+        assert_eq!(Offset::parse(""), (Offset::None, ""));
+        assert_eq!(Offset::parse("e"), (Offset::End(0), ""));
+        assert_eq!(Offset::parse("e+1"), (Offset::End(1), ""));
+        assert_eq!(Offset::parse("e-"), (Offset::End(-1), ""));
+        assert_eq!(Offset::parse("s-2"), (Offset::Start(-2), ""));
+        assert_eq!(Offset::parse("b+1"), (Offset::Start(1), ""));
+        assert_eq!(Offset::parse("+1"), (Offset::Lines(1), ""));
+        assert_eq!(Offset::parse("-"), (Offset::Lines(-1), ""));
+        assert_eq!(Offset::parse("2"), (Offset::Lines(2), ""));
+        assert_eq!(Offset::parse("x"), (Offset::None, "x"));
+        // What follows it is another search, if it starts with `;`.
+        assert_eq!(Offset::parse("e;/b"), (Offset::End(0), ";/b"));
+        assert_eq!(Offset::parse(";?b?e"), (Offset::None, ";?b?e"));
+        assert_eq!(Offset::parse("+2 ;/b"), (Offset::Lines(2), " ;/b"));
     }
 
     #[test]

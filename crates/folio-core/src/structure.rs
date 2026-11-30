@@ -124,6 +124,17 @@ fn is_label_char(c: char) -> bool {
 
 /// `#label`s in one line of text, outside inline code.
 fn inline_labels(line: &str, out: &mut Vec<String>) {
+    out.extend(
+        inline_spans(line)
+            .into_iter()
+            .map(|name| line[name].to_owned()),
+    );
+}
+
+/// Where the `#label`s in one line of text are, outside inline code: the
+/// bytes of each one's name, which is what comes after its mark.
+fn inline_spans(line: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
     let mut in_code = false;
     let mut previous = ' ';
     let mut chars = line.char_indices().peekable();
@@ -139,7 +150,7 @@ fn inline_labels(line: &str, out: &mut Vec<String>) {
             let label = &rest[..len];
             // `#1` is a number, not a label; `# Title` is a heading.
             if label.chars().any(|c| !c.is_ascii_digit() && c != '-') {
-                out.push(label.to_owned());
+                out.push(at + 1..at + 1 + len);
             }
             while chars.peek().is_some_and(|(next, _)| *next <= at + len) {
                 chars.next();
@@ -147,6 +158,64 @@ fn inline_labels(line: &str, out: &mut Vec<String>) {
         }
         previous = c;
     }
+    out
+}
+
+/// The edits that give a label another name wherever a note has it; or,
+/// with no name to give it, that take it off the note. Each is a range of
+/// characters and what to put there, and they are in the order to make them
+/// in: the last in the note first, so that making one does not move the
+/// next. Labels that differ only in letter case are the same label.
+///
+/// In the front matter the label is put by its new name, once (so that a
+/// label given the name of another the note has becomes that one); in the
+/// text each `#label` is written again. A label that is taken off is taken
+/// out of the front matter, and in the text it loses its mark: the word is
+/// part of a sentence, and stays.
+pub fn relabel(text: &str, label: &str, to: Option<&str>) -> Vec<(Range<usize>, String)> {
+    let same = |one: &str, other: &str| one.to_lowercase() == other.to_lowercase();
+    let front = front_matter(text);
+    let body_start = front.as_ref().map_or(0, |front| front.closing + 1);
+    let mut edits = Vec::new();
+    let (mut in_fence, mut before) = (false, 0);
+    for (index, whole) in text.split_inclusive('\n').enumerate() {
+        let line = whole.trim_end_matches(['\n', '\r']);
+        if index >= body_start && is_fence(line) {
+            in_fence = !in_fence;
+        } else if index >= body_start && !in_fence {
+            for name in inline_spans(line) {
+                if !same(&line[name.clone()], label) {
+                    continue;
+                }
+                let start = before + line[..name.start].chars().count();
+                let end = start + line[name].chars().count();
+                edits.push(match to {
+                    Some(to) => (start..end, to.to_owned()),
+                    None => (start - 1..start, String::new()),
+                });
+            }
+        }
+        before += whole.chars().count();
+    }
+    edits.reverse();
+    if let Some(front) = &front {
+        let had = front_matter_labels(front);
+        if had.iter().any(|one| same(one, label)) {
+            let mut now: Vec<String> = Vec::new();
+            for one in had {
+                let one = match (same(&one, label), to) {
+                    (true, Some(to)) => to.to_owned(),
+                    (true, None) => continue,
+                    (false, _) => one,
+                };
+                if !now.iter().any(|kept| same(kept, &one)) {
+                    now.push(one);
+                }
+            }
+            edits.push(set_front_matter_labels(text, &now));
+        }
+    }
+    edits
 }
 
 /// Every label on a note, front matter first, without repeats. Labels that
@@ -305,6 +374,65 @@ mod tests {
             front_matter_value("math: typst\n", "math"),
             None,
             "only in front matter"
+        );
+    }
+
+    /// A note's text with a label given another name, or taken off.
+    fn relabelled(text: &str, label: &str, to: Option<&str>) -> String {
+        let mut chars: Vec<char> = text.chars().collect();
+        for (range, with) in relabel(text, label, to) {
+            chars.splice(range, with.chars());
+        }
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn a_label_is_given_another_name_wherever_a_note_has_it() {
+        let text = "---\ntags: [work, Plan]\ntitle: T\n---\n# Plan\n\nDo #plan today, \
+                    and #planning.\n`#plan` in code\n```\n#plan in a block\n```\nlast #PLAN\n";
+        // In the front matter and in the text, whatever its capitals; not
+        // in code, in a heading, or where it is part of a longer label.
+        assert_eq!(
+            relabelled(text, "plan", Some("roadmap")),
+            "---\ntags: [work, roadmap]\ntitle: T\n---\n# Plan\n\nDo #roadmap today, \
+             and #planning.\n`#plan` in code\n```\n#plan in a block\n```\nlast #roadmap\n"
+        );
+        // Given the name of a label the note has already, it is that one.
+        assert_eq!(
+            relabelled(
+                "---\ntags: [work, plan]\n---\n#plan and #work\n",
+                "plan",
+                Some("work")
+            ),
+            "---\ntags: [work]\n---\n#work and #work\n"
+        );
+        // Taken off: out of the front matter, and in the text the word
+        // stays without its mark.
+        assert_eq!(
+            relabelled(text, "plan", None),
+            "---\ntags: [work]\ntitle: T\n---\n# Plan\n\nDo plan today, \
+             and #planning.\n`#plan` in code\n```\n#plan in a block\n```\nlast PLAN\n"
+        );
+        // (The last label of a note takes the front matter with it.)
+        assert_eq!(
+            relabelled("---\ntags: [plan]\n---\n\ntext\n", "plan", None),
+            "text\n"
+        );
+        // A note without it is left alone; and so is one with other
+        // characters than letters of one byte before the label.
+        assert!(relabel("---\ntags: [work]\n---\n#working\n", "plan", Some("x")).is_empty());
+        assert_eq!(
+            relabelled(
+                "\u{65e5}\u{672c}\u{8a9e} #plan \u{2014} #plan\n",
+                "plan",
+                Some("p")
+            ),
+            "\u{65e5}\u{672c}\u{8a9e} #p \u{2014} #p\n"
+        );
+        // Only its capitals changed.
+        assert_eq!(
+            relabelled("---\ntags: [Plan]\n---\n#PLAN\n", "plan", Some("plan")),
+            "---\ntags: [plan]\n---\n#plan\n"
         );
     }
 

@@ -1099,7 +1099,7 @@ fn cell_width(chars: &[char], cell: Range<usize>, pictures: Pictures<'_>) -> usi
 /// two for the characters of Chinese, Japanese and Korean and for the
 /// pictures that are characters, which are about twice as wide as a letter,
 /// and one for everything else.
-fn columns_of(c: char) -> usize {
+pub fn columns_of(c: char) -> usize {
     match c as u32 {
         0x1100..=0x115F
         | 0x2E80..=0x303E

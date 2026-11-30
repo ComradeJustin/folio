@@ -35,6 +35,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         keymap: Keymap::Modal,
         waker: Arc::new(|| {}),
         clipboard: None,
+        own: None,
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -101,6 +102,66 @@ fn problems(ws: &mut Workspace) -> Vec<(usize, bool, String)> {
     found
         .map(|problem| (problem.line, problem.warning, problem.message.clone()))
         .collect()
+}
+
+#[test]
+fn what_code_printed_can_be_cleared() {
+    // Output that is written in the note, under two of its three blocks.
+    let note = "# Lab\n\n```python\nprint(1)\n```\n\n```output\n1\n```\n\nBetween.\n\n\
+                ```python\nprint(2)\n```\n\n```output\n2\n```\n\n```python\npass\n```\n\nAfter.\n";
+    let (_dir, mut ws) = workspace(note);
+    let said = |ws: &Workspace| ws.tab().editor.message().unwrap_or_default().to_owned();
+
+    // Not in a block, there is nothing that is meant.
+    ws.feed("gg<Space>rc");
+    assert_eq!(said(&ws), "There is no code block here");
+    assert_eq!(ws.tab().editor.text(), note);
+    // In a block (or in what it printed), that block's output goes; the
+    // code, and what the other block printed, stay.
+    ws.feed("4G<Space>rc");
+    assert_eq!(said(&ws), "Cleared this block's output");
+    let cleared = ws.tab().editor.text();
+    assert!(
+        cleared.starts_with("# Lab\n\n```python\nprint(1)\n```\n\nBetween.\n"),
+        "{cleared}"
+    );
+    assert!(cleared.contains("```output\n2\n```"));
+    // It is one step to undo.
+    ws.feed("u");
+    assert_eq!(ws.tab().editor.text(), note);
+    ws.feed("8G<Space>rc");
+    assert_eq!(ws.tab().editor.text(), cleared);
+    // A block that printed nothing has nothing to clear.
+    ws.feed("<Space>rc");
+    assert_eq!(said(&ws), "There is no output to clear");
+
+    // Every block's output at once, wherever the cursor is.
+    ws.feed("u");
+    assert_eq!(ws.tab().editor.text(), note);
+    ws.feed("gg<Space>rx");
+    assert_eq!(said(&ws), "Cleared the output of 2 blocks");
+    assert_eq!(
+        ws.tab().editor.text(),
+        "# Lab\n\n```python\nprint(1)\n```\n\nBetween.\n\n\
+         ```python\nprint(2)\n```\n\n```python\npass\n```\n\nAfter.\n"
+    );
+    ws.feed("<Space>rx");
+    assert_eq!(said(&ws), "There is no output to clear");
+    ws.shutdown();
+
+    // Output that is only shown, and not in the note, is cleared the same
+    // way: it is shown no longer.
+    if !python() {
+        return;
+    }
+    let note = "# Lab\n\n```python nosave\nprint(6 * 7)\n```\n\nAfter.\n";
+    let (_dir, mut ws) = workspace(note);
+    run(&mut ws, "4G<Space>rr");
+    assert_eq!(shown(&mut ws).len(), 1);
+    ws.feed("<Space>rc");
+    assert!(shown(&mut ws).is_empty());
+    assert_eq!(ws.tab().editor.text(), note);
+    ws.shutdown();
 }
 
 #[test]

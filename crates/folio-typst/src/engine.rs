@@ -89,6 +89,11 @@ pub enum Piece {
         widest_pt: u32,
         tallest_pt: u32,
     },
+    /// A piece that is to be no wider than `widest_pt`. It is set as it
+    /// would be anyway, and where that is too wide, drawn as much smaller
+    /// as makes it fit: a long formula is all there, small, rather than
+    /// cut off at the edge of the text.
+    Within { piece: Box<Piece>, widest_pt: u32 },
 }
 
 /// The compiler and what it needs, ready to use. Making one reads the fonts
@@ -109,7 +114,12 @@ impl Engine {
 
     /// Turn a piece of a note into a picture, or say why not.
     pub fn picture(&self, piece: &Piece, look: &Look) -> Result<Picture, String> {
+        let (piece, widest_pt) = match piece {
+            Piece::Within { piece, widest_pt } => (piece.as_ref(), Some(*widest_pt)),
+            piece => (piece, None),
+        };
         let (text, folder) = match piece {
+            Piece::Within { .. } => return Err("a piece is fitted to one width".to_owned()),
             Piece::Math {
                 source,
                 syntax,
@@ -176,7 +186,9 @@ impl Engine {
                 .map_or_else(|| "could not be typeset".to_owned(), describe));
         };
         let page = document.pages().first().ok_or("nothing to show")?;
-        Ok(rasterize(page, look.pixels_per_pt()))
+        let wide = page.frame.width().to_pt() as f32;
+        let fit = widest_pt.map_or(1.0, |widest| (widest as f32 / wide.max(1.0)).min(1.0));
+        Ok(rasterize(page, look.pixels_per_pt() * fit))
     }
 
     /// Start compiling a document that will change: a `.typ` note at `path`

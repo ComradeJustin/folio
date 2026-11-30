@@ -23,12 +23,13 @@ impl Editor {
                 self.register_name = Some(name);
                 let (text, _) = self.paste_source();
                 self.register_name = None;
-                self.type_text(&text);
+                self.type_in(&text);
             }
             return None;
         }
         match (press.key, press.ctrl) {
             (Key::Esc, _) => {
+                self.repeat_insert();
                 // (A table that was being typed in is left with its
                 // columns in line.)
                 self.table_tidy();
@@ -37,17 +38,23 @@ impl Editor {
             (Key::Char('w'), true) => self.delete_word_back(),
             (Key::Char('u'), true) => self.delete_line_back(),
             (Key::Char('h'), true) => self.backspace(),
-            (Key::Char('j' | 'm'), true) => self.newline(),
+            (Key::Char('j' | 'm'), true) => self.enter(),
             (Key::Char('t'), true) => self.shift_current_line(true),
             (Key::Char('d'), true) => self.shift_current_line(false),
             (Key::Char('r'), true) => self.insert_register = true,
             (Key::Char('v'), true) => self.paste_from_clipboard(),
-            (Key::Char(c), false) if !press.alt => self.type_text(c.encode_utf8(&mut [0; 4])),
-            (Key::Enter, _) => self.newline(),
+            (Key::Char(c), false) if !press.alt => self.type_in(c.encode_utf8(&mut [0; 4])),
+            (Key::Enter, _) => self.enter(),
             // In a table, Tab and Shift-Tab go from cell to cell; in a
             // list, they move the item in and out.
             (Key::Tab, _) => {
-                if !self.table_tab(!press.shift) && !self.list_shift(!press.shift) {
+                if self.table_tab(!press.shift) || self.list_shift(!press.shift) {
+                    // (What was typed over is not where Backspace would
+                    // look for it.)
+                    self.overtyped.clear();
+                } else if self.replacing {
+                    self.type_over(INDENT);
+                } else {
                     self.type_text(INDENT);
                 }
             }
@@ -58,9 +65,33 @@ impl Editor {
         None
     }
 
+    /// Escape after an insert that was started with a count: what was typed
+    /// is typed that many times in all (`3ix` is `xxx`), each time on a line
+    /// of its own after `o` and `O`.
+    fn repeat_insert(&mut self) {
+        let count = std::mem::replace(&mut self.insert_count, 1);
+        let keys = std::mem::take(&mut self.typed_in_insert);
+        // (It is all the one insert: one undo step, and for `.` the keys it
+        // was typed with.)
+        let replaying = std::mem::replace(&mut self.replaying, true);
+        for _ in 1..count {
+            if self.insert_opens {
+                self.insert_key(KeyPress::plain(Key::Enter));
+            }
+            for key in &keys {
+                self.insert_key(*key);
+            }
+        }
+        self.replaying = replaying;
+    }
+
     /// Cursor keys, shared by Insert mode and the plain keymap.
     fn navigation_key(&mut self, press: KeyPress) {
         let vertical = matches!(press.key, Key::Up | Key::Down | Key::PageUp | Key::PageDown);
+        let from = self.cursor;
+        // (A last line that has been emptied is a line still, when the
+        // cursor has left it.)
+        self.keep_last_line();
         match press.key {
             Key::Left if press.ctrl => self.cursor = word_backward(&self.rope, self.cursor, false),
             Key::Right if press.ctrl => self.cursor = word_forward(&self.rope, self.cursor, false),
@@ -71,7 +102,8 @@ impl Editor {
             Key::PageUp => self.move_lines(-(self.page_lines as isize)),
             Key::PageDown => self.move_lines(self.page_lines as isize),
             Key::Home if press.ctrl => self.cursor = 0,
-            Key::End if press.ctrl => self.cursor = self.rope.len_chars(),
+            // (The end of the last line, which a final line break ends.)
+            Key::End if press.ctrl => self.cursor = line_end(&self.rope, self.last_line()),
             Key::Home => self.cursor = line_start(&self.rope, self.line()),
             Key::End => self.cursor = line_end(&self.rope, self.line()),
             _ => return,
@@ -81,6 +113,12 @@ impl Editor {
             // (Wherever the cursor is now, the indentation it was put after
             // is no longer for it to take back.)
             self.auto_indent = false;
+        }
+        // The cursor has been taken somewhere else: what is typed there is
+        // another insert. (Home and End say so wherever they leave it, as
+        // they do in Vim.)
+        if self.cursor != from || matches!(press.key, Key::Home | Key::End) {
+            self.break_insert(true);
         }
     }
 
@@ -111,7 +149,7 @@ impl Editor {
     /// would write to the file.
     pub(crate) fn keep_last_line(&mut self) {
         let len = self.rope.len_chars();
-        let on_it = self.cursor == len && len > 0 && self.rope.char(len - 1) == '\n';
+        let on_it = self.cursor == len && self.ends_with_break();
         if on_it && self.keymap == Keymap::Modal && self.has_changed() {
             let eol = self.eol;
             self.replace(len, len, eol);
@@ -121,7 +159,7 @@ impl Editor {
     /// Indentation the editor gave a new line is for what is typed on it.
     /// If nothing was, and the line is being left, the indentation goes: no
     /// line is left with only blanks on it that nobody typed.
-    fn take_back_indent(&mut self) {
+    pub(crate) fn take_back_indent(&mut self) {
         if !std::mem::take(&mut self.auto_indent) {
             return;
         }
@@ -173,7 +211,116 @@ impl Editor {
         self.auto_indent = !indent.is_empty();
     }
 
+    // ---- Replace mode ----------------------------------------------------
+
+    /// Text that is typed, or put in as if it were typed (from a register,
+    /// the clipboard or an input method). In Replace mode it goes over what
+    /// is there, a character for a character.
+    pub(crate) fn type_in(&mut self, text: &str) {
+        if !self.replacing {
+            return self.type_text(text);
+        }
+        for c in text.chars() {
+            match c {
+                '\r' => {}
+                '\n' => self.break_line_over(),
+                c => self.type_over(c.encode_utf8(&mut [0; 4])),
+            }
+        }
+    }
+
+    /// Enter: a line break, in whichever of the two modes.
+    fn enter(&mut self) {
+        if self.replacing {
+            self.break_line_over();
+        } else {
+            self.newline();
+        }
+    }
+
+    /// In Replace mode: put `text` in place of the character under the
+    /// cursor; at the end of a line there is none, and it is added.
+    fn type_over(&mut self, text: &str) {
+        let at = self.cursor;
+        let to = next_grapheme(&self.rope, at);
+        let was = self.rope.slice(at..to).to_string();
+        self.replace(at, to, text);
+        let typed = text.chars().count();
+        self.cursor = at + typed;
+        self.overtyped.push((typed, was));
+        self.want_col = None;
+        self.auto_indent = false;
+    }
+
+    /// Enter in Replace mode: a line break goes in and nothing comes out.
+    /// Where it is the break and indentation that Enter makes anywhere,
+    /// Backspace can take them out again; where it is more (the next item
+    /// of a list, say) there is no going back over it.
+    fn break_line_over(&mut self) {
+        let (at, length) = (self.cursor, self.rope.len_chars());
+        let end = line_end(&self.rope, self.line());
+        let blank = |c: &char| matches!(c, ' ' | '\t');
+        let blanks: String = self.rope.slice(at..end).chars().take_while(blank).collect();
+        self.newline();
+        let eol = self.eol.chars().count();
+        let put = self.cursor.saturating_sub(at);
+        let plain = put >= eol
+            && self.rope.len_chars() + blanks.chars().count() == length + put
+            && self.rope.slice(at..at + eol) == self.eol
+            && self
+                .rope
+                .slice(at + eol..self.cursor)
+                .chars()
+                .all(|c| blank(&c));
+        if plain {
+            self.overtyped.push((eol, blanks));
+            self.overtyped
+                .extend((eol..put).map(|_| (1, String::new())));
+        } else {
+            self.overtyped.clear();
+        }
+    }
+
+    /// Backspace in Replace mode: put back what the last thing typed took
+    /// the place of. Before where the typing started there is nothing to
+    /// put back, and the cursor goes back and that is all.
+    fn backspace_over(&mut self) {
+        match self.overtyped.pop() {
+            Some((typed, was)) => {
+                let from = self.cursor.saturating_sub(typed);
+                self.replace(from, self.cursor, &was);
+                self.deleted_back_to(from);
+            }
+            None => {
+                let line = self.line();
+                if self.cursor > line_start(&self.rope, line) {
+                    self.cursor = prev_grapheme(&self.rope, self.cursor);
+                } else if line > 0 {
+                    self.cursor = line_end(&self.rope, line - 1);
+                }
+                self.want_col = None;
+            }
+        }
+    }
+
+    /// Ctrl-W and Ctrl-U in Replace mode: back to `to`, putting back what
+    /// was typed over on the way and, past that, only moving.
+    fn back_over_to(&mut self, to: usize) {
+        while self.cursor > to && !self.overtyped.is_empty() {
+            self.backspace_over();
+        }
+        if self.cursor > to {
+            self.cursor = to;
+            self.want_col = None;
+        }
+    }
+
+    // ---- deleting while typing -------------------------------------------
+
     fn backspace(&mut self) {
+        if self.replacing {
+            return self.backspace_over();
+        }
         let line = self.line();
         if self.cursor > line_start(&self.rope, line) {
             let from = prev_grapheme(&self.rope, self.cursor);
@@ -226,6 +373,9 @@ impl Editor {
         }
         let word = word_backward(&self.rope, self.cursor, false).max(start);
         let from = self.stopping_at_insert_start(word);
+        if self.replacing {
+            return self.back_over_to(from);
+        }
         self.replace(from, self.cursor, "");
         self.deleted_back_to(from);
     }
@@ -245,6 +395,9 @@ impl Editor {
             start
         };
         let from = self.stopping_at_insert_start(kept);
+        if self.replacing {
+            return self.back_over_to(from);
+        }
         self.replace(from, self.cursor, "");
         self.deleted_back_to(from);
     }
@@ -252,6 +405,8 @@ impl Editor {
     /// Ctrl-T and Ctrl-D: indent or dedent the line being typed, to the
     /// next whole number of indents rather than by one indent's width.
     fn shift_current_line(&mut self, indent: bool) {
+        // (What was typed over is not where Backspace would look for it.)
+        self.overtyped.clear();
         let line = self.line();
         let start = line_start(&self.rope, line);
         let width = first_non_blank(&self.rope, line) - start;
@@ -280,7 +435,7 @@ impl Editor {
 
     fn paste_from_clipboard(&mut self) {
         if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get()) {
-            self.type_text(&text);
+            self.type_in(&text);
         }
     }
 

@@ -65,6 +65,53 @@ fn command_named(name: &str) -> Option<Command> {
         .map(|(_, _, command)| *command)
 }
 
+/// True if a command is `:s` with flags straight after it (`:sg`, `:si`,
+/// `:sr` and so on), which does the last substitution again. Vim takes `c`,
+/// `g`, `i`, `I` and `r` there, except where they begin the name of another
+/// command (`:scriptnames`, `:sign`, `:silent`, `:simalt`, `:srewind`).
+fn flags_follow_s(command: &str) -> bool {
+    let at = |i: usize| command.as_bytes().get(i).copied().unwrap_or(0);
+    at(0) == b's'
+        && match at(1) {
+            b'c' => {
+                at(2) == 0
+                    || (at(2) != b's'
+                        && at(2) != b'r'
+                        && (at(3) == 0 || (at(3) != b'i' && at(4) != b'p')))
+            }
+            b'g' | b'I' => true,
+            b'i' => !matches!(at(2), b'm' | b'l' | b'g'),
+            b'r' => at(2) != b'e',
+            _ => false,
+        }
+}
+
+/// What `:s` was last told to do, for `&`, `g&` and a `:s` that does not
+/// say what to do it again.
+#[derive(Debug, Clone)]
+pub(crate) struct Substitution {
+    /// The pattern, as typed.
+    pattern: String,
+    /// What is put in its place, as typed, with any `~` filled in.
+    with: String,
+    flags: Flags,
+}
+
+/// The letters after `:s/pattern/replacement/`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Flags {
+    /// `g`: every match on a line, not only the first.
+    all: bool,
+    /// `c`: ask about each one.
+    confirm: bool,
+    /// `n`: count the matches and change nothing.
+    count: bool,
+    /// `e`: say nothing when there is nothing to replace.
+    quiet: bool,
+    /// `i` and `I`: ignore case or do not, whatever the pattern has in it.
+    ignore_case: Option<bool>,
+}
+
 impl Editor {
     pub(crate) fn open_prompt(&mut self, kind: char) {
         self.prompt = Some(Prompt {
@@ -184,26 +231,68 @@ impl Editor {
         // The search runs as a motion from where it was started, so that an
         // operator typed before it (`d/word`) covers the right text.
         self.cursor = prompt.origin;
-        let backward = prompt.kind == '?';
-        // After the pattern and the delimiter that ends it may come an
-        // offset: `/word/e`, `?word?-1`.
-        let (pattern, after) = split_search(&text, prompt.kind);
-        let offset = after.map(Offset::parse);
-        if !pattern.is_empty() {
-            remember(&mut self.search_history, &text);
-            let mut search = Search::new(&pattern, backward);
-            search.offset = offset.unwrap_or_default();
-            self.search = Some(search);
-        } else if let Some(search) = self.search.as_mut() {
-            // An empty search repeats the last one, in this direction: with
-            // its offset, or with the one given after a delimiter (`//e`),
-            // which may be none (`//`).
-            search.backward = backward;
-            if let Some(offset) = offset {
-                search.offset = offset;
+        remember(&mut self.search_history, &text);
+        // `n` goes the way the search was started, whichever way the
+        // searches after a `;` in it go.
+        let started_backward = prompt.kind == '?';
+        let mut backward = started_backward;
+        let mut rest = text.as_str();
+        // Where the searches so far have got to, and whether any of them
+        // lands at the end of its match.
+        let mut from = None;
+        let mut to_end = false;
+        loop {
+            // After the pattern and the delimiter that ends it may come an
+            // offset: `/word/e`, `?word?-1`.
+            let (pattern, after) = split_search(rest, if backward { '?' } else { '/' });
+            let (offset, after) = match after.map(Offset::parse) {
+                Some((offset, after)) => (Some(offset), after),
+                None => (None, ""),
+            };
+            if !pattern.is_empty() {
+                let mut search = Search::new(&pattern, started_backward);
+                search.offset = offset.unwrap_or_default();
+                self.search = Some(search);
+            } else if let Some(search) = self.search.as_mut() {
+                // An empty search repeats the last one, in this direction:
+                // with its offset, or with the one given after a delimiter
+                // (`//e`), which may be none (`//`).
+                search.backward = started_backward;
+                if let Some(offset) = offset {
+                    search.offset = offset;
+                }
             }
+            let reverse = backward != started_backward;
+            // Straight after the offset, `;` and another search: it starts
+            // where this one lands.
+            let Some(next) = after.strip_prefix(';') else {
+                self.run_motion(match from {
+                    Some(from) => Motion::SearchAfter {
+                        reverse,
+                        from,
+                        to_end,
+                    },
+                    None => Motion::Search { reverse },
+                });
+                return None;
+            };
+            to_end |= matches!(offset, Some(Offset::End(_)));
+            let landed = self.search_landing(from.unwrap_or(self.cursor), reverse);
+            backward = match (landed, next.chars().next()) {
+                (None, _) => break,
+                (Some(pos), Some(kind @ ('/' | '?'))) => {
+                    from = Some(pos);
+                    kind == '?'
+                }
+                _ => {
+                    self.message = Some("E386: Expected '?' or '/' after ';'".into());
+                    break;
+                }
+            };
+            rest = &next[1..];
         }
-        self.run_motion(Motion::Search { reverse: false });
+        // One of the searches failed: nothing moves and nothing is done.
+        self.pending = Pending::default();
         None
     }
 
@@ -220,6 +309,16 @@ impl Editor {
             }
         };
         let rest = rest.trim_start();
+        // The last substitution again: `:&`, `:~` (of what was last searched
+        // for), and `:s` with nothing but flags after it.
+        if let Some(command @ ('&' | '~')) = rest.chars().next() {
+            self.substitute(command, range, &rest[1..]);
+            return None;
+        }
+        if flags_follow_s(rest) {
+            self.substitute('s', range, &rest[1..]);
+            return None;
+        }
         let name_len = rest
             .find(|c: char| !c.is_ascii_alphabetic())
             .unwrap_or(rest.len());
@@ -257,15 +356,16 @@ impl Editor {
                 None
             }
             Command::Substitute => {
-                self.substitute(range, argument);
+                self.substitute('s', range, argument);
                 None
             }
             Command::Delete | Command::Yank => {
                 let (first, last) = range.unwrap_or((self.line(), self.line()));
                 if command == Command::Delete {
-                    // The cursor goes to the lines first, which is where
-                    // undoing the delete brings it back to.
-                    let column = self.line_col().1;
+                    // The cursor goes to the lines first, in the column it
+                    // is keeping to, which is where undoing the delete
+                    // brings it back to.
+                    let column = self.want_col.unwrap_or(self.line_col().1);
                     self.go_to_column(first, column);
                     self.operate_lines(Op::Delete, first, last);
                 } else {
@@ -337,62 +437,136 @@ impl Editor {
         Ok(Some((line.clamp(0, last as isize) as usize, rest)))
     }
 
-    /// `:s/pattern/replacement/flags` over a range of lines.
-    fn substitute(&mut self, range: Option<(usize, usize)>, argument: &str) {
-        let mut chars = argument.chars();
-        let Some(delimiter) = chars
-            .next()
-            .filter(|c| !c.is_alphanumeric() && !"\\\"| ".contains(*c))
-        else {
-            self.message = Some("Usage: :s/pattern/replacement/[g]".into());
-            return;
+    /// `:s`, `:&` and `:~` over a range of lines. `:s/pattern/replacement/`
+    /// says what to put in place of what; `:s` without that, and the other
+    /// two, do the last substitution again. Flags may follow either, and a
+    /// count of lines to do it on, starting from the last line of the range.
+    pub(crate) fn substitute(&mut self, command: char, range: Option<LineRange>, argument: &str) {
+        if let Err(message) = self.try_substitute(command, range, argument) {
+            self.message = Some(message);
+        }
+    }
+
+    fn try_substitute(
+        &mut self,
+        command: char,
+        range: Option<LineRange>,
+        argument: &str,
+    ) -> Result<(), String> {
+        const NO_PATTERN: &str = "E35: No previous regular expression";
+        let argument = argument.trim_start();
+        // As in Vim, these begin flags, a count or what comes after the
+        // command; anything else delimits a pattern.
+        let says_what = command == 's'
+            && argument
+                .chars()
+                .next()
+                .is_some_and(|c| !"0123456789cegriIp|\"".contains(c));
+        let (pattern, with, rest) = if says_what {
+            let (pattern, with, rest) = split_substitution(argument)?;
+            // A `~` is what was put in the last time.
+            let before = self.last_substitute.as_ref();
+            let with = with_last(&with, before.map_or("", |last| &last.with));
+            // No pattern is the last one used, to search or to substitute.
+            (
+                Some(pattern).filter(|pattern| !pattern.is_empty()),
+                with,
+                rest,
+            )
+        } else {
+            let last = self.last_substitute.as_ref().ok_or(NO_PATTERN)?;
+            (Some(last.pattern.clone()), last.with.clone(), argument)
         };
-        // Split on the delimiter, except where it is escaped.
-        let mut parts = vec![String::new()];
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' if chars.clone().next() == Some(delimiter) => {
-                    chars.next();
-                    parts.last_mut().unwrap().push(delimiter);
-                }
-                '\\' => {
-                    parts.last_mut().unwrap().push('\\');
-                    parts.last_mut().unwrap().extend(chars.next());
-                }
-                c if c == delimiter && parts.len() < 3 => parts.push(String::new()),
-                c => parts.last_mut().unwrap().push(c),
-            }
+
+        // `&` first keeps the flags of the last time; `g`, `c` and `e` then
+        // turn theirs over, as they do in Vim.
+        let mut flags = Flags::default();
+        let mut letters = rest.chars();
+        if rest.starts_with('&') {
+            flags = self
+                .last_substitute
+                .as_ref()
+                .map_or(flags, |last| last.flags);
+            letters.next();
         }
-        let mut pattern = parts[0].clone();
-        let with = Replacement::parse(parts.get(1).map_or("", String::as_str));
-        let flags = parts.get(2).map_or("", String::as_str);
-        if pattern.is_empty() {
-            // An empty pattern means the last search.
-            match &self.search {
-                Some(search) => pattern = search.pattern.clone(),
-                None => {
-                    self.message = Some("E35: No previous regular expression".into());
-                    return;
-                }
+        // `r` and `:~`: not the pattern last substituted for but the one
+        // last used, which a search since may have changed.
+        let mut last_used = command == '~';
+        loop {
+            match letters.clone().next() {
+                Some('g') => flags.all = !flags.all,
+                Some('c') => flags.confirm = !flags.confirm,
+                Some('n') => flags.count = true,
+                Some('e') => flags.quiet = !flags.quiet,
+                Some('r') => last_used = true,
+                Some('i') => flags.ignore_case = Some(true),
+                Some('I') => flags.ignore_case = Some(false),
+                // (These print the line, which there is nowhere to do.)
+                Some('p' | '#' | 'l') => {}
+                _ => break,
             }
+            letters.next();
         }
+        let rest = letters.as_str().trim_start();
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let span = match &rest[..digits] {
+            "" => None,
+            number => Some(number.parse::<usize>().unwrap_or(usize::MAX)),
+        };
+        let rest = rest[digits..].trim_start();
+        if !rest.is_empty() && !rest.starts_with('"') {
+            return Err(format!("E488: Trailing characters: {rest}"));
+        }
+        if span == Some(0) {
+            return match flags.quiet {
+                true => Ok(()),
+                false => Err("E939: Positive count required".into()),
+            };
+        }
+
+        let pattern = match pattern {
+            Some(pattern) if says_what || !last_used => pattern,
+            _ => {
+                let search = self.search.as_ref().ok_or(NO_PATTERN)?;
+                search.pattern.clone()
+            }
+        };
+        self.last_substitute = Some(Substitution {
+            pattern: pattern.clone(),
+            with: with.clone(),
+            flags,
+        });
+        // The pattern is the one `n` looks for from now on, the way it was
+        // going and landing where it was.
+        let mut searched = Search::new(&pattern, false);
+        if let Some(search) = &self.search {
+            (searched.backward, searched.offset) = (search.backward, search.offset);
+        }
+        self.search = Some(searched);
+        self.highlight = true;
         // `n` only counts, whatever else is asked for. Asking about each
         // match in turn is not something this prompt can do, and replacing
         // them all unasked would be worse than replacing none.
-        let count_only = flags.contains('n');
-        if flags.contains('c') && !count_only {
-            self.message = Some("Confirming each substitution is not supported yet".into());
-            return;
+        let count_only = flags.count;
+        if flags.confirm && !count_only {
+            return Err("Confirming each substitution is not supported yet".into());
         }
-        if flags.contains('i') {
-            pattern.push_str("\\c");
-        } else if flags.contains('I') {
-            pattern.push_str("\\C");
-        }
-        let everywhere = flags.contains('g');
-        let search = Search::new(&pattern, false);
+        let case = match flags.ignore_case {
+            Some(true) => "\\c",
+            Some(false) => "\\C",
+            None => "",
+        };
+        let search = Search::new(&format!("{pattern}{case}"), false);
+        let with = Replacement::parse(&with);
+        let everywhere = flags.all;
 
-        let (first, last) = range.unwrap_or((self.line(), self.line()));
+        let (mut first, mut last) = range.unwrap_or((self.line(), self.line()));
+        if let Some(span) = span {
+            first = last;
+            last = last.saturating_add(span - 1).min(self.last_line());
+        }
         let matching: Vec<(usize, usize)> = (first..=last)
             .map(|line| {
                 (
@@ -435,8 +609,15 @@ impl Editor {
             Some((line, _)) => {
                 // The last line anything was replaced on, where it is now.
                 let line = (*line + added).min(self.last_line());
-                self.cursor = first_non_blank(&self.rope, line);
-                self.want_col = None;
+                if !says_what && self.want_col == Some(usize::MAX) {
+                    // (One of Vi's ways that Vim keeps: after `$`, doing
+                    // the last substitution again leaves the cursor at the
+                    // end of the line.)
+                    self.cursor = line_end(&self.rope, line);
+                } else {
+                    self.cursor = first_non_blank(&self.rope, line);
+                    self.want_col = None;
+                }
                 // As Vim does with 'report' as it comes: more than two are
                 // worth a mention.
                 if matches > 2 {
@@ -448,12 +629,62 @@ impl Editor {
                     ));
                 }
             }
-            None if flags.contains('e') => {}
-            None => self.message = Some(format!("E486: Pattern not found: {pattern}")),
+            None if flags.quiet => {}
+            None => return Err(format!("E486: Pattern not found: {pattern}")),
         }
-        self.search = Some(search);
-        self.highlight = true;
+        Ok(())
     }
+}
+
+/// `/pattern/replacement/` taken apart, and what follows it. Whatever comes
+/// first is the delimiter; one with a backslash before it is part of the
+/// pattern or the replacement it is in.
+fn split_substitution(argument: &str) -> Result<(String, String, &str), String> {
+    let mut chars = argument.char_indices();
+    let delimiter = match chars.next() {
+        Some((_, c)) if c.is_alphanumeric() => {
+            return Err("E146: Regular expressions can't be delimited by letters".into());
+        }
+        Some((_, c)) if c != '\\' => c,
+        _ => return Err("E10: \\ should be followed by /, ? or &".into()),
+    };
+    let mut parts = [String::new(), String::new()];
+    let mut part = 0;
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some((_, escaped)) if escaped == delimiter => parts[part].push(delimiter),
+                Some((_, escaped)) => parts[part].extend(['\\', escaped]),
+                None => parts[part].push('\\'),
+            },
+            c if c == delimiter && part == 1 => {
+                let [pattern, with] = parts;
+                return Ok((pattern, with, &argument[at + c.len_utf8()..]));
+            }
+            c if c == delimiter => part = 1,
+            c => parts[part].push(c),
+        }
+    }
+    let [pattern, with] = parts;
+    Ok((pattern, with, ""))
+}
+
+/// A replacement with each `~` in it filled in with the replacement of the
+/// last substitution. One with a backslash before it is left to be a tilde.
+fn with_last(with: &str, last: &str) -> String {
+    let mut out = String::new();
+    let mut chars = with.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push('\\');
+                out.extend(chars.next());
+            }
+            '~' => out.push_str(last),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// First and last line of a range, zero-based.

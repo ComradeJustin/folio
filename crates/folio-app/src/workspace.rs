@@ -27,6 +27,7 @@ use crate::{
     check::{Checker, Names, Problem},
     commands::{self, Bound, COMMANDS, Command, Menu, Pressed},
     extend::{self, Custom},
+    field::{self, Did},
     folders,
     page::{Change, Control, Row, Section, SettingsPage, What},
     picker::{Action, Item, Picker, PickerKind, When},
@@ -59,6 +60,10 @@ pub struct Options {
     pub waker: Arc<dyn Fn() + Send + Sync>,
     /// Makes the clipboard each editor uses, if the frontend has one.
     pub clipboard: Option<ClipboardFactory>,
+    /// The folder the user's own settings are kept in (the one the list of
+    /// vaults is in), so that how the window looks is the same in every
+    /// vault. With none, every setting is the vault's.
+    pub own: Option<PathBuf>,
 }
 
 /// Makes a clipboard handle for a note; `None` if the system has none to
@@ -88,7 +93,25 @@ pub enum Overlay {
 pub struct InputBox {
     pub title: String,
     pub text: String,
+    /// How far back from the end of the text the cursor is, in characters.
+    pub back: usize,
     purpose: Purpose,
+}
+
+impl InputBox {
+    /// Where in the text the cursor is, in bytes.
+    pub fn caret(&self) -> usize {
+        field::caret(&self.text, self.back)
+    }
+
+    /// What there is to say under the line: only what could not be
+    /// guessed. (That Enter is yes and Esc is no is true of every line.)
+    pub fn hint(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Vault { .. } => "Tab completes",
+            _ => "",
+        }
+    }
 }
 
 enum Purpose {
@@ -111,6 +134,10 @@ enum Purpose {
     /// one to be made.
     Vault {
         new: bool,
+    },
+    /// Say what a label is to be called, in every note that has it.
+    RenameLabel {
+        label: String,
     },
 }
 
@@ -255,6 +282,9 @@ pub struct Panel {
     fetched_for: Option<DocId>,
     fetched_at: Option<Instant>,
     fetching: bool,
+    /// What is being fetched was asked for before the notes there are
+    /// changed: what it brings is out of date, and is not kept.
+    superseded: bool,
 }
 
 impl Panel {
@@ -350,6 +380,9 @@ pub struct Workspace {
     /// written to it: what has changed in the file since is someone
     /// else's doing, and is kept.
     saved: Settings,
+    /// The settings as they were when the user's own were last read or kept:
+    /// what has changed since is what is kept of them.
+    saved_own: Settings,
     back: Vec<Location>,
     forward: Vec<Location>,
     /// A change of view the editor asked for, until the frontend takes it.
@@ -379,6 +412,9 @@ pub struct Workspace {
     /// page is where what is being done to a note was asked for.
     browsing: String,
     from_page: bool,
+    /// Whether the list of every label is where what is being done to a
+    /// label was asked for: it is gone back to when that is done.
+    from_labels: bool,
     /// How that page was when it was left to do something: what was typed
     /// there, and which row was chosen (what it said, and where it was).
     page_left: Option<(String, Option<String>, usize)>,
@@ -439,6 +475,7 @@ impl Workspace {
             panel: None,
             settings: Settings::default(),
             saved: Settings::default(),
+            saved_own: Settings::default(),
             back: Vec::new(),
             forward: Vec::new(),
             scroll: None,
@@ -457,6 +494,7 @@ impl Workspace {
             corrected: None,
             browsing: String::new(),
             from_page: false,
+            from_labels: false,
             page_left: None,
             labelling: None,
             new_in: None,
@@ -476,6 +514,21 @@ impl Workspace {
         // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
         workspace.saved = settings.clone();
+        // What is the user's own is as it was last chosen, in whichever
+        // vault; and the first time, what this vault has is what has been
+        // chosen so far.
+        let settings = match &workspace.options.own {
+            Some(folder) => {
+                let first = !Settings::has_own(folder);
+                let settings = settings.with_own(folder);
+                if first && let Err(e) = settings.save_own(folder, None) {
+                    tracing::warn!("could not keep your own settings: {e}");
+                }
+                settings
+            }
+            None => settings,
+        };
+        workspace.saved_own = settings.clone();
         workspace.settings = settings;
         workspace.colours = theme::load(workspace.session.root(), &workspace.settings.theme);
         workspace.theme_shown = workspace.settings.theme.clone();
@@ -739,15 +792,29 @@ impl Workspace {
         Flow::Continue
     }
 
+    /// Whether what is typed goes into a line of the window's own (the line
+    /// a list is searched by, a name that is asked for, what is said to an
+    /// agent) rather than into the note.
+    pub fn in_field(&self) -> bool {
+        match &self.overlay {
+            Overlay::None => self.talking(),
+            Overlay::Picker(picker) => picker.kind != PickerKind::Confirm,
+            Overlay::Input(_) | Overlay::Settings(_) => true,
+            Overlay::Menu(_) => false,
+        }
+    }
+
     /// Text that arrives whole: an input method's committed text, or a paste.
     pub fn text_input(&mut self, text: &str) {
         self.pump();
-        let clean = || text.chars().filter(|c| !c.is_control());
+        // (Into a line of the window's own it goes as one line, where the
+        // cursor is in it.)
+        let clean = field::one_line(text);
         if matches!(self.overlay, Overlay::None)
             && self.talking()
             && let Some(talk) = self.talk.as_mut()
         {
-            talk.input.extend(clean());
+            field::insert(&mut talk.input, &mut talk.back, &clean);
             talk.version += 1;
             return;
         }
@@ -755,12 +822,12 @@ impl Workspace {
             // (A question has nothing typed into it.)
             Overlay::Picker(picker) if picker.kind == PickerKind::Confirm => {}
             Overlay::Picker(picker) => {
-                picker.query.extend(clean());
+                field::insert(&mut picker.query, &mut picker.back, &clean);
                 self.picker_changed();
             }
-            Overlay::Input(input) => input.text.extend(clean()),
+            Overlay::Input(input) => field::insert(&mut input.text, &mut input.back, &clean),
             Overlay::Settings(_) => {
-                self.settings_query.extend(clean());
+                self.settings_query.push_str(&clean);
                 self.settings_at = None;
                 self.overlay = Overlay::Settings(self.settings_page());
             }
@@ -791,6 +858,16 @@ impl Workspace {
     /// Put away whatever is up over the note. A list that was come to from
     /// the page of settings goes back to that page.
     fn leave_overlay(&mut self) {
+        // A step of something asked for in the list of every label (what
+        // to call one, whether to take one off) goes back to that list.
+        let of_labels = match &self.overlay {
+            Overlay::Picker(picker) => picker.kind == PickerKind::Confirm,
+            Overlay::Input(input) => matches!(input.purpose, Purpose::RenameLabel { .. }),
+            _ => false,
+        };
+        if self.from_labels && of_labels {
+            return self.open_labels(None);
+        }
         let of_settings = |kind: PickerKind| {
             use PickerKind::{Agents, DefaultPreset, Fonts, Themes, Vaults};
             matches!(kind, Themes | Fonts | Agents | DefaultPreset | Vaults)
@@ -829,6 +906,7 @@ impl Workspace {
         self.overlay = Overlay::Input(InputBox {
             title: format!("Rename {path}"),
             text: path.clone(),
+            back: 0,
             purpose: Purpose::Rename { path },
         });
     }
@@ -930,6 +1008,15 @@ impl Workspace {
     pub fn open_path(&mut self, path: &str, at: Option<(usize, usize)>) {
         self.pump();
         self.overlay = Overlay::None;
+        // What is listed may have gone since it was listed, moved or
+        // deleted by someone else: that is said, and no note is made by
+        // pointing at where one was.
+        let open = self.tabs.iter().any(|tab| tab.path == path);
+        if !open && self.note_id(path).is_err() {
+            self.panel_changed(path, None);
+            self.refresh_panel();
+            return self.message(format!("{path} is no longer there"));
+        }
         self.remember_here();
         self.open_note(path, at);
         self.refresh_completion();
@@ -1151,6 +1238,54 @@ impl Workspace {
             let opening = running.opening;
             self.start_run(index, next, std::mem::take(&mut running.queue), opening);
         }
+    }
+
+    /// Take away what code printed: under the block the cursor is in, or
+    /// under every block of the note. What is written in the note is taken
+    /// out of it, which `u` puts back; what is only shown is shown no
+    /// longer. The code is left as it is, to be run again.
+    fn clear_output(&mut self, all: bool) {
+        let tab = &mut self.tabs[self.active];
+        let text = tab.editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let blocks = match all {
+            true => run::blocks(&lines),
+            false => match run::block_at(&lines, tab.editor.line_col().0) {
+                Some(block) => vec![block],
+                None => return self.message("There is no code block here"),
+            },
+        };
+        let rope = tab.editor.rope();
+        let end_of = |line: usize| folio_editor::line_end(rope, line);
+        // (From the end of the note back, so that the places of what is
+        // still to be taken out stay where they are.)
+        let mut written = Vec::new();
+        let mut cleared = 0;
+        for block in blocks.iter().rev() {
+            let opens = Some(folio_editor::line_start(rope, block.open));
+            let before = tab.shown.len();
+            tab.shown
+                .retain(|shown| tab.editor.resolve(&shown.anchor) != opens);
+            // (With the empty line between the block and what it printed,
+            // if there is one: it was only there to set them apart.)
+            if let Some((_, last)) = block.output {
+                written.push((end_of(block.close), end_of(last)));
+            }
+            if block.output.is_some() || tab.shown.len() != before {
+                cleared += 1;
+            }
+        }
+        for (start, end) in written {
+            tab.editor.replace_range(start, end, "");
+        }
+        tab.shown_version += 1;
+        self.after_editor(None);
+        self.message(match (all, cleared) {
+            (_, 0) => "There is no output to clear".to_owned(),
+            (false, _) => "Cleared this block's output".to_owned(),
+            (true, 1) => "Cleared the output of 1 block".to_owned(),
+            (true, blocks) => format!("Cleared the output of {blocks} blocks"),
+        });
     }
 
     /// Change whether the output of the block the cursor is in is kept in
@@ -1417,6 +1552,10 @@ impl Workspace {
             return;
         }
         self.completion = None;
+        // What is selected stays selected when it is what was pointed at:
+        // the menu has things to do to it.
+        let selected = self.tab().editor.selection();
+        let pos = pos.filter(|pos| !selected.is_some_and(|(from, to)| (from..to).contains(pos)));
         if let Some(pos) = pos {
             self.tab_mut().editor.set_cursor(pos);
             if self.settings.spelling
@@ -2070,20 +2209,14 @@ impl Workspace {
                 _ => talk.focused = false,
             },
             (Key::Enter, _) => self.say_to_agent(),
-            (Key::Backspace, _) | (Key::Char('h'), true) => {
-                talk.input.pop();
-            }
-            (Key::Char('u'), true) => talk.input.clear(),
             (Key::Char('w'), true) if talk.input.is_empty() => {
                 talk.hidden = true;
                 talk.focused = false;
             }
-            (Key::Char('w'), true) => {
-                let kept = folio_editor::before_last_word(&talk.input);
-                talk.input.truncate(kept);
+            // Anything else is for the line that is typed in.
+            _ => {
+                field::key(&mut talk.input, &mut talk.back, press);
             }
-            (Key::Char(c), false) if !press.alt => talk.input.push(c),
-            _ => {}
         }
         Flow::Continue
     }
@@ -2097,6 +2230,7 @@ impl Workspace {
             return;
         };
         let typed = std::mem::take(&mut talk.input);
+        talk.back = 0;
         let text = typed.trim();
         if text.is_empty() {
             return;
@@ -2234,6 +2368,13 @@ impl Workspace {
                 self.settings = now;
             }
             Err(e) => tracing::warn!("could not save settings: {e}"),
+        }
+        // And what is the user's own, where every vault has it from.
+        if let Some(folder) = &self.options.own {
+            match self.settings.save_own(folder, Some(&self.saved_own)) {
+                Ok(()) => self.saved_own = self.settings.clone(),
+                Err(e) => tracing::warn!("could not keep your own settings: {e}"),
+            }
         }
     }
 
@@ -2383,6 +2524,9 @@ impl Workspace {
         while let Ok((doc, backlinks, notes, folders)) = self.surroundings.1.try_recv() {
             if let Some(panel) = self.panel.as_mut() {
                 panel.fetching = false;
+                if std::mem::take(&mut panel.superseded) {
+                    continue;
+                }
                 if doc == current {
                     panel.backlinks = backlinks;
                     panel.notes = notes;
@@ -2463,8 +2607,13 @@ impl Workspace {
             }
         };
         // This one is left as it is, to be come back to; the other is now
-        // the latest.
-        self.remember_vault();
+        // the latest. (But not the folder that was made to begin in, if
+        // nothing was written in it: that was somewhere to stand while
+        // saying where the notes are, and is no vault of anyone's.)
+        match (self.at_untouched_starter(), &self.registry) {
+            (true, Some(registry)) => registry.forget(self.session.root()),
+            _ => self.remember_vault(),
+        }
         next.fonts = std::mem::take(&mut self.fonts);
         next.fullscreen = self.fullscreen;
         next.registry = self.registry.take();
@@ -2474,6 +2623,27 @@ impl Workspace {
         let left = std::mem::replace(self, next);
         left.shutdown();
         self.message(format!("Vault: {name}"));
+    }
+
+    /// Whether this vault is the folder that was made to begin in, the
+    /// first time, and nothing has been written in it: it has the one note
+    /// it opened with, and that note is as it began.
+    fn at_untouched_starter(&self) -> bool {
+        let Some(registry) = &self.registry else {
+            return false;
+        };
+        if !vaults::same(self.session.root(), &registry.starter()) {
+            return false;
+        }
+        let [tab] = &self.tabs[..] else {
+            return false;
+        };
+        let notes = self
+            .session
+            .overview()
+            .map_or(usize::MAX, |notes| notes.len());
+        let began = (self.template_for(&tab.path, None))();
+        notes <= 1 && tab.editor.text().trim() == began.trim()
     }
 
     /// Open the folder whose path was typed: one that is there, or a new
@@ -2669,6 +2839,8 @@ impl Workspace {
                 });
             }
             Command::ToggleBlockOutput => self.toggle_block_output(),
+            Command::ClearOutput => self.clear_output(false),
+            Command::ClearAllOutput => self.clear_output(true),
             Command::Problems => self.open_picker(PickerKind::Problems),
             Command::Trash => self.open_picker(PickerKind::Trash),
             Command::History => self.open_picker(PickerKind::History),
@@ -2841,6 +3013,7 @@ impl Workspace {
                 self.overlay = Overlay::Input(InputBox {
                     title: "Capture to inbox".to_owned(),
                     text: String::new(),
+                    back: 0,
                     purpose: Purpose::Capture,
                 });
             }
@@ -2849,6 +3022,7 @@ impl Workspace {
                 self.page_left = None;
                 self.open_picker(PickerKind::Manage);
             }
+            Command::AllLabels => self.open_labels(None),
             Command::NewNote => {
                 self.new_in = None;
                 self.open_picker(PickerKind::Presets);
@@ -2961,14 +3135,7 @@ impl Workspace {
         preset: Option<&str>,
     ) -> bool {
         // A bare name means a Markdown note.
-        let parsed = NotePath::parse(path).or_else(|e| {
-            if path.contains('.') {
-                Err(e)
-            } else {
-                NotePath::parse(&format!("{path}.md"))
-            }
-        });
-        let path = match parsed {
+        let path = match folders::note_path(path, "md") {
             Ok(path) => path.to_string(),
             Err(e) => {
                 self.message(e.to_string());
@@ -3190,6 +3357,27 @@ impl Workspace {
 
     // ---- the side panel --------------------------------------------------
 
+    /// A note has moved (or, with nowhere said, gone) under the side panel:
+    /// what the panel lists is put right at once, and fetched again to be
+    /// sure of. A row for a note that is not there is a way to make an
+    /// empty one by pointing at it.
+    fn panel_changed(&mut self, from: &str, to: Option<&str>) {
+        let Some(panel) = self.panel.as_mut() else {
+            return;
+        };
+        match to.and_then(|to| NotePath::parse(to).ok()) {
+            Some(to) => {
+                let moved = panel.notes.iter_mut();
+                for note in moved.filter(|note| note.path.as_str() == from) {
+                    note.path = to.clone();
+                }
+            }
+            None => panel.notes.retain(|note| note.path.as_str() != from),
+        }
+        panel.fetched_at = None;
+        panel.superseded = panel.fetching;
+    }
+
     /// Ask the daemon again for what the panel shows, if the panel is up and
     /// what it has is for another note or has gone stale.
     fn refresh_panel(&mut self) {
@@ -3280,6 +3468,13 @@ impl Workspace {
                         self.back_to_page();
                     }
                     Purpose::Vault { new } => self.open_typed_vault(&input.text, new),
+                    Purpose::RenameLabel { label } => {
+                        let to = crate::picker::label_name(&input.text);
+                        self.relabel(&label, Some(&to));
+                        // (Back at the list, on the label as it is now.)
+                        let now = if to.is_empty() { label } else { to };
+                        self.open_labels(Some(&now));
+                    }
                 }
             }
             // A folder's path is carried on as far as the folders there are
@@ -3287,18 +3482,13 @@ impl Workspace {
             (Key::Tab, _) if matches!(input.purpose, Purpose::Vault { .. }) => {
                 if let Some(more) = vaults::complete(&input.text) {
                     input.text = more;
+                    input.back = 0;
                 }
             }
-            (Key::Backspace, _) | (Key::Char('h'), true) => {
-                input.text.pop();
+            // Anything else is for the line that is typed in.
+            _ => {
+                field::key(&mut input.text, &mut input.back, press);
             }
-            (Key::Char('u'), true) => input.text.clear(),
-            (Key::Char('w'), true) => {
-                let kept = folio_editor::before_last_word(&input.text);
-                input.text.truncate(kept);
-            }
-            (Key::Char(c), false) if !press.alt => input.text.push(c),
-            _ => {}
         }
         Flow::Continue
     }
@@ -3340,6 +3530,10 @@ impl Workspace {
                     .collect()
             }
             PickerKind::Trash => match self.trash_items() {
+                Ok(items) => items,
+                Err(e) => return self.message(format!("{e:#}")),
+            },
+            PickerKind::VaultLabels => match self.vault_label_items() {
                 Ok(items) => items,
                 Err(e) => return self.message(format!("{e:#}")),
             },
@@ -3608,6 +3802,11 @@ impl Workspace {
         match (press.key, press.ctrl) {
             (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.leave_overlay(),
             (Key::Enter, _) => return self.accept_picker(),
+            // (Delete takes a character of what is typed while there is one
+            // after the cursor to take: at the end, it is for the row.)
+            (Key::Delete, _) if picker.back > 0 && !picker.query.is_empty() => {
+                changed = field::key(&mut picker.query, &mut picker.back, press) == Did::Changed;
+            }
             (Key::Delete, _) if picker.kind == PickerKind::Vaults => {
                 return self.press_button("forget");
             }
@@ -3621,21 +3820,8 @@ impl Workspace {
             (Key::Up, _) | (Key::Char('p' | 'k'), true) => picker.move_selection(-1),
             (Key::Tab, _) if press.shift => picker.move_selection(-1),
             (Key::Down | Key::Tab, _) | (Key::Char('n' | 'j'), true) => picker.move_selection(1),
-            (Key::Backspace, _) | (Key::Char('h'), true) => changed = picker.query.pop().is_some(),
-            (Key::Char('u'), true) => {
-                changed = !picker.query.is_empty();
-                picker.query.clear();
-            }
-            (Key::Char('w'), true) => {
-                let kept = folio_editor::before_last_word(&picker.query);
-                changed = kept != picker.query.len();
-                picker.query.truncate(kept);
-            }
-            (Key::Char(c), false) if !press.alt => {
-                picker.query.push(c);
-                changed = true;
-            }
-            _ => {}
+            // Anything else is for the line that is typed in.
+            _ => changed = field::key(&mut picker.query, &mut picker.back, press) == Did::Changed,
         }
         if changed {
             self.picker_changed();
@@ -3890,6 +4076,35 @@ impl Workspace {
             }
             Action::Back => self.back_to_page(),
             Action::OpenPicker(kind) => self.open_picker(kind),
+            Action::NotesLabelled(label) => self.find_by_label(&label),
+            Action::RenameLabel(label) => {
+                self.from_labels = true;
+                self.overlay = Overlay::Input(InputBox {
+                    title: format!("Rename #{label}"),
+                    text: label.clone(),
+                    back: 0,
+                    purpose: Purpose::RenameLabel { label },
+                });
+            }
+            Action::DeleteLabel { label, notes } => {
+                self.from_labels = true;
+                let ask = vec![
+                    Item::new(
+                        format!("Take #{label} off {}", counted(notes)),
+                        "the notes are kept",
+                        Action::ConfirmDeleteLabel(label),
+                    ),
+                    Item::new("Keep it", "", Action::Back),
+                ];
+                let mut confirm = Picker::new(PickerKind::Confirm, ask);
+                // The harmless answer is the one a stray Enter gives.
+                confirm.selected = 1;
+                self.overlay = Overlay::Picker(confirm);
+            }
+            Action::ConfirmDeleteLabel(label) => {
+                self.relabel(&label, None);
+                self.open_labels(None);
+            }
             Action::BrowseVault => {
                 // The dialog is the system's, and is waited for off to one
                 // side: the window goes on working meanwhile.
@@ -3936,6 +4151,7 @@ impl Workspace {
                 self.overlay = Overlay::Input(InputBox {
                     title: title.to_owned(),
                     text: from,
+                    back: 0,
                     purpose: Purpose::Vault { new },
                 });
             }
@@ -3946,6 +4162,7 @@ impl Workspace {
                 self.overlay = Overlay::Input(InputBox {
                     title: format!("New note ({preset})"),
                     text: within.map_or(String::new(), |folder| format!("{folder}/")),
+                    back: 0,
                     purpose: Purpose::NewNote { preset },
                 });
             }
@@ -3999,15 +4216,17 @@ impl Workspace {
                     folder => format!("{folder}/"),
                 };
                 self.overlay = Overlay::Input(InputBox {
-                    title: "Name the new folder".to_owned(),
+                    title: "New folder".to_owned(),
                     text: within,
+                    back: 0,
                     purpose: Purpose::NewFolder,
                 });
             }
             Action::RenameFolder { path } => {
                 self.overlay = Overlay::Input(InputBox {
-                    title: format!("Rename the folder {path}"),
+                    title: format!("Rename {path}/"),
                     text: path.clone(),
+                    back: 0,
                     purpose: Purpose::RenameFolder { path },
                 });
             }
@@ -4212,9 +4431,133 @@ impl Workspace {
     /// Back to the page of all notes, if that is where what was just done
     /// was asked for.
     fn back_to_page(&mut self) {
-        if self.from_page {
+        if self.from_labels {
+            self.open_labels(None);
+        } else if self.from_page {
             self.open_picker(PickerKind::Manage);
         }
+    }
+
+    // ---- the labels of a vault -----------------------------------------------
+
+    /// List every label in the vault; with the row of one of them chosen,
+    /// if it is said which.
+    fn open_labels(&mut self, chosen: Option<&str>) {
+        self.from_labels = false;
+        self.open_picker(PickerKind::VaultLabels);
+        if let (Some(chosen), Overlay::Picker(picker)) = (chosen, &mut self.overlay)
+            && picker.kind == PickerKind::VaultLabels
+        {
+            let row = |item: &Item| item.label.to_lowercase() == chosen.to_lowercase();
+            picker.selected = picker.items.iter().position(row).unwrap_or(0);
+        }
+    }
+
+    /// Every label in the vault, by name, each with how many notes have it
+    /// and what can be done to it. Labels that differ only in their
+    /// capitals are one label, called as it is written first.
+    fn vault_label_items(&self) -> anyhow::Result<Vec<Item>> {
+        let notes = self.session.overview()?;
+        let mut found: Vec<(String, usize)> = Vec::new();
+        for label in notes.iter().flat_map(|note| &note.labels) {
+            let known =
+                (found.iter_mut()).find(|(known, _)| known.to_lowercase() == label.to_lowercase());
+            match known {
+                Some((_, count)) => *count += 1,
+                None => found.push((label.clone(), 1)),
+            }
+        }
+        found.sort_by_key(|(label, _)| label.to_lowercase());
+        let row = |(label, notes): (String, usize)| {
+            let rename = Action::RenameLabel(label.clone());
+            let delete = Action::DeleteLabel {
+                label: label.clone(),
+                notes,
+            };
+            Item::new(label.clone(), counted(notes), Action::NotesLabelled(label))
+                .button("rename", rename)
+                .button("delete", delete)
+        };
+        Ok(found.into_iter().map(row).collect())
+    }
+
+    /// Give a label another name in every note that has it; or, with no
+    /// name to give it, take it off them all. Given the name of another
+    /// label, the two are one from then on.
+    fn relabel(&mut self, label: &str, to: Option<&str>) {
+        match to {
+            Some("") => return self.message("A label needs a name"),
+            Some(to) if to == label => return,
+            _ => {}
+        }
+        let notes = match self.session.overview() {
+            Ok(notes) => notes,
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        let has = |note: &&NoteSummary| {
+            let labels = note.labels.iter();
+            labels
+                .map(|one| one.to_lowercase())
+                .any(|one| one == label.to_lowercase())
+        };
+        let mut changed = 0;
+        for note in notes.iter().filter(has) {
+            let edits = |text: &str| folio_core::structure::relabel(text, label, to);
+            match self.edit_note(note.id, edits) {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    return self.message(format!("Could not change {}: {e:#}", note.path));
+                }
+            }
+        }
+        self.pump();
+        // (What the side panel lists of the notes is out of date.)
+        if let Some(panel) = self.panel.as_mut() {
+            panel.fetched_at = None;
+            panel.superseded = panel.fetching;
+        }
+        let notes = counted(changed);
+        self.message(match to {
+            Some(to) => format!("#{label} is #{to} in {notes}"),
+            None => format!("Took #{label} off {notes}"),
+        });
+    }
+
+    /// Make edits to a note, whether or not it is open here: each a range
+    /// of characters and what to put there, in the order to make them in.
+    /// A note that is open is changed through its editor, so that what is
+    /// on screen stays true and the change can be undone there. Returns
+    /// whether there was anything to change.
+    fn edit_note(
+        &mut self,
+        id: DocId,
+        edits: impl Fn(&str) -> Vec<(std::ops::Range<usize>, String)>,
+    ) -> anyhow::Result<bool> {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.note.id() == id) {
+            let edits = edits(&tab.editor.text());
+            for (range, with) in &edits {
+                tab.editor.replace_range(range.start, range.end, with);
+            }
+            for update in tab.editor.take_updates() {
+                tab.note.push_update(update);
+            }
+            if tab.editor.take_needs_sync() {
+                tab.note.request_sync();
+            }
+            return Ok(!edits.is_empty());
+        }
+        let note = self.session.open_id(id)?;
+        let mut editor = Editor::new(note.doc(), &self.options.actor, self.options.keymap);
+        let edits = edits(&editor.text());
+        for (range, with) in &edits {
+            editor.replace_range(range.start, range.end, with);
+        }
+        for update in editor.take_updates() {
+            note.push_update(update);
+        }
+        self.session.close(note);
+        Ok(!edits.is_empty())
     }
 
     /// Show the folder that the one being looked round is in.
@@ -4300,7 +4643,11 @@ impl Workspace {
                 1 => "1 deleted note, to bring back".to_owned(),
                 count => format!("{count} deleted notes, to bring back"),
             };
-            let trash = Item::new("Trash", holds, Action::OpenPicker(PickerKind::Trash));
+            let trash = Item::new(
+                "Deleted notes",
+                holds,
+                Action::OpenPicker(PickerKind::Trash),
+            );
             items.push(trash.when(When::Browsing));
         }
         if !here.is_empty() {
@@ -4882,20 +5229,31 @@ impl Workspace {
         if name.is_empty() {
             return self.message("A note needs a name");
         }
+        // A note of that name that is there already is the one shown, and
+        // not without a word: nothing new was made.
+        let there = folders::note_path(name, "md")
+            .ok()
+            .filter(|path| self.note_id(path.as_str()).is_ok());
         self.remember_here();
-        self.open_note_from(name, None, Some(preset));
+        if self.open_note_from(name, None, Some(preset))
+            && let Some(path) = there
+        {
+            self.message(format!("{path} was there already"));
+        }
     }
 
     /// Move a note to another path. The vault writes again the links that
     /// this would break: those to the note, and those in it.
     fn rename_note(&mut self, from: &str, to: &str) {
-        // A bare name means a Markdown note.
-        let to = if to.is_empty() || folders::name(to).contains('.') {
-            to.to_owned()
-        } else {
-            format!("{to}.md")
-        };
-        if to.is_empty() || to == from {
+        if to.is_empty() {
+            return;
+        }
+        // A bare name means a note of the kind it was. (What cannot be a
+        // note's path goes as typed, and the vault says why it cannot.)
+        let kind = from.rsplit_once('.').map_or("md", |(_, kind)| kind);
+        let to =
+            folders::note_path(to, kind).map_or_else(|_| to.to_owned(), |path| path.to_string());
+        if to == from {
             return;
         }
         let moved = self
@@ -4903,6 +5261,7 @@ impl Workspace {
             .and_then(|id| self.session.rename(id, &to));
         match moved {
             Ok(()) => {
+                self.panel_changed(from, Some(&to));
                 self.pump();
                 self.message(format!("Moved {from} to {to}"));
             }
@@ -4939,6 +5298,7 @@ impl Workspace {
         if let Some(panel) = self.panel.as_mut() {
             panel.folded = self.settings.folded.clone();
             panel.fetched_at = None;
+            panel.superseded = panel.fetching;
         }
         self.pump();
         let notes = match count {
@@ -4974,6 +5334,7 @@ impl Workspace {
         if let Some(panel) = self.panel.as_mut() {
             panel.folded = self.settings.folded.clone();
             panel.fetched_at = None;
+            panel.superseded = panel.fetching;
         }
         let notes = match inside.len() {
             0 => String::new(),
@@ -4994,6 +5355,7 @@ impl Workspace {
         if let Err(e) = deleted {
             return self.message(format!("Could not delete {path}: {e:#}"));
         }
+        self.panel_changed(path, None);
         // A tab cannot go on showing a note that is gone; and there is
         // always a tab, so the last one turns to the inbox. The vault is
         // asked for that, not the tabs: the tab there is may be the inbox
@@ -5030,7 +5392,7 @@ impl Workspace {
             self.active = self.active.min(self.tabs.len() - 1);
             self.completion = None;
         }
-        self.message(format!("Deleted {path} (kept in trash)"));
+        self.message(format!("Deleted {path} (kept in deleted notes)"));
     }
 
     /// Which note is at a path.
@@ -5040,6 +5402,14 @@ impl Workspace {
         found
             .map(|note| note.id)
             .ok_or_else(|| anyhow::anyhow!("there is no note at {path}"))
+    }
+}
+
+/// A number of notes, in words: "1 note", "3 notes".
+fn counted(notes: usize) -> String {
+    match notes {
+        1 => "1 note".to_owned(),
+        notes => format!("{notes} notes"),
     }
 }
 

@@ -163,6 +163,15 @@ const MAX_COLUMNS: f32 = 88.0;
 /// through; what is only shown cannot.)
 const SHOWN_ROWS: usize = 16;
 
+/// Where in the window what is typed goes, and how large it is set there.
+#[derive(Debug, Clone, Copy)]
+struct Typing {
+    x: f32,
+    y: f32,
+    tall: f32,
+    font_px: f32,
+}
+
 /// The first row to show of a list: where it was, moved just far enough for
 /// the row that is selected to be among the `most` rows shown, and never so
 /// far that there is room left empty below the last row.
@@ -761,6 +770,18 @@ pub struct Ui {
     page_scroll: f32,
     /// The first row shown of a list that is up.
     list_first: usize,
+    /// How wide characters that are not the note's typeface's own have
+    /// been found to be, as a part of the size they are set at; and the
+    /// typeface they were found so beside.
+    wides: HashMap<char, f32>,
+    wides_font: String,
+    /// What an input method is in the middle of composing: not typed yet,
+    /// and shown where it will be.
+    preedit: String,
+    /// Where in the window what is typed goes, as of the last layout.
+    typing_at: Option<Typing>,
+    ime_quads: Vec<Quad>,
+    ime_text: Vec<(Buffer, Placed)>,
     /// Where the pointer is, for showing what it is over.
     pointer: (f32, f32),
     /// The typeface the note is set in and the size of its text (before the
@@ -904,6 +925,12 @@ impl Ui {
             tabs_right: 0.0,
             page_scroll: 0.0,
             list_first: 0,
+            wides: HashMap::new(),
+            wides_font: String::new(),
+            preedit: String::new(),
+            typing_at: None,
+            ime_quads: Vec::new(),
+            ime_text: Vec::new(),
             pointer: (-1.0, -1.0),
             font: FONT_FAMILY.to_owned(),
             font_size: 15.0,
@@ -1115,10 +1142,60 @@ impl Ui {
 
     /// The picture of a piece, if it has been made.
     fn picture_of(&self, typeset: &Typeset) -> Option<Arc<Picture>> {
-        match self.renderer.piece(&self.piece(typeset), &self.look())? {
-            Outcome::Picture(picture) => Some(picture),
-            Outcome::Failed(_) => None,
+        let picture = match self.renderer.piece(&self.piece(typeset), &self.look())? {
+            Outcome::Picture(picture) => picture,
+            Outcome::Failed(_) => return None,
+        };
+        // Math that is wider than the text is asked for again, to fit: all
+        // of a long formula is shown, smaller, rather than as much of it as
+        // there is room for. (Until that has been made, the wide one is
+        // shown as far as it goes.)
+        let math = matches!(typeset, Typeset::Math(_) | Typeset::Display(_));
+        if math && picture.width as f32 > self.text_width {
+            let within = Piece::Within {
+                piece: Box::new(self.piece(typeset)),
+                widest_pt: self.widest_pt(),
+            };
+            if let Some(Outcome::Picture(fitted)) = self.renderer.piece(&within, &self.look()) {
+                return Some(fitted);
+            }
         }
+        Some(picture)
+    }
+
+    /// How wide a piece that is fitted to the text may be, in points: in
+    /// steps, so that a window being made wider or narrower does not ask
+    /// for every long formula again at each pixel of the way.
+    fn widest_pt(&self) -> u32 {
+        let points = self.text_width / self.look().pixels_per_pt();
+        (((points - 1.0) / 8.0).floor() * 8.0).max(16.0) as u32
+    }
+
+    /// How wide a character is as the note sets it, as a part of the size
+    /// it is set at. (A character the note's typeface has not got comes
+    /// from another, and is as wide as that one makes it.)
+    fn wide_of(&mut self, fonts: &mut FontSystem, c: char) -> f32 {
+        if self.wides_font != self.font {
+            self.wides.clear();
+            self.wides_font = self.font.clone();
+        }
+        if let Some(wide) = self.wides.get(&c) {
+            return *wide;
+        }
+        let family = self.font.clone();
+        let attrs = Attrs::new().family(Family::Name(&family));
+        let size = 64.0;
+        let metrics = Metrics::new(size, size * 2.0);
+        let mut probe = Buffer::new(fonts, metrics);
+        let line = styled_line(c.to_string(), &attrs, &[]);
+        set_body_lines(&mut probe, fonts, metrics, None, Wrap::None, vec![line]);
+        let rows = probe.line_layout(fonts, 0);
+        let wide = rows
+            .and_then(|rows| rows.first().map(|row| row.w))
+            .unwrap_or(0.0)
+            / size;
+        self.wides.insert(c, wide);
+        wide
     }
 
     /// How far body text reaches above and below its baseline. Measuring
@@ -1161,9 +1238,22 @@ impl Ui {
     }
 
     /// Scroll the side panel by lines of text.
-    pub fn scroll_side(&mut self, lines: isize) {
+    pub fn scroll_side(&mut self, lines: f32) {
         // Held within what there is at the next layout.
-        self.side_scroll = (self.side_scroll + lines as f32 * self.small_line_px()).max(0.0);
+        self.side_scroll = (self.side_scroll + lines * self.small_line_px()).max(0.0);
+    }
+
+    /// Say what an input method is composing, to be shown where it will go
+    /// when it is typed. Nothing, when it is composing nothing.
+    pub fn set_preedit(&mut self, text: &str) {
+        self.preedit = text.to_owned();
+    }
+
+    /// Where in the window what is typed goes, as of the last layout: how
+    /// far across, how far down, and how tall the line is there. It is
+    /// where an input method puts what it offers.
+    pub fn typing_at(&self) -> Option<(f32, f32, f32)> {
+        self.typing_at.map(|at| (at.x, at.y, at.tall))
     }
 
     /// Scroll a list that is up, or the settings, by rows.
@@ -1212,9 +1302,9 @@ impl Ui {
 
     /// Scroll the conversation by lines of text: back to what was said
     /// earlier, or on to the latest.
-    pub fn scroll_agent(&mut self, lines: isize) {
+    pub fn scroll_agent(&mut self, lines: f32) {
         // Held within what there is at the next layout.
-        let by = lines as f32 * self.small_line_px();
+        let by = lines * self.small_line_px();
         self.agent_scroll = (self.agent_scroll - by).max(0.0);
     }
 
@@ -1225,9 +1315,9 @@ impl Ui {
     }
 
     /// Scroll the preview by lines of text.
-    pub fn scroll_preview(&mut self, lines: isize) {
+    pub fn scroll_preview(&mut self, lines: f32) {
         // Clamped to the pages at the next layout.
-        self.preview_scroll = (self.preview_scroll + lines as f32 * self.line_px()).max(0.0);
+        self.preview_scroll = (self.preview_scroll + lines * self.line_px()).max(0.0);
     }
 
     /// Wait for everything asked of the renderer so far, for drawing a
@@ -1549,13 +1639,17 @@ impl Ui {
 
         // (While the keys are an agent's, the note has no cursor to show.)
         self.cursor_glyph = None;
+        self.typing_at = None;
         if let Some(caret) = caret
             && editor.prompt().is_none()
             && matches!(view.overlay, Overlay::None)
             && !view.agent.is_some_and(|talk| talk.focused)
         {
             let block = editor.mode() != Mode::Insert;
-            let width = match (block, caret.glyph_width) {
+            // Typing over what is there has a line under the character
+            // that the next one typed takes the place of, as in Neovim.
+            let under_line = editor.replacing();
+            let width = match (block || under_line, caret.glyph_width) {
                 (true, Some(width)) => width,
                 (true, None) => ADVANCE_EM * self.font_px(),
                 (false, _) => (2.0 * self.scale).round(),
@@ -1590,16 +1684,26 @@ impl Ui {
                     self.cursor_glyph = Some((buffer, at));
                 }
             }
+            let (down, tall) = match under_line {
+                true => (0.8, (caret.height * 0.1).max(2.0 * self.scale)),
+                false => (0.1, caret.height * 0.8),
+            };
             self.quads.push(Quad {
                 x: left + caret.x,
-                y: top + caret.top + caret.height * 0.1,
+                y: top + caret.top + caret.height * down,
                 w: width,
-                h: caret.height * 0.8,
+                h: tall.round(),
                 color: if block {
                     self.theme.cursor
                 } else {
                     self.theme.accent
                 },
+            });
+            self.typing_at = Some(Typing {
+                x: left + caret.x,
+                y: top + caret.top,
+                tall: caret.height,
+                font_px: self.font_px(),
             });
         }
 
@@ -1640,6 +1744,45 @@ impl Ui {
             Overlay::Input(input) => self.layout_input(fonts, input, pad),
             Overlay::Settings(page) => self.layout_settings(fonts, page, pad, status_height),
         }
+        self.layout_preedit(fonts);
+    }
+
+    /// What an input method is composing, where it will be typed: over
+    /// whatever is there, since it is not in the text yet.
+    fn layout_preedit(&mut self, fonts: &mut FontSystem) {
+        self.ime_quads.clear();
+        self.ime_text.clear();
+        let Some(at) = self.typing_at.filter(|_| !self.preedit.is_empty()) else {
+            return;
+        };
+        let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
+        let metrics = Metrics::new(at.font_px, at.tall);
+        let text = self.preedit.clone();
+        let spans = [(0..text.len(), self.theme.text)];
+        let mut buffer = Buffer::new(fonts, metrics);
+        let line = styled_line(text, &attrs, &spans);
+        set_lines(&mut buffer, fonts, metrics, None, Wrap::None, vec![line]);
+        let wide = buffer.layout_runs().next().map_or(0.0, |run| run.line_w);
+        // (All of it in the window, however near the edge it is typed.)
+        let x = at.x.min(self.width - wide).max(0.0).round();
+        let edge = (2.0 * self.scale).round();
+        self.ime_quads.push(Quad {
+            x: x - edge,
+            y: at.y,
+            w: wide + 2.0 * edge,
+            h: at.tall,
+            color: self.theme.panel_selected,
+        });
+        // A line under it marks it as not yet typed.
+        self.ime_quads.push(Quad {
+            x,
+            y: at.y + at.tall - edge,
+            w: wide,
+            h: self.scale.round().max(1.0),
+            color: self.theme.accent,
+        });
+        let clip = [0.0, 0.0, self.width, self.height];
+        self.ime_text.push((buffer, Placed { x, y: at.y, clip }));
     }
 
     /// Lay the note's text out from the line the view starts at.
@@ -2045,9 +2188,33 @@ impl Ui {
                 }
                 styles.add_span(span.range.clone(), &style);
             }
+            // In a table, a character that is counted as two columns wide is
+            // set at the size at which it is two columns wide. The
+            // characters of Chinese, Japanese and Korean, and the pictures
+            // that are characters, come from other typefaces, which make
+            // them as wide as they please: a row with any in it was out of
+            // line with the rows above and below.
+            let table = shown.kind == LineKind::Table;
+            if table {
+                let two = 2.0 * advance * font_px * scale;
+                let line_height = metrics.map_or(line_px, |metrics| metrics.line_height);
+                let doubles: Vec<(usize, char)> = (shown.text.char_indices())
+                    .filter(|(_, c)| markdown::columns_of(*c) == 2)
+                    .collect();
+                for (at, c) in doubles {
+                    let wide = self.wide_of(fonts, c);
+                    if wide <= 0.0 {
+                        continue;
+                    }
+                    let was = AttrsOwned::new(&styles.get_span(at));
+                    let fitted = Metrics::new(two / wide, line_height);
+                    styles.add_span(at..at + c.len_utf8(), &was.as_attrs().metrics(fitted));
+                }
+            }
             // The room left for a picture within the line is a whole number
             // of characters; narrow the last of them so that it is exactly
-            // as wide as the picture.
+            // as wide as the picture. (Not in a table, where the room is
+            // part of a column, and columns are whole characters wide.)
             //
             // The room is written as spaces, and a line may be broken at any
             // space: half a picture's room at the end of one row and half
@@ -2073,7 +2240,7 @@ impl Ui {
                         continue;
                     };
                     let rest = picture.width as f32 - (spaces as f32 - 1.0) * cell;
-                    if rest > 0.0 && rest < cell {
+                    if rest > 0.0 && rest < cell && !table {
                         let narrow =
                             Metrics::new((font_px * scale * rest / cell).max(0.5), line_height);
                         let last = unseen.clone().metrics(narrow);
@@ -3753,6 +3920,9 @@ impl Ui {
             (true, ..) => (" AGENT ", theme.accent),
             (_, Keymap::Plain, _) => ("", theme.mode_insert),
             (_, _, Mode::Normal) => (" NORMAL ", theme.mode_normal),
+            // (Typing over what is there is typing: the editor calls it
+            // Insert mode, and says by itself that it is this kind.)
+            (_, _, Mode::Insert) if editor.replacing() => (" REPLACE ", theme.mode_insert),
             (_, _, Mode::Insert) => (" INSERT ", theme.mode_insert),
             (_, _, Mode::Visual) => (" VISUAL ", theme.mode_visual),
             (_, _, Mode::VisualLine) => (" V-LINE ", theme.mode_visual),
@@ -4116,10 +4286,11 @@ impl Ui {
             },
         });
         if talk.focused && talk.asking.is_none() {
-            // A caret: after what is typed, or at the start of the hint.
-            let last = buffer.layout_runs().last();
-            let (x, y) = match (last, talk.input.is_empty()) {
-                (Some(run), false) => (run.line_w, run.line_top),
+            // A caret: where the cursor is in what is typed, or at the
+            // start of the hint.
+            let at = place_in(&buffer, "> ".len() + talk.caret());
+            let (x, y) = match (at, talk.input.is_empty()) {
+                (Some(at), false) => at,
                 _ => (2.0 * ADVANCE_EM * font_px, 0.0),
             };
             self.quads.push(Quad {
@@ -4128,6 +4299,12 @@ impl Ui {
                 w: (2.0 * scale).round(),
                 h: line_px * 0.8,
                 color: accent,
+            });
+            self.typing_at = Some(Typing {
+                x: text_left + x,
+                y: below + y,
+                tall: line_px,
+                font_px,
             });
         }
         self.agent_text.push((buffer, placed(below, whole)));
@@ -4782,7 +4959,7 @@ impl Ui {
         let frame = self.layout_box(
             fonts,
             "Settings".to_owned(),
-            Some(&page.query),
+            Some((&page.query, page.query.len())),
             room / box_row,
             pad,
         );
@@ -5089,7 +5266,7 @@ impl Ui {
         &mut self,
         fonts: &mut FontSystem,
         title: String,
-        typed: Option<&str>,
+        typed: Option<(&str, usize)>,
         body_rows: f32,
         pad: f32,
     ) -> BoxFrame {
@@ -5160,7 +5337,7 @@ impl Ui {
             },
         ));
 
-        let Some(typed) = typed else {
+        let Some((typed, cursor)) = typed else {
             return BoxFrame {
                 left,
                 width,
@@ -5198,16 +5375,34 @@ impl Ui {
             vec![styled_line(line, &attrs, &spans)],
         );
         let typed_width = query.layout_runs().next().map_or(0.0, |run| run.line_w);
-        // More than the box is wide goes out at its start: the end of what
-        // is typed, and the cursor after it, stay in the box.
+        // Where the cursor is: after what is typed, until it is moved back.
+        let lead = "> ".len();
+        let before = match cursor >= typed.len() {
+            true => typed_width,
+            false => span_extent(&query, 0..lead + cursor).map_or(0.0, |(x, w)| x + w),
+        };
+        // More than the box is wide goes out at its start, so that the end
+        // of what is typed stays in the box: but never so far that the
+        // cursor, and a character or two before it, go out with it.
         let caret = ADVANCE_EM * font_px;
-        let over = (text_left + typed_width + caret - clip[2]).max(0.0).round();
+        let room = clip[2] - text_left;
+        let to_end = (typed_width + caret - room).max(0.0);
+        let over = to_end.min((before - 2.0 * caret).max(0.0)).round();
         self.overlay_quads.push(Quad {
-            x: text_left + typed_width - over,
+            x: text_left + before - over,
             y: query_top + row * 0.19,
-            w: caret,
+            w: match cursor >= typed.len() {
+                true => caret,
+                false => (2.0 * self.scale).round(),
+            },
             h: row * 0.62,
             color: self.theme.cursor,
+        });
+        self.typing_at = Some(Typing {
+            x: text_left + before - over,
+            y: query_top,
+            tall: row,
+            font_px,
         });
         self.overlay_text.push((
             query,
@@ -5256,7 +5451,7 @@ impl Ui {
         let fits = ((foot - content_top) / box_row - extra).floor().max(1.0) as usize;
         let most = fits.min(PICKER_ROWS);
         let listed = picker.items.len().clamp(1, most);
-        let typed = (!asked).then_some(picker.query.as_str());
+        let typed = (!asked).then_some((picker.query.as_str(), picker.caret()));
         let frame = self.layout_box(fonts, title, typed, listed as f32 + extra, pad);
         let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
         let cell = ADVANCE_EM * self.small_px();
@@ -5465,9 +5660,14 @@ impl Ui {
 
     /// A single line to type into, such as a quick capture.
     fn layout_input(&mut self, fonts: &mut FontSystem, input: &InputBox, pad: f32) {
-        let frame = self.layout_box(fonts, input.title.clone(), Some(&input.text), 1.0, pad);
+        let typed = Some((input.text.as_str(), input.caret()));
+        let hint = input.hint().to_owned();
+        let rows = if hint.is_empty() { 0.0 } else { 1.0 };
+        let frame = self.layout_box(fonts, input.title.clone(), typed, rows, pad);
+        if hint.is_empty() {
+            return;
+        }
         let attrs = Attrs::new().family(Family::Name(FONT_FAMILY));
-        let hint = "Enter to save, Esc to cancel".to_owned();
         let spans = [(0..hint.len(), self.theme.dim)];
         let mut help = Buffer::new(fonts, frame.metrics);
         set_lines(
@@ -5622,6 +5822,14 @@ impl Ui {
                     rounds: &self.overlay_rounds,
                     images: &self.overlay_images,
                     texts: placed(&self.overlay_text),
+                },
+                // (What is being composed is over everything: it is where
+                // the typing is, whatever that is in.)
+                Layer {
+                    quads: &self.ime_quads,
+                    rounds: &[],
+                    images: &[],
+                    texts: placed(&self.ime_text),
                 },
             ],
         }
@@ -6079,6 +6287,20 @@ fn span_extent(buffer: &Buffer, bytes: Range<usize>) -> Option<(f32, f32)> {
         (l.min(g.x), r.max(g.x + g.w))
     });
     Some((left, right - left))
+}
+
+/// Where a place in a line that has been laid out is: how far across, and
+/// how far down the top of the row it is on. (The line may be on several
+/// rows; the end of it is the end of the last.)
+fn place_in(buffer: &Buffer, byte: usize) -> Option<(f32, f32)> {
+    let mut end = None;
+    for run in buffer.layout_runs() {
+        if let Some(glyph) = run.glyphs.iter().find(|glyph| glyph.start >= byte) {
+            return Some((glyph.x, run.line_top));
+        }
+        end = Some((run.line_w, run.line_top));
+    }
+    end
 }
 
 /// Byte offset of a character position in a string.
@@ -6675,7 +6897,7 @@ mod tests {
         );
 
         // The wheel moves the pages, within what there is of them.
-        ui.scroll_preview(-1000);
+        ui.scroll_preview(-1000.0);
         ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
         assert_eq!(ui.preview_scroll, 0.0);
 
@@ -6896,7 +7118,7 @@ mod tests {
         assert_eq!(ui.hit(4.0, ui.side_list_top + 4.0, &rope), None);
 
         // The wheel moves what is in it, as far as there is more to see.
-        ui.scroll_side(1000);
+        ui.scroll_side(1000.0);
         let mut again = View {
             panel: Some(&panel),
             outline: &outline,
@@ -6909,7 +7131,7 @@ mod tests {
             "it all fits, so there is nowhere to scroll to"
         );
         ui.resize(1000, 160, 1.0);
-        ui.scroll_side(3);
+        ui.scroll_side(3.0);
         let mut short = View {
             panel: Some(&panel),
             outline: &outline,
@@ -8217,6 +8439,156 @@ mod tests {
         assert_eq!(list_first(7, 2, 12, 5), 0);
         assert_eq!(list_first(7, 0, 12, 0), 0);
         assert_eq!(list_first(3, 0, 0, 9), 0);
+    }
+
+    #[test]
+    fn what_an_input_method_is_composing_is_shown_where_it_will_go() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("abc\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 620, 460, 1.0);
+        editor.feed("A");
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let (x, y, tall) = ui.typing_at().expect("somewhere that typing goes");
+        assert!(x > ui.body_left && tall > 0.0);
+        assert!(ui.ime_text.is_empty() && ui.ime_quads.is_empty());
+
+        // Composing: it is drawn at the cursor, over the note.
+        ui.set_preedit("\u{306b}\u{307b}\u{3093}");
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let (buffer, placed) = &ui.ime_text[0];
+        assert_eq!(buffer.lines[0].text(), "\u{306b}\u{307b}\u{3093}");
+        assert_eq!((placed.x, placed.y), (x.round(), y));
+        assert_eq!(ui.scene().layers.last().unwrap().texts.len(), 1);
+        // The note is as it was: nothing has been typed.
+        assert_eq!(editor.text(), "abc\n");
+
+        // Near the edge of the window, all of it is still in the window.
+        ui.typing_at = Some(Typing {
+            x: 615.0,
+            y,
+            tall,
+            font_px: ui.font_px(),
+        });
+        ui.layout_preedit(&mut fonts);
+        let (buffer, placed) = &ui.ime_text[0];
+        let wide = buffer.layout_runs().next().map_or(0.0, |run| run.line_w);
+        assert!(placed.x + wide <= 620.0 && placed.x >= 0.0, "{}", placed.x);
+
+        // Done composing, it is gone.
+        ui.set_preedit("");
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert!(ui.ime_text.is_empty() && ui.ime_quads.is_empty());
+        // In Normal mode there is still somewhere the cursor is.
+        editor.feed("<Esc>");
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert!(ui.typing_at().is_some());
+    }
+
+    #[test]
+    fn math_that_is_wider_than_the_text_is_set_smaller_to_fit() {
+        let mut fonts = fonts();
+        let terms: Vec<String> = (1..=24).map(|n| format!("x_{{{n}}}")).collect();
+        let long = terms.join(" + ");
+        let text = format!("top\n\n$$\n{long}\n$$\n\nand ${long}$ in a line.\n");
+        let mut editor = editor_with(&text);
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 520, 460, 1.0);
+        ui.layout_complete(&mut fonts, &mut view(&mut editor, &mut top, true));
+        // Both are there, and all of each is within the text.
+        assert_eq!(
+            ui.images.len(),
+            2,
+            "one that stands alone and one in a line"
+        );
+        for image in &ui.images {
+            let wide = image.picture.width as f32;
+            assert!(wide > ui.text_width * 0.8, "{wide} of {}", ui.text_width);
+            assert!(image.x >= ui.body_left - 1.0, "{}", image.x);
+            assert!(
+                image.x + wide <= ui.body_left + ui.text_width + 1.0,
+                "{} wide at {}, in text {} wide from {}",
+                wide,
+                image.x,
+                ui.text_width,
+                ui.body_left
+            );
+        }
+        // In a window with room for it, it is as large as any other math.
+        let mut roomy = window(&mut fonts, 2400, 460, 1.0);
+        let short = "top\n\n$$\nx_1 + x_2\n$$\n";
+        let mut editor = editor_with(short);
+        roomy.layout_complete(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let tall = roomy.images[0].picture.height;
+        assert!(ui.images.iter().all(|image| image.picture.height < tall));
+    }
+
+    #[test]
+    fn a_row_of_a_table_is_in_line_whatever_is_written_in_it() {
+        let mut fonts = fonts();
+        let text = "| Name | Word | Sum |\n|---|---|---|\n| plain | text | here |\n\
+                    | emoji \u{1f600} | \u{65e5}\u{672c}\u{8a9e} | $x^2$ |\n\nafter\n";
+        let mut editor = editor_with(text);
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 460, 1.0);
+        // (The cursor is under the table: every row of it is set out.)
+        editor.feed("G");
+        ui.layout_complete(&mut fonts, &mut view(&mut editor, &mut top, true));
+        // Where the bars between the columns are across each row, and
+        // where each row ends.
+        let bars = |ui: &Ui, row: usize| -> Vec<f32> {
+            let run = ui
+                .body
+                .layout_runs()
+                .find(|run| run.line_i == row)
+                .expect("a row");
+            let text = ui.body.lines[row].text();
+            let bar = |glyph: &&glyphon::LayoutGlyph| text[glyph.start..glyph.end] == *"\u{2502}";
+            let mut at: Vec<f32> = run.glyphs.iter().filter(bar).map(|glyph| glyph.x).collect();
+            at.push(run.line_w);
+            at
+        };
+        let (plain, mixed) = (bars(&ui, 2), bars(&ui, 3));
+        assert!(plain.len() >= 4, "{plain:?}");
+        assert_eq!(plain.len(), mixed.len(), "{plain:?} {mixed:?}");
+        for (one, other) in plain.iter().zip(&mixed) {
+            assert!((one - other).abs() < 0.75, "{plain:?} and {mixed:?}");
+        }
+    }
+
+    #[test]
+    fn typing_over_what_is_there_is_shown_as_that() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("abcdef\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 620, 460, 1.0);
+        let cursor = |ui: &Ui| {
+            let found = ui
+                .quads
+                .iter()
+                .rev()
+                .find(|quad| quad.color == ui.theme.accent);
+            found.copied().expect("a cursor")
+        };
+        // Typing in: a bar between two characters, the height of the line.
+        editor.feed("i");
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let bar = cursor(&ui);
+        assert!(bar.w <= 2.0 && bar.h > 10.0, "{bar:?}");
+        assert!(ui.status_left.lines[0].text().contains("INSERT"));
+        // Typing over: a line under the character that goes next, as wide
+        // as it; and the mode is said.
+        editor.feed("<Esc>R");
+        assert!(editor.replacing());
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        let line = cursor(&ui);
+        assert!(line.w > 5.0 && line.h <= 3.0, "{line:?}");
+        assert!(line.y > bar.y + bar.h * 0.5, "{line:?} under {bar:?}");
+        assert!(ui.status_left.lines[0].text().contains("REPLACE"));
+        editor.feed("XY<Esc>");
+        assert_eq!(editor.text(), "XYcdef\n");
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert!(ui.status_left.lines[0].text().contains("NORMAL"));
     }
 
     #[test]

@@ -63,10 +63,11 @@ impl Editor {
 
         let (range, replacement) = set_front_matter_labels(&text, &front);
         let (removed, added) = (range.end - range.start, replacement.chars().count());
-        let cursor = self.cursor;
+        let (cursor, edits) = (self.cursor, self.local_edits);
         self.undo_checkpoint();
         self.replace(range.start, range.end, &replacement);
         self.undo_checkpoint();
+        self.not_the_command(edits);
         self.cursor = if cursor >= range.end {
             cursor + added - removed
         } else if cursor > range.start {
@@ -109,10 +110,11 @@ impl Editor {
             if needs_break { self.eol } else { "" },
             self.eol
         );
-        let cursor = self.cursor;
+        let (cursor, edits) = (self.cursor, self.local_edits);
         self.undo_checkpoint();
         self.replace(len, len, &text);
         self.undo_checkpoint();
+        self.not_the_command(edits);
         self.cursor = cursor;
         self.clamp_cursor();
     }
@@ -155,6 +157,9 @@ impl Editor {
         self.cursor = moved(cursor);
         self.insert_start = self.insert_start.map(moved);
         self.auto_indent = false;
+        // (In Replace mode, what was typed over is no longer where
+        // Backspace would look for it.)
+        self.overtyped.clear();
         self.want_col = None;
         self.clamp_cursor();
     }
@@ -266,6 +271,7 @@ impl Editor {
         self.cursor = end.saturating_sub(back).max(start);
         self.insert_start = self.insert_start.map(|at| at.min(start));
         self.auto_indent = false;
+        self.overtyped.clear();
         self.want_col = None;
         self.clamp_cursor();
     }
@@ -286,6 +292,8 @@ impl Editor {
         if anchor == head {
             return self.set_cursor(head);
         }
+        // (Text that was being typed is an insert that ends here.)
+        self.break_insert(false);
         // A selection takes in the character under each end; a drag is
         // between characters. So the later end steps back one.
         (self.visual_start, self.cursor) = if head > anchor {
@@ -321,6 +329,7 @@ impl Editor {
             return;
         }
         self.set_cursor(pos);
+        self.break_insert(false);
         self.visual_start = self.cursor;
         self.mode = Mode::VisualLine;
     }

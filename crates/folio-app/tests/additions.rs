@@ -28,6 +28,7 @@ fn workspace(notes: &[(&str, &str)]) -> (TempDir, Workspace) {
         keymap: Keymap::Modal,
         waker: Arc::new(|| {}),
         clipboard: None,
+        own: None,
     };
     let workspace = Workspace::open(session, notes[0].0, options).unwrap();
     (dir, workspace)

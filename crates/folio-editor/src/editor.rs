@@ -8,6 +8,7 @@ use ropey::Rope;
 
 use crate::{
     key::{Key, KeyPress, parse_keys},
+    prompt::Substitution,
     search::Search,
     text::{
         first_difference, first_non_blank, last_char_start, line_count, line_end,
@@ -198,6 +199,23 @@ struct Step {
     /// Whether that change starts with a line break, which leaves the line
     /// it starts on as it was: the first line changed is the one below.
     at_break: bool,
+    /// Just past the last of the changes, in the text as it is now. From
+    /// `top` to here is all that the step has touched.
+    bottom: usize,
+    /// How long that stretch was before the step touched it.
+    was: usize,
+}
+
+impl Step {
+    /// Take the stretch from `start` to `end` into what the step has
+    /// touched; it comes to be `now` long.
+    fn take_in(&mut self, start: usize, end: usize, now: usize) {
+        let (top, bottom) = (self.top.min(start), self.bottom.max(end));
+        // What is taken in beside what was there already was as it is.
+        self.was += (self.top - top) + (bottom - self.bottom);
+        self.top = top;
+        self.bottom = bottom - (end - start) + now;
+    }
 }
 
 /// A finished [`Step`], kept in a form that other writers' edits do not put
@@ -206,12 +224,23 @@ struct Step {
 #[derive(Debug, Clone)]
 struct StepPlace {
     cursor: (usize, usize),
-    /// The character just before the earliest change; none at the very
-    /// start of the text.
+    /// Where the earliest change starts, which is where it still starts
+    /// when the step comes to be undone unless another writer has changed
+    /// the text since: `others` is how many times one had when the step was
+    /// made.
+    top: usize,
+    others: u64,
+    /// For then: the character just before the earliest change; none at
+    /// the very start of the text. (It is no use otherwise: a character
+    /// that a later step took out and undoing put back is a new one.)
     before_top: Option<Place>,
     /// The line the earliest change started on when the step was made.
     top_line: usize,
     at_break: bool,
+    /// How long the stretch the step touched is with the step undone, and
+    /// with it done.
+    undone: usize,
+    done: usize,
 }
 
 pub(crate) struct Prompt {
@@ -254,6 +283,8 @@ pub struct Editor {
     pub(crate) search: Option<Search>,
     /// Whether matches of the last search are highlighted (until `:noh`).
     pub(crate) highlight: bool,
+    /// The last `:s`, for `&`, `g&` and a `:s` that does not say what.
+    pub(crate) last_substitute: Option<Substitution>,
     pub(crate) last_find: Option<Find>,
     /// Marks stay attached to their text as it is edited, here or elsewhere.
     pub(crate) marks: HashMap<char, Anchor>,
@@ -266,6 +297,9 @@ pub struct Editor {
     pub(crate) revision: u64,
     /// Counts edits made here (not ones merged from elsewhere).
     pub(crate) local_edits: u64,
+    /// True while a key is being acted on: what changes then is changed by
+    /// a command of the user's, not by the host on their behalf.
+    by_key: bool,
     pub(crate) page_lines: usize,
     pub(crate) view_top: usize,
     /// How many lines the view shows, for `H`, `M` and `L`.
@@ -279,6 +313,21 @@ pub struct Editor {
     /// True while the line being typed has nothing on it but indentation
     /// the editor put there. Leaving the line like that takes it back.
     pub(crate) auto_indent: bool,
+    /// How many times what is typed in this insert is typed in all: the
+    /// count given to the command that started it (`3ix` is `xxx`).
+    pub(crate) insert_count: usize,
+    /// True if each of those times starts a line of its own, as after `o`
+    /// and `O`.
+    pub(crate) insert_opens: bool,
+    /// The keys typed in this insert so far, to be typed again for a count.
+    pub(crate) typed_in_insert: Vec<KeyPress>,
+    /// Replace mode: Insert mode in which what is typed goes over what is
+    /// there.
+    pub(crate) replacing: bool,
+    /// What has been typed over, for Backspace to put back: for each thing
+    /// typed, how many characters it came to and the text it took the
+    /// place of (nothing, at the end of a line).
+    pub(crate) overtyped: Vec<(usize, String)>,
     pub(crate) command_history: Vec<String>,
     pub(crate) search_history: Vec<String>,
 
@@ -298,6 +347,11 @@ pub struct Editor {
     // Where `u` and Ctrl-R leave the cursor: the undo step being made, and
     // those made and undone, in step with the replica's own two stacks.
     step: Option<Step>,
+    /// Where the next change is to be taken as made from, if not from where
+    /// the cursor is.
+    step_from: Option<(usize, usize)>,
+    /// How many times edits made elsewhere have been merged in.
+    remote_changes: u64,
     undo_steps: Vec<StepPlace>,
     redo_steps: Vec<StepPlace>,
 }
@@ -329,6 +383,7 @@ impl Editor {
             clipboard: None,
             search: None,
             highlight: false,
+            last_substitute: None,
             last_find: None,
             marks: HashMap::new(),
             jump_origin: None,
@@ -337,6 +392,7 @@ impl Editor {
             needs_sync: false,
             revision: 0,
             local_edits: 0,
+            by_key: false,
             page_lines: 20,
             view_top: 0,
             view_rows: 20,
@@ -344,6 +400,11 @@ impl Editor {
             insert_register: false,
             insert_start: None,
             auto_indent: false,
+            insert_count: 1,
+            insert_opens: false,
+            typed_in_insert: Vec::new(),
+            replacing: false,
+            overtyped: Vec::new(),
             command_history: Vec::new(),
             search_history: Vec::new(),
             recording: Vec::new(),
@@ -353,6 +414,8 @@ impl Editor {
             replaying: false,
             visual_command: None,
             step: None,
+            step_from: None,
+            remote_changes: 0,
             undo_steps: Vec::new(),
             redo_steps: Vec::new(),
         }
@@ -498,13 +561,73 @@ impl Editor {
         if self.is_visual() {
             self.leave_visual();
         }
+        // In Insert mode, what is typed next is typed here, and nothing of
+        // the place the cursor has left bears on it: what was typed there
+        // is an insert that is over, as it is when a key moves the cursor.
+        let moved = pos != self.cursor;
+        let pos = match moved && self.typing_an_insert() {
+            true => self.leave_typing_place(pos),
+            false => pos,
+        };
         self.cursor = pos;
         self.want_col = None;
-        // (In Insert mode, what is typed next is typed here: nothing of the
-        // place the cursor has left bears on it.)
         self.insert_start = None;
         self.auto_indent = false;
         self.clamp_cursor();
+        if moved {
+            self.break_insert(false);
+        }
+    }
+
+    /// True while keys typed go into the note as an insert that Escape will
+    /// end: Insert mode of the modal keymap, and not a change being typed
+    /// again by `.` or for a count.
+    fn typing_an_insert(&self) -> bool {
+        self.keymap == Keymap::Modal && self.mode == Mode::Insert && !self.replaying
+    }
+
+    /// The cursor is about to be taken from where text is being typed to
+    /// `pos`. The place is left as Escape would leave it: a last line that
+    /// was emptied is a line still, and indentation that nothing was typed
+    /// after is taken back if the cursor is leaving its line. Gives `pos` as
+    /// it is once that is done.
+    fn leave_typing_place(&mut self, pos: usize) -> usize {
+        self.keep_last_line();
+        let (at, length) = (self.cursor, self.rope.len_chars());
+        if line_of(&self.rope, pos) != self.line() {
+            self.take_back_indent();
+        }
+        let taken = length - self.rope.len_chars();
+        if pos >= at { pos - taken } else { pos }
+    }
+
+    /// The cursor has been moved while text was being typed, by a key that
+    /// moves it or by the host (a click, say). As in Vim, what was typed
+    /// before is an insert that ended there, as if with Escape: an undo
+    /// step of its own, and what `.` repeats until something else is
+    /// typed. What is typed next is a new insert, as if after `i`, and a
+    /// count the first had is not its count. `by_key` says that the key
+    /// that moved the cursor is the last one recorded.
+    pub(crate) fn break_insert(&mut self, by_key: bool) {
+        if !self.typing_an_insert() {
+            return;
+        }
+        if self.repeatable && self.local_edits != self.edits_at_command_start {
+            let mut keys = self.recording.clone();
+            if by_key {
+                keys.pop();
+            }
+            keys.push(KeyPress::plain(Key::Esc));
+            self.last_change = keys;
+        }
+        self.undo_checkpoint();
+        self.recording = parse_keys("i");
+        self.edits_at_command_start = self.local_edits;
+        self.repeatable = true;
+        self.insert_start = Some(self.cursor);
+        self.insert_count = 1;
+        self.typed_in_insert.clear();
+        self.overtyped.clear();
     }
 
     /// Go to a line and column, both zero-based, remembering where the
@@ -542,10 +665,21 @@ impl Editor {
             let col = *self
                 .want_col
                 .get_or_insert(self.cursor - line_start(&self.rope, line));
+            // (Text being typed is left as a click elsewhere leaves it.)
+            if self.typing_an_insert() {
+                self.leave_typing_place(line_start(&self.rope, target));
+            }
             let start = line_start(&self.rope, target);
             self.cursor = start.saturating_add(col).min(line_end(&self.rope, target));
             self.clamp_cursor();
+            self.break_insert(false);
         }
+    }
+
+    /// True in Replace mode, which [`Editor::mode`] reports as Insert mode:
+    /// what is typed goes over what is there instead of in front of it.
+    pub fn replacing(&self) -> bool {
+        self.mode == Mode::Insert && self.replacing
     }
 
     pub fn key(&mut self, press: KeyPress) -> Option<Request> {
@@ -568,7 +702,9 @@ impl Editor {
         }
 
         let edits = self.local_edits;
+        self.by_key = true;
         let request = self.dispatch(press);
+        self.by_key = false;
         self.clamp_cursor();
 
         if recorded
@@ -639,9 +775,15 @@ impl Editor {
         if self.mode != Mode::Insert {
             self.insert_start = None;
             self.auto_indent = false;
+            self.insert_count = 1;
+            self.replacing = false;
+            self.typed_in_insert.clear();
+            self.overtyped.clear();
         } else if !typing && self.keymap == Keymap::Modal {
             // Insert mode starts here.
             self.insert_start = Some(self.cursor);
+            self.typed_in_insert.clear();
+            self.overtyped.clear();
         }
         request
     }
@@ -660,6 +802,10 @@ impl Editor {
         } else if self.keymap == Keymap::Plain {
             self.plain_key(press)
         } else if self.mode == Mode::Insert {
+            // (Kept in case the insert has a count, to be typed again.)
+            if press.key != Key::Esc {
+                self.typed_in_insert.push(press);
+            }
             self.insert_key(press)
         } else {
             self.normal_key(press)
@@ -709,12 +855,21 @@ impl Editor {
         }
         self.insert_start = Some(self.cursor);
         self.auto_indent = false;
+        self.insert_count = 1;
+        self.replacing = false;
+        self.typed_in_insert.clear();
+        self.overtyped.clear();
     }
 
     /// Add to the command being recorded the keys that would have done what
     /// the host has just done in Insert mode on the user's behalf.
     pub(crate) fn record_keys(&mut self, keys: impl IntoIterator<Item = KeyPress>) {
         if self.keymap == Keymap::Modal && !self.replaying {
+            let keys: Vec<KeyPress> = keys.into_iter().collect();
+            // (They are part of what a count types again, too.)
+            if self.mode == Mode::Insert {
+                self.typed_in_insert.extend(&keys);
+            }
             self.recording.extend(keys);
         }
     }
@@ -722,10 +877,20 @@ impl Editor {
     /// Start a new undo step, unless a repeated change is being replayed (it
     /// is one step as a whole).
     pub(crate) fn undo_checkpoint(&mut self) {
+        // (Said of a change that was not made after all.)
+        self.step_from = None;
         if !self.replaying {
             self.close_step();
             self.doc.undo_checkpoint();
         }
+    }
+
+    /// The host has changed the text on its own account (a box ticked, a
+    /// label set) since there were `before` edits. If a command is being
+    /// typed meanwhile, that is no part of it: the command is a change for
+    /// `.` to repeat only if it changes something itself.
+    pub(crate) fn not_the_command(&mut self, before: u64) {
+        self.edits_at_command_start += self.local_edits - before;
     }
 
     /// Mark the command being typed as one `.` must not repeat.
@@ -750,7 +915,7 @@ impl Editor {
         } else if self.mode == Mode::Insert {
             // So that `.` repeats it along with what was typed.
             self.record_keys(typed(text));
-            self.type_text(text);
+            self.type_in(text);
         }
     }
 
@@ -785,6 +950,7 @@ impl Editor {
             }
         }
         self.rope = Rope::from_str(&self.doc.text());
+        self.remote_changes += 1;
         self.cursor = self.locate(&cursor);
         self.visual_start = self.locate(&visual_start);
         self.insert_start = insert_start.map(|place| self.locate(&place));
@@ -797,6 +963,8 @@ impl Editor {
         if let Some(top) = step_top {
             let top = self.locate(&top);
             if let Some(step) = self.step.as_mut() {
+                // (What it has touched goes along with where it starts.)
+                step.bottom = (step.bottom + top).saturating_sub(step.top).max(top);
                 step.top = top;
             }
         }
@@ -829,6 +997,27 @@ impl Editor {
         if start == end && text.is_empty() {
             return;
         }
+        let open_ended = !self.ends_with_break();
+        if !self.splice(start, end, text) {
+            return;
+        }
+        // A command has emptied the last line of a note that does not end
+        // with a line break, or has put a break at its very end. The line
+        // after that break is a line of the note, as it is in Vim, and here
+        // a line break ends the last line rather than starting another: so
+        // the empty line is given a break of its own, to be the line the
+        // cursor is on. (While typing, the cursor may be past the last
+        // break anyway, and what is typed there is the line.)
+        let by_command = self.by_key && self.keymap == Keymap::Modal && self.mode != Mode::Insert;
+        if by_command && open_ended && self.ends_with_break() {
+            let len = self.rope.len_chars();
+            self.splice(len, len, self.eol);
+        }
+    }
+
+    /// Change the replica and the mirror of its text. False if the replica
+    /// would not have it.
+    fn splice(&mut self, start: usize, end: usize, text: &str) -> bool {
         match self.doc.splice(&self.actor, start, end - start, text) {
             Ok(update) => {
                 if !update.is_empty() {
@@ -837,7 +1026,7 @@ impl Editor {
             }
             Err(e) => {
                 self.message = Some(format!("Edit failed: {e}"));
-                return;
+                return false;
             }
         }
         self.note_change(start, end, text);
@@ -845,6 +1034,13 @@ impl Editor {
         self.rope.insert(start, text);
         self.revision += 1;
         self.local_edits += 1;
+        true
+    }
+
+    /// True if the text ends with a line break.
+    pub(crate) fn ends_with_break(&self) -> bool {
+        let len = self.rope.len_chars();
+        len > 0 && self.rope.char(len - 1) == '\n'
     }
 
     /// Note, for the undo step being made, a change about to be applied.
@@ -853,18 +1049,50 @@ impl Editor {
         let at_break = if end > start {
             is_break(self.rope.char(start))
         } else {
-            text.starts_with(is_break)
+            // (Lines put in at the start of a line start on that line.)
+            text.starts_with(is_break) && start > line_start(&self.rope, line_of(&self.rope, start))
         };
+        let now = text.chars().count();
         match self.step.as_mut() {
-            Some(step) if start < step.top => (step.top, step.at_break) = (start, at_break),
-            Some(_) => {}
+            Some(step) => {
+                if start < step.top {
+                    step.at_break = at_break;
+                }
+                step.take_in(start, end, now);
+            }
             None => {
                 self.step = Some(Step {
-                    cursor: self.line_col(),
+                    cursor: self.step_from.unwrap_or(self.line_col()),
                     top: start,
                     at_break,
+                    bottom: start + now,
+                    was: end - start,
                 })
             }
+        }
+        self.step_from = None;
+    }
+
+    /// The change about to be made is to be undone to this line and column
+    /// rather than to where the cursor is: a column the line may not have
+    /// now, but may have when the change is done again.
+    pub(crate) fn undo_from(&mut self, line: usize, column: usize) {
+        self.step_from = Some((line, column));
+    }
+
+    /// A command that works on whole lines has changed what it had to of
+    /// them. To undo, all of them are its: the cursor comes back to where it
+    /// was among them, though the first of them was left as it was.
+    pub(crate) fn changed_lines(&mut self, first: usize, last: usize) {
+        let (start, end) = (
+            line_start(&self.rope, first),
+            line_end(&self.rope, last.max(first)),
+        );
+        if let Some(step) = self.step.as_mut() {
+            if start < step.top {
+                step.at_break = false;
+            }
+            step.take_in(start, end, end - start);
         }
     }
 
@@ -881,9 +1109,13 @@ impl Editor {
         let top = step.top.min(self.rope.len_chars());
         self.undo_steps.push(StepPlace {
             cursor: step.cursor,
+            top,
+            others: self.remote_changes,
             before_top: (top > 0).then(|| self.place(top - 1)),
             top_line: line_of(&self.rope, top),
             at_break: step.at_break,
+            undone: step.was,
+            done: step.bottom.saturating_sub(step.top),
         });
         // A new change is the end of what could be redone.
         self.redo_steps.clear();
@@ -898,9 +1130,10 @@ impl Editor {
         // `.` repeats changes, not the undoing of them.
         self.not_repeatable();
         self.close_step();
-        let mut landed = None;
-        let mut changed = false;
         for _ in 0..count {
+            // The column the cursor keeps to, while it is in the text it
+            // was put in.
+            let column = self.want_col.unwrap_or(self.line_col().1);
             let step = if redo {
                 self.doc.redo()
             } else {
@@ -923,8 +1156,14 @@ impl Editor {
             match step {
                 Ok(update) if !update.is_empty() => {
                     self.outbox.push(update);
-                    changed = true;
-                    landed = place;
+                    let before = self.reload();
+                    match place {
+                        Some(place) => self.go_to_step(&place, redo, column),
+                        None => {
+                            self.cursor = first_difference(&before, &self.rope);
+                            self.want_col = None;
+                        }
+                    }
                 }
                 Ok(_) => {
                     let edge = if redo { "newest" } else { "oldest" };
@@ -937,37 +1176,39 @@ impl Editor {
                 }
             }
         }
-        if changed {
-            let before = self.reload();
-            match landed {
-                Some(place) => self.go_to_step(&place),
-                None => {
-                    self.cursor = first_difference(&before, &self.rope);
-                    self.want_col = None;
-                }
-            }
-        }
     }
 
     /// Put the cursor where Vim leaves it after undoing or redoing a step:
-    /// where it was before the change, if that is on the first line the
-    /// change touched or the one above it (as it is after `o`); otherwise
-    /// on that first line, in the column the cursor is in.
-    fn go_to_step(&mut self, step: &StepPlace) {
+    /// where it was before the change, if that is among the lines the change
+    /// touched, or the line above them (as it is after `o`) or below them;
+    /// otherwise on the first of those lines, in `column`, which is the one
+    /// the cursor was keeping to.
+    fn go_to_step(&mut self, step: &StepPlace, redo: bool, column: usize) {
         let top = match &step.before_top {
+            _ if step.others == self.remote_changes => step.top.min(self.rope.len_chars()),
             Some(place) => self.locate(place) + 1,
             None => 0,
         };
         let top_line = line_of(&self.rope, top);
         let last = self.last_line();
-        let changed = (top_line + usize::from(step.at_break)).min(last);
+        let first = top_line + usize::from(step.at_break);
+        // How much of the text as it is now is the step's, and so how many
+        // lines after the first.
+        let length = if redo { step.done } else { step.undone };
+        let end = (top + length).min(self.rope.len_chars());
+        let after = match length {
+            0 => first,
+            _ => (line_of(&self.rope, end - 1) + 1).max(first),
+        };
         // Lines other writers have added or removed above it since.
         let was_on = (step.cursor.0 + top_line).saturating_sub(step.top_line);
-        if was_on == changed || was_on + 1 == changed {
-            self.go_to_column(was_on, step.cursor.1);
+        if was_on + 1 < first || was_on > after {
+            self.go_to_column(first, column);
+        } else if was_on > last {
+            // (Its line is gone, with the lines after it.)
+            self.go_to_column(last, column);
         } else {
-            let column = self.want_col.unwrap_or(self.line_col().1);
-            self.go_to_column(changed, column);
+            self.go_to_column(was_on, step.cursor.1);
         }
     }
 
@@ -1019,9 +1260,7 @@ impl Editor {
     /// conventional editor.
     pub(crate) fn last_line(&self) -> usize {
         let lines = line_count(&self.rope);
-        let len = self.rope.len_chars();
-        let ends_with_break = len > 0 && self.rope.char(len - 1) == '\n';
-        if self.keymap == Keymap::Modal && lines > 1 && ends_with_break {
+        if self.keymap == Keymap::Modal && lines > 1 && self.ends_with_break() {
             lines - 2
         } else {
             lines - 1

@@ -226,6 +226,52 @@ fn a_search_can_say_where_to_land() {
 }
 
 #[test]
+fn a_search_can_be_followed_by_another() {
+    // After `;` comes a search that starts where the one before it landed.
+    assert_eq!(run("x a b a b", "/a/;/b<CR>").1, 4);
+    assert_eq!(run("b1 a b2 b3", "/a/;?b<CR>").1, 0);
+    assert_eq!(run("b1 a b2 b3 a", "$?a?;/b<CR>").1, 5);
+    assert_eq!(run("foo bar foo bar", "/foo/e;/bar/e<CR>").1, 6);
+    assert_eq!(run("foo bar foo bar", "/bar/e;/foo<CR>").1, 8);
+    assert_eq!(run("x\na\nb\nc\nb", "/a/+1;/b<CR>").1, 8);
+    assert_eq!(run("x a b a b c", "/a/;/b/;/c<CR>").1, 10);
+    // `n` looks for the last of them, the way the first one went.
+    assert_eq!(run("x a b a b", "/a/;/b<CR>n").1, 8);
+    assert_eq!(run("b1 a b2 b3", "/a/;?b<CR>n").1, 5);
+    assert_eq!(run("b1 a b2 b3", "/a/;?b<CR>N").1, 8);
+    assert_eq!(run("b1 a b2 b3 a", "$?a?;/b<CR>n").1, 0);
+    assert_eq!(run("foo bar foo bar", "/foo/e;/bar/e<CR>n").1, 14);
+    assert_eq!(run("foo bar foo bar", "/bar/;/foo/e<CR>n").1, 2);
+    // It is one motion: an operator takes all the way, with the last
+    // character if any of the searches lands on the end of its match, and
+    // whole lines if the last one counts lines.
+    assert_eq!(run("x a b a b", "d/a/;/b<CR>"), s("b a b", 0));
+    assert_eq!(run("x a b a b", "d/a/;/b/e<CR>"), s(" a b", 0));
+    assert_eq!(run("x a b a b", "d/a/e;/b<CR>"), s(" a b", 0));
+    assert_eq!(run("x\na\nb\nc\nb", "d/a/;/b/+1<CR>"), s("b", 0));
+    assert_eq!(run("a x a x b", "v/a/;/x<CR>d"), s(" b", 0));
+    // A count is for each of them, and no pattern is the one before.
+    assert_eq!(run("x a b a b a b", "2/a/;/b<CR>").1, 12);
+    assert_eq!(run("x a b a b c", "/b<CR>0/a/;//<CR>").1, 6);
+    // The whole of it is what Up brings back.
+    assert_eq!(run("x a b a b c", "/a/;/b<CR>/<Up><CR>").1, 8);
+    // Only straight after the offset; elsewhere `;` is itself.
+    assert_eq!(run("x a b a b c", "/a/ ;/b<CR>").1, 2);
+    assert_eq!(run("x a;b a b c", "/a;b<CR>").1, 2);
+
+    // If one of them finds nothing, nothing moves and nothing is done.
+    let mut e = editor("x a b a b");
+    e.feed("/a/;/zzz<CR>");
+    assert_eq!(e.cursor(), 0);
+    assert_eq!(e.message(), Some("E486: Pattern not found: zzz"));
+    e.feed("d/zzz/;/b<CR>");
+    assert_eq!((e.text().as_str(), e.cursor()), ("x a b a b", 0));
+    e.feed("/a/;b<CR>");
+    assert_eq!(e.cursor(), 0);
+    assert_eq!(e.message(), Some("E386: Expected '?' or '/' after ';'"));
+}
+
+#[test]
 fn a_motion_to_the_start_of_a_line_leaves_the_line_break() {
     assert_eq!(run("foo bar\nbaz\n\nqux", "wd}"), s("foo \n\nqux", 3));
     assert_eq!(run("one two\nfoo", "wd/foo<CR>"), s("one \nfoo", 3));
@@ -289,6 +335,62 @@ fn indentation_nothing_was_typed_after_is_taken_back() {
     );
     // The new line is indented as far as the cursor was.
     assert_eq!(run("    foo", "lli<CR><Esc>"), s("  \n  foo", 4));
+}
+
+#[test]
+fn an_emptied_last_line_is_still_a_line() {
+    // (In a note that does not end with a line break. The empty line gets
+    // a break of its own, as an opened line does, and the cursor stays on
+    // it.)
+    assert_eq!(run("ab\ncd", "jD"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jd$"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "j0d$"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jdw"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jdiw"), s("ab\n\n", 3));
+    assert_eq!(run("ab\nc", "jx"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jvld"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jv$d"), s("ab\n\n", 3));
+    assert_eq!(run("ab\n    ", "j<<"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "j:s/cd//<CR>"), s("ab\n\n", 3));
+    // Left by way of Insert mode.
+    assert_eq!(run("ab\ncd", "jcc<Esc>"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jS<Esc>"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jC<Esc>"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jcw<Esc>"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jVc<Esc>"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd", "jcc<Up>x<Esc>"), s("xab\n\n", 0));
+    // Deleting the last line leaves the cursor on the line before it, which
+    // may be an empty one.
+    assert_eq!(run("ab\n\ncd", "Gdd"), s("ab\n\n", 3));
+    assert_eq!(run("ab\n\ncd\nef", "jj2dd"), s("ab\n\n", 3));
+    assert_eq!(run("ab\n\ncd", "GVd"), s("ab\n\n", 3));
+    assert_eq!(run("ab\n\ncd", ":3d<CR>"), s("ab\n\n", 3));
+    // A line break put at the very end starts an empty line.
+    assert_eq!(run("ab\ncd", "j$r<CR>"), s("ab\nc\n\n", 5));
+    assert_eq!(run("ab\ncd", "j:s/d/\\r/<CR>"), s("ab\nc\n\n", 5));
+    assert_eq!(run("ab\ncd", "yyjlvp"), s("ab\nc\nab\n\n", 5));
+    assert_eq!(run("ab", "yyddP"), s("ab\n\n", 0));
+    assert_eq!(run("a\nb", ":%s/.//<CR>"), s("\n\n", 1));
+    // It is done again, and undone, with the command it is part of.
+    assert_eq!(run("ab\ncd\nef", "GDk."), s("ab\n\n\n", 3));
+    assert_eq!(run("ab\ncd", "jDu"), s("ab\ncd", 3));
+    // A line left with something on it, or taken away whole, leaves the
+    // note ending as it did.
+    assert_eq!(run("ab\ncd", "jlD"), s("ab\nc", 3));
+    assert_eq!(run("ab\ncd", "jdd"), s("ab", 0));
+    assert_eq!(run("ab", "D"), s("", 0));
+    assert_eq!(run("ab\ncd\n", "jD"), s("ab\n\n", 3));
+    assert_eq!(run("ab\ncd\n", "jdd"), s("ab\n", 0));
+    // The end of the note is the end of its last line.
+    assert_eq!(run("ab\ncd\n", "i<C-End>x<Esc>"), s("ab\ncdx\n", 5));
+
+    // What the host writes into the note is left as it wrote it.
+    let mut e = editor("ab\ncd");
+    e.replace_range(3, 5, "");
+    assert_eq!(e.text(), "ab\n");
+    let mut e = editor("ab");
+    e.append_line("cd");
+    assert_eq!(e.text(), "ab\ncd\n");
 }
 
 #[test]
@@ -433,6 +535,154 @@ fn undo_puts_the_cursor_where_the_change_was_made() {
     assert_eq!(run("abc\nabc\nabc\nabc", "jjddggu").1, 8);
     // Redo leaves it where the change starts.
     assert_eq!(run("abc\ndef\nghi", "jlddggu<C-r>"), s("abc\nghi", 5));
+}
+
+#[test]
+fn undo_puts_the_cursor_where_it_was_among_the_lines_changed() {
+    // On its line and in its column, whichever of the lines it was on and
+    // whether or not that line was itself changed.
+    assert_eq!(run("abc\n  def\nghi", "jll>>ggu").1, 6);
+    assert_eq!(run("abc\n\n\n  def", "j3>>Gu").1, 4);
+    assert_eq!(run("abc\ndef\nghi", "lJGu").1, 1);
+    assert_eq!(run("abc\ndef\nghi", "lyyjpggu").1, 5);
+    assert_eq!(run("abc\ndef\nghi", "lyyjPGu").1, 5);
+    assert_eq!(run("abc", "$Xu").1, 1);
+    // A selection is worked on from its start.
+    assert_eq!(run("abc\ndef\nghi", "lvjJGu").1, 1);
+    assert_eq!(run("abc\ndef\nghi", "lVjJGu").1, 0);
+    assert_eq!(run("abc\ndef\nghi", "jlvkJGu").1, 1);
+    // `:s` and `:d` go to their lines before they change them.
+    assert_eq!(run("xa\nb\nxa\nxa", "Gl:%s/a/c/<CR>u").1, 0);
+    assert_eq!(run("b\nxa\nxa", "$:2,3s/a/c/<CR>ggu").1, 2);
+    assert_eq!(run("abc\ndef\nghi", "l:3d<CR>u").1, 9);
+    assert_eq!(run("abcdef\nab\nxyz", "$:2d<CR>u").1, 8);
+    // Several lines changed at once are taken away from the second of them
+    // (which is how Vim comes to leave the cursor there).
+    assert_eq!(run("abc\ndef\nghi", "l2ccx<Esc>u").1, 5);
+    assert_eq!(run("abc\ndef\nghi", "jlckx<Esc>u").1, 5);
+    assert_eq!(run("abc\ndef\nghi", "lVjcx<Esc>u").1, 4);
+    // Redo goes by the same rule, in the text as it is with the change
+    // made: where the cursor's line is gone it is the last line, in the
+    // column the cursor is keeping to.
+    assert_eq!(run("abc\ndef\nghi", "jldGu<C-r>"), s("abc", 1));
+    assert_eq!(
+        run("abc\ndef\nghi", "jl>>u<C-r>"),
+        s("abc\n    def\nghi", 5)
+    );
+    assert_eq!(run("abcdef\nab\nxyz", "j$dku<C-r>"), s("xyz", 2));
+    assert_eq!(
+        run("abcdef\nabcdefgh\nxyz", "j$Vk>u<C-r>"),
+        s("    abcdef\n    abcdefgh\nxyz", 6)
+    );
+    assert_eq!(run("abc\ndef\nghi", "l2ccx<Esc>u<C-r>"), s("x\nghi", 3));
+    assert_eq!(run("ab\ncdef\nghij", "j$2ccx<Esc>u<C-r>"), s("ab\nx", 3));
+    // Each step is found again though a later one took its text away and
+    // undoing that put it back.
+    assert_eq!(run("abc\ndef\nghi", "lxjdduu"), s("abc\ndef\nghi", 1));
+    assert_eq!(run("abc\ndef\nghi", "lxjdd2u"), s("abc\ndef\nghi", 1));
+    assert_eq!(run("abc\ndef\nghi", "lxjdd2u2<C-r>"), s("ac\nghi", 4));
+    assert_eq!(run("abc\n\nghi", "jix<Esc>kdd2u"), s("abc\n\nghi", 4));
+    assert_eq!(run("abc\ndef\nghi\njkl", "lxjddG$2u").1, 1);
+}
+
+#[test]
+fn the_column_kept_to() {
+    // `|` keeps to the column asked for, on a line that has not got it.
+    assert_eq!(run("abcdef\nab\nabcdef", "j5|j").1, 14);
+    assert_eq!(
+        run("abcdef\nab\nabcdef", "j9|kx"),
+        s("abcde\nab\nabcdef", 4)
+    );
+    assert_eq!(run("abcdef\nab\nabcdef", "j5|dd"), s("abcdef\nabcdef", 11));
+    // `r` and leaving a selection keep to the column the cursor is left in;
+    // a selection being made keeps to the one before.
+    assert_eq!(run("abcdefgh\ncd\nef gh ij kl", "8|jrxj").1, 13);
+    assert_eq!(run("abcdefgh\ncd\nef gh ij kl", "8|jv<Esc>j").1, 13);
+    assert_eq!(run("abcdefgh\ncd\nef gh ij kl", "8|jvj<Esc>").1, 19);
+    // Lines deleted by a command that is not of lines leave the cursor in
+    // the column kept to, as `dd` does; lines that a motion to the start of
+    // a line turns into, on the first non-blank.
+    assert_eq!(
+        run("abcdefgh\n\ncd\nef gh ij kl", "8|j2D"),
+        s("abcdefgh\nef gh ij kl", 16)
+    );
+    assert_eq!(
+        run("abcdefgh\n\ncd\nef gh ij kl", "8|jd2w"),
+        s("abcdefgh\nef gh ij kl", 16)
+    );
+    assert_eq!(
+        run("abcdefgh\n\ncd ef gh ij", "8|jdw"),
+        s("abcdefgh\ncd ef gh ij", 9)
+    );
+    assert_eq!(run("ab cd\n\nef gh ij\nkl", "$dap"), s("ef gh ij\nkl", 7));
+    assert_eq!(
+        run("ab cd\n\nef gh ij\nkl", "$>ap"),
+        s("    ab cd\n\nef gh ij\nkl", 8)
+    );
+    // `r` and Enter in a line's indentation: the new line is indented as
+    // far as the cursor was.
+    assert_eq!(run("  alpha beta", "r<CR>"), s("\nalpha beta", 1));
+    assert_eq!(run("  alpha beta", "lr<CR>"), s(" \n alpha beta", 2));
+    assert_eq!(run("    ab cd", "llr<CR>"), s("  \n  ab cd", 4));
+    // On the last line `J` does nothing; with a count of more than two it
+    // does nothing to the line and goes to its start.
+    assert_eq!(run("one\ntwo\nthree", "G$J").1, 12);
+    assert_eq!(run("one\ntwo\nthree", "G$3J").1, 8);
+}
+
+#[test]
+fn word_objects_go_on_over_the_ends_of_lines() {
+    // Around the last word of a line is the blanks before it.
+    assert_eq!(run("one two\nthree four", "wdaw"), s("one\nthree four", 2));
+    // With a count they go on to the lines below.
+    assert_eq!(run("one two\nthree four", "d3aw"), s("four", 0));
+    assert_eq!(run("one two\nthree four", "wd2aw"), s("one four", 4));
+    assert_eq!(run("one two\nthree four", "wd3aw"), s("one", 2));
+    assert_eq!(run("one two\nthree four", "d4iw"), s(" four", 0));
+    assert_eq!(run("one two\nthree four", "wc2aw!<Esc>"), s("one !four", 4));
+    assert_eq!(
+        run("one two\nthree four", "wy2awP"),
+        s("one two\nthree two\nthree four", 4)
+    );
+    // So does a selection, at whichever end the cursor is.
+    assert_eq!(run("one two\nthree four", "wv3awd"), s("one", 2));
+    assert_eq!(run("one two\nthree four", "wvawawd"), s("onefour", 3));
+    assert_eq!(run("one two\nthree four", "v5iwd"), s("four", 0));
+    assert_eq!(run("one two\nthree four", "jwvh3iwd"), s("oneour", 3));
+    // What is left of a line when its blanks are the last thing taken is
+    // left a line.
+    assert_eq!(
+        run("one two  \n  three four", "d2aw"),
+        s("\n  three four", 0)
+    );
+    assert_eq!(run("one two  \n  three four", "d3aw"), s(" four", 0));
+    assert_eq!(run("foo  \nbar", "d2iw"), s("\nbar", 0));
+    assert_eq!(run("foo  \nbar", "d3iw"), s("", 0));
+    // Blanks at the end of a line: inside is the blanks, around is the
+    // blanks and the word that starts the next line.
+    assert_eq!(run("foo  \nbar", "$diw"), s("foo\nbar", 2));
+    assert_eq!(run("foo  \nbar", "$yiw0P"), s("  foo  \nbar", 1));
+    assert_eq!(run("foo  \nbar", "$daw"), s("foo", 2));
+    assert_eq!(run("foo  \nbar", "$yaw0P"), s("  \nbarfoo  \nbar", 0));
+    assert_eq!(run("foo  \nbar", "$vawd"), s("foo", 2));
+    // An empty line: inside is nothing, around is the line and the word
+    // that starts the next one.
+    assert_eq!(run("ab\n\ncd", "jdiw"), s("ab\n\ncd", 3));
+    assert_eq!(run("ab\n\ncd", "jviwd"), s("ab\ncd", 3));
+    assert_eq!(run("ab\n\ncd", "jdaw"), s("ab", 0));
+    assert_eq!(run("ab\n\ncd", "jd2iw"), s("ab", 0));
+    assert_eq!(run("ab\n\ncd", "jyawggP"), s("\ncdab\n\ncd", 0));
+    assert_eq!(run("ab\n\ncd", "jvawd"), s("ab\n\n", 3));
+    assert_eq!(run("ab\n\ncd", "jcaw!<Esc>"), s("ab\n!", 3));
+    assert_eq!(run("a\n\n\nb", "jdaw"), s("a\nb", 2));
+    assert_eq!(run("a\n\n\nb", "jd2aw"), s("a", 0));
+    // Where the note ends before the count does, nothing is done, and the
+    // cursor is left where the note ended.
+    assert_eq!(run("one two", "wd2aw"), s("one two", 6));
+    assert_eq!(run("one two", "wd3iw"), s("one two", 6));
+    assert_eq!(run("ab  ", "$daw"), s("ab  ", 3));
+    assert_eq!(run("a\n\n\nb", "jd3iw"), s("a\n\n\nb", 4));
+    assert_eq!(run("one two", "wv2aw<Esc>gvd"), s("one ", 3));
 }
 
 #[test]
@@ -700,6 +950,330 @@ fn substituting() {
     assert_eq!(e.message(), Some("3 substitutions on 3 lines"));
     e.feed(":s/zzz/y/<CR>");
     assert_eq!(e.message(), Some("E486: Pattern not found: zzz"));
+}
+
+#[test]
+fn the_last_substitution_can_be_done_again() {
+    // `&` and `:s` by itself do it on the cursor's line, without its flags.
+    assert_eq!(run("a a\na a", ":s/a/b/<CR>j&"), s("b a\nb a", 4));
+    assert_eq!(run("a a\na a", ":s/a/b/g<CR>j&"), s("b b\nb a", 4));
+    assert_eq!(run("a a\na a", ":s/a/b/g<CR>j:s<CR>"), s("b b\nb a", 4));
+    assert_eq!(run("a a\na a", ":s/a/b/g<CR>j:&<CR>"), s("b b\nb a", 4));
+    // `:&&` keeps the flags, and `g&` does that on every line.
+    assert_eq!(run("a a\na a", ":s/a/b/g<CR>j:&&<CR>"), s("b b\nb b", 4));
+    assert_eq!(
+        run("a a\na a\na a", ":s/a/b/g<CR>jg&"),
+        s("b b\nb b\nb b", 8)
+    );
+    assert_eq!(run("a a\na a\na a", ":s/a/b/<CR>g&"), s("b b\nb a\nb a", 8));
+    assert_eq!(
+        run("a a\na a\na a", ":s/a/b/g<CR>:%&&<CR>"),
+        s("b b\nb b\nb b", 8)
+    );
+    // Flags may follow, with or without a space; `g` given twice is not
+    // given.
+    assert_eq!(run("a a\na a", ":s/a/b/<CR>j:s g<CR>"), s("b a\nb b", 4));
+    assert_eq!(run("a a\na a", ":s/a/b/<CR>j:sg<CR>"), s("b a\nb b", 4));
+    assert_eq!(run("a a\na a", ":s/a/b/<CR>j:&g<CR>"), s("b a\nb b", 4));
+    assert_eq!(run("a a\na a", ":s/a/b/g<CR>j:&&g<CR>"), s("b b\nb a", 4));
+    assert_eq!(
+        run("a a\na a", ":s/a/b/g<CR>j:s/a/c/&<CR>"),
+        s("b b\nc c", 4)
+    );
+    assert_eq!(run("a a", ":s/a/b/gg<CR>"), s("b a", 0));
+    // So may a count of lines, from the last line of the range.
+    assert_eq!(
+        run("a a\na a\na a", ":s/a/b/<CR>:s g 2<CR>"),
+        s("b b\nb b\na a", 4)
+    );
+    assert_eq!(
+        run("a a\na a\na a", ":s/a/b/<CR>:s2<CR>"),
+        s("b b\nb a\na a", 4)
+    );
+    assert_eq!(
+        run("a a\na a\na a", ":2s/a/b/g 5<CR>"),
+        s("a a\nb b\nb b", 8)
+    );
+    // A count before `&` or `:` is that many lines from this one, which
+    // there have to be.
+    assert_eq!(run("a a\na a\na a", ":s/a/b/<CR>2&"), s("b b\nb a\na a", 4));
+    assert_eq!(
+        run("a a\na a\na a", ":s/a/b/<CR>j3&"),
+        s("b a\na a\na a", 4)
+    );
+    assert_eq!(run("a a\na a\na a", "j2:s/a/b/<CR>"), s("a a\nb a\nb a", 8));
+    // After `$` the cursor is left at the end of the line.
+    assert_eq!(
+        run("a a\na a\na a", ":s/a/b/<CR>j$&"),
+        s("b a\nb a\na a", 6)
+    );
+    // `&` is of what was last substituted for; `g&`, `:~` and the flag `r`
+    // are of what was last looked for.
+    assert_eq!(
+        run("a a\na a\nc a", ":s/a/b/<CR>/c<CR>&"),
+        s("b a\na a\nc b", 8)
+    );
+    assert_eq!(
+        run("a a\nc a\nc a", ":s/a/b/<CR>/c<CR>g&"),
+        s("b a\nb a\nb a", 8)
+    );
+    assert_eq!(
+        run("a a\nc a\nc a", ":s/a/b/<CR>/c<CR>:~<CR>"),
+        s("b a\nb a\nc a", 4)
+    );
+    assert_eq!(
+        run("a a\nc a\nc a", ":s/a/b/<CR>/c<CR>:sr<CR>"),
+        s("b a\nb a\nc a", 4)
+    );
+    assert_eq!(
+        run("ab x ab x ab x", ":s/ab/cd/<CR>/x<CR>:s//ef/<CR>"),
+        s("cd ef ab x ab x", 0)
+    );
+    // `~` in a replacement is the replacement of the last time.
+    assert_eq!(
+        run("a a\na a", ":s/a/b/<CR>j:s/a/~c/<CR>"),
+        s("b a\nbc a", 4)
+    );
+    assert_eq!(
+        run("a a\na a", ":s/a/b/<CR>j:s/a/\\~c/<CR>"),
+        s("b a\n~c a", 4)
+    );
+    // `n` then looks for what was substituted for, the way the last search
+    // went and landing as it landed.
+    assert_eq!(
+        run("ab x ab x ab x", "$?x<CR>:s/ab/cd/<CR>4|n"),
+        s("cd x ab x ab x", 10)
+    );
+    assert_eq!(
+        run("ab xy ab xy ab xy", "/xy/e<CR>:s/ab/cd/<CR>0n"),
+        s("cd xy ab xy ab xy", 7)
+    );
+    // Counting is done again with `:&&`, and not with `&`.
+    assert_eq!(run("a a\na a", ":s/a/b/gn<CR>j:&&<CR>"), s("a a\na a", 4));
+    assert_eq!(run("a a\na a", ":s/a/b/gn<CR>j&"), s("a a\nb a", 4));
+    // It is undone as any change is.
+    assert_eq!(run("a a\na a", ":s/a/b/<CR>j&u"), s("b a\na a", 4));
+
+    // What cannot be done says why.
+    let mut e = editor("a a\na a");
+    e.feed("&");
+    assert_eq!(e.message(), Some("E35: No previous regular expression"));
+    e.feed(":s/a/b/x<CR>");
+    assert_eq!(e.message(), Some("E488: Trailing characters: x"));
+    e.feed(":s x<CR>");
+    assert_eq!(
+        e.message(),
+        Some("E146: Regular expressions can't be delimited by letters")
+    );
+    assert_eq!(e.text(), "a a\na a");
+    e.feed(":s/a/b/<CR>:s 0<CR>");
+    assert_eq!(e.message(), Some("E939: Positive count required"));
+    e.feed("j2&");
+    assert_eq!(e.message(), Some("E16: Invalid range"));
+    assert_eq!(e.text(), "b a\na a");
+    // `&` on a selection is not a command.
+    e.feed("Vk&<Esc>");
+    assert_eq!(e.text(), "b a\na a");
+}
+
+#[test]
+fn moving_the_cursor_while_typing_starts_another_insert() {
+    // What was typed before the cursor moved and what was typed after are
+    // two changes to undo, and `.` types the last of them again, as after
+    // `i`.
+    assert_eq!(run("abc", "liab<Left>c<Esc>"), s("aacbbc", 2));
+    assert_eq!(run("abc", "liab<Left>c<Esc>u"), s("aabbc", 2));
+    assert_eq!(run("abc", "liab<Left>c<Esc>uu"), s("abc", 1));
+    assert_eq!(run("abc", "liab<Left>c<Esc>$."), s("aacbbcc", 5));
+    assert_eq!(run("abc", "liab<Left>c<Right>d<Esc>uu"), s("aabbc", 2));
+    assert_eq!(run("abc\ndef", "Aab<Left>c<Esc>j."), s("abcacb\ndecf", 9));
+    assert_eq!(run("abc def", "cwab<Left>c<Esc>w."), s("acb cdef", 4));
+    // With nothing typed after, `.` is still the insert that the cursor
+    // was moved out of, as it was typed.
+    assert_eq!(run("abc", "liab<Left><Esc>$."), s("aabbabc", 5));
+    assert_eq!(run("abc def", "cwab<Left><Esc>w."), s("ab ab", 4));
+    // Any key that moves the cursor does it, if the cursor moves; Home and
+    // End do it wherever the cursor is. Keys that delete do not.
+    assert_eq!(run("abc\ndef", "Aab<Down>c<Esc>u"), s("abcab\ndef", 8));
+    assert_eq!(run("abc\ndef", "oab<Up>c<Esc>u"), s("abc\nab\ndef", 2));
+    assert_eq!(run("abc def", "Aab<Home>c<Esc>u"), s("abc defab", 0));
+    assert_eq!(run("abc def", "Aab<End>c<Esc>u"), s("abc defab", 8));
+    assert_eq!(run("abc def", "Aab<C-Left>c<Esc>u"), s("abc defab", 4));
+    assert_eq!(run("abc def", "Aab<Left><Right>c<Esc>u"), s("abc defab", 8));
+    assert_eq!(run("abc def", "Aab<Right>c<Esc>u"), s("abc def", 6));
+    assert_eq!(run("abc def", "Aab<BS>c<Esc>u"), s("abc def", 6));
+    assert_eq!(run("abc def", "Aab<Del>c<Esc>u"), s("abc def", 6));
+
+    // The window moving the cursor (a click) does the same.
+    let mut e = editor("abc def");
+    e.feed("iab");
+    e.set_cursor(8);
+    e.feed("xy<Esc>");
+    assert_eq!((e.text().as_str(), e.cursor()), ("ababc dexyf", 9));
+    e.feed("0.");
+    assert_eq!(e.text(), "xyababc dexyf");
+    e.feed("uu");
+    assert_eq!(e.text(), "ababc def");
+    e.feed("u");
+    assert_eq!(e.text(), "abc def");
+    // With nothing typed after the click, `.` is what was typed before it.
+    let mut e = editor("abc def");
+    e.feed("iab");
+    e.jump_to(0, 5);
+    e.feed("<Esc>.");
+    assert_eq!(e.text(), "abababc def");
+    // A click where the cursor is already is no move.
+    let mut e = editor("abc");
+    e.feed("iab");
+    e.set_cursor(2);
+    e.feed("cd<Esc>u");
+    assert_eq!(e.text(), "abc");
+    // A selection dragged out of Insert mode ends the insert too.
+    let mut e = editor("abc def");
+    e.feed("iab");
+    e.select(6, 9);
+    e.feed("<Esc>0.");
+    assert_eq!(e.text(), "abababc def");
+    e.feed("uu");
+    assert_eq!(e.text(), "abc def");
+    // What the cursor leaves is left as Escape leaves it: indentation
+    // nothing was typed after is taken back.
+    let mut e = editor("  ab\ncd");
+    e.feed("o");
+    e.set_cursor(8);
+    e.feed("x<Esc>");
+    assert_eq!(e.text(), "  ab\n\nxcd");
+    e.feed("u");
+    assert_eq!(e.text(), "  ab\n\ncd");
+    e.feed("u");
+    assert_eq!(e.text(), "  ab\ncd");
+    // A box ticked elsewhere meanwhile (the cursor is taken there and
+    // back) is no part of what was typed, nor a change for `.` to make.
+    let mut e = editor("- [ ] a\nb");
+    e.feed("jAxy");
+    let cursor = e.cursor();
+    e.set_cursor(0);
+    e.toggle_checkbox();
+    e.set_cursor(cursor);
+    e.feed("<Esc>.");
+    assert_eq!(e.text(), "- [x] a\nbxyxy");
+}
+
+#[test]
+fn a_count_on_an_insert_types_it_that_many_times() {
+    assert_eq!(run("abc", "l3ix<Esc>"), s("axxxbc", 3));
+    assert_eq!(run("abc", "l3ax<Esc>"), s("abxxxc", 4));
+    assert_eq!(run("abc", "l3Ax<Esc>"), s("abcxxx", 5));
+    assert_eq!(run("  abc", "$3Ix<Esc>"), s("  xxxabc", 4));
+    // After `o` and `O` each time is a line of its own.
+    assert_eq!(run("abc\ndef", "l3ox<Esc>"), s("abc\nx\nx\nx\ndef", 8));
+    assert_eq!(run("abc\ndef", "jl3Ox<Esc>"), s("abc\nx\nx\nx\ndef", 8));
+    assert_eq!(
+        run("  abc\ndef", "3ox<Esc>"),
+        s("  abc\n  x\n  x\n  x\ndef", 16)
+    );
+    assert_eq!(run("abc\ndef", "3o<Esc>"), s("abc\n\n\n\ndef", 6));
+    assert_eq!(run("abc\n", "2ox<Esc>"), s("abc\nx\nx\n", 6));
+    // What was typed is typed again as it was typed: line breaks, and the
+    // keys that delete.
+    assert_eq!(run("abc", "l2ia<CR>b<Esc>"), s("aa\nba\nbbc", 6));
+    assert_eq!(run("  abc", "$2ia<CR>b<Esc>"), s("  aba\n  ba\n  bc", 13));
+    assert_eq!(run("abc", "2ox<CR>y<Esc>"), s("abc\nx\ny\nx\ny", 10));
+    assert_eq!(run("abc", "l3iab<BS><Esc>"), s("aaaabc", 3));
+    assert_eq!(run("abc", "l2ifoo bar<C-w><Esc>"), s("afoo foo bc", 8));
+    assert_eq!(run("abc", "l3i<Esc>"), s("abc", 0));
+    // It is one change, which `.` makes again with its count, or with
+    // another that it has from then on.
+    assert_eq!(run("abc", "l3ix<Esc>u"), s("abc", 1));
+    assert_eq!(run("abc", "l3ix<Esc>."), s("axxxxxxbc", 5));
+    assert_eq!(run("abc", "l3ix<Esc>2.."), s("axxxxxxxbc", 5));
+    assert_eq!(run("abc", "lix<Esc>3.."), s("axxxxxxxbc", 5));
+    assert_eq!(run("abc", "l3ix<Esc>.u"), s("axxxbc", 3));
+    assert_eq!(
+        run("abc\ndef\nghi", "2ox<Esc>j3."),
+        s("abc\nx\nx\ndef\nx\nx\nx\nghi", 16)
+    );
+    assert_eq!(run("abc\ndef", "3Ax<Esc>j."), s("abcxxx\ndefxxx", 12));
+    // Moving the cursor while typing is the end of the count.
+    assert_eq!(run("abc", "l3ix<Left>y<Esc>"), s("ayxbc", 1));
+    assert_eq!(run("abc", "l3ixy<Left><Esc>"), s("axybc", 1));
+    assert_eq!(
+        run("abc\ndef", "3ix<Esc>jix<Left>y<Esc>."),
+        s("xxxabc\ndeyyxf", 9)
+    );
+    // What the window types for the user is typed again with the rest.
+    let mut e = editor("");
+    e.feed("2ihel");
+    e.put(0, "hello", 0);
+    e.feed(" <Esc>");
+    assert_eq!(e.text(), "hello hello ");
+    e.feed("u");
+    assert_eq!(e.text(), "");
+}
+
+#[test]
+fn replace_mode_types_over_what_is_there() {
+    assert_eq!(run("abcdef", "lRxy<Esc>"), s("axydef", 2));
+    // At the end of the line there is nothing to type over.
+    assert_eq!(run("abc", "lRwxyz<Esc>"), s("awxyz", 4));
+    assert_eq!(run("ab\ncd", "Rwxyz<Esc>"), s("wxyz\ncd", 3));
+    assert_eq!(run("a\n\nb", "jRxy<Esc>"), s("a\nxy\nb", 3));
+    // Backspace puts back what was typed over; before where the typing
+    // started it only goes back, to the end of the line above too.
+    assert_eq!(run("abcdef", "lRxy<BS><Esc>"), s("axcdef", 1));
+    assert_eq!(run("abcdef", "lRxy<BS><BS><BS>z<Esc>"), s("zbcdef", 0));
+    assert_eq!(run("abc", "lRwxyz<BS><BS><Esc>"), s("awx", 2));
+    assert_eq!(run("ab\ncd", "jR<BS>x<Esc>"), s("abx\ncd", 2));
+    assert_eq!(run("abcdef", "lRxy<Esc>R<BS>z<Esc>"), s("azydef", 1));
+    // So do Ctrl-W and Ctrl-U, as far as they go.
+    assert_eq!(run("abc def gh", "lRx y<C-w><Esc>"), s("ax  def gh", 2));
+    assert_eq!(
+        run("abc def gh", "lRx y<C-w><C-w><Esc>"),
+        s("abc def gh", 0)
+    );
+    assert_eq!(run("abcdef", "3lRxy<C-w><C-w>z<Esc>"), s("zbcdef", 0));
+    assert_eq!(run("abc def", "$Rxy<C-u>z<Esc>"), s("abc dez", 6));
+    // Enter puts a line break in and takes nothing out; Delete takes out.
+    assert_eq!(run("abcdef", "lRx<CR>y<Esc>"), s("ax\nydef", 3));
+    assert_eq!(run("  abcdef", "3lRx<CR>y<Esc>"), s("  ax\n  ydef", 7));
+    assert_eq!(run("abcdef", "lRx<CR>y<BS><BS><Esc>"), s("axcdef", 1));
+    assert_eq!(run("ab   cd", "lR<CR><BS><Esc>"), s("ab   cd", 0));
+    assert_eq!(run("abcdef", "lRx<Del>y<Esc>"), s("axyef", 2));
+    // What is put in from a register goes over as what is typed does.
+    assert_eq!(run("abcdefgh", "yllRx<C-r>\"y<Esc>"), s("axayefgh", 3));
+    // A count types it that many times; it is one change to undo, and `.`
+    // makes it again.
+    assert_eq!(run("abcdefgh", "l3Rxy<Esc>"), s("axyxyxyh", 6));
+    assert_eq!(run("abc", "l5Rx<Esc>"), s("axxxxx", 5));
+    assert_eq!(run("abcdefgh", "l2Rx<CR><Esc>"), s("ax\nx\ndefgh", 5));
+    assert_eq!(run("abcdefgh", "l3Rxy<Esc>u"), s("abcdefgh", 1));
+    assert_eq!(run("abcdefgh", "lRxy<Esc>ll."), s("axydxygh", 5));
+    assert_eq!(run("abcdefgh", "lRxy<Esc>ll3."), s("axydxyxyxy", 9));
+    assert_eq!(run("abc def", "Rxy<Esc>w."), s("xyc xyf", 5));
+    assert_eq!(run("abcdef", "R<Esc>"), s("abcdef", 0));
+    // Moving the cursor is the end of what Backspace puts back, and of the
+    // count; what is typed after it goes over still, but `.` puts it in,
+    // as it does in Vim.
+    assert_eq!(run("abcdef", "lRx<Left>y<Esc>"), s("aycdef", 1));
+    assert_eq!(run("abcdef", "lRx<Left>y<Esc>u"), s("axcdef", 1));
+    assert_eq!(run("abcdef", "lRxy<Left><BS>z<Esc>"), s("azydef", 1));
+    assert_eq!(run("abcdefgh", "l3Rx<Left>y<Esc>"), s("aycdefgh", 1));
+    assert_eq!(run("abcdef", "lRx<Left>y<Esc>$."), s("aycdeyf", 5));
+    assert_eq!(run("abcdef", "lRxy<Left><Esc>$."), s("axydexy", 6));
+    // On a selection `R` is still `S`.
+    assert_eq!(run("abcdefgh", "VRxy<Esc>"), s("xy", 1));
+
+    // It is Insert mode to the window, which can ask whether it replaces.
+    let mut e = editor("abc");
+    e.feed("R");
+    assert_eq!((e.mode(), e.replacing()), (Mode::Insert, true));
+    // Text that arrives whole goes over what is there too.
+    e.insert_text("xy");
+    assert_eq!(e.text(), "xyc");
+    e.feed("<BS><Esc>");
+    assert_eq!((e.text().as_str(), e.replacing()), ("xbc", false));
+    e.feed("i");
+    assert_eq!((e.mode(), e.replacing()), (Mode::Insert, false));
 }
 
 #[test]

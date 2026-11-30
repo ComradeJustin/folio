@@ -115,7 +115,8 @@ fn text_objects() {
     );
     assert_eq!(run("x = [1, 2]", "$di["), s("x = []", 5));
     assert_eq!(run("a\nb\n\nc\nd", "dap"), s("c\nd", 0));
-    assert_eq!(run("a\nb\n\nc\nd", "Gdip"), s("a\nb\n", 2));
+    // (The empty line before the paragraph is left, and the cursor on it.)
+    assert_eq!(run("a\nb\n\nc\nd", "Gdip"), s("a\nb\n\n", 4));
 }
 
 #[test]

@@ -17,6 +17,7 @@ pub mod attach;
 pub mod check;
 mod commands;
 pub mod extend;
+pub mod field;
 pub mod folders;
 pub mod highlight;
 pub mod markdown;

@@ -215,6 +215,7 @@ impl Editor {
     /// a checkbox gets one, and so does a plain line.
     pub fn toggle_checkbox(&mut self) {
         self.undo_checkpoint();
+        let edits = self.local_edits;
         let line = self.line();
         let text = line_string(&self.rope, line);
         let start = line_start(&self.rope, line);
@@ -244,6 +245,7 @@ impl Editor {
         }
         self.clamp_cursor();
         self.undo_checkpoint();
+        self.not_the_command(edits);
     }
 }
 

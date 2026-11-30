@@ -287,6 +287,49 @@ fn a_picture_in_the_vault_is_shown_at_its_own_size_or_smaller() {
 }
 
 #[test]
+fn a_piece_that_is_too_wide_is_drawn_smaller_to_fit() {
+    let long = "a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11} + a_{12}";
+    let formula = |display| Piece::Math {
+        source: long.to_owned(),
+        syntax: MathSyntax::Latex,
+        display,
+    };
+    let within = |piece: Piece, widest_pt| Piece::Within {
+        piece: Box::new(piece),
+        widest_pt,
+    };
+    for display in [true, false] {
+        let whole = engine().picture(&formula(display), &look()).unwrap();
+        // (Two pixels to the point: well over a hundred points wide.)
+        assert!(whole.width > 400, "{}", whole.width);
+        let fitted = engine()
+            .picture(&within(formula(display), 100), &look())
+            .unwrap();
+        assert!(
+            fitted.width <= 200 && fitted.width > 190,
+            "{}",
+            fitted.width
+        );
+        // All of it, smaller: as much less tall as it is less wide.
+        let (by_width, by_height) = (
+            fitted.width as f32 / whole.width as f32,
+            fitted.height as f32 / whole.height as f32,
+        );
+        assert!(
+            (by_width - by_height).abs() < 0.05,
+            "{by_width} {by_height}"
+        );
+        // Math in a line still says where its baseline is.
+        assert_eq!(fitted.baseline.is_some(), !display);
+        // With room enough, it is as it would have been.
+        let roomy = engine()
+            .picture(&within(formula(display), 2000), &look())
+            .unwrap();
+        assert_eq!((roomy.width, roomy.height), (whole.width, whole.height));
+    }
+}
+
+#[test]
 fn the_renderer_works_in_the_background_and_remembers() {
     let (woken, wakes) = std::sync::mpsc::channel();
     let renderer = Renderer::new(None, move || {

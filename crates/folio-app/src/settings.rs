@@ -3,6 +3,12 @@
 //! Settings belong to a vault and live in its sidecar, as `settings.json`.
 //! The file is small and plain enough to edit by hand; anything missing or
 //! unreadable in it falls back to the default.
+//!
+//! Some of them are not the vault's but the user's own ([`OWN`]): how the
+//! window looks, and what it does as one types. Those are one person's
+//! taste whichever notes are open, so they are kept as well in a file of
+//! the user's, beside the list of vaults, and what is there is what holds
+//! in every vault.
 
 use std::{
     collections::BTreeMap,
@@ -256,6 +262,109 @@ impl Settings {
     }
 }
 
+/// The settings that are the user's own, and not a vault's: how the window
+/// looks, and what it does as one types. (What new notes start from, what
+/// code is run with and whether what it prints is kept, a vault's commands,
+/// keys and agents are the vault's: they are about its notes.)
+///
+/// Whether code runs by itself when a note is opened is among them, and is
+/// more than that: it is never taken from a vault at all (see
+/// [`Settings::with_own`]).
+pub const OWN: &[&str] = &[
+    "run_on_open",
+    "theme",
+    "font",
+    "font_size",
+    "numbers",
+    "rendered",
+    "preview",
+    "panel",
+    "spelling",
+    "suggestions",
+    "autocorrect",
+    "checking",
+    "smooth_scroll",
+];
+
+impl Settings {
+    /// The file the user's own settings are kept in, in the folder that
+    /// the list of vaults is in.
+    fn own_file(folder: &Path) -> PathBuf {
+        folder.join("settings.json")
+    }
+
+    /// Whether the user's own settings have been kept yet.
+    pub fn has_own(folder: &Path) -> bool {
+        Self::own_file(folder).is_file()
+    }
+
+    /// These settings as the user has them: with what is the user's own as
+    /// it was last chosen, in whichever vault that was. Something there
+    /// that cannot be read is passed over, as it is in a vault's file.
+    ///
+    /// Whether code runs by itself when a note is opened is not a vault's
+    /// to say. A vault may have come from someone else, and would be saying
+    /// for the user that its code is to be run: so that is as the user last
+    /// chose it, and off until they have chosen.
+    pub fn with_own(mut self, folder: &Path) -> Settings {
+        use serde_json::Value;
+        self.run_on_open = false;
+        let read = std::fs::read_to_string(Self::own_file(folder)).ok();
+        let own = read.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let (Some(Value::Object(own)), Ok(Value::Object(mut listed))) =
+            (own, serde_json::to_value(&self))
+        else {
+            return self;
+        };
+        let whole = |listed: &serde_json::Map<String, Value>| {
+            serde_json::from_value::<Settings>(Value::Object(listed.clone()))
+        };
+        for name in OWN {
+            let Some(value) = own.get(*name) else {
+                continue;
+            };
+            let was = listed.insert((*name).to_owned(), value.clone());
+            if whole(&listed).is_err() {
+                listed.extend(was.map(|was| ((*name).to_owned(), was)));
+            }
+        }
+        let mut settings = whole(&listed).unwrap_or(self);
+        settings.font_size = settings.font_size.clamp(FONT_SIZES.0, FONT_SIZES.1);
+        settings
+    }
+
+    /// Keep what is the user's own of these settings: those of them that
+    /// have changed since `since`, and any that were not kept before. The
+    /// rest of the file is left as it is, since another window, on another
+    /// vault, may have changed it meanwhile.
+    pub fn save_own(&self, folder: &Path, since: Option<&Settings>) -> io::Result<()> {
+        use serde_json::Value;
+        let listed = |settings: &Settings| match serde_json::to_value(settings) {
+            Ok(Value::Object(listed)) => listed,
+            _ => serde_json::Map::new(),
+        };
+        let file = Self::own_file(folder);
+        let read = std::fs::read_to_string(&file).ok();
+        let mut kept = match read.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+            Some(Value::Object(kept)) => kept,
+            _ => serde_json::Map::new(),
+        };
+        let (ours, was) = (listed(self), since.map(listed));
+        for name in OWN {
+            let Some(value) = ours.get(*name) else {
+                continue;
+            };
+            let changed = was.as_ref().is_none_or(|was| was.get(*name) != Some(value));
+            if changed || !kept.contains_key(*name) {
+                kept.insert((*name).to_owned(), value.clone());
+            }
+        }
+        std::fs::create_dir_all(folder)?;
+        let text = serde_json::to_string_pretty(&Value::Object(kept)).map_err(io::Error::other)?;
+        std::fs::write(file, text + "\n")
+    }
+}
+
 /// What a settings file that could not be read in full is kept as.
 const UNREADABLE: &str = "settings.unreadable.json";
 
@@ -357,6 +466,92 @@ mod tests {
         std::fs::write(&file, r#"{"spelling": false, "font_size": 3}"#).unwrap();
         let (settings, said) = Settings::read(dir.path());
         assert_eq!((settings.font_size, said), (9, None));
+    }
+
+    #[test]
+    fn what_is_the_users_own_is_the_same_in_every_vault() {
+        let folder = tempfile::tempdir().unwrap();
+        let own = folder.path();
+        // Nothing kept yet: a vault's settings are as the vault has them.
+        assert!(!Settings::has_own(own));
+        let first = Settings {
+            theme: "nord".to_owned(),
+            font_size: 17,
+            spelling: false,
+            preset: "meeting".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(first.clone().with_own(own), first);
+        // Kept, they hold in a vault that has them otherwise; and what is
+        // the vault's stays the vault's.
+        first.save_own(own, None).unwrap();
+        assert!(Settings::has_own(own));
+        let second = Settings {
+            theme: "light".to_owned(),
+            keep_output: false,
+            ..Settings::default()
+        };
+        let there = second.clone().with_own(own);
+        assert_eq!(
+            (there.theme.as_str(), there.font_size, there.spelling),
+            ("nord", 17, false)
+        );
+        assert_eq!(
+            (there.preset.clone(), there.keep_output),
+            (second.preset.clone(), false)
+        );
+        let kept = std::fs::read_to_string(Settings::own_file(own)).unwrap();
+        assert!(
+            kept.contains("\"theme\"") && !kept.contains("preset"),
+            "{kept}"
+        );
+
+        // Only what has changed is written: another window's choice of
+        // something else, made meanwhile, is not written over.
+        let mut theirs = there.clone();
+        theirs.theme = "dracula".to_owned();
+        theirs.save_own(own, Some(&there)).unwrap();
+        let ours = Settings {
+            numbers: Numbers::Relative,
+            ..there.clone()
+        };
+        ours.save_own(own, Some(&there)).unwrap();
+        let now = Settings::default().with_own(own);
+        assert_eq!(
+            (now.theme.as_str(), now.numbers),
+            ("dracula", Numbers::Relative)
+        );
+
+        // Code runs by itself on opening a note only where the user has
+        // said so: never because a vault's own file does.
+        let theirs = Settings {
+            run_on_open: true,
+            ..Settings::default()
+        };
+        assert!(!theirs.clone().with_own(own).run_on_open);
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(
+            !theirs.clone().with_own(fresh.path()).run_on_open,
+            "nor the first time"
+        );
+        theirs.save_own(own, Some(&Settings::default())).unwrap();
+        assert!(
+            Settings::default().with_own(own).run_on_open,
+            "the user's choice"
+        );
+
+        // What cannot be read there is passed over, and the rest is used.
+        let written = r#"{"theme": "kanagawa", "numbers": "sideways", "font_size": 900,
+            "keys": {"x": "find-note"}}"#;
+        std::fs::write(Settings::own_file(own), written).unwrap();
+        let read = Settings::default().with_own(own);
+        assert_eq!(
+            (read.theme.as_str(), read.numbers, read.font_size),
+            ("kanagawa", Numbers::On, 40)
+        );
+        assert!(read.keys.is_empty(), "a key is a vault's to give");
+        std::fs::write(Settings::own_file(own), "not json").unwrap();
+        assert_eq!(Settings::default().with_own(own), Settings::default());
     }
 
     #[test]

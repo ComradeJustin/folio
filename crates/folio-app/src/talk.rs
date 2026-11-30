@@ -79,6 +79,8 @@ pub struct Talk {
     pub plan: Vec<(String, String)>,
     /// What is being typed to it.
     pub input: String,
+    /// How far back from the end of that the cursor is, in characters.
+    pub back: usize,
     /// Whether the keys go to that, rather than to the note.
     pub focused: bool,
     /// Put out of sight for now; the agent goes on with what it is doing.
@@ -102,6 +104,7 @@ impl Talk {
             entries: Vec::new(),
             plan: Vec::new(),
             input: String::new(),
+            back: 0,
             focused: true,
             hidden: false,
             status: Status::Starting,
@@ -110,6 +113,11 @@ impl Talk {
             link: Some(link),
             unsaid: Vec::new(),
         }
+    }
+
+    /// Where in what is being typed the cursor is, in bytes.
+    pub fn caret(&self) -> usize {
+        crate::field::caret(&self.input, self.back)
     }
 
     /// Say something that is neither side's: what folio has to say.

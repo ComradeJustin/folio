@@ -31,6 +31,7 @@ fn open(root: &Path, note: &str) -> Workspace {
         keymap: Keymap::Modal,
         waker: Arc::new(|| {}),
         clipboard: None,
+        own: None,
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -292,7 +293,7 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     assert_eq!(ws.menu_click(notes), Flow::Continue);
     let (title, entries) = shown(&ws);
     assert_eq!(title, "Note");
-    let trash = (entries.iter()).position(|(_, label)| label == "Trash");
+    let trash = (entries.iter()).position(|(_, label)| label == "Deleted notes");
     ws.menu_click(trash.unwrap());
     assert_eq!(kind(&ws), Some(PickerKind::Trash));
     ws.feed("<Esc>");
@@ -434,6 +435,35 @@ fn labels_in_a_notes_header_are_offered_as_they_are_typed() {
     assert_eq!(offered(&mut ws), ["#plan"]);
     ws.feed("<Esc>ggotitle: pr");
     assert!(offered(&mut ws).is_empty());
+    ws.shutdown();
+}
+
+#[test]
+fn the_folder_to_begin_in_is_not_kept_once_somewhere_else_is_chosen() {
+    let dir = TempDir::new().unwrap();
+    let registry = Registry::at(dir.path().join("config/vaults.json"));
+    let mine = dir.path().join("Mine");
+    vault(&mine, &[("a.md", "# A\n")]);
+
+    // The first time, there is nowhere to open but a folder made for it.
+    let starter = vaults::prepare(&registry.starter()).unwrap();
+    let note = "inbox.md";
+    let mut ws = open(&starter, note);
+    ws.set_registry(Some(registry.clone()));
+    assert_eq!(known(&registry), ["notes"]);
+    // Then it is said where the notes are. That is the vault; and the
+    // folder to begin in, with nothing written in it, is not listed.
+    ws.open_vault(&mine);
+    assert!(vaults::same(ws.session().root(), &mine));
+    assert_eq!(known(&registry), ["Mine"]);
+    ws.shutdown();
+
+    // Written in, it is a vault like any other, and is kept.
+    let mut ws = open(&starter, note);
+    ws.set_registry(Some(registry.clone()));
+    ws.feed("<Esc>Goa thought<Esc>");
+    ws.open_vault(&mine);
+    assert_eq!(known(&registry), ["Mine", "notes"]);
     ws.shutdown();
 }
 

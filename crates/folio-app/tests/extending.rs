@@ -39,6 +39,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         keymap: Keymap::Modal,
         waker: Arc::new(|| {}),
         clipboard: None,
+        own: None,
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -250,7 +251,7 @@ fn keys_do_what_the_vault_says() {
         .map(|entry| (entry.key.as_str(), entry.label.as_str()))
         .collect();
     assert!(shown.contains(&("x", "Find note")));
-    assert!(shown.contains(&("T", "Note: trash")));
+    assert!(shown.contains(&("T", "Note: deleted notes")));
     assert!(!shown.iter().any(|(_, label)| *label == "Tick checkbox"));
     assert!(
         !shown.iter().any(|(key, _)| *key == "y"),

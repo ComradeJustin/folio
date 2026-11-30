@@ -16,6 +16,9 @@ pub enum PickerKind {
     Search,
     Outline,
     Labels,
+    /// Every label in the vault, to see what has it, to give it another
+    /// name, or to take it off everything.
+    VaultLabels,
     Backlinks,
     Commands,
     /// Other spellings of a word.
@@ -98,6 +101,18 @@ pub(crate) enum Action {
     LabelNote {
         path: String,
     },
+    /// List the notes that have a label.
+    NotesLabelled(String),
+    /// Ask what a label should be called, in every note that has it.
+    RenameLabel(String),
+    /// Ask whether a label should really be taken off every note that has
+    /// it: this many of them.
+    DeleteLabel {
+        label: String,
+        notes: usize,
+    },
+    /// Take it off them.
+    ConfirmDeleteLabel(String),
     /// Leave things as they are, and go back to where this was asked from.
     Back,
     /// Ask whether a note should really be deleted.
@@ -236,13 +251,16 @@ impl Item {
                 PickerKind::Fonts => Icon::Font,
                 PickerKind::Presets => Icon::Note,
                 PickerKind::Trash => Icon::Trash,
+                PickerKind::VaultLabels => Icon::Tag,
                 PickerKind::Manage => Icon::Folder,
                 _ => Icon::List,
             },
             Action::EditPreset(_) | Action::SetPreset(_) => Icon::Note,
             Action::RenameNote { .. } => Icon::Rename,
             Action::MoveNote { .. } => Icon::Move,
-            Action::LabelNote { .. } => Icon::Tag,
+            Action::LabelNote { .. } | Action::NotesLabelled(_) => Icon::Tag,
+            Action::RenameLabel(_) => Icon::Rename,
+            Action::DeleteLabel { .. } | Action::ConfirmDeleteLabel(_) => Icon::Trash,
             Action::Back => Icon::Back,
             Action::DeleteNote { .. }
             | Action::ConfirmDelete { .. }
@@ -281,6 +299,9 @@ impl Item {
 pub struct Picker {
     pub kind: PickerKind,
     pub query: String,
+    /// How far back from the end of what is typed the cursor is, in
+    /// characters.
+    pub back: usize,
     /// What is listed now, best match first.
     pub items: Vec<Item>,
     pub selected: usize,
@@ -302,6 +323,7 @@ impl Picker {
         let mut picker = Picker {
             kind,
             query: String::new(),
+            back: 0,
             items: Vec::new(),
             selected: 0,
             loading: false,
@@ -314,23 +336,31 @@ impl Picker {
         picker
     }
 
+    /// Where in what is typed the cursor is, in bytes.
+    pub fn caret(&self) -> usize {
+        crate::field::caret(&self.query, self.back)
+    }
+
     pub fn title(&self) -> &'static str {
         match self.kind {
-            PickerKind::Notes => "Notes",
-            PickerKind::Search => "Search in notes",
+            // (A list is called what the command that brings it up is
+            // called: one name for one thing.)
+            PickerKind::Notes => "Find note",
+            PickerKind::Search => "Search notes",
             PickerKind::Outline => "Headings",
             PickerKind::Labels => "Labels on this note",
-            PickerKind::Backlinks => "Links to this note",
+            PickerKind::VaultLabels => "Labels",
+            PickerKind::Backlinks => "Backlinks",
             PickerKind::Commands => "Commands",
             PickerKind::Spelling => "Spelling",
-            PickerKind::Reference => "How to write it",
-            PickerKind::Manage => "All notes",
-            PickerKind::Presets => "A new note, starting from",
+            PickerKind::Reference => "Writing reference",
+            PickerKind::Manage => "Notes and folders",
+            PickerKind::Presets => "New note",
             PickerKind::DefaultPreset => "New notes start from",
             PickerKind::Fonts => "Font",
             PickerKind::Confirm => "Are you sure?",
             PickerKind::Folders => "Move to",
-            PickerKind::Problems => "Problems in this note",
+            PickerKind::Problems => "Problems",
             PickerKind::Trash => "Deleted notes",
             PickerKind::Agents => "Agent",
             PickerKind::Themes => "Theme",
@@ -391,6 +421,7 @@ impl Picker {
             PickerKind::Manage => "",
             PickerKind::Presets => "Ctrl-E edit",
             PickerKind::History => "Enter restore",
+            PickerKind::VaultLabels if can("rename") => "Ctrl-R rename   Del delete",
             PickerKind::Vaults if can("forget") => "Del forget",
             PickerKind::Vaults => "",
             PickerKind::Confirm => "y yes   n no",
@@ -406,6 +437,7 @@ impl Picker {
             (PickerKind::Labels, _, 0) => "Type a name to make one",
             (PickerKind::Problems, _, 0) => "Nothing was found wrong",
             (PickerKind::Trash, _, 0) => "Nothing has been deleted",
+            (PickerKind::VaultLabels, _, 0) => "No note has a label",
             _ => "No matches",
         }
     }
@@ -478,11 +510,10 @@ impl Picker {
             match self.kind {
                 // (Not when looking notes up by `#label`.)
                 PickerKind::Notes if !query.starts_with('#') => {
-                    let path = if query.contains('.') {
-                        query.to_owned()
-                    } else {
-                        format!("{query}.md")
-                    };
+                    // (What cannot be a note's path is offered as typed,
+                    // and making it says why it cannot.)
+                    let path = crate::folders::note_path(query, "md")
+                        .map_or_else(|_| query.to_owned(), |path| path.to_string());
                     if !self
                         .source
                         .iter()
@@ -606,7 +637,7 @@ mod tests {
         let rows = vec![
             Item::new("New note", "", Action::NewNoteHere),
             Item::new("New folder", "", Action::NewFolder),
-            Item::new("Trash", "", Action::OpenPicker(PickerKind::Trash)),
+            Item::new("Deleted notes", "", Action::OpenPicker(PickerKind::Trash)),
             Item::new("..", "", Action::Browse(String::new())),
             Item::new("work/", "", Action::Browse("work".to_owned())),
             Item::new("a.md", "", open("a.md")),
