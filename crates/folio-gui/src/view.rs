@@ -31,6 +31,8 @@ use glyphon::{
 
 use crate::scene::{Image, Layer, Quad, Rgba, Scene, TextBlock};
 
+mod terminal;
+
 /// The bundled monospace face, in every weight and in italic. Characters it
 /// lacks are filled in from system fonts.
 pub const FONT_FAMILY: &str = betamax_fonts::JETBRAINS_MONO_FAMILY;
@@ -479,6 +481,8 @@ pub enum Target {
     Agent,
     /// One of the answers an agent offers, by its place among them.
     AgentChoice(usize),
+    /// The terminal's pane: a click there gives it the keys.
+    Terminal,
     /// A label in the side panel.
     Label(String),
     /// A button that does what a command does.
@@ -847,6 +851,8 @@ pub struct Ui {
     /// What has been said, laid out: kept from one frame to the next, and
     /// made again only when the conversation or the room for it changes.
     agent_said: Option<Said>,
+    /// The terminal's pane: where it is, and its grid laid out.
+    terminal: terminal::Pane,
     /// The last picture shown of a piece being edited, and which piece (the
     /// note, its first line, and where in the line it starts): shown until
     /// the picture of what it has become is made.
@@ -962,6 +968,7 @@ impl Ui {
             agent_scroll: 0.0,
             agent_text: Vec::new(),
             agent_said: None,
+            terminal: terminal::Pane::default(),
             last_preview: None,
             float_quads: Vec::new(),
             float_images: Vec::new(),
@@ -1436,7 +1443,10 @@ impl Ui {
             .max(line_px);
         self.body_left = (self.side_width + ((area - self.text_width) / 2.0).max(margin)).round();
         self.body_top = (self.tab_bar_height + pad * 0.8).round();
-        self.body_height = (self.height - self.body_top - status_height).max(line_px);
+        // A terminal has the foot of the window, under the note and under
+        // whatever is beside the note.
+        let below = status_height + self.place_terminal(view.terminal, status_height);
+        self.body_height = (self.height - self.body_top - below).max(line_px);
         let rows = (self.body_height / line_px).floor().max(1.0) as usize;
 
         let editor = &mut *view.editor;
@@ -1625,7 +1635,7 @@ impl Ui {
         }
         self.mark_problems(view.problems, typst_note.then_some(view.path));
         self.mark_others(&view.others);
-        self.layout_preview(fonts, editor, view.path, status_height);
+        self.layout_preview(fonts, editor, view.path, below);
 
         let last_shown = self.top_line + self.lines.len().saturating_sub(1);
         for (start, end) in editor.highlights(self.top_line, last_shown) {
@@ -1644,6 +1654,7 @@ impl Ui {
             && editor.prompt().is_none()
             && matches!(view.overlay, Overlay::None)
             && !view.agent.is_some_and(|talk| talk.focused)
+            && !self.terminal.has_keys
         {
             let block = editor.mode() != Mode::Insert;
             // Typing over what is there has a line under the character
@@ -1728,7 +1739,8 @@ impl Ui {
             status_height,
         );
 
-        self.layout_agent(fonts, view.agent, status_height);
+        self.layout_agent(fonts, view.agent, below);
+        self.layout_terminal(fonts, view.terminal);
 
         self.overlay_quads.clear();
         self.overlay_rounds.clear();
@@ -3918,6 +3930,8 @@ impl Ui {
         let (label, label_color) = match (talking, editor.keymap(), editor.mode()) {
             // The keys are an agent's: the note is not what is typed in.
             (true, ..) => (" AGENT ", theme.accent),
+            // Or a terminal's.
+            _ if self.terminal.has_keys => (" TERMINAL ", theme.accent),
             (_, Keymap::Plain, _) => ("", theme.mode_insert),
             (_, _, Mode::Normal) => (" NORMAL ", theme.mode_normal),
             // (Typing over what is there is typing: the editor calls it
@@ -5792,6 +5806,7 @@ impl Ui {
                 color: self.theme.text,
             });
         }
+        base.extend(self.terminal_text());
         if let Some(Room {
             message: Some((buffer, placed)),
             ..
@@ -6386,6 +6401,7 @@ mod tests {
             spelling: None,
             completion: None,
             agent: None,
+            terminal: None,
             theme: Box::leak(Box::default()),
             others: Vec::new(),
             problems: &[],

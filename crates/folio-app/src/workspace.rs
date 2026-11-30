@@ -36,6 +36,7 @@ use crate::{
     settings::{Numbers, Settings},
     spell::{self, Speller},
     talk::{Status, Talk},
+    terminal::{self, Terminal},
     theme::{self, Colours},
     vaults::{self, Registry},
 };
@@ -336,6 +337,8 @@ pub struct View<'a> {
     pub completion: Option<&'a Completion>,
     /// The conversation with an agent, when there is one to show.
     pub agent: Option<&'a Talk>,
+    /// The terminal, when there is one and it is in sight.
+    pub terminal: Option<&'a Terminal>,
     /// The colours of the window.
     pub theme: &'a Colours,
     /// The lines that other writers have lately changed: the first and last
@@ -439,6 +442,10 @@ pub struct Workspace {
     /// When this window opened the vault, in seconds since the Unix epoch:
     /// what others have changed since is what there is to show of theirs.
     began: i64,
+    /// The terminal, once one has been opened and while its shell runs; and
+    /// how many rows and columns the frontend last said one has room for.
+    terminal: Option<Terminal>,
+    terminal_size: (u16, u16),
     /// The colours of the window, as the vault's settings choose them.
     colours: Colours,
     /// The vault's own commands that have finished, and what they printed.
@@ -515,6 +522,8 @@ impl Workspace {
             away: Vec::new(),
             asks: None,
             began: crate::theirs::now(),
+            terminal: None,
+            terminal_size: terminal::USUAL_SIZE,
             colours: Colours::default(),
             customs: channel(),
             registry: None,
@@ -665,6 +674,7 @@ impl Workspace {
             spelling: self.speller.as_ref().filter(|_| self.settings.spelling),
             completion: self.completion.as_ref(),
             agent: self.talk.as_ref().filter(|talk| !talk.hidden),
+            terminal: (self.terminal.as_ref()).filter(|terminal| !terminal.hidden()),
             theme: &self.colours,
             others,
             problems,
@@ -776,6 +786,14 @@ impl Workspace {
         if matches!(self.overlay, Overlay::None) && self.talking() {
             return self.agent_key(press);
         }
+        // A terminal that has the keys has every one of them.
+        if matches!(self.overlay, Overlay::None)
+            && self.in_terminal()
+            && let Some(terminal) = self.terminal.as_mut()
+        {
+            terminal.key(press);
+            return Flow::Continue;
+        }
         let flow = match self.overlay {
             Overlay::Menu(_) => self.menu_key(press),
             Overlay::Picker(_) => self.picker_key(press),
@@ -825,6 +843,13 @@ impl Workspace {
     /// Text that arrives whole: an input method's committed text, or a paste.
     pub fn text_input(&mut self, text: &str) {
         self.pump();
+        // (To a terminal that has the keys it goes as it is.)
+        if matches!(self.overlay, Overlay::None)
+            && self.in_terminal()
+            && let Some(terminal) = self.terminal.as_mut()
+        {
+            return terminal.text_input(text);
+        }
         // (Into a line of the window's own it goes as one line, where the
         // cursor is in it.)
         let clean = field::one_line(text);
@@ -868,6 +893,7 @@ impl Workspace {
             self.tab_mut().editor.set_cursor(pos);
             // The keys are for the note again.
             self.focus_agent(false);
+            self.focus_terminal(false);
             // (And what was being suggested was for somewhere else.)
             self.refresh_completion();
         }
@@ -2103,6 +2129,8 @@ impl Workspace {
     /// Normal mode, whatever it was left in.
     fn leave_typing(&mut self) {
         self.completion = None;
+        // (Nor has a terminal got them: whatever asked has them next.)
+        self.focus_terminal(false);
         let editor = &self.tab().editor;
         if editor.keymap() == Keymap::Modal && editor.mode() != Mode::Normal {
             let request = self.tab_mut().editor.key(KeyPress::plain(Key::Esc));
@@ -2692,6 +2720,106 @@ impl Workspace {
         self.after_editor(None);
     }
 
+    // ---- a terminal ---------------------------------------------------------
+
+    /// The terminal, if one is open: in sight or not.
+    pub fn terminal(&self) -> Option<&Terminal> {
+        self.terminal.as_ref()
+    }
+
+    /// Whether the keys are going to the shell in the terminal rather than
+    /// to the note.
+    pub fn in_terminal(&self) -> bool {
+        (self.terminal.as_ref()).is_some_and(Terminal::focused)
+    }
+
+    /// Have the keys go to the terminal, or back to the note: as a click on
+    /// one or the other does.
+    pub fn focus_terminal(&mut self, focused: bool) {
+        if !(self.terminal.as_ref()).is_some_and(|terminal| terminal.focused() != focused) {
+            return;
+        }
+        if focused {
+            // The note is left as it is when an agent is given the keys;
+            // and an agent has not got them now.
+            self.leave_typing();
+            if let Some(talk) = self.talk.as_mut().filter(|talk| talk.focused) {
+                talk.focused = false;
+                talk.version += 1;
+            }
+        }
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.focus(focused);
+        }
+    }
+
+    /// What the command for the terminal does. With none open, one is
+    /// opened: a shell started in the vault's folder, with the keys. One
+    /// that has the keys is put out of sight, its shell still running; and
+    /// one that has not, in sight or out of it, is given them.
+    fn open_terminal(&mut self) {
+        match self.terminal.as_mut() {
+            Some(terminal) if terminal.focused() => terminal.hide(),
+            Some(_) => self.focus_terminal(true),
+            None => {
+                let (root, size) = (self.session.root(), self.terminal_size);
+                let waker = self.options.waker.clone();
+                match Terminal::start(&self.settings.shell, root, size, waker) {
+                    Ok(terminal) => {
+                        self.terminal = Some(terminal);
+                        self.focus_terminal(true);
+                    }
+                    Err(why) => self.message(why),
+                }
+            }
+        }
+    }
+
+    /// Say how many rows and columns a terminal has room for, as the
+    /// frontend lays it out: the one that is open is made that size, and
+    /// one opened later starts at it. Returns whether the open one changed.
+    pub fn resize_terminal(&mut self, rows: u16, columns: u16) -> bool {
+        self.terminal_size = (rows.max(1), columns.max(1));
+        let terminal = self.terminal.as_mut();
+        terminal.is_some_and(|terminal| terminal.resize(rows, columns))
+    }
+
+    /// Go back through what the terminal has printed, by so many rows: up
+    /// it for a number below nothing, as the wheel turned that way does.
+    pub fn scroll_terminal(&mut self, rows: isize) {
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.scroll(rows);
+        }
+    }
+
+    /// Put what has been copied into the terminal, as if it were typed.
+    pub fn terminal_paste(&mut self, text: &str) {
+        self.pump();
+        if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.focused()) {
+            terminal.paste(text);
+        }
+    }
+
+    /// A key that only a terminal has a use for (a function key, Insert),
+    /// with whether Ctrl, Alt and Shift are held.
+    pub fn terminal_key(&mut self, key: terminal::Other, held: (bool, bool, bool)) {
+        self.pump();
+        if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.focused()) {
+            terminal.other_key(key, held);
+        }
+    }
+
+    /// Take in what the shell has printed. A shell that has ended takes
+    /// its terminal with it, and the note has the keys.
+    fn pump_terminal(&mut self) {
+        let ended = self.terminal.as_mut().is_some_and(Terminal::take);
+        if let Some(terminal) = self.terminal.take_if(|_| ended)
+            && let Some(said) = terminal.parting()
+        {
+            self.message(said);
+        }
+    }
+
     /// Take in what has arrived since the last call: edits from other
     /// writers, for every open note; search results; and news of the vault
     /// for the side panel.
@@ -2703,6 +2831,7 @@ impl Workspace {
         }
         self.stay_connected();
         self.pump_agent();
+        self.pump_terminal();
         for tab in &mut self.tabs {
             let updates = tab.note.take_remote_updates();
             if !updates.is_empty() {
@@ -2805,6 +2934,8 @@ impl Workspace {
                 running.handle.stop();
             }
         }
+        // Nor does a shell, or what is running in it.
+        drop(self.terminal);
         self.session.shutdown();
     }
 
@@ -3100,6 +3231,7 @@ impl Workspace {
             Command::Trash => self.open_picker(PickerKind::Trash),
             Command::History => self.open_picker(PickerKind::History),
             Command::Agent => self.open_agent(),
+            Command::Terminal => self.open_terminal(),
             Command::UndoOthers => self.undo_others(),
             Command::TheirChanges => self.open_picker(PickerKind::Changed),
             Command::HideAgent => match self.talk.as_mut() {

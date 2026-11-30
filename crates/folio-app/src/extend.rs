@@ -108,7 +108,7 @@ pub fn plugins(root: &Path) -> Vec<Custom> {
 
 /// The words of a command line. A stretch in quotation marks is one word,
 /// spaces and all.
-fn words(line: &str) -> Vec<String> {
+pub(crate) fn words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let (mut quote, mut any) = (None, false);

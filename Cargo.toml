@@ -28,6 +28,7 @@ interprocess = { version = "2.4", features = ["tokio"] }
 loro = "1.19"
 notify = "9"
 png = "0.18"
+portable-pty = "0.9"
 regex = "1"
 rmp-serde = "1"
 ropey = { version = "1.6", default-features = false, features = ["simd"] }
@@ -48,6 +49,7 @@ typst-layout = "0.15"
 typst-render = "0.15"
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
+vt100 = "0.18"
 wgpu = "30"
 winit = "0.30"
 
