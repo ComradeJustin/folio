@@ -147,6 +147,64 @@ fn common_latex_converts() {
 }
 
 #[test]
+fn a_fraction_is_a_fraction_whatever_stands_beside_it() {
+    // What follows a fraction used to run on into its denominator: a
+    // function's name made one word with it that Typst had never heard of,
+    // and the formula was shown as written.
+    for latex in [
+        r"\frac{g}{L}\sin\theta = 0",
+        r"\ddot{\theta} + \frac{g}{L}\sin\theta = 0",
+        r"\frac{1}{2}\cos x",
+        r"\sqrt{2}\sin x",
+        r"\frac{a}{b}\frac{c}{d}",
+        r"\frac{a}{b}x",
+        r"\frac{a}{b}\alpha",
+        r"\frac{\pi}{2}n",
+        r"\tfrac{1}{2}x",
+        r"x\frac{a}{b}y",
+        r"e^{\frac{1}{2}x}",
+    ] {
+        let typst = latex::to_typst(latex).unwrap();
+        // Within a line, and standing by itself.
+        for display in [false, true] {
+            let picture = math(latex, MathSyntax::Latex, display)
+                .unwrap_or_else(|e| panic!("{latex} became {typst:?}: {e}"));
+            assert!(inked(&picture) > 50, "{latex} became {typst:?}");
+        }
+    }
+
+    // And it means what it meant: what is beside a fraction is beside it,
+    // and is not under its line with the denominator. Each comes out as the
+    // same thing written in Typst does, and not as what it used to be
+    // taken for.
+    let same = |latex: &str, typst: &str| {
+        let from_latex = math(latex, MathSyntax::Latex, true).unwrap();
+        let written = math(typst, MathSyntax::Typst, true).unwrap();
+        (from_latex.width, from_latex.height) == (written.width, written.height)
+            && from_latex == written
+    };
+    for (latex, meant, mistaken) in [
+        (r"\frac{a}{b}x", "frac(a, b) x", "a/(b x)"),
+        (r"\frac{a}{b}^2", "frac(a, b)^2", "a/(b^2)"),
+        (r"\frac{a}{b}(x+1)", "frac(a, b) (x + 1)", "a/(b(x + 1))"),
+        (
+            r"\frac{a}{b}\frac{c}{d}",
+            "frac(a, b) frac(c, d)",
+            "a/(b c)/d",
+        ),
+        (
+            r"\frac{g}{L}\sin\theta",
+            "frac(g, L) sin theta",
+            "g/(L sin theta)",
+        ),
+    ] {
+        let became = latex::to_typst(latex).unwrap();
+        assert!(same(latex, meant), "{latex} became {became:?}");
+        assert!(!same(latex, mistaken), "{latex} became {became:?}");
+    }
+}
+
+#[test]
 fn markup_is_set_to_the_width_given() {
     let piece = |width_pt| Piece::Markup {
         source: "A *bold* claim and a table:\n#table(columns: 2, [a], [b], [c], [d])".to_owned(),
