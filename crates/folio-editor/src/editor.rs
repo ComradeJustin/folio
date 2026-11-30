@@ -79,6 +79,28 @@ pub enum Request {
     Problem {
         forward: bool,
     },
+    /// `Ctrl-W v`, `:vsplit`: show two notes side by side. With a path, the
+    /// note there is the one shown beside this one; with none, this note is
+    /// shown twice.
+    Split(Option<String>),
+    /// `Ctrl-W w` and the like: give the keys to another pane.
+    Pane(Focus),
+    /// `Ctrl-W c`, `:close`: close the pane that has the keys, if it is not
+    /// the only one.
+    ClosePane,
+    /// `Ctrl-W o`, `:only`: close every pane but the one that has the keys.
+    OnlyPane,
+    /// `:bdelete`: close the note's tab, and with it any pane showing it.
+    CloseTab,
+}
+
+/// Which pane the keys are to go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// The one that has not got them.
+    Other,
+    Left,
+    Right,
 }
 
 /// Moving the view without moving the cursor.
@@ -144,6 +166,8 @@ pub(crate) enum Wait {
     },
     /// `Z`: `ZZ` or `ZQ`.
     CapitalZ,
+    /// Ctrl-W: something to do with the panes of the window.
+    Window,
 }
 
 #[derive(Debug, Default)]
@@ -241,6 +265,28 @@ struct StepPlace {
     /// with it done.
     undone: usize,
     done: usize,
+}
+
+/// Where a second view of the note is: the cursor of another pane that
+/// shows it, and what that pane has in view. The text is the one note's,
+/// with its history, marks, registers and searches, as a buffer's is in Vim
+/// however many windows show it; a view has only its own place in it, which
+/// stays on the text it was on as the text changes.
+pub struct Aside {
+    cursor: Place,
+    /// The text that the positions here were last right for as they stand.
+    revision: u64,
+    want_col: Option<usize>,
+    view_top: usize,
+    view_rows: usize,
+    page_lines: usize,
+    /// What the view is in the middle of. A view that has not the keys is
+    /// in the middle of nothing; but the editor's own view is kept here
+    /// while it looks from the other, with a selection or a search half
+    /// made.
+    mode: Mode,
+    visual_start: usize,
+    prompt: Option<Prompt>,
 }
 
 pub(crate) struct Prompt {
@@ -674,6 +720,84 @@ impl Editor {
             self.clamp_cursor();
             self.break_insert(false);
         }
+    }
+
+    /// The mode in which nothing is half done: Normal mode, or in the plain
+    /// keymap the only one there is.
+    fn resting_mode(&self) -> Mode {
+        match self.keymap {
+            Keymap::Modal => Mode::Normal,
+            Keymap::Plain => Mode::Insert,
+        }
+    }
+
+    /// Leave whatever is half done, as Escape does: a command or search
+    /// being typed, text being typed, a selection. The host asks for this
+    /// before the keys go to another pane, which is left as a window is
+    /// left in Vim: in Normal mode.
+    pub fn settle(&mut self) {
+        for _ in 0..3 {
+            let resting =
+                self.prompt.is_none() && self.mode == self.resting_mode() && self.pending.is_idle();
+            if resting {
+                break;
+            }
+            self.key(KeyPress::plain(Key::Esc));
+        }
+    }
+
+    /// A second view of the note, which starts where this one is.
+    pub fn aside(&self) -> Aside {
+        Aside {
+            cursor: self.place(self.cursor),
+            revision: self.revision,
+            want_col: None,
+            view_top: self.view_top,
+            view_rows: self.view_rows,
+            page_lines: self.page_lines,
+            mode: self.resting_mode(),
+            visual_start: self.cursor,
+            prompt: None,
+        }
+    }
+
+    /// Look at the note from another view of it: the cursor goes to where
+    /// that view has it, and `aside` keeps where this one was, to change
+    /// back by. A host does this to give the keys to the other of two
+    /// panes that show the note, and a frontend to draw the pane that has
+    /// not got them, changing back when it has.
+    pub fn swap_view(&mut self, aside: &mut Aside) {
+        let here = Aside {
+            cursor: self.place(self.cursor),
+            revision: self.revision,
+            want_col: self.want_col,
+            view_top: self.view_top,
+            view_rows: self.view_rows,
+            page_lines: self.page_lines,
+            mode: self.mode,
+            visual_start: self.visual_start,
+            prompt: self.prompt.take(),
+        };
+        let there = std::mem::replace(aside, here);
+        // Where the text has not changed since, the cursor is exactly where
+        // it was: a marker is only as good as the character it is on, and
+        // there may have been none (past the end of a line, while typing).
+        let unchanged = there.revision == self.revision;
+        self.cursor = match unchanged {
+            true => there.cursor.pos,
+            false => self.locate(&there.cursor),
+        };
+        self.visual_start = match unchanged {
+            true => there.visual_start,
+            false => self.cursor,
+        };
+        self.want_col = there.want_col;
+        self.view_top = there.view_top;
+        self.view_rows = there.view_rows;
+        self.page_lines = there.page_lines;
+        self.mode = there.mode;
+        self.prompt = there.prompt;
+        self.clamp_cursor();
     }
 
     /// True in Replace mode, which [`Editor::mode`] reports as Insert mode:

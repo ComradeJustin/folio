@@ -15,7 +15,8 @@ use folio_core::{
     structure::{Heading, front_matter_value, headings},
 };
 use folio_editor::{
-    Clipboard, Editor, Key, KeyPress, Keymap, LabelChange, Mode, Request, Scroll, parse_keys,
+    Aside, Clipboard, Editor, Focus, Key, KeyPress, Keymap, LabelChange, Mode, Request, Scroll,
+    parse_keys,
 };
 use folio_ipc::Note;
 use tokio::task::JoinHandle;
@@ -179,6 +180,30 @@ pub struct Tab {
     outputs_at: Option<(u64, u64)>,
     /// What other writers have lately changed here, the latest last.
     others: Vec<Foreign>,
+    /// Where the other pane is in this note, when both panes show it. The
+    /// editor's cursor and `scroll_top` are then those of the pane that has
+    /// the keys.
+    second: Option<Second>,
+}
+
+/// A second view of a note that both panes show: a cursor in the same text
+/// and a place of its own, for the pane that has not got the keys. There is
+/// one editor, as there is one buffer in Vim however many windows show it:
+/// what is typed is in both at once, and undo, marks and registers are the
+/// note's and not a pane's.
+struct Second {
+    aside: Aside,
+    scroll_top: usize,
+}
+
+/// The window split in two: two panes side by side, each showing one of the
+/// tabs. One of them has the keys, and shows the tab that is `active`.
+struct Split {
+    /// The note the pane without the keys shows. It may be the note the
+    /// other one shows: that tab then has a second view of it.
+    other: DocId,
+    /// Whether the pane with the keys is the right-hand one.
+    right: bool,
 }
 
 /// Something another writer changed in a note that is open here: kept for
@@ -358,6 +383,35 @@ pub struct View<'a> {
     pub connected: bool,
     /// Whether the view glides to where it is going, rather than jumping.
     pub smooth: bool,
+    /// The pane beside this one, where the window is split in two. All of
+    /// the above is of the pane that has the keys.
+    pub other: Option<OtherPane<'a>>,
+}
+
+/// The pane that has not got the keys, as a frontend draws it.
+pub struct OtherPane<'a> {
+    /// Whether it is to the left of the pane that has them.
+    pub left: bool,
+    /// Which tab it shows.
+    pub tab: usize,
+    pub path: &'a str,
+    pub note: Beside<'a>,
+    pub scroll_top: &'a mut usize,
+    pub typst_math: bool,
+    pub others: Vec<(usize, usize)>,
+    pub problems: &'a [Problem],
+    pub outputs: &'a [Output],
+    pub outputs_version: u64,
+}
+
+/// What the pane without the keys shows.
+pub enum Beside<'a> {
+    /// Another note, which has an editor of its own.
+    Note(&'a mut Editor),
+    /// The note the pane with the keys shows, from somewhere else in it.
+    /// To lay it out, the one editor is made to look from there
+    /// ([`Editor::swap_view`]), and then back.
+    Same(&'a mut Aside),
 }
 
 /// Search results on their way back from the daemon, tagged with the search
@@ -375,6 +429,8 @@ pub struct Workspace {
     options: Options,
     tabs: Vec<Tab>,
     active: usize,
+    /// The second pane, where the window is split in two.
+    split: Option<Split>,
     overlay: Overlay,
     panel: Option<Panel>,
     settings: Settings,
@@ -483,6 +539,7 @@ impl Workspace {
             options,
             tabs: Vec::new(),
             active: 0,
+            split: None,
             overlay: Overlay::None,
             panel: None,
             settings: Settings::default(),
@@ -620,20 +677,67 @@ impl Workspace {
 
     /// Everything a frontend needs to draw a frame.
     pub fn view(&mut self) -> View<'_> {
-        self.refresh_derived();
+        self.mend_split();
+        let beside = self.other_tab();
+        // What is read from a note's text is read for each note in view.
+        for index in [Some(self.active), beside].into_iter().flatten() {
+            self.refresh_derived(index);
+            self.ask_check(index);
+        }
         self.speller();
-        self.ask_check();
         self.show_theme();
         self.asks = self.who_asks();
         let paths: Vec<&str> = self.tabs.iter().map(|tab| tab.path.as_str()).collect();
         let tabs = tab_labels(&paths);
         let active = self.active;
         let connected = self.session.is_connected();
-        let tab = &mut self.tabs[self.active];
+        let checking = self.settings.checking;
+        let left = self.split.as_ref().is_some_and(|split| split.right);
+        // The two panes show two tabs, or the one tab from two places.
+        let (tab, apart) = match beside.filter(|index| *index != active) {
+            Some(index) => match self.tabs.get_disjoint_mut([active, index]) {
+                Ok([tab, apart]) => (tab, Some((index, apart))),
+                Err(_) => unreachable!("two tabs that are not the same tab"),
+            },
+            None => (&mut self.tabs[active], None),
+        };
         let others = marked(tab);
-        let problems: &[Problem] = match self.settings.checking {
+        let problems: &[Problem] = match checking {
             true => &tab.problems,
             false => &[],
+        };
+        let other = match (apart, tab.second.as_mut()) {
+            (Some((index, apart)), _) => {
+                let others = marked(apart);
+                Some(OtherPane {
+                    left,
+                    tab: index,
+                    path: &apart.path,
+                    note: Beside::Note(&mut apart.editor),
+                    scroll_top: &mut apart.scroll_top,
+                    typst_math: apart.typst_math,
+                    others,
+                    problems: match checking {
+                        true => &apart.problems,
+                        false => &[],
+                    },
+                    outputs: &apart.outputs,
+                    outputs_version: apart.shown_version,
+                })
+            }
+            (None, Some(second)) if beside == Some(active) => Some(OtherPane {
+                left,
+                tab: active,
+                path: &tab.path,
+                note: Beside::Same(&mut second.aside),
+                scroll_top: &mut second.scroll_top,
+                typst_math: tab.typst_math,
+                others: others.clone(),
+                problems,
+                outputs: &tab.outputs,
+                outputs_version: tab.shown_version,
+            }),
+            _ => None,
         };
         // Of what is wrong on the cursor's line, what the cursor is on.
         let (line, column) = tab.editor.line_col();
@@ -675,12 +779,13 @@ impl Workspace {
             font_size: self.settings.font_size as f32,
             connected,
             smooth: self.settings.smooth_scroll,
+            other,
         }
     }
 
-    /// Read the active note's labels and headings again if its text changed.
-    fn refresh_derived(&mut self) {
-        let tab = &mut self.tabs[self.active];
+    /// Read a note's labels and headings again if its text changed.
+    fn refresh_derived(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
         let revision = tab.editor.revision();
         if tab.derived_at != Some(revision) {
             let text = tab.editor.text();
@@ -728,13 +833,13 @@ impl Workspace {
         }
     }
 
-    /// Have the note being shown looked over for mistakes in its code, if
-    /// its text has changed since it last was.
-    fn ask_check(&mut self) {
+    /// Have a note that is being shown looked over for mistakes in its
+    /// code, if its text has changed since it last was.
+    fn ask_check(&mut self, index: usize) {
         if !self.settings.checking {
             return;
         }
-        let tab = &self.tabs[self.active];
+        let tab = &self.tabs[index];
         let revision = tab.editor.revision();
         if tab.asked == Some(revision) {
             return;
@@ -744,7 +849,7 @@ impl Workspace {
         let nothing_to_read = tab.path.ends_with(".typ")
             || !["```", "~~~", "$$"].iter().any(|mark| text.contains(mark));
         if nothing_to_read {
-            let tab = &mut self.tabs[self.active];
+            let tab = &mut self.tabs[index];
             tab.problems.clear();
             tab.asked = Some(revision);
             tab.checked = Some(revision);
@@ -760,7 +865,7 @@ impl Workspace {
             .checker
             .get_or_insert_with(|| Checker::start(waker.clone()));
         checker.check(doc, revision, text, folder, python);
-        self.tabs[self.active].asked = Some(revision);
+        self.tabs[index].asked = Some(revision);
     }
 
     /// A change of view the editor asked for (`zz`, Ctrl-E, ...), once.
@@ -2980,7 +3085,36 @@ impl Workspace {
         match request {
             None => Flow::Continue,
             Some(Request::Quit) => Flow::Quit,
-            Some(Request::Close) => self.run(Command::CloseTab),
+            // `:q` closes what Vim's closes, a window: the pane with the
+            // keys where there are two, and otherwise the tab.
+            Some(Request::Close) => match self.split {
+                Some(_) => self.run(Command::ClosePane),
+                None => self.run(Command::CloseTab),
+            },
+            Some(Request::CloseTab) => self.run(Command::CloseTab),
+            Some(Request::ClosePane) => self.run(Command::ClosePane),
+            Some(Request::OnlyPane) => {
+                match self.split {
+                    Some(_) => self.only_pane(),
+                    None => self.message("Already only one window"),
+                }
+                Flow::Continue
+            }
+            Some(Request::Split(path)) => {
+                self.split_pane(path.as_deref());
+                Flow::Continue
+            }
+            Some(Request::Pane(focus)) => {
+                let right = self.split.as_ref().map(|split| split.right);
+                match (focus, right) {
+                    (Focus::Other, Some(_))
+                    | (Focus::Left, Some(true))
+                    | (Focus::Right, Some(false)) => self.focus_other(),
+                    // (There is no pane that way: nothing happens, as in Vim.)
+                    _ => {}
+                }
+                Flow::Continue
+            }
             Some(Request::Save) => self.run(Command::Save),
             Some(Request::Open(path)) => {
                 self.remember_here();
@@ -3042,8 +3176,15 @@ impl Workspace {
                 };
                 self.message(message);
             }
-            Command::NextTab => self.active = (self.active + 1) % self.tabs.len(),
-            Command::PrevTab => self.active = (self.active + self.tabs.len() - 1) % self.tabs.len(),
+            Command::NextTab => self.show((self.active + 1) % self.tabs.len()),
+            Command::PrevTab => self.show((self.active + self.tabs.len() - 1) % self.tabs.len()),
+            Command::SplitPane => self.split_pane(None),
+            Command::OtherPane => self.focus_other(),
+            Command::ClosePane => match self.split {
+                Some(_) => self.close_pane(),
+                // (As Vim says it: a Vim key may have asked.)
+                None => self.message("E444: Cannot close last window"),
+            },
             Command::FollowLink => self.follow_link(),
             Command::Back => self.go_back(),
             Command::Forward => self.go_forward(),
@@ -3355,6 +3496,7 @@ impl Workspace {
             outputs: Vec::new(),
             outputs_at: None,
             others: Vec::new(),
+            second: None,
         }
     }
 
@@ -3403,7 +3545,7 @@ impl Workspace {
             }
         };
         match self.tabs.iter().position(|tab| tab.path == path) {
-            Some(index) => self.active = index,
+            Some(index) => self.show(index),
             None => match self.session.open(&path, self.template_for(&path, preset)) {
                 Ok((note, created)) => {
                     let mut tab = self.new_tab(note);
@@ -3413,9 +3555,7 @@ impl Workspace {
                         tab.editor.start_typing_at_end();
                         tab.editor.set_message(format!("Created {path}"));
                     }
-                    self.active = (self.active + 1).min(self.tabs.len());
-                    self.tabs.insert(self.active, tab);
-                    self.opened(self.active);
+                    self.add_tab(tab);
                 }
                 Err(e) => {
                     self.message(format!("{e:#}"));
@@ -3436,13 +3576,11 @@ impl Workspace {
             .iter()
             .position(|tab| tab.note.id() == location.doc)
         {
-            Some(index) => self.active = index,
+            Some(index) => self.show(index),
             None => match self.session.open_id(location.doc) {
                 Ok(note) => {
                     let tab = self.new_tab(note);
-                    self.active = (self.active + 1).min(self.tabs.len());
-                    self.tabs.insert(self.active, tab);
-                    self.opened(self.active);
+                    self.add_tab(tab);
                 }
                 Err(_) => {
                     self.message("That note no longer exists");
@@ -3465,7 +3603,7 @@ impl Workspace {
 
     fn goto_tab(&mut self, number: usize) {
         if (1..=self.tabs.len()).contains(&number) {
-            self.active = number - 1;
+            self.show(number - 1);
         } else {
             self.message(format!("There is no tab {number}"));
         }
@@ -3476,14 +3614,197 @@ impl Workspace {
         if self.tabs.len() == 1 {
             return Flow::Quit;
         }
-        let tab = self.tabs.remove(self.active);
+        self.drop_tab(self.active);
+        Flow::Continue
+    }
+
+    /// Stop showing a note: its tab goes, and with it a pane that showed
+    /// it, where there were two. There is another tab to show.
+    fn drop_tab(&mut self, index: usize) {
+        let beside = self.other_tab();
+        let tab = self.tabs.remove(index);
         tab.watcher.abort();
         if let Some(running) = &tab.running {
             running.handle.stop();
         }
         self.session.close(tab.note);
-        self.active = self.active.min(self.tabs.len() - 1);
-        Flow::Continue
+        // Where a tab is, now that one has gone from among them.
+        let now = |was: usize| if was > index { was - 1 } else { was };
+        let shown = index == self.active;
+        self.active = match beside {
+            // The pane with the keys showed it, and the other something
+            // else: that pane has gone with it, and the other has the keys.
+            Some(beside) if shown && beside != index => now(beside),
+            // The tab that was being shown still is; or, if that was the
+            // one that went, the one that has taken its place.
+            _ => now(self.active).min(self.tabs.len() - 1),
+        };
+        if shown || beside == Some(index) {
+            self.only_pane();
+        }
+    }
+
+    // ---- two panes -----------------------------------------------------
+
+    /// Which tab the pane that has not got the keys shows, where the window
+    /// is split in two.
+    fn other_tab(&self) -> Option<usize> {
+        let split = self.split.as_ref()?;
+        (self.tabs.iter()).position(|tab| tab.note.id() == split.other)
+    }
+
+    /// Keep what is known of the panes true to the tabs there are, whatever
+    /// has been done to them: a pane whose note has gone is closed, and a
+    /// note has a second view exactly while both panes show it.
+    fn mend_split(&mut self) {
+        let beside = self.other_tab();
+        if beside.is_none() {
+            self.split = None;
+        }
+        let active = self.active;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let twice = index == active && beside == Some(index);
+            if twice && tab.second.is_none() {
+                tab.second = Some(Second {
+                    aside: tab.editor.aside(),
+                    scroll_top: tab.scroll_top,
+                });
+            } else if !twice {
+                tab.second = None;
+            }
+        }
+    }
+
+    /// The pane with the keys is about to show another tab than the one it
+    /// shows. If the other pane shows that one too, the place the other
+    /// pane has in it is the tab's own from now on.
+    fn leave_tab(&mut self) {
+        if self.other_tab() != Some(self.active) {
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        let Some(mut second) = tab.second.take() else {
+            return;
+        };
+        tab.editor.settle();
+        self.after_editor(None);
+        let tab = &mut self.tabs[self.active];
+        tab.editor.swap_view(&mut second.aside);
+        tab.scroll_top = second.scroll_top;
+    }
+
+    /// Show another tab in the pane that has the keys.
+    fn show(&mut self, index: usize) {
+        if index == self.active {
+            return;
+        }
+        self.leave_tab();
+        self.active = index;
+        // The other pane may be showing this note already, and keeps its
+        // place in it: this pane starts from the same place.
+        if self.other_tab() == Some(index) {
+            let tab = &mut self.tabs[index];
+            tab.editor.settle();
+            self.after_editor(None);
+            let tab = &mut self.tabs[index];
+            tab.second = Some(Second {
+                aside: tab.editor.aside(),
+                scroll_top: tab.scroll_top,
+            });
+        }
+    }
+
+    /// Put a note that has just been opened in a tab of its own, after the
+    /// one being shown, and show it in the pane that has the keys.
+    fn add_tab(&mut self, tab: Tab) {
+        self.leave_tab();
+        self.active = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(self.active, tab);
+        self.opened(self.active);
+    }
+
+    /// Split the window in two, side by side. The note being shown is then
+    /// in both panes, at the same place, and the keys are in the left-hand
+    /// one, which is the new one, as in Vim. With a path, that note is
+    /// shown there instead. There are no more than two panes: where there
+    /// are two already, the one without the keys is closed first.
+    fn split_pane(&mut self, path: Option<&str>) {
+        self.only_pane();
+        let tab = &mut self.tabs[self.active];
+        tab.editor.settle();
+        self.after_editor(None);
+        let tab = &mut self.tabs[self.active];
+        tab.second = Some(Second {
+            aside: tab.editor.aside(),
+            scroll_top: tab.scroll_top,
+        });
+        self.split = Some(Split {
+            other: tab.note.id(),
+            right: false,
+        });
+        if let Some(path) = path {
+            self.remember_here();
+            // (A note that cannot be had is no reason for a second pane.)
+            if !self.open_note(path, None) {
+                self.only_pane();
+            }
+        }
+    }
+
+    /// Give the keys to the other pane. The one they leave is left in
+    /// Normal mode, as a window is in Vim.
+    fn focus_other(&mut self) {
+        let Some(beside) = self.other_tab() else {
+            return;
+        };
+        self.tabs[self.active].editor.settle();
+        self.after_editor(None);
+        let tab = &mut self.tabs[self.active];
+        if beside == self.active {
+            // The one note from its other place.
+            if let Some(second) = tab.second.as_mut() {
+                tab.editor.swap_view(&mut second.aside);
+                std::mem::swap(&mut tab.scroll_top, &mut second.scroll_top);
+            }
+        } else if let Some(split) = self.split.as_mut() {
+            split.other = tab.note.id();
+            self.active = beside;
+        }
+        if let Some(split) = self.split.as_mut() {
+            split.right = !split.right;
+        }
+    }
+
+    /// Close the pane that has the keys: the other has them then, and the
+    /// room. The note the pane showed stays open in its tab.
+    fn close_pane(&mut self) {
+        self.focus_other();
+        self.only_pane();
+    }
+
+    /// Close the pane that has not got the keys, if there is one.
+    fn only_pane(&mut self) {
+        self.split = None;
+        for tab in &mut self.tabs {
+            tab.second = None;
+        }
+    }
+
+    /// Whether the window is split in two.
+    pub fn is_split(&self) -> bool {
+        self.split.is_some()
+    }
+
+    /// Give the keys to the other pane, as a click in it does.
+    pub fn other_pane(&mut self) {
+        self.pump();
+        if matches!(self.overlay, Overlay::None) {
+            self.focus_other();
+            // The keys are for the note again.
+            self.focus_agent(false);
+            self.refresh_completion();
+            self.refresh_panel();
+        }
     }
 
     // ---- going places ----------------------------------------------------
@@ -3872,7 +4193,7 @@ impl Workspace {
                 Err(e) => return self.message(format!("{e:#}")),
             },
             PickerKind::Outline => {
-                self.refresh_derived();
+                self.refresh_derived(self.active);
                 let tab = self.tab();
                 if tab.outline.is_empty() {
                     return self.message("This note has no headings");
@@ -4220,7 +4541,7 @@ impl Workspace {
             if matches!(self.overlay, Overlay::Settings(_)) {
                 self.overlay = Overlay::None;
             }
-            self.active = index;
+            self.show(index);
             self.refresh_completion();
             self.refresh_panel();
         }
@@ -4674,7 +4995,7 @@ impl Workspace {
     /// Put the cursor on a heading of the note being shown, as a link that
     /// names one asks.
     fn go_to_heading(&mut self, heading: &str) {
-        self.refresh_derived();
+        self.refresh_derived(self.active);
         // As it is written, or as an address would have it: `next-steps`.
         let plain = |text: &str| -> String {
             let kept = text.chars().filter(|c| c.is_alphanumeric());
@@ -5663,18 +5984,7 @@ impl Workspace {
                     }
                 }
             }
-            let tab = self.tabs.remove(index);
-            tab.watcher.abort();
-            if let Some(running) = &tab.running {
-                running.handle.stop();
-            }
-            self.session.close(tab.note);
-            // The tab that was being shown still is; or, if that was the
-            // one that went, the one that has taken its place.
-            if self.active > index {
-                self.active -= 1;
-            }
-            self.active = self.active.min(self.tabs.len() - 1);
+            self.drop_tab(index);
             self.completion = None;
         }
         self.message(format!("Deleted {path} (kept in deleted notes)"));

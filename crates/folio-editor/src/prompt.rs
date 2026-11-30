@@ -12,6 +12,10 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Close,
+    ClosePane,
+    CloseTab,
+    OnlyPane,
+    Split,
     Quit,
     Save,
     Edit,
@@ -29,9 +33,12 @@ enum Command {
 /// (`:noh`, `:nohl`, `:nohls` and so on to `:nohlsearch`).
 const COMMANDS: &[(&str, &str, Command)] = &[
     ("q", "quit", Command::Close),
-    ("clo", "close", Command::Close),
-    ("bd", "bdelete", Command::Close),
-    ("tabc", "tabclose", Command::Close),
+    ("clo", "close", Command::ClosePane),
+    ("bd", "bdelete", Command::CloseTab),
+    ("tabc", "tabclose", Command::CloseTab),
+    ("on", "only", Command::OnlyPane),
+    ("vs", "vsplit", Command::Split),
+    ("sp", "split", Command::Split),
     ("wq", "wq", Command::Close),
     ("x", "xit", Command::Close),
     ("exi", "exit", Command::Close),
@@ -343,6 +350,14 @@ impl Editor {
         };
         match command {
             Command::Close => Some(Request::Close),
+            Command::ClosePane => Some(Request::ClosePane),
+            Command::CloseTab => Some(Request::CloseTab),
+            Command::OnlyPane => Some(Request::OnlyPane),
+            // With a note's name, that note is the one shown beside this.
+            Command::Split => Some(Request::Split(match argument.trim() {
+                "" => None,
+                path => Some(path.to_owned()),
+            })),
             Command::Quit => Some(Request::Quit),
             Command::Save => Some(Request::Save),
             Command::Edit => match argument.trim() {

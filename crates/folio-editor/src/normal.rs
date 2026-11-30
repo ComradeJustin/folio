@@ -5,7 +5,7 @@ use ropey::Rope;
 
 use crate::{
     editor::{
-        Editor, Find, INDENT, LastVisual, Mode, Op, Pending, Register, Request, Scroll, Wait,
+        Editor, Find, Focus, INDENT, LastVisual, Mode, Op, Pending, Register, Request, Scroll, Wait,
     },
     key::{Key, KeyPress},
     prompt::remember,
@@ -255,9 +255,34 @@ impl Editor {
                 self.pending = Pending::default();
                 return Some(Request::Close);
             }
+            (Wait::Window, key) => return self.window_command(key),
             _ => self.pending = Pending::default(),
         }
         None
+    }
+
+    /// The key after Ctrl-W, which says what is wanted of the panes of the
+    /// window. They are the host's, so it is asked. Ctrl may still be held
+    /// for the second key, as in Vim: Ctrl-W Ctrl-W is Ctrl-W w.
+    fn window_command(&mut self, key: Key) -> Option<Request> {
+        let (count, counted) = self.take_count();
+        self.pending = Pending::default();
+        // A count names a pane, from the left; there are no more than two.
+        let numbered = match count {
+            1 => Focus::Left,
+            _ => Focus::Right,
+        };
+        match key {
+            Key::Char('v' | 's') => Some(Request::Split(None)),
+            Key::Char('w' | 'W') if counted => Some(Request::Pane(numbered)),
+            Key::Char('w' | 'W' | 'p') => Some(Request::Pane(Focus::Other)),
+            Key::Char('h' | 't') | Key::Left | Key::Backspace => Some(Request::Pane(Focus::Left)),
+            Key::Char('l' | 'b') | Key::Right => Some(Request::Pane(Focus::Right)),
+            Key::Char('c') => Some(Request::ClosePane),
+            Key::Char('q') => Some(Request::Close),
+            Key::Char('o') => Some(Request::OnlyPane),
+            _ => None,
+        }
     }
 
     fn g_command(&mut self, c: char) -> Option<Request> {
@@ -343,6 +368,14 @@ impl Editor {
             Key::Char('v') => {
                 self.message = Some("Block selection is not supported yet".into());
                 None
+            }
+            // The key that follows says what is wanted of the window. (A
+            // count typed before it is kept for that key; an operator that
+            // was waiting for a motion is given up, as in Vim.)
+            Key::Char('w') if self.pending.op.is_none() => {
+                self.pending.wait = Some(Wait::Window);
+                self.pending.keys.push_str("^W");
+                return None;
             }
             _ => None,
         };

@@ -472,7 +472,7 @@ fn commands_can_be_cut_short_as_in_vim() {
     );
     assert_eq!(
         e.feed(":wri<CR>:clos<CR>:quita<CR>"),
-        [Request::Save, Request::Close, Request::Quit]
+        [Request::Save, Request::ClosePane, Request::Quit]
     );
     e.feed("/a<CR>:nohl<CR>");
     assert_eq!(e.highlights(0, 2), []);
@@ -1319,6 +1319,151 @@ fn keys_that_ask_the_host_for_something() {
     // After an operator, Space is still a motion.
     e.feed("0d<Space>");
     assert_eq!(e.text(), "ee [[Note]] here");
+}
+
+#[test]
+fn keys_for_the_panes_of_the_window_are_handed_to_the_host() {
+    use folio_editor::Focus::{Left, Other, Right};
+    let mut e = editor("one two\nthree");
+    let split = || Request::Split(None);
+    assert_eq!(
+        e.feed("<C-w>v<C-w>s<C-w><C-v>"),
+        [split(), split(), split()]
+    );
+    assert_eq!(
+        e.feed(":vs<CR>:vsplit<CR>:sp<CR>:split<CR>"),
+        [split(), split(), split(), split()]
+    );
+    assert_eq!(
+        e.feed(":vs other<CR>:spl work/plan.md<CR>"),
+        [
+            Request::Split(Some("other".into())),
+            Request::Split(Some("work/plan.md".into()))
+        ]
+    );
+    assert_eq!(
+        e.feed("<C-w>w<C-w><C-w><C-w>p<C-w>W"),
+        vec![Request::Pane(Other); 4]
+    );
+    assert_eq!(
+        e.feed("<C-w>h<C-w><Left><C-w>t<C-w><C-h>"),
+        vec![Request::Pane(Left); 4]
+    );
+    assert_eq!(
+        e.feed("<C-w>l<C-w><Right><C-w>b<C-w><C-l>"),
+        vec![Request::Pane(Right); 4]
+    );
+    // With a count, the pane of that number, from the left.
+    assert_eq!(
+        e.feed("1<C-w>w2<C-w>w"),
+        [Request::Pane(Left), Request::Pane(Right)]
+    );
+    assert_eq!(
+        e.feed("<C-w>c:clo<CR>:close<CR>"),
+        vec![Request::ClosePane; 3]
+    );
+    assert_eq!(e.feed("<C-w>q:q<CR>"), vec![Request::Close; 2]);
+    assert_eq!(
+        e.feed("<C-w>o<C-w><C-o>:on<CR>:only<CR>"),
+        vec![Request::OnlyPane; 4]
+    );
+    assert_eq!(e.feed(":bd<CR>:tabc<CR>"), vec![Request::CloseTab; 2]);
+    // From a selection too, as in Vim.
+    assert_eq!(e.feed("v<C-w>w<Esc>"), [Request::Pane(Other)]);
+    // None of which is anything done to the note.
+    assert_eq!((e.text().as_str(), e.cursor()), ("one two\nthree", 0));
+
+    // While the second key is waited for, the first is shown; and a key
+    // that means nothing there, or Escape, gives the command up. (Ctrl-C
+    // is Escape, so Ctrl-W Ctrl-C closes nothing, as in Vim.)
+    e.feed("<C-w>");
+    assert_eq!(e.pending_keys(), "^W");
+    assert_eq!(e.feed("<Esc>"), []);
+    assert_eq!(e.pending_keys(), "");
+    assert_eq!(e.feed("<C-w><C-c><C-w>jx"), []);
+    assert_eq!(e.text(), "ne two\nthree");
+    // An operator that was waiting for a motion is given up by it.
+    assert_eq!(e.feed("d<C-w>w"), []);
+    assert_eq!((e.text().as_str(), e.cursor()), ("ne two\nthree", 3));
+
+    // In Insert mode Ctrl-W is what it always was: the word before the
+    // cursor is taken back. And on the command line.
+    assert_eq!(e.feed("A four five<C-w>"), []);
+    assert_eq!(e.text(), "ne two four \nthree");
+    assert_eq!(
+        e.feed("<Esc>:vs one two<C-w><CR>"),
+        [Request::Split(Some("one".into()))]
+    );
+
+    // The plain keymap has no keys for panes: Ctrl-W closes a tab there.
+    let mut plain = Editor::new(
+        Arc::new(NoteDoc::with_text("one two", "setup")),
+        "me",
+        Keymap::Plain,
+    );
+    assert_eq!(plain.feed("<C-w>v"), [Request::CloseTab]);
+    assert_eq!(plain.text(), "vone two");
+}
+
+#[test]
+fn a_second_view_of_a_note_has_its_own_place_in_the_one_text() {
+    let mut e = editor("one\ntwo\nthree\n");
+    e.feed("j");
+    let mut aside = e.aside();
+    // A line put in above where the second view is: it stays on its line.
+    e.feed("ggOzero<Esc>");
+    assert_eq!(e.line_col(), (0, 3));
+    e.swap_view(&mut aside);
+    assert_eq!((e.line_col(), e.mode()), ((2, 0), Mode::Normal));
+    e.feed("x");
+    e.swap_view(&mut aside);
+    assert_eq!(e.line_col(), (0, 3));
+    assert_eq!(e.text(), "zero\none\nwo\nthree\n");
+
+    // Looked from in the middle of typing, as a frontend does to draw it,
+    // it is at rest; and looking back, the typing goes on as it was, one
+    // insert to undo and to repeat.
+    e.feed("A typed");
+    e.swap_view(&mut aside);
+    assert_eq!((e.line_col(), e.mode()), ((2, 0), Mode::Normal));
+    e.swap_view(&mut aside);
+    assert_eq!((e.line_col(), e.mode()), ((0, 10), Mode::Insert));
+    e.feed(" more<Esc>");
+    assert_eq!(e.text(), "zero typed more\none\nwo\nthree\n");
+    e.feed("j.");
+    assert_eq!(e.text(), "zero typed more\none typed more\nwo\nthree\n");
+    e.feed("uu");
+    assert_eq!(e.text(), "zero\none\nwo\nthree\n");
+
+    // A selection being made, and a search being typed, are this view's
+    // and not the other's.
+    e.feed("ggvj");
+    let selected = e.selection();
+    assert!(selected.is_some());
+    e.swap_view(&mut aside);
+    assert_eq!((e.selection(), e.line_col()), (None, (2, 0)));
+    e.swap_view(&mut aside);
+    assert_eq!(e.selection(), selected);
+    e.feed("<Esc>/thr");
+    assert_eq!((e.prompt(), e.line_col()), (Some(('/', "thr")), (3, 0)));
+    e.swap_view(&mut aside);
+    assert_eq!((e.prompt(), e.line_col()), (None, (2, 0)));
+    e.swap_view(&mut aside);
+    assert_eq!(e.prompt(), Some(('/', "thr")));
+
+    // Whatever is half done is given up before the keys go elsewhere.
+    e.settle();
+    assert_eq!((e.prompt(), e.mode()), (None, Mode::Normal));
+    e.feed("Vd");
+    e.settle();
+    assert_eq!(e.pending_keys(), "");
+    e.feed("ihalf");
+    e.settle();
+    assert_eq!(e.mode(), Mode::Normal);
+    // What the second view was on has gone: it is as near as it can be.
+    e.feed("ggdG");
+    e.swap_view(&mut aside);
+    assert_eq!((e.text().as_str(), e.cursor()), ("", 0));
 }
 
 #[test]

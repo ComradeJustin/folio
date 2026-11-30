@@ -493,7 +493,9 @@ impl Editor {
                 Key::Char('G') => self.run_motion(Motion::Search { reverse: true }),
                 Key::Char('s') => return Some(Request::Save),
                 Key::Char('q') => return Some(Request::Quit),
-                Key::Char('w') => return Some(Request::Close),
+                // (The tab, whatever panes there are: the plain keymap has
+                // the menu's commands for those.)
+                Key::Char('w') => return Some(Request::CloseTab),
                 Key::Char('p') => return Some(Request::FindNote),
                 Key::Char('P') => return Some(Request::Commands),
                 Key::Char('F') => return Some(Request::SearchNotes),

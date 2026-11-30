@@ -40,6 +40,6 @@ pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};
 pub use spell::Speller;
 pub use workspace::{
-    ClipboardFactory, Completion, Flow, InputBox, Options, Output, Overlay, Panel, Tab, View,
-    Workspace,
+    Beside, ClipboardFactory, Completion, Flow, InputBox, Options, OtherPane, Output, Overlay,
+    Panel, Tab, View, Workspace,
 };

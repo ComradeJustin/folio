@@ -27,7 +27,7 @@ mod tables;
 mod text;
 mod words;
 
-pub use editor::{Clipboard, Editor, Keymap, Mode, Request, Scroll};
+pub use editor::{Aside, Clipboard, Editor, Focus, Keymap, Mode, Request, Scroll};
 pub use key::{Key, KeyPress, parse_keys};
 pub use labels::LabelChange;
 pub use ropey::Rope;

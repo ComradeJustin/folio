@@ -80,6 +80,13 @@ pub enum Command {
     NextTab,
     PrevTab,
     CloseTab,
+    /// Show two notes side by side: the note being shown, twice, to begin
+    /// with.
+    SplitPane,
+    /// Give the keys to the other of two panes.
+    OtherPane,
+    /// Close the pane that has the keys, where there are two.
+    ClosePane,
     Save,
     ClearHighlight,
     AllCommands,
@@ -205,7 +212,9 @@ impl Command {
             Command::Forward => Icon::Forward,
             Command::NextTab => Icon::Next,
             Command::PrevTab => Icon::Previous,
-            Command::CloseTab => Icon::Close,
+            Command::CloseTab | Command::ClosePane => Icon::Close,
+            Command::SplitPane => Icon::Panel,
+            Command::OtherPane => Icon::Next,
             Command::Save => Icon::Save,
             Command::ClearHighlight | Command::ClearOutput | Command::ClearAllOutput => {
                 Icon::Eraser
@@ -385,6 +394,9 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Window: full screen",
         "F11",
     ),
+    info(Command::SplitPane, "ws", "Window: split", "Ctrl-W v"),
+    info(Command::OtherPane, "wo", "Window: other pane", "Ctrl-W w"),
+    info(Command::ClosePane, "wc", "Window: close pane", "Ctrl-W c"),
     info(Command::Save, "ww", "Window: save", ":w"),
     info(Command::Quit, "wq", "Window: quit", ":qa"),
 ];
