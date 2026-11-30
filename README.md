@@ -353,8 +353,9 @@ windows show it. The pane without the keys stays on the text it was showing
 when lines are added or taken away above it.
 
 `Ctrl-W c` or `:q` closes the pane that has the keys, and `Ctrl-W o` the
-other one; the notes stay open in their tabs. With one pane `:q` closes the
-tab, as it always did. There are two panes at most, in equal halves. Where
+other one; the notes stay open in their tabs. With one pane they close the
+tab, as `:q` always did; `Ctrl-W c` stops at the last tab, where `:q` goes
+on to close the window. There are two panes at most, in equal halves. Where
 the window has less than 480 pixels of room for the note, only the pane
 with the keys is shown, and `Ctrl-W w` shows the other.
 
@@ -850,7 +851,8 @@ Where it differs from Neovim on purpose:
 - A tab is a note that is open, not an arrangement of windows. There is one
   row of tabs, and `gt`, `gT` and `:bn` show another of them in the pane
   that has the keys. `:q` closes that pane, and the tab only when there is
-  one pane.
+  one pane. So do `:clo` and `Ctrl-W c`, except that they leave the last
+  pane of the last tab alone, as they leave Neovim's last window.
 - Ctrl-O and Ctrl-I go by one list of places for the window, whichever pane
   each was in; Neovim keeps a list for each window.
 - A pane that the keys leave is left in Normal mode, and what was selected

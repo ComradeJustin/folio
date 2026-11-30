@@ -312,8 +312,17 @@ fn quitting_a_window_closes_a_pane_before_it_closes_a_tab() {
     assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
     assert_eq!(paths(&ws), ["long.md"]);
 
-    // The last pane is not closed as a pane, by the keys or from the menu:
-    // that would be the way out, and Vim does not go out that way.
+    // Closing the only pane closes its tab too, where there is another
+    // tab: so the last window of a tab page goes, in Vim.
+    for keys in ["<C-w>c", ":close<CR>", "<Space>wc"] {
+        ws.feed(":e other<CR>");
+        assert_eq!(paths(&ws), ["long.md", "other.md"], "{keys}");
+        assert_eq!(ws.feed(keys), Flow::Continue, "{keys}");
+        assert_eq!(paths(&ws), ["long.md"], "{keys}");
+    }
+    // But the last pane of the last tab is not closed as a pane, by the
+    // keys or from the menu: that would be the way out, and Vim does not
+    // go out that way.
     for keys in ["<C-w>c", ":close<CR>", "<Space>wc"] {
         assert_eq!(ws.feed(keys), Flow::Continue, "{keys}");
         assert_eq!(

@@ -3190,10 +3190,14 @@ impl Workspace {
             Command::PrevTab => self.show((self.active + self.tabs.len() - 1) % self.tabs.len()),
             Command::SplitPane => self.split_pane(None),
             Command::OtherPane => self.focus_other(),
-            Command::ClosePane => match self.split {
-                Some(_) => self.close_pane(),
+            Command::ClosePane => match (&self.split, self.tabs.len()) {
+                (Some(_), _) => self.close_pane(),
+                // The only pane goes with its tab, as the last window of a
+                // tab page takes the page with it in Vim; but the last pane
+                // of the last tab is not closed this way, there either.
                 // (As Vim says it: a Vim key may have asked.)
-                None => self.message("E444: Cannot close last window"),
+                (None, 2..) => return self.close_tab(),
+                (None, _) => self.message("E444: Cannot close last window"),
             },
             Command::FollowLink => self.follow_link(),
             Command::Back => self.go_back(),
