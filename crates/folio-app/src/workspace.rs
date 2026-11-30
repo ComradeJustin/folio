@@ -1076,6 +1076,28 @@ impl Workspace {
         self.refresh_completion();
     }
 
+    /// Put the cursor where a byte of a note's text is, and bring that into
+    /// view: as a click does on what the text became, on a page of a Typst
+    /// note's preview. Where that is, is the frontend's to find out, and it
+    /// may be a moment about it: so nothing is done if another note is
+    /// being shown by now, or something is up over the note. Returns
+    /// whether the cursor was put there.
+    pub fn show_written(&mut self, path: &str, byte: usize) -> bool {
+        self.pump();
+        if !matches!(self.overlay, Overlay::None) || self.tab().path != path {
+            return false;
+        }
+        let rope = self.tab().editor.rope();
+        let pos = rope.byte_to_char(byte.min(rope.len_bytes()));
+        // (Somewhere to come back from, as from any other going.)
+        self.remember_here();
+        self.place_cursor(|editor| editor.set_cursor(pos));
+        // The keys are for the note again.
+        self.focus_agent(false);
+        self.refresh_completion();
+        true
+    }
+
     /// Show a note, as choosing it in a list does.
     pub fn open_path(&mut self, path: &str, at: Option<(usize, usize)>) {
         self.pump();

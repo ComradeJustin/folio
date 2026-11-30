@@ -163,6 +163,22 @@ fn a_package_is_fetched_once_and_then_found_where_it_was_put() {
     assert!(engine.picture(&block(), &look()).is_ok());
     assert_eq!(registry.asked(), [address.as_str()]);
     assert_eq!(later.asked(), [] as [&str; 0]);
+
+    // What a package wrote on a page is not somewhere in the note to go
+    // to: pointing at it leads nowhere, where the same words written in
+    // the note lead to them.
+    let pointed_at = |text: &str| {
+        let mut document = engine.document("paper.typ").unwrap();
+        assert_eq!(document.update(text.to_owned()), []);
+        // Every few points of where the first line of a page stands.
+        let points = (60..100u16)
+            .step_by(2)
+            .flat_map(|y| (60..200u16).step_by(3).map(move |x| (x, y)));
+        let found = points.filter_map(|(x, y)| document.written_at(0, x.into(), y.into()));
+        found.collect::<Vec<usize>>()
+    };
+    assert!(!pointed_at("Hello from a package.\n").is_empty());
+    assert!(pointed_at(PAPER).is_empty());
 }
 
 #[test]

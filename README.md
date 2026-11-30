@@ -225,6 +225,8 @@ the right, typeset again as you type. The pages follow the cursor, with a mark
 beside the line you are on; the mouse wheel scrolls them. An error is reported
 under the pages with its line, and the last good pages stay up meanwhile.
 Files it includes or imports are found in the vault, relative to the note.
+A click on a page puts the cursor where what was clicked on is written, to
+the letter, and brings that into view; the pages stay as they were clicked.
 `Space n e` writes the document as a PDF beside the
 note (`work/paper.typ` as `work/paper.pdf`), from the text as it is on
 screen, and the status line says when it is written; a text that cannot be
@@ -708,7 +710,8 @@ undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
 for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab.
 
 Mouse: click to place the cursor, drag to select, tick a checkbox, click
-anything in the side panel, a list or the menu; right-click a misspelled
+anything in the side panel, a list or the menu; click a page of a Typst
+note to go to where it was written; right-click a misspelled
 word for other spellings, and anywhere else for the menu; wheel to scroll;
 drop a picture to put it in the note.
 
@@ -923,7 +926,12 @@ A terminal frontend would replace only `folio-gui`.
   (or when fetching is switched off and on). A fetch cannot be stopped, and
   there is no saying how far along it is. A proxy is used if the usual
   environment variables name one.
-- The preview cannot be clicked to go to the source, and has no zoom.
+- The preview has no zoom. A click on a page leads to the note's own text
+  only: what a package put there, or a file the note includes, leads
+  nowhere, and nor does a link or a reference, which is not followed
+  either. The pages follow the cursor to where the stretch of text it is in
+  begins, which for a long line of the source may be a line or two above
+  where the cursor's own words are on the page.
 - A PDF is written as Typst writes one unasked: every page, with no choice
   of PDF standard. A file a PDF reader holds open may not be written over.
 - The preview is half the window and only appears when there is room for it.

@@ -66,6 +66,15 @@ impl Preview {
     }
 }
 
+/// Where something on a page of a document was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The document.
+    pub path: String,
+    /// How many bytes into its text, as that was when last compiled.
+    pub byte: usize,
+}
+
 enum Task {
     Piece(Piece, Look),
     /// Compile a document again (when there is new text), and find the
@@ -84,6 +93,14 @@ enum Task {
     },
     Forget(String),
     Export(Export),
+    /// Find where in a document's text what is at a point of one of its
+    /// pages was written.
+    Written {
+        path: String,
+        page: usize,
+        x_pt: f32,
+        y_pt: f32,
+    },
     /// A fetch of a package is over, however it went: what was waiting for
     /// one is typeset again.
     Fetched,
@@ -135,6 +152,8 @@ struct Cache {
     previews: HashMap<String, Arc<Preview>>,
     /// The revision and cursor last sent off for each document.
     asked: HashMap<String, (u64, Option<usize>)>,
+    /// Where what was last asked after was written, until that is taken.
+    written: Option<Written>,
 }
 
 impl Cache {
@@ -378,6 +397,30 @@ impl Renderer {
         }));
     }
 
+    /// Ask where in the text of a document what is at a point of one of its
+    /// pages was written: a click on the page, to go to the source. `page`
+    /// counts from nothing, and the point is in the page's own points, from
+    /// its top left corner. The answer is not waited for: it is there to
+    /// be taken ([`Self::take_written`]) once it is found, and the waker is
+    /// called. Where nothing of the document's own text is at the point,
+    /// there is never an answer.
+    pub fn find_written(&self, path: &str, page: usize, x_pt: f32, y_pt: f32) {
+        // (An answer nobody took is not the answer to this.)
+        self.state.cache().written = None;
+        self.send(Task::Written {
+            path: path.to_owned(),
+            page,
+            x_pt,
+            y_pt,
+        });
+    }
+
+    /// Where what was last asked after was written, if that has been found:
+    /// once.
+    pub fn take_written(&self) -> Option<Written> {
+        self.state.cache().written.take()
+    }
+
     /// Goes up each time something new is ready.
     pub fn generation(&self) -> u64 {
         self.state.generation.load(Ordering::Acquire)
@@ -511,6 +554,21 @@ fn work(root: Option<PathBuf>, packages: Packages, inbox: Receiver<Task>, state:
                 Task::Export(export) => {
                     exports.extend(export.attempt(&engine));
                     typst::comemo::evict(30);
+                }
+                Task::Written {
+                    path,
+                    page,
+                    x_pt,
+                    y_pt,
+                } => {
+                    // On the pages as they were last compiled, which are
+                    // the ones that were pointed at.
+                    let found = documents
+                        .get(&path)
+                        .and_then(|document| document.written_at(page, x_pt, y_pt));
+                    if let Some(byte) = found {
+                        state.cache().written = Some(Written { path, byte });
+                    }
                 }
                 again @ (Task::Fetched | Task::Again) => {
                     // After a fetch, what was waiting for a package; when

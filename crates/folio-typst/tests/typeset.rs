@@ -200,6 +200,74 @@ fn a_document_is_compiled_again_as_it_changes() {
 }
 
 #[test]
+fn what_is_on_a_page_is_traced_to_where_it_was_written() {
+    let text = "= A title\n\nHello there, world.\n#pagebreak()\nThe second page.\n";
+    let mut document = engine().document("notes/paper.typ").unwrap();
+    assert!(document.written_at(0, 100.0, 100.0).is_none(), "no pages");
+    assert!(document.update(text.to_owned()).is_empty());
+
+    // A stretch of text has a place on the pages, which is where it starts;
+    // and pointing just inside its first letter there leads back to where
+    // it starts in the text. On either page, in a heading as in a paragraph.
+    for (stretch, page) in [("A title", 0), ("Hello there", 0), ("The second", 1)] {
+        let at = text.find(stretch).unwrap();
+        let place = document.locate(at + 3).unwrap();
+        assert_eq!(place.page, page, "{stretch}");
+        let found = document.written_at(place.page, place.x_pt + 0.5, place.y_pt - 2.0);
+        assert_eq!(found, Some(at), "{stretch} at {place:?}");
+    }
+    // Pointing further along a line leads further into the text: to each
+    // word of it in turn, and to nothing that is not on the line.
+    let at = text.find("Hello").unwrap();
+    let place = document.locate(at).unwrap();
+    let along: Vec<usize> = (0..300u16)
+        .filter_map(|step| {
+            let x_pt = place.x_pt + f32::from(step) * 0.5;
+            document.written_at(0, x_pt, place.y_pt - 2.0)
+        })
+        .collect();
+    assert!(along.is_sorted(), "{along:?}");
+    for word in ["Hello", "there", "world"] {
+        let starts = text.find(word).unwrap();
+        let within = |byte: &usize| (starts..starts + word.len()).contains(byte);
+        assert!(along.iter().any(within), "{word} in {along:?}");
+    }
+    let line = at..=at + "Hello there, world.".len();
+    assert!(along.iter().all(|byte| line.contains(byte)), "{along:?}");
+
+    // An empty margin is nowhere in the text; nor is a page there is not.
+    assert_eq!(document.written_at(0, 5.0, 5.0), None);
+    assert_eq!(document.written_at(0, 300.0, 700.0), None);
+    assert_eq!(document.written_at(2, place.x_pt, place.y_pt), None);
+
+    // While the text has an error the pages are the last good ones, and
+    // what is on them is still found where it now is in the text.
+    let longer = format!("A new line with a #mistake in it.\n\n{text}");
+    assert!(!document.update(longer.clone()).is_empty());
+    let found = document.written_at(0, place.x_pt + 0.5, place.y_pt - 2.0);
+    assert_eq!(found, longer.find("Hello"));
+
+    // The renderer is asked, and answers when it has found it.
+    let renderer = Renderer::new(None, || {});
+    let long = Duration::from_secs(120);
+    renderer.show("paper.typ", 1, Some(at + 2), || text.to_owned());
+    assert!(renderer.wait_idle(long));
+    let place = renderer.preview("paper.typ").unwrap().cursor.unwrap();
+    assert!(renderer.take_written().is_none(), "nothing was asked");
+    renderer.find_written("paper.typ", place.page, place.x_pt + 0.5, place.y_pt - 2.0);
+    assert!(renderer.wait_idle(long));
+    let written = renderer.take_written().expect("found");
+    assert_eq!((written.path.as_str(), written.byte), ("paper.typ", at));
+    assert!(renderer.take_written().is_none(), "taken once");
+    // Where there is nothing, or in a document that is not being shown,
+    // there is nothing to take.
+    renderer.find_written("paper.typ", 0, 5.0, 5.0);
+    renderer.find_written("other.typ", 0, place.x_pt, place.y_pt);
+    assert!(renderer.wait_idle(long));
+    assert!(renderer.take_written().is_none());
+}
+
+#[test]
 fn a_document_is_written_as_a_pdf_or_says_why_not() {
     let pdf = engine()
         .pdf("notes/paper.typ", "= Title\n\nSome text.\n".to_owned())

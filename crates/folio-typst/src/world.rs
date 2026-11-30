@@ -1,15 +1,19 @@
 //! What the compiler sees of the outside: fonts, files, packages and the
 //! date.
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Mutex;
 
 use typst::diag::{FileError, FileResult, PackageError, Severity, SourceDiagnostic};
 use typst::foundations::{Bytes, Datetime, Duration};
+use typst::introspection::PagedPosition;
+use typst::layout::{Abs, Point};
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World, WorldExt};
+use typst_ide::{IdeWorld, Jump};
 use typst_kit::datetime::Time;
 use typst_kit::files::{FileLoader, FileStore, FsRoot};
 use typst_kit::fonts::FontStore;
@@ -177,6 +181,39 @@ impl World for Space<'_> {
 
     fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
         self.time.today(offset)
+    }
+}
+
+impl IdeWorld for Space<'_> {
+    fn upcast(&self) -> &dyn World {
+        self
+    }
+}
+
+/// Where in the main text what is at a point of a page was written: how
+/// many bytes in. `page` counts from nothing, and the point is in points
+/// from the page's top left corner. There is no such place where nothing is
+/// at the point; where what is there came from another file, a package's
+/// say; or where it is a link, which leads somewhere else.
+pub(crate) fn written_at(
+    shared: &Shared,
+    files: &Files,
+    document: &PagedDocument,
+    page: usize,
+    (x_pt, y_pt): (f32, f32),
+) -> Option<usize> {
+    let world = Space {
+        shared,
+        files,
+        time: Time::system(),
+    };
+    let position = PagedPosition {
+        page: NonZeroUsize::new(page.checked_add(1)?)?,
+        point: Point::new(Abs::pt(x_pt as f64), Abs::pt(y_pt as f64)),
+    };
+    match typst_ide::jump_from_click(&world, document, &position)? {
+        Jump::File(file, byte) if file == files.main => Some(byte),
+        _ => None,
     }
 }
 

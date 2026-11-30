@@ -6,7 +6,7 @@ use std::{fs, sync::Arc};
 
 use folio_app::{Command, Options, Overlay, Session, Workspace, page::Control};
 use folio_core::Vault;
-use folio_editor::Keymap;
+use folio_editor::{Keymap, Mode, Scroll};
 use tempfile::TempDir;
 
 fn vault(notes: &[(&str, &str)]) -> TempDir {
@@ -80,6 +80,53 @@ fn the_pdf_of_a_typst_note_is_asked_for_and_what_came_of_it_is_said() {
     ws.feed("<Space>ne");
     assert_eq!(said(&ws), "Only a Typst note can be exported");
     assert!(ws.take_export().is_none() && !ws.is_exporting());
+}
+
+#[test]
+fn the_cursor_is_put_where_something_on_a_page_was_written() {
+    // (With letters of more than one byte in it, since where something was
+    // written is said in bytes and the cursor counts characters.)
+    let text = "= Paper\n\nna\u{ef}ve caf\u{e9}s\n\nThe last line.\n";
+    let dir = vault(&[("work/paper.typ", text), ("index.md", "# Index\n")]);
+    let mut ws = open(&dir, "work/paper.typ");
+    let chars = |byte: usize| text[..byte].chars().count();
+    assert_eq!(ws.tab().editor.cursor(), 0);
+    ws.take_scroll();
+
+    // The cursor goes there, and the view with it.
+    let last = text.find("last").unwrap();
+    assert!(ws.show_written("work/paper.typ", last));
+    assert_eq!(ws.tab().editor.cursor(), chars(last));
+    assert_ne!(chars(last), last, "bytes are not characters");
+    assert_eq!(ws.take_scroll(), Some(Scroll::Center));
+    assert_eq!(ws.tab().editor.mode(), Mode::Normal);
+    // It is a going like any other: Ctrl-O comes back from it.
+    ws.feed("<C-o>");
+    assert_eq!(ws.tab().editor.cursor(), 0);
+    // (In the middle of typing, too: nothing is typed by it.)
+    ws.feed("i");
+    assert!(ws.show_written("work/paper.typ", text.find("caf").unwrap()));
+    ws.feed("<Esc>");
+    assert_eq!(ws.tab().editor.text(), text);
+    // What is past the end of the text is its end.
+    assert!(ws.show_written("work/paper.typ", text.len() + 40));
+    let (line, _) = ws.tab().editor.line_col();
+    assert!(line >= 4, "on line {line}");
+
+    // The answer may come when something else is being looked at: a list
+    // that is up, or another note. Then nothing is done.
+    let before = ws.tab().editor.cursor();
+    ws.feed("<Space>");
+    assert!(!ws.show_written("work/paper.typ", 2));
+    ws.feed("<Esc>");
+    assert_eq!(ws.tab().editor.cursor(), before);
+    ws.open_path("index.md", None);
+    assert!(!ws.show_written("work/paper.typ", 2));
+    assert_eq!(
+        (ws.tab().path.as_str(), ws.tab().editor.cursor()),
+        ("index.md", 0)
+    );
+    ws.shutdown();
 }
 
 #[test]

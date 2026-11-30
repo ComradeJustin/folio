@@ -10,7 +10,7 @@ use typst_pdf::{PdfOptions, Timestamp};
 use crate::latex;
 use crate::packages::Packages;
 use crate::picture::{MARK_PT, Picture, rasterize};
-use crate::world::{Compiled, Files, Problem, Shared, compile};
+use crate::world::{Compiled, Files, Problem, Shared, compile, written_at};
 
 /// How math in a note is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -332,7 +332,9 @@ pub struct Document<'a> {
 pub struct Place {
     /// Zero-based.
     pub page: usize,
-    /// Points from the top of that page.
+    /// Points from the left edge of that page, and from its top: where the
+    /// text starts, on the line it stands on.
+    pub x_pt: f32,
     pub y_pt: f32,
 }
 
@@ -408,7 +410,18 @@ impl Document<'_> {
             .next()?;
         Some(Place {
             page: position.page.get() - 1,
+            x_pt: position.point.x.to_pt() as f32,
             y_pt: position.point.y.to_pt() as f32,
         })
+    }
+
+    /// The other way about: where in the source, as a byte offset, what is
+    /// at a point of a page was written. The point is in points from the
+    /// page's top left corner. Nothing, where there is nothing at the point
+    /// or what is there was not written in this text: it came from a
+    /// package, or from another file.
+    pub fn written_at(&self, page: usize, x_pt: f32, y_pt: f32) -> Option<usize> {
+        let pages = self.pages.as_ref()?;
+        written_at(&self.engine.shared, &self.files, pages, page, (x_pt, y_pt))
     }
 }
