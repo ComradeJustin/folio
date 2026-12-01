@@ -118,7 +118,8 @@ fn front_matter_labels(front: &FrontMatter<'_>) -> Vec<String> {
     inline.chain(listed).filter_map(clean_label).collect()
 }
 
-fn is_label_char(c: char) -> bool {
+/// Whether a character can be part of a label's name.
+pub fn is_label_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
 }
 

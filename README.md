@@ -320,8 +320,9 @@ stay, there and on the others.
 **What is not carried**
 
 - The vault's settings (`.folio/settings.json`), its themes, presets and
-  plugins, conversations with agents, and everything else in `.folio`; and
-  never the key (`.folio/sync.json`).
+  plugins, the labels it keeps that no note has yet, conversations with
+  agents, and everything else in `.folio`; and never the key
+  (`.folio/sync.json`).
 - Files that no note links to, hidden files, and a file larger than the
   relay takes in one piece.
 - A linked file being deleted, renamed or moved: a picture removed on one
@@ -433,7 +434,7 @@ the menu rather than said beside everything it could be pressed on.
 | A terminal | `Space w t`: a shell in a pane along the bottom, which has every key. Ctrl-\ then Ctrl-N gives the keys back to the note, and `Space w t` gives them to the terminal again; Ctrl-\ then Ctrl-W puts the pane out of sight |
 | Go to a heading | `Space h` |
 | Labels on this note | `Space n l`; Enter puts one on or takes it off, typing a new name makes it |
-| Labels of the vault | `Space #`: every label, with how many notes have it. Enter lists those notes; Ctrl-R gives it another name in all of them (the name of another label makes the two one); Del takes it off them all |
+| Labels of the vault | `Space #`: every label, with how many notes have it. Typing a name that is not there and Enter makes a label that no note has yet, to give to notes later. Enter on a label lists its notes; Ctrl-R gives it another name in all of them (the name of another label makes the two one); Del takes it off them all |
 | Today's note | `Space d` opens `daily/YYYY-MM-DD.md` for today, making it if need be |
 | Capture a thought | `Space c`, type, Enter: added to `inbox.md` without leaving where you are |
 | Tick a checkbox | `Space x`, or click it; on a line with no box it adds one |
@@ -495,6 +496,14 @@ tags: [project, rust]
 
 A `#label` written anywhere in the text counts as well. A label always has the
 same colour.
+
+A vault can keep labels that no note has yet, so that the names you mean to
+sort by are there before the first note that wants one. In the list of the
+vault's labels (`Space #`), type the name and press Enter. A kept label is
+listed there with "no notes", is among the labels to give a note
+(`Space n l`), and is suggested after a `#`; it stays kept when notes have
+it, and so is still there when the last of them gives it up. Del on it
+there forgets it. `folio labels` lists kept labels too, with a count of 0.
 
 **Lists continue themselves.** Enter in a list item starts the next one, with
 a fresh checkbox if it was a task and the next number if it was numbered;
@@ -1409,8 +1418,9 @@ The terminal frontend replaces only `folio-gui`.
 - The side panel is for the pointer; it cannot be moved through with the
   keyboard (the lists do that job), and its sections cannot be folded,
   though its folders can.
-- Labels are added and removed one note at a time; there is no renaming a
-  label across the vault.
+- The labels a vault keeps that no note has are a file of its own
+  (`.folio/labels.json`), which sync does not carry: made on one machine,
+  such a label is on the others once a note there has it.
 - Icons are plain characters; no icon font is bundled.
 - The interface itself (panel, lists, status line) stays in the built-in
   typeface; only the note's text follows the font settings. A theme sets

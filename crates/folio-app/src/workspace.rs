@@ -2377,6 +2377,15 @@ impl Workspace {
                 labels.push(label.clone());
             }
         }
+        // (And those the vault keeps that no note has yet.)
+        for label in folio_core::labels::kept(self.session.root()) {
+            if !labels
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&label))
+            {
+                labels.push(label);
+            }
+        }
         labels.sort_unstable();
         let about = |note: &NoteSummary| match (note.title.as_deref(), note.path.parent()) {
             (Some(title), _) if title != note.path.stem() => title.to_owned(),
@@ -4941,6 +4950,15 @@ impl Workspace {
                 counts.push((label.clone(), 1));
             }
         }
+        // Those the vault keeps that no note has yet are there to give.
+        for label in folio_core::labels::kept(self.session.root()) {
+            if !counts
+                .iter()
+                .any(|(known, _)| known.to_lowercase() == label.to_lowercase())
+            {
+                counts.push((label, 0));
+            }
+        }
         counts.sort_by(|a, b| {
             (!on_note(&a.0), std::cmp::Reverse(a.1), &a.0).cmp(&(
                 !on_note(&b.0),
@@ -4952,13 +4970,9 @@ impl Workspace {
         Ok(counts
             .into_iter()
             .map(|(label, count)| {
-                let used = if count == 1 {
-                    "1 note".to_owned()
-                } else {
-                    format!("{count} notes")
-                };
                 let ticked = on_note(&label);
-                Item::new(label.clone(), used, Action::ToggleLabel(label)).checked(ticked)
+                Item::new(label.clone(), on_notes(count), Action::ToggleLabel(label))
+                    .checked(ticked)
             })
             .collect())
     }
@@ -5294,6 +5308,7 @@ impl Workspace {
             Action::Back => self.back_to_page(),
             Action::OpenPicker(kind) => self.open_picker(kind),
             Action::NotesLabelled(label) => self.find_by_label(&label),
+            Action::KeepLabel(label) => self.keep_label(&label),
             Action::RenameLabel(label) => {
                 self.from_labels = true;
                 self.overlay = Overlay::Input(InputBox {
@@ -5302,6 +5317,12 @@ impl Workspace {
                     back: 0,
                     purpose: Purpose::RenameLabel { label },
                 });
+            }
+            // (A label no note has is only the vault's to forget: there
+            // is nothing to ask about.)
+            Action::DeleteLabel { label, notes: 0 } => {
+                self.relabel(&label, None);
+                self.open_labels(None);
             }
             Action::DeleteLabel { label, notes } => {
                 self.from_labels = true;
@@ -5682,8 +5703,22 @@ impl Workspace {
         }
     }
 
+    /// Keep a label in the vault that no note has yet, and show it in the
+    /// list of labels.
+    fn keep_label(&mut self, label: &str) {
+        match folio_core::labels::keep(self.session.root(), label) {
+            Ok(_) => {
+                // (What is suggested after a `#` is out of date.)
+                self.known.read = None;
+                self.open_labels(Some(label));
+            }
+            Err(e) => self.message(format!("Could not keep #{label}: {e}")),
+        }
+    }
+
     /// Every label in the vault, by name, each with how many notes have it
-    /// and what can be done to it. Labels that differ only in their
+    /// and what can be done to it: those that notes have, and those the
+    /// vault keeps that none has yet. Labels that differ only in their
     /// capitals are one label, called as it is written first.
     fn vault_label_items(&self) -> anyhow::Result<Vec<Item>> {
         let notes = self.session.overview()?;
@@ -5696,6 +5731,12 @@ impl Workspace {
                 None => found.push((label.clone(), 1)),
             }
         }
+        for label in folio_core::labels::kept(self.session.root()) {
+            let known = |(known, _): &(String, usize)| known.to_lowercase() == label.to_lowercase();
+            if !found.iter().any(known) {
+                found.push((label, 0));
+            }
+        }
         found.sort_by_key(|(label, _)| label.to_lowercase());
         let row = |(label, notes): (String, usize)| {
             let rename = Action::RenameLabel(label.clone());
@@ -5703,7 +5744,7 @@ impl Workspace {
                 label: label.clone(),
                 notes,
             };
-            Item::new(label.clone(), counted(notes), Action::NotesLabelled(label))
+            Item::new(label.clone(), on_notes(notes), Action::NotesLabelled(label))
                 .button("rename", rename)
                 .button("delete", delete)
         };
@@ -5746,10 +5787,22 @@ impl Workspace {
             panel.fetched_at = None;
             panel.superseded = panel.fetching;
         }
+        // The vault's own keeping of the label goes the same way.
+        let root = self.session.root();
+        let kept = match to {
+            Some(to) => folio_core::labels::rename(root, label, to),
+            None => folio_core::labels::forget(root, label),
+        };
+        self.known.read = None;
+        if let Err(e) = kept {
+            return self.message(format!("Could not change the vault's labels: {e}"));
+        }
         let notes = counted(changed);
-        self.message(match to {
-            Some(to) => format!("#{label} is #{to} in {notes}"),
-            None => format!("Took #{label} off {notes}"),
+        self.message(match (to, changed) {
+            (Some(to), 0) => format!("#{label} is #{to}"),
+            (Some(to), _) => format!("#{label} is #{to} in {notes}"),
+            (None, 0) => format!("Deleted #{label}"),
+            (None, _) => format!("Took #{label} off {notes}"),
         });
     }
 
@@ -6719,6 +6772,14 @@ impl Workspace {
         found
             .map(|note| note.id)
             .ok_or_else(|| anyhow::anyhow!("there is no note at {path}"))
+    }
+}
+
+/// How many notes have a label, in words: "no notes", "1 note".
+fn on_notes(notes: usize) -> String {
+    match notes {
+        0 => "no notes".to_owned(),
+        notes => counted(notes),
     }
 }
 

@@ -75,6 +75,8 @@ pub(crate) enum Action {
     },
     /// Put a label on the current note, or take it off.
     ToggleLabel(String),
+    /// Keep a label in the vault that no note has yet.
+    KeepLabel(String),
     Run(Command),
     /// Put text in place of a stretch of the current note, given in
     /// characters.
@@ -256,7 +258,7 @@ impl Item {
         match &self.action {
             Action::Open { .. } => Icon::Note,
             Action::Create { .. } | Action::NewNote { .. } | Action::NewNoteHere => Icon::New,
-            Action::ToggleLabel(_) => Icon::Tag,
+            Action::ToggleLabel(_) | Action::KeepLabel(_) => Icon::Tag,
             Action::Run(command) => command.icon(),
             Action::Replace { .. } | Action::AcceptWord(_) => Icon::Spell,
             Action::Insert { .. } => Icon::Book,
@@ -414,6 +416,7 @@ impl Picker {
             | Action::AskVault { .. }
             | Action::BrowseVault
             | Action::AcceptWord(_)
+            | Action::KeepLabel(_)
             | Action::Back => false,
             // (The way back up out of a folder; a label yet to be made.)
             Action::Browse(_) => item.label != "..",
@@ -458,7 +461,7 @@ impl Picker {
             (PickerKind::Labels, _, 0) => "Type a name to make one",
             (PickerKind::Problems, _, 0) => "Nothing was found wrong",
             (PickerKind::Trash, _, 0) => "Nothing has been deleted",
-            (PickerKind::VaultLabels, _, 0) => "No note has a label",
+            (PickerKind::VaultLabels, _, 0) => "Type a name to make one",
             (PickerKind::Changed, _, 0) => "Nobody else has changed anything",
             _ => "No matches",
         }
@@ -558,6 +561,20 @@ impl Picker {
                     {
                         let offer =
                             Item::new(format!("New label: {name}"), "", Action::ToggleLabel(name));
+                        self.items.push(offer);
+                    }
+                }
+                // A label that is not in the vault is offered to be kept
+                // there, for the notes that are to have it.
+                PickerKind::VaultLabels => {
+                    let name = folio_core::labels::name(&label_name(query));
+                    let known = |name: &String| {
+                        let same = |item: &Item| item.label.to_lowercase() == name.to_lowercase();
+                        self.source.iter().any(same)
+                    };
+                    if let Some(name) = name.filter(|name| !known(name)) {
+                        let offer =
+                            Item::new(format!("New label: {name}"), "", Action::KeepLabel(name));
                         self.items.push(offer);
                     }
                 }

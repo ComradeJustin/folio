@@ -15,6 +15,7 @@ mod error;
 mod fsutil;
 mod id;
 mod index;
+pub mod labels;
 pub mod links;
 mod manifest;
 mod note;
