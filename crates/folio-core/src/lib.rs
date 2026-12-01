@@ -24,7 +24,7 @@ pub mod structure;
 mod vault;
 
 pub use error::{Error, Result};
-pub use fsutil::{Hash, hash_bytes};
+pub use fsutil::{Hash, atomic_write, from_hex, hash_bytes, to_hex};
 pub use id::DocId;
 pub use links::Backlink;
 pub use note::{Anchor, ChangeInfo, ImportOutcome, NoteDoc};

@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 folio-core = { path = "crates/folio-core" }
 folio-ipc = { path = "crates/folio-ipc" }
+folio-sync = { path = "crates/folio-sync" }
 folio-app = { path = "crates/folio-app" }
 folio-daemon = { path = "crates/folio-daemon" }
 folio-editor = { path = "crates/folio-editor" }
@@ -20,11 +21,14 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 base64 = "0.22"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
+chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
 betamax-fonts = "0.4"
 futures = "0.3"
+getrandom = "0.2"
 glyphon = "0.12"
 harper-core = { version = "3", default-features = false }
+hkdf = "0.12"
 hmac = "0.12"
 interprocess = { version = "2.4", features = ["tokio"] }
 loro = "1.19"
