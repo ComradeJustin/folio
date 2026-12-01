@@ -27,7 +27,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -70,6 +73,9 @@ struct State {
     /// The replicas that are on other devices, each with what its device
     /// is called.
     devices: HashMap<u64, String>,
+    /// The replicas known to be this device's own: what was written here
+    /// stays written here, whoever else sends it on and calls it theirs.
+    mine: BTreeSet<u64>,
     /// What the room says each linked file is.
     files: BTreeMap<String, Said>,
     /// What each linked file was here when it was last looked at.
@@ -106,9 +112,15 @@ enum Sent {
     File { path: String, hash: Hash },
 }
 
+/// Numbers the links this process has started, so that each one's news can
+/// be told from another's.
+static LINKS: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct Syncing {
     root: PathBuf,
     config: Config,
+    /// Which link this is keeping count for.
+    link: u64,
     asks: tokio::sync::mpsc::UnboundedSender<Outbound>,
     state: State,
     /// Whether what is saved is behind `state`, and since when.
@@ -219,14 +231,16 @@ impl Syncing {
             keys: Keys::derive(&config.key),
             name: config.device.clone(),
         };
+        let link = LINKS.fetch_add(1, Ordering::Relaxed);
         let _in_runtime = runtime.enter();
         let (asks, _task) = link::spawn(device, options.clone(), move |inbound| {
-            let _ = commands.send(Command::Sync(inbound));
+            let _ = commands.send(Command::Sync { link, inbound });
         });
         tracing::info!(relay = %config.relay, device = %config.device, "syncing");
         Some(Syncing {
             root: root.to_path_buf(),
             config,
+            link,
             asks,
             state: load_state(root),
             unsaved: None,
@@ -276,6 +290,11 @@ impl Syncing {
         self.tick(vault, None);
     }
 
+    /// Which link's news is this one's to hear.
+    pub fn link(&self) -> u64 {
+        self.link
+    }
+
     fn relay_has(&self, id: DocId, version: &[u8]) -> bool {
         let known = self.state.notes.get(&id).map_or(&[][..], |known| known);
         version::covers(known, version).unwrap_or(false)
@@ -303,11 +322,15 @@ impl Syncing {
     /// the link to send what can be sent. Called after everything the
     /// vault's thread does.
     pub fn tick(&mut self, vault: &mut Vault, events: Option<&broadcast::Sender<Broadcast>>) {
-        // (What was touched by taking in what the relay sent is found to
-        // have nothing to send when its turn comes.)
+        // What was touched since the last look was touched from here: by a
+        // window, a command, another program writing the file. (What the
+        // relay sent is taken count of as it is taken in.)
         for id in vault.take_touched() {
             self.stuck.remove(&id);
             self.pending.insert(id);
+            if let Ok(version) = vault.version(id) {
+                self.these_are_mine(&version);
+            }
         }
         let map = vault.manifest_version();
         self.manifest_behind = !version::covers(&self.state.manifest, &map).unwrap_or(false);
@@ -315,6 +338,19 @@ impl Syncing {
         self.refresh_wanted(vault);
         self.send_what_can_go(vault);
         self.tell(events);
+    }
+
+    /// Whatever replicas of a version are not known to be another
+    /// device's are this device's own, from here on.
+    fn these_are_mine(&mut self, version: &[u8]) {
+        let replicas = version::replicas(version).unwrap_or_default();
+        let before = self.state.mine.len();
+        let devices = &self.state.devices;
+        let mine = replicas.into_iter().filter(|r| !devices.contains_key(r));
+        self.state.mine.extend(mine);
+        if self.state.mine.len() != before {
+            self.changed();
+        }
     }
 
     fn tag(&mut self) -> u64 {
@@ -360,7 +396,7 @@ impl Syncing {
             // Whatever in it is not known to be another device's was
             // written on this one.
             let carried = version::carried(&update).map_or_else(|_| Vec::new(), |c| c.replicas);
-            let own = (carried.into_iter())
+            let own: Vec<u64> = (carried.into_iter())
                 .filter(|replica| !self.state.devices.contains_key(replica))
                 .collect();
             let tag = self.tag();
@@ -476,6 +512,13 @@ impl Syncing {
                 head,
                 max_frame,
             } => {
+                // A vault that is the first into its room wrote everything
+                // it has itself.
+                if self.state.epoch.is_none() && head == 0 {
+                    for (_, version) in vault.versions() {
+                        self.these_are_mine(&version);
+                    }
+                }
                 self.forget_what_was_on_its_way();
                 self.conn = Some(conn);
                 self.caught_up = false;
@@ -651,6 +694,12 @@ impl Syncing {
                 }
             }
         }
+        // What that touched has nothing in it from here: it is looked at
+        // for what there is to send (a note that came back from the trash
+        // may have more than the others have), and no more.
+        for id in vault.take_touched() {
+            self.pending.insert(id);
+        }
         self.changed();
         if again {
             // Something the log said could not be written down. It is
@@ -694,10 +743,15 @@ impl Syncing {
             return true;
         };
         // The replicas the sender says are its own are that device's from
-        // now on, unless they were already someone's.
+        // now on, unless they were already someone's: another device's, or
+        // this one's (a vault copied to another machine with its history
+        // has this machine's writing in it, which that machine then sends
+        // as what it has).
         for replica in own.iter().filter(|own| carried.replicas.contains(own)) {
-            let devices = &mut self.state.devices;
-            devices.entry(*replica).or_insert_with(|| device.to_owned());
+            if !self.state.mine.contains(replica) {
+                let devices = &mut self.state.devices;
+                devices.entry(*replica).or_insert_with(|| device.to_owned());
+            }
         }
         match vault.import_remote(doc, update) {
             Ok(Taken::Applied(outcome)) => {

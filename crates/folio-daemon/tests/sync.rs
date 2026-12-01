@@ -280,6 +280,106 @@ async fn what_another_device_wrote_is_that_devices_in_history() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_vault_copied_to_another_machine_with_its_history_keeps_whose_writing_is_whose() {
+    let hub = Hub::start().await;
+    let key = VaultKey::generate().unwrap();
+    let mut laptop = Machine::new("laptop", &hub, &key).await;
+    laptop
+        .client()
+        .create("a.md", "written on the laptop\n")
+        .await
+        .unwrap();
+    laptop.in_step().await;
+
+    // The whole folder is copied to the desk, `.folio` and all but what
+    // says who the machine is, while the laptop is switched off.
+    laptop.stop().await;
+    let desk = Machine::folder("desk");
+    for file in ["a.md", ".folio/manifest.loro"] {
+        fs::copy(laptop.file(file), desk.file(file)).unwrap();
+    }
+    for saved in fs::read_dir(laptop.file(".folio/docs")).unwrap().flatten() {
+        let to = desk.file(".folio/docs").join(saved.file_name());
+        fs::copy(saved.path(), to).unwrap();
+    }
+    desk.pair(&hub, &key);
+    let mut desk = desk;
+    desk.start().await;
+    desk.in_step().await;
+    desk.append("a.md", "written at the desk\n").await;
+    laptop.start().await;
+    laptop
+        .has("a.md", "written on the laptop\nwritten at the desk\n")
+        .await;
+
+    // It is one note on both, not two; and on each machine what it wrote
+    // itself is its own, and what the other wrote is the other's.
+    let who = |machine: &Machine| {
+        let client = machine.client().clone();
+        async move {
+            let history = client.open("a.md").await.unwrap().history().unwrap();
+            let who: Vec<String> = history.into_iter().filter_map(|c| c.actor).collect();
+            who
+        }
+    };
+    assert_eq!(who(&laptop).await, ["desk", "editor"]);
+    assert_eq!(who(&desk).await, ["editor", "laptop"]);
+    assert_eq!(laptop.paths().await, ["a.md"]);
+    assert_eq!(desk.paths().await, ["a.md"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_machine_wrote_is_never_taken_for_anothers_however_it_comes_back() {
+    let mut hub = Hub::start().await;
+    let key = VaultKey::generate().unwrap();
+    hub.stop().await;
+
+    // The laptop writes a note that the relay never hears of, since the
+    // relay is away; and the folder is copied to the desk as it is.
+    let mut laptop = Machine::new("laptop", &hub, &key).await;
+    laptop
+        .client()
+        .create("a.md", "written on the laptop\n")
+        .await
+        .unwrap();
+    laptop.client().flush().await.unwrap();
+    laptop.stop().await;
+    let mut desk = Machine::folder("desk");
+    for file in ["a.md", ".folio/manifest.loro"] {
+        fs::copy(laptop.file(file), desk.file(file)).unwrap();
+    }
+    for saved in fs::read_dir(laptop.file(".folio/docs")).unwrap().flatten() {
+        let to = desk.file(".folio/docs").join(saved.file_name());
+        fs::copy(saved.path(), to).unwrap();
+    }
+
+    // The desk is first to the relay, and sends the note as what it has.
+    hub.start_again().await;
+    desk.pair(&hub, &key);
+    desk.start().await;
+    desk.append("a.md", "written at the desk\n").await;
+    desk.in_step().await;
+
+    // The laptop, coming after, is sent its own writing by the desk. It
+    // is the laptop's still, and the desk's line is the desk's.
+    laptop.start().await;
+    laptop
+        .has("a.md", "written on the laptop\nwritten at the desk\n")
+        .await;
+    laptop.in_step().await;
+    let history = laptop
+        .client()
+        .open("a.md")
+        .await
+        .unwrap()
+        .history()
+        .unwrap();
+    let who: Vec<String> = history.into_iter().filter_map(|c| c.actor).collect();
+    assert_eq!(who, ["desk", "editor"]);
+    assert_eq!(laptop.paths().await, ["a.md"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn both_written_while_the_relay_was_away_both_have_both() {
     let mut hub = Hub::start().await;
     let key = VaultKey::generate().unwrap();

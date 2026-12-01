@@ -27,8 +27,13 @@ pub(crate) enum Command {
     },
     /// These files or directories may have changed.
     FsChanged(Vec<PathBuf>),
-    /// News from the link to the vault's relay.
-    Sync(folio_sync::link::Inbound),
+    /// News from a link to the vault's relay: which link, since one that
+    /// has been let go may still have something to say, and what it says
+    /// is of a room the vault may no longer be in.
+    Sync {
+        link: u64,
+        inbound: folio_sync::link::Inbound,
+    },
     /// The vault's settings for syncing were written or removed: do as
     /// they now say. `commands` is where a new link's news is to go: the
     /// vault's thread keeps no way to send to itself, so that it ends
@@ -121,8 +126,8 @@ pub(crate) fn run(
                     let _ = reply.send(result);
                 }
             }
-            Some(Command::Sync(inbound)) => {
-                if let Some(sync) = &mut sync {
+            Some(Command::Sync { link, inbound }) => {
+                if let Some(sync) = sync.as_mut().filter(|sync| sync.link() == link) {
                     sync.handle(inbound, &mut vault, &events);
                     publish(&mut vault, &events);
                 }
