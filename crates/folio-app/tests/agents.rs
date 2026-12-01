@@ -35,6 +35,11 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        // What the vault asks to run is allowed: these are about what its
+        // own agent, the stand-in, then does. (Not allowed, the agent
+        // started would be one of those folio comes with, which no test
+        // is to start: see `trust.rs`.)
+        trust: folio_app::Trust::Given,
     };
     Workspace::open(session, note, options).unwrap()
 }

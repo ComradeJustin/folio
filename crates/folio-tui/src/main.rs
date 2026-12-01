@@ -23,7 +23,8 @@ use std::{
 use anyhow::{Context, bail};
 use clap::Parser;
 use folio_app::{
-    Command, Options, Session, Workspace,
+    Command, Options, Session, Trust, Workspace,
+    trust::Record,
     vaults::{self, Registry},
 };
 use folio_editor::Keymap;
@@ -184,6 +185,7 @@ fn run() -> anyhow::Result<()> {
         waker: wakes.waker(),
         clipboard: Some(Arc::new(run::system_clipboard)),
         own: vaults::config_dir(),
+        trust: Trust::Asked(Record::user()),
     };
     let session = Session::connect(&place.vault, &args.actor)?;
     let note = place.note.unwrap_or_else(|| {

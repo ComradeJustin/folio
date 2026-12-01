@@ -9,7 +9,7 @@ use std::{
 };
 
 use folio_app::{
-    Flow, Options, Overlay, PickerKind, Session, Workspace,
+    Flow, Options, Overlay, PickerKind, Session, Trust, Workspace,
     vaults::{self, Registry},
 };
 use folio_core::Vault;
@@ -25,6 +25,16 @@ fn vault(root: &Path, notes: &[(&str, &str)]) {
 }
 
 fn open(root: &Path, note: &str) -> Workspace {
+    open_with(root, note, Trust::Asked(None))
+}
+
+/// The same, with what the vault asks to run allowed: a test of what a
+/// vault's own programs do says so, as no window does unasked.
+fn open_allowed(root: &Path, note: &str) -> Workspace {
+    open_with(root, note, Trust::Given)
+}
+
+fn open_with(root: &Path, note: &str, trust: Trust) -> Workspace {
     let session = Session::connect(root, "test").unwrap();
     let options = Options {
         actor: "test".into(),
@@ -32,6 +42,7 @@ fn open(root: &Path, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust,
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -326,7 +337,7 @@ fn leaving_an_agents_panel_is_coming_back_to_normal_mode() {
         settings.to_string(),
     )
     .unwrap();
-    let mut ws = open(dir.path(), "note.md");
+    let mut ws = open_allowed(dir.path(), "note.md");
 
     // In the middle of typing, the panel is asked for (as its button, or
     // the list of commands, can be while typing).

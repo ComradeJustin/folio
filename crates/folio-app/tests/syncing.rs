@@ -63,6 +63,7 @@ fn open(dir: &TempDir, note: &str, copied: &Copied) -> Workspace {
             Some(Box::new(copied.clone()) as Box<dyn Clipboard>)
         })),
         own: None,
+        trust: folio_app::Trust::Asked(None),
     };
     Workspace::open(session, note, options).unwrap()
 }

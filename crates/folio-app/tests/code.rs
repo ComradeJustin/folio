@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use folio_app::{Command, Options, Output, Overlay, PickerKind, Session, Workspace};
+use folio_app::{Command, Options, Output, Overlay, PickerKind, Session, Trust, Workspace};
 use folio_core::Vault;
 use folio_editor::Keymap;
 use tempfile::TempDir;
@@ -36,6 +36,16 @@ fn vault(notes: &[(&str, &str)]) -> TempDir {
 }
 
 fn open(dir: &TempDir, note: &str) -> Workspace {
+    open_with(dir, note, Trust::Asked(None))
+}
+
+/// The same, with what the vault asks to run allowed: a test of what a
+/// vault's own programs do says so, as no window does unasked.
+fn open_allowed(dir: &TempDir, note: &str) -> Workspace {
+    open_with(dir, note, Trust::Given)
+}
+
+fn open_with(dir: &TempDir, note: &str, trust: Trust) -> Workspace {
     let session = Session::connect(dir.path(), "test").unwrap();
     let options = Options {
         actor: "test".into(),
@@ -43,6 +53,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust,
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -328,7 +339,7 @@ fn what_a_plain_command_prints_is_shown_while_it_runs() {
         (".folio/settings.json", settings.as_str()),
         ("lab/book.md", note.as_str()),
     ]);
-    let mut ws = open(&dir, "lab/book.md");
+    let mut ws = open_allowed(&dir, "lab/book.md");
     ws.feed("<Space>rr");
     wait(&mut ws, "the first line is shown", |ws| shows(ws, "first"));
     assert!(ws.is_running());
@@ -363,6 +374,7 @@ fn a_block_that_prints_a_great_deal_does_not_flood_the_window() {
         }),
         clipboard: None,
         own: None,
+        trust: folio_app::Trust::Asked(None),
     };
     let session = Session::connect(dir.path(), "test").unwrap();
     let mut ws = Workspace::open(session, "lab/book.md", options).unwrap();

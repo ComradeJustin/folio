@@ -28,6 +28,10 @@
 //! A command has the Space-menu key it asks for, and is in the list of all
 //! commands. Which key does what can be changed in the settings, under
 //! `keys`, for these and for the commands that come with folio.
+//!
+//! A vault may have come from someone else, and these are programs it
+//! names: none of them is listed or run until whoever is at the machine has
+//! allowed what the vault asks to run (see [`crate::trust`]).
 
 use std::{
     io::{Read, Write},

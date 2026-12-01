@@ -34,6 +34,7 @@ pub mod talk;
 pub mod terminal;
 mod theirs;
 pub mod theme;
+pub mod trust;
 pub mod vaults;
 mod workspace;
 
@@ -42,6 +43,7 @@ pub use picker::{Button, Item, Picker, PickerKind};
 pub use session::{Session, locate};
 pub use settings::{Numbers, Settings};
 pub use spell::Speller;
+pub use trust::Trust;
 pub use workspace::Export;
 pub use workspace::{
     Beside, ClipboardFactory, Completion, Flow, InputBox, Opener, Options, OtherPane, Output,

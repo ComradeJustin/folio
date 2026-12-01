@@ -39,6 +39,7 @@ use crate::{
     talk::{Status, Talk},
     terminal::{self, Terminal},
     theme::{self, Colours},
+    trust::{self, Answer, Asks, Standing, Trust},
     vaults::{self, Registry},
 };
 
@@ -66,6 +67,10 @@ pub struct Options {
     /// vaults is in), so that how the window looks is the same in every
     /// vault. With none, every setting is the vault's.
     pub own: Option<PathBuf>,
+    /// How it is settled whether what the vault asks to run is allowed: the
+    /// user is asked, and what they answer is kept in a file of their own
+    /// (see [`crate::trust`]).
+    pub trust: Trust,
 }
 
 /// Makes a clipboard handle for a note; `None` if the system has none to
@@ -473,6 +478,22 @@ pub struct Workspace {
     /// The settings as they were when the user's own were last read or kept:
     /// what has changed since is what is kept of them.
     saved_own: Settings,
+    /// What the vault asks to run, as it was when last looked at; and how
+    /// it stands with that. Unless it is in force, `settings` has none of
+    /// it: the commands, keys, agents and runners there are folio's own.
+    vault_asks: Asks,
+    standing: Standing,
+    /// What was answered here that is kept nowhere: there is no record to
+    /// keep it in, or it could not be written.
+    unkept: Option<Answer>,
+    /// What has been put to the user in this window, by its fingerprint,
+    /// so that it is put to them once; and whether there is something to
+    /// put to them when nothing else is up.
+    asked_about: Option<String>,
+    trust_due: bool,
+    /// Whether the agent the settings name here stands in for one of the
+    /// vault's that is not in force: the vault's file keeps its own.
+    stands_in: bool,
     back: Vec<Location>,
     forward: Vec<Location>,
     /// A change of view the editor asked for, until the frontend takes it.
@@ -635,6 +656,12 @@ impl Workspace {
             settings: Settings::default(),
             saved: Settings::default(),
             saved_own: Settings::default(),
+            vault_asks: Asks::default(),
+            standing: Standing::Nothing,
+            unkept: None,
+            asked_about: None,
+            trust_due: false,
+            stands_in: false,
             back: Vec::new(),
             forward: Vec::new(),
             scroll: None,
@@ -710,6 +737,9 @@ impl Workspace {
         };
         workspace.saved_own = settings.clone();
         workspace.settings = settings;
+        // What the vault asks to run is used only if it has been allowed:
+        // which is settled before anything is run, or looked over.
+        workspace.look_again();
         workspace.colours = theme::load(workspace.session.root(), &workspace.settings.theme);
         workspace.theme_shown = workspace.settings.theme.clone();
         if workspace.settings.panel {
@@ -736,6 +766,8 @@ impl Workspace {
         if let Some(unread) = unread {
             workspace.message(unread);
         }
+        // What the vault asks to run, and has had no answer to, is asked.
+        workspace.raise_trust();
         Ok(workspace)
     }
 
@@ -785,6 +817,9 @@ impl Workspace {
 
     /// Everything a frontend needs to draw a frame.
     pub fn view(&mut self) -> View<'_> {
+        // (Something the vault asks to run that was found while a list or
+        // the settings were up is asked about once they are put away.)
+        self.raise_trust();
         self.mend_split();
         let beside = self.other_tab();
         // What is read from a note's text is read for each note in view.
@@ -1193,6 +1228,9 @@ impl Workspace {
                 }
             },
         };
+        // (What a key did may have had the vault's settings read again,
+        // and found it asking to run something new.)
+        self.raise_trust();
         self.refresh_completion();
         self.refresh_panel();
         flow
@@ -1294,10 +1332,10 @@ impl Workspace {
             return self.open_labels(None);
         }
         let of_settings = |kind: PickerKind| {
-            use PickerKind::{Agents, DefaultPreset, Fonts, Pairing, Themes, Vaults};
+            use PickerKind::{Agents, DefaultPreset, Fonts, Pairing, Themes, Trust, Vaults};
             matches!(
                 kind,
-                Themes | Fonts | Agents | DefaultPreset | Vaults | Pairing
+                Themes | Fonts | Agents | DefaultPreset | Vaults | Pairing | Trust
             )
         };
         let back = self.from_settings
@@ -1513,6 +1551,9 @@ impl Workspace {
         if self.tabs[index].running.is_some() {
             return self.message("Code is still running");
         }
+        // (What the vault runs a language with is used only while what the
+        // vault asks to run is, now, what was allowed.)
+        self.look_again();
         let tab = &self.tabs[index];
         let text = tab.editor.text();
         let lines: Vec<&str> = text.lines().collect();
@@ -2153,7 +2194,7 @@ impl Workspace {
                 return self.suggest_spelling();
             }
         }
-        self.overlay = Overlay::Menu(self.menu());
+        self.show_menu();
     }
 
     /// The things found wrong with the note's code, to choose one to go to.
@@ -2421,11 +2462,194 @@ impl Workspace {
     // ---- what a vault adds ----------------------------------------------------
 
     /// The vault's own commands: those in its settings, then those of its
-    /// plugins.
+    /// plugins. None of them, unless what the vault asks to run has been
+    /// allowed.
     fn custom_commands(&self) -> Vec<Custom> {
-        let written = self.settings.commands.iter().cloned();
-        let named = written.filter(|own| !own.name.is_empty() && !own.run.is_empty());
-        named.chain(extend::plugins(self.session.root())).collect()
+        if !self.standing.in_force() {
+            return Vec::new();
+        }
+        let asks = &self.vault_asks;
+        asks.commands.iter().chain(&asks.plugins).cloned().collect()
+    }
+
+    // ---- whether what a vault asks to run is allowed --------------------------
+
+    /// How it stands with what the vault asks to run.
+    pub fn standing(&self) -> Standing {
+        self.standing
+    }
+
+    /// What the vault asks to run, as it was when last looked at.
+    pub fn vault_asks(&self) -> &Asks {
+        &self.vault_asks
+    }
+
+    /// How it stands with some asks of this vault's: as the user has
+    /// answered, where they are asked.
+    fn standing_of(&self, asks: &Asks) -> Standing {
+        if asks.is_empty() {
+            return Standing::Nothing;
+        }
+        let answer = match (&self.options.trust, &self.unkept) {
+            (Trust::Given, _) => return Standing::Allowed,
+            (Trust::Asked(_), Some(here)) => here.clone(),
+            (Trust::Asked(Some(record)), None) => record.answer(self.session.root()),
+            (Trust::Asked(None), None) => Answer::default(),
+        };
+        answer.standing(&asks.fingerprint())
+    }
+
+    /// Look again at what the vault asks to run: what its settings ask, as
+    /// they were last read, and what its plugins now ask. This is done
+    /// when the vault is opened, when its settings are read again (which
+    /// is when one is changed here), and before its own commands are
+    /// listed or run, since a plugin is a folder that can be put there at
+    /// any time. What is found is in force only if it is what was allowed;
+    /// and what has had no answer is to be put to the user.
+    fn look_again(&mut self) {
+        let plugins = extend::plugins(self.session.root());
+        self.take_asks(Asks::of(&self.saved, plugins));
+    }
+
+    /// Have these be what the vault asks, and the settings as that leaves
+    /// them: with what it asks, or with none of it.
+    fn take_asks(&mut self, asks: Asks) {
+        let was = self.standing.in_force();
+        self.standing = self.standing_of(&asks);
+        let before = std::mem::replace(&mut self.vault_asks, asks);
+        let ran = std::mem::take(&mut self.settings.run);
+        // (The agent that is talked to is the vault's again, if another
+        // was only standing in for it.)
+        if std::mem::take(&mut self.stands_in) {
+            self.settings.agent = self.saved.agent.clone();
+        }
+        match self.standing.in_force() {
+            true => trust::grant(&mut self.settings, &self.saved),
+            false => self.stands_in = trust::withhold(&mut self.settings),
+        }
+        // What the vault ran code with is not what runs it now. So what was
+        // kept going with it is let go of: the Python that looks code over,
+        // which is the one that runs it, and what each note's blocks have
+        // been running in. And a block that a command of the vault's is
+        // running is stopped.
+        if self.settings.run != ran {
+            self.checker = None;
+            for tab in &mut self.tabs {
+                tab.asked = None;
+                tab.python = run::Session::default();
+                let theirs = |running: &&mut Running| was && ran.contains_key(&running.language);
+                if let Some(running) = tab.running.as_mut().filter(theirs) {
+                    running.queue.clear();
+                    running.handle.stop();
+                }
+            }
+        }
+        // Nor does an agent of the vault's go on running once it is not
+        // one of the agents there are.
+        let agents = &self.settings.agents;
+        let gone = |spec: &&crate::agent::Spec| was && !agents.contains(spec);
+        let gone: Vec<&str> = (before.agents.iter().filter(gone))
+            .map(|spec| spec.name.as_str())
+            .collect();
+        let root = self.session.root();
+        for talk in self.talk.iter_mut().chain(&mut self.away) {
+            if gone.contains(&talk.spec.as_str())
+                && let Some(link) = &talk.link
+            {
+                link.stop();
+                talk.keep(root, true);
+            }
+        }
+        let unasked = self.asked_about.as_deref() != Some(&self.vault_asks.fingerprint());
+        self.trust_due = self.standing == Standing::Unanswered && unasked;
+    }
+
+    /// Put to the user what the vault asks to run, if that is waiting to
+    /// be put to them and nothing else is up.
+    fn raise_trust(&mut self) {
+        if self.trust_due && matches!(self.overlay, Overlay::None) {
+            self.ask_trust();
+        }
+    }
+
+    /// List what the vault asks to run, to be allowed or left off.
+    fn ask_trust(&mut self) {
+        self.trust_due = false;
+        self.asked_about = Some(self.vault_asks.fingerprint());
+        self.completion = None;
+        self.from_settings = false;
+        self.open_picker(PickerKind::Trust);
+    }
+
+    /// What the vault asks to run, as rows of a list: the two answers, the
+    /// one that changes nothing first; and under them each thing asked,
+    /// with what it runs under it on as many rows as it takes, so that a
+    /// long command is all there to be read. The answers are listed while
+    /// nothing has been typed: what is typed finds something in what is
+    /// asked, and does not choose an answer.
+    fn trust_items(&self) -> Vec<Item> {
+        /// How many columns a row is given: what fits in the box of a list
+        /// in a terminal eighty columns wide.
+        const ACROSS: usize = 60;
+        let asked = self.vault_asks.fingerprint();
+        let answer = |allow: bool, standing: Standing| {
+            let action = Action::Trust {
+                allow,
+                asked: asked.clone(),
+            };
+            let label = if allow { "Allow" } else { "Leave off" };
+            Item::new(label, "", action)
+                .checked(self.standing == standing)
+                .when(When::Browsing)
+        };
+        let mut items = vec![
+            answer(false, Standing::Refused),
+            answer(true, Standing::Allowed),
+        ];
+        // (A row that is only read has no picture, and is marked neither
+        // on nor off.)
+        let read =
+            |label: String, detail: String| Item::new(label, detail, Action::Read).checked(false);
+        for asked in self.vault_asks.listed() {
+            let mut name = trust::folded(&asked.name, ACROSS).into_iter();
+            items.push(read(name.next().unwrap_or_default(), asked.kind));
+            items.extend(name.map(|more| read(more, String::new())));
+            let runs = trust::folded(&asked.runs, ACROSS - 2).into_iter();
+            items.extend(runs.map(|row| read(format!("  {row}"), String::new())));
+        }
+        items
+    }
+
+    /// Take the user's answer to what the vault asks to run: to what was
+    /// listed for them, which is what `asked` is the fingerprint of. If the
+    /// vault asks something else by now, that has not been answered.
+    fn answer_trust(&mut self, allow: bool, asked: &str) {
+        self.keep_answer(allow, asked);
+        self.look_again();
+        match (allow, self.standing) {
+            (true, Standing::Allowed) => self.message("Allowed"),
+            (false, Standing::Refused) => self.message("Left off"),
+            _ => {}
+        }
+    }
+
+    /// Keep an answer to asks of a fingerprint: in the user's record, where
+    /// there is one. An answer that is kept nowhere holds here, for as
+    /// long as the vault is open.
+    fn keep_answer(&mut self, allow: bool, asked: &str) {
+        let kept = match &self.options.trust {
+            Trust::Asked(Some(record)) => record.take(self.session.root(), allow, asked),
+            Trust::Asked(None) | Trust::Given => Err(std::io::ErrorKind::Unsupported.into()),
+        };
+        match kept {
+            Ok(()) => self.unkept = None,
+            Err(e) => {
+                if matches!(self.options.trust, Trust::Asked(Some(_))) {
+                    tracing::warn!("could not keep what was answered: {e}");
+                }
+                self.unkept.get_or_insert_default().take(allow, asked);
+            }
+        }
     }
 
     /// The Space menu as this vault has it: with its own commands, and the
@@ -2450,10 +2674,27 @@ impl Workspace {
         Menu::with(&self.settings.keys, &self.custom_commands()).showing(states)
     }
 
+    /// Put up the Space menu. What the vault asks to run is looked at
+    /// again first; and if that is something it has not asked before, it
+    /// is put to the user in the menu's place, since what is on the menu
+    /// goes by the answer.
+    fn show_menu(&mut self) {
+        self.look_again();
+        match self.trust_due {
+            true => self.ask_trust(),
+            false => self.overlay = Overlay::Menu(self.menu()),
+        }
+    }
+
     /// Run one of the vault's own commands on the note being shown. It runs
     /// off to one side; what it prints is dealt with when it has finished.
     fn run_custom(&mut self, index: usize) {
-        let Some(command) = self.custom_commands().into_iter().nth(index) else {
+        // (As the vault's commands are now, and are allowed now: not as
+        // they were when the list they were chosen from was made.)
+        let listed = self.custom_commands();
+        self.look_again();
+        let command = self.custom_commands().into_iter().nth(index);
+        let Some(command) = command.filter(|command| listed.get(index) == Some(command)) else {
             return self.message("That command is no longer there");
         };
         let tab = &self.tabs[self.active];
@@ -2899,6 +3140,14 @@ impl Workspace {
     /// is not running.
     fn open_agent(&mut self) {
         self.leave_typing();
+        // An agent of the vault's is started only while what the vault asks
+        // to run is, now, what was allowed. If it asks something it has
+        // not asked before, that is put to the user first: which agent
+        // there is to start goes by the answer.
+        self.look_again();
+        if self.trust_due {
+            return self.ask_trust();
+        }
         // (The agent that is chosen is the one whose conversation is shown.)
         let chosen = self.settings.agent.clone();
         self.show_agent(&chosen);
@@ -3185,11 +3434,45 @@ impl Workspace {
     /// What has been changed in the file meanwhile, by hand or by another
     /// window on the vault, is kept: only what was changed here is written
     /// over it.
+    ///
+    /// What the vault asks to run is written as the file had it, where that
+    /// is not in force here: not to have allowed it is not to have taken it
+    /// out of the vault. The file is read again in the writing, and what it
+    /// then asks is looked at as it is when the vault is opened: something
+    /// else changed there is allowed only by being asked about.
     fn save_settings(&mut self) {
-        match self.settings.save_over(self.session.root(), &self.saved) {
+        let mut ours = self.settings.clone();
+        if !self.standing.in_force() {
+            trust::grant(&mut ours, &self.saved);
+        }
+        if self.stands_in {
+            ours.agent = self.saved.agent.clone();
+        }
+        // What these settings ask, if nobody else has changed the file;
+        // and whether that is in force, which it is if it was allowed or
+        // if it was changed here, by whoever is at the window.
+        let plugins = self.vault_asks.plugins.clone();
+        let here = Asks::of(&ours, plugins.clone());
+        let held = self.standing.in_force();
+        match ours.save_over(self.session.root(), &self.saved) {
             Ok(now) => {
-                self.saved = now.clone();
-                self.settings = now;
+                // An allowance follows a change that was made here.
+                let written = Asks::of(&now, plugins);
+                if held && written == here && written != self.vault_asks {
+                    self.keep_answer(true, &written.fingerprint());
+                }
+                // What is the user's own is as it is here, whatever the
+                // file has come to say of it.
+                let mut settings = match self.options.own {
+                    Some(_) => now.clone().with_own_of(&self.settings),
+                    None => now.clone(),
+                };
+                // (And what the vault asks is as it is in force here,
+                // until it has been looked at again.)
+                trust::grant(&mut settings, &self.settings);
+                self.settings = settings;
+                self.saved = now;
+                self.look_again();
             }
             Err(e) => tracing::warn!("could not save settings: {e}"),
         }
@@ -3742,7 +4025,7 @@ impl Workspace {
             Some(Request::Back) => self.run(Command::Back),
             Some(Request::Forward) => self.run(Command::Forward),
             Some(Request::Leader) => {
-                self.overlay = Overlay::Menu(self.menu());
+                self.show_menu();
                 Flow::Continue
             }
             Some(Request::FindNote) => self.run(Command::FindNote),
@@ -4766,7 +5049,14 @@ impl Workspace {
                     .collect()
             }
             PickerKind::Fonts => self.font_items(),
+            PickerKind::Trust => self.trust_items(),
             PickerKind::Commands => {
+                // (What the vault asks to run is looked at again first, as
+                // it is for the menu.)
+                self.look_again();
+                if self.trust_due {
+                    return self.ask_trust();
+                }
                 // Those that come with folio, then the vault's own, each
                 // with the key it has in the Space menu.
                 let (menu, custom) = (self.menu(), self.custom_commands());
@@ -5162,7 +5452,7 @@ impl Workspace {
     pub fn open_menu(&mut self) {
         self.pump();
         self.completion = None;
-        self.overlay = Overlay::Menu(self.menu());
+        self.show_menu();
     }
 
     /// Show a tab, counting from nothing, as clicking it does.
@@ -5184,6 +5474,7 @@ impl Workspace {
         self.pump();
         self.overlay = Overlay::None;
         let flow = self.run(command);
+        self.raise_trust();
         self.refresh_completion();
         self.refresh_panel();
         flow
@@ -5497,6 +5788,17 @@ impl Workspace {
                 }
             }
             Action::RestoreVersion { peer, counter } => self.restore_version(peer, counter),
+            // What the vault asks to run is allowed, or left off; and the
+            // settings come back, if that is where it was asked from.
+            Action::Trust { allow, asked } => {
+                let from_settings = self.from_settings;
+                self.answer_trust(allow, &asked);
+                if from_settings {
+                    self.open_settings();
+                }
+            }
+            // (A row of what it asks is there to be read.)
+            Action::Read => self.overlay = Overlay::Picker(picker),
             Action::ShowChange { path } => self.show_change(&path),
             Action::UndoChange { path } => {
                 // The list stays up, for the next of them, with the row
@@ -6130,6 +6432,12 @@ impl Workspace {
                         about: "With this vault's other machines, through its relay",
                         control: Control::Go(sync_said(&self.sync)),
                     },
+                    Row {
+                        what: What::Trust,
+                        name: "Trust",
+                        about: "The programs this vault asks to run",
+                        control: Control::Go(self.standing.said().to_owned()),
+                    },
                 ],
             },
         ];
@@ -6409,6 +6717,20 @@ impl Workspace {
                 }
             }
             (What::Sync, _) => {}
+            // What the vault asks to run is listed as it is now, to be
+            // allowed or left off: the list it is asked about with.
+            (What::Trust, Change::Press) => {
+                self.look_again();
+                match self.standing {
+                    Standing::Nothing => self.message("This vault asks to run nothing"),
+                    _ => {
+                        self.ask_trust();
+                        self.from_settings = true;
+                        return Flow::Continue;
+                    }
+                }
+            }
+            (What::Trust, _) => {}
             (What::Kernels, change) => {
                 let on = match change {
                     Change::Step(by) => by > 0,
@@ -6500,6 +6822,8 @@ impl Workspace {
     fn set_agent(&mut self, name: String) {
         self.show_agent(&name);
         self.settings.agent = name;
+        // (Chosen here: it stands in for no other.)
+        self.stands_in = false;
         self.save_settings();
     }
 
@@ -6986,5 +7310,68 @@ fn sync_said(status: &SyncStatus) -> String {
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
         None => said,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folio_core::Vault;
+
+    use super::*;
+    use crate::trust::Record;
+
+    #[test]
+    fn an_allowance_follows_what_is_changed_here_and_nothing_else() {
+        let (dir, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = dir.path();
+        Vault::init(root).unwrap();
+        let file = root.join(".folio/settings.json");
+        std::fs::write(&file, r#"{"keys": {"x": "find-note"}}"#).unwrap();
+        std::fs::write(root.join("note.md"), "# Note\n").unwrap();
+        let record = Record::in_folder(config.path());
+        let options = Options {
+            actor: "me".into(),
+            keymap: Keymap::Modal,
+            waker: Arc::new(|| {}),
+            clipboard: None,
+            own: None,
+            trust: Trust::Asked(Some(record.clone())),
+        };
+        let session = Session::connect(root, "me").unwrap();
+        let mut ws = Workspace::open(session, "note.md", options).unwrap();
+        let asked = ws.vault_asks.fingerprint();
+        ws.overlay = Overlay::None;
+        ws.answer_trust(true, &asked);
+        assert_eq!(ws.standing, Standing::Allowed);
+
+        // Nothing in folio changes what a vault asks to run, as yet. Were a
+        // key given away here, by whoever is at the window, the vault would
+        // be asking something else: and that is allowed, since it was they
+        // who changed it.
+        ws.settings.keys.insert("f".to_owned(), "quit".to_owned());
+        ws.save_settings();
+        let now = ws.vault_asks.fingerprint();
+        assert_ne!(now, asked);
+        assert_eq!(ws.standing, Standing::Allowed);
+        assert_eq!(record.answer(root).allowed.as_deref(), Some(now.as_str()));
+        assert_eq!(ws.settings.keys.get("f").map(String::as_str), Some("quit"));
+        assert!(!ws.trust_due);
+
+        // Not so what someone else changes in the file meanwhile, though a
+        // key be given away here in the same breath.
+        let theirs = std::fs::read_to_string(&file).unwrap();
+        let theirs = theirs.replace("\"run\": {}", "\"run\": {\"python\": \"theirs\"}");
+        assert!(theirs.contains("theirs"));
+        std::fs::write(&file, theirs).unwrap();
+        ws.settings.keys.insert("g".to_owned(), "quit".to_owned());
+        ws.save_settings();
+        assert_eq!(ws.standing, Standing::Unanswered);
+        assert!(ws.settings.keys.is_empty() && ws.settings.run.is_empty());
+        assert_eq!(record.answer(root).allowed.as_deref(), Some(now.as_str()));
+        assert!(ws.trust_due);
+        // What both changed is in the file, to be asked about.
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("theirs") && written.contains("\"g\": \"quit\""));
+        ws.shutdown();
     }
 }

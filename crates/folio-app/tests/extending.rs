@@ -40,6 +40,9 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        // What the vault asks to run is allowed: these are about what its
+        // commands and keys then do. (Whether it is allowed is `trust.rs`.)
+        trust: folio_app::Trust::Given,
     };
     Workspace::open(session, note, options).unwrap()
 }

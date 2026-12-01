@@ -94,6 +94,7 @@ fn workspace() -> Option<(TempDir, Workspace)> {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust: folio_app::Trust::Asked(None),
     };
     let workspace = Workspace::open(session, "note.md", options).unwrap();
     Some((dir, workspace))
@@ -425,6 +426,7 @@ fn a_shell_that_cannot_be_started_is_said_on_the_status_line() {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust: folio_app::Trust::Asked(None),
     };
     let mut ws = Workspace::open(session, "note.md", options).unwrap();
     ws.feed("<Space>wt");

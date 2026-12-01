@@ -28,6 +28,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust: folio_app::Trust::Asked(None),
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -144,6 +145,7 @@ fn whether_packages_are_fetched_is_a_switch_of_the_users_own() {
             waker: Arc::new(|| {}),
             clipboard: None,
             own: Some(own.path().to_path_buf()),
+            trust: folio_app::Trust::Asked(None),
         };
         Workspace::open(session, "index.md", options).unwrap()
     };
