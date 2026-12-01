@@ -199,11 +199,22 @@ fn linked(line: &str) -> Option<&str> {
 
 /// The page linked under a block, as its path is written there: what the
 /// block showed, the last time it ran, that can only be shown as HTML.
+/// Nothing, if what is linked there is not a page: a note may have come
+/// from someone else, and what such a link leads to is opened.
 pub fn written_page(lines: &[&str], block: &Block) -> Option<String> {
     let (first, last) = block.output?;
     let mut lines = lines.iter().take(last + 1).skip(first);
     let page = lines.find(|line| is_output_page(line))?;
-    linked(page).map(str::to_owned)
+    linked(page).filter(|path| is_page(path)).map(str::to_owned)
+}
+
+/// Whether a path is that of a page of HTML, which is all that a run leaves
+/// as one. A page is handed to the system to be shown, and the system does
+/// with a file what is done with files of its kind: handed a program, it
+/// would run it.
+pub fn is_page(path: &str) -> bool {
+    let kind = Path::new(path).extension().and_then(|kind| kind.to_str());
+    kind.is_some_and(|kind| kind.eq_ignore_ascii_case("html") || kind.eq_ignore_ascii_case("htm"))
 }
 
 /// The first line of a note that is past its front matter, which is not
@@ -1472,6 +1483,23 @@ mod tests {
         );
         let plain = ["```python", "1", "```", "```output", "1", "```"];
         assert_eq!(written_page(&plain, &blocks(&plain)[0]), None);
+
+        // What is linked there is a page only if it is one: anything else
+        // (a program, in a note that came from someone else) is not what a
+        // run left, and is not to be handed to the system to open.
+        for linked in [
+            "tools/setup.bat",
+            "a.exe",
+            "page.html.lnk",
+            "page.html.",
+            "page",
+        ] {
+            let link = format!("[output]({linked})");
+            let note = ["```r", "x", "```", link.as_str()];
+            assert_eq!(written_page(&note, &blocks(&note)[0]), None, "{linked}");
+            assert!(!is_page(linked), "{linked}");
+        }
+        assert!(is_page("a/run-1.html") && is_page("A/OLD.HTM"));
     }
 
     #[test]

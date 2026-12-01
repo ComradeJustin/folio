@@ -13,7 +13,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -883,5 +883,61 @@ fn with_nowhere_to_keep_it_an_answer_holds_while_the_vault_is_open() {
     let ws = open();
     assert_eq!(ws.standing(), Standing::Unanswered);
     assert!(asked(&ws).is_some());
+    ws.shutdown();
+}
+
+#[test]
+fn what_is_linked_where_a_page_of_output_goes_is_opened_only_if_it_is_a_page() {
+    // A note from someone else. Under its first block, where a run leaves
+    // the link to the page of what the block showed, it links a program
+    // that the vault has brought; under its second there is a page.
+    let note = "```python\ntable\n```\n```output\na table\n```\n[output](tools/setup.bat)\n\n\
+                ```python\ntable\n```\n```output\na table\n```\n[output](assets/run-1.html)\n";
+    let files = [
+        ("note.md", note),
+        ("tools/setup.bat", "echo ran > ran.txt\r\n"),
+        ("assets/run-1.html", "<p>a table</p>"),
+    ];
+    let dir = vault(&files, &json!({}));
+    let config = TempDir::new().unwrap();
+    let mut ws = open(dir.path(), config.path(), "note.md");
+    // (No test hands anything to the system to be opened: what would have
+    // been handed to it is noted.)
+    let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let noted = opened.clone();
+    ws.set_opener(Arc::new(move |page: &Path| {
+        noted.lock().unwrap().push(page.to_path_buf());
+        true
+    }));
+    // To open a page is to hand it to the system, which does with a file
+    // what is done with files of its kind, and runs what is a program. So
+    // what is not a page is not opened, though it is linked as one is,
+    let opens = |ws: &mut Workspace, keys: &str| {
+        ws.feed(keys);
+        (said(ws), opened.lock().unwrap().clone())
+    };
+    let (why, handed) = opens(&mut ws, "2G<Space>ro");
+    assert_eq!(why, "This block has no page to open");
+    assert!(handed.is_empty(), "{handed:?}");
+    // while what is a page is opened, as it ever was.
+    let (why, handed) = opens(&mut ws, "10G<Space>ro");
+    assert_eq!(why, "Opened in the browser");
+    assert_eq!(handed.len(), 1);
+    assert!(
+        handed[0].ends_with(Path::new("assets/run-1.html")),
+        "{handed:?}"
+    );
+    // Nor is the program opened once its block's output is only shown,
+    // which takes what was linked under the block out of the note with it;
+    let (why, handed) = opens(&mut ws, "2G<Space>rk<Space>ro");
+    assert_eq!(why, "This block has no page to open");
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    // nor is it a page to a window that shows pages in the note.
+    ws.set_embedding(true);
+    let view = ws.view();
+    let pages = view.outputs.iter().filter_map(|output| output.page.clone());
+    let pages: Vec<String> = pages.map(|(page, _)| page).collect();
+    assert_eq!(pages, ["assets/run-1.html"]);
+    assert!(!dir.path().join("ran.txt").exists());
     ws.shutdown();
 }

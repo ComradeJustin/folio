@@ -1914,6 +1914,9 @@ impl Workspace {
             let written = run::written_page(&lines, &block)?;
             attach::resolve(&tab.path, &written)
         });
+        // (Only a page: what is opened is handed to the system, which
+        // would run a program that a note from someone else linked there.)
+        let page = page.filter(|page| run::is_page(page));
         let file = page.map(|page| self.session.root().join(page));
         let Some(file) = file.filter(|file| file.is_file()) else {
             return self.message("This block has no page to open");

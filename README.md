@@ -700,7 +700,10 @@ cursor in the block or in its output, gives them to the page, and the
 status line says `OUTPUT` while it has them. Ctrl-\ and then Ctrl-N gives
 them back, as it does from the terminal (a page may want Esc for itself),
 and so does a click on the note. A link followed in a page opens in the
-system's browser, and `Space r o` opens the whole page there.
+system's browser, and `Space r o` opens the whole page there. Only a page
+is opened so: what a note links where a page goes, and is not a page of
+HTML, is left alone, since the system would do with it what it does with
+files of its kind, and a note from someone else could link a program.
 
 The page is there again when the note is next opened, from the link that
 was kept under the output; running the block again loads it afresh, and
