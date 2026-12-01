@@ -434,7 +434,7 @@ impl Editor {
     }
 
     fn paste_from_clipboard(&mut self) {
-        if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get()) {
+        if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_for_note()) {
             self.type_in(&text);
         }
     }
@@ -463,12 +463,25 @@ impl Editor {
                 return None;
             }
             if typed || removes || pastes {
+                let replacement = if pastes {
+                    let text = self.clipboard.as_mut()?.get_for_note()?;
+                    if text.is_empty() {
+                        return None;
+                    }
+                    Some(text)
+                } else {
+                    None
+                };
                 self.undo_checkpoint();
                 // What is typed over is not what the next paste should be.
                 self.register_name = Some('_');
                 self.operate_on_selection(Op::Delete, false);
                 self.register_name = None;
                 self.mode = Mode::Insert;
+                if let Some(text) = replacement {
+                    self.type_in(&text);
+                    return None;
+                }
                 if removes {
                     return None;
                 }

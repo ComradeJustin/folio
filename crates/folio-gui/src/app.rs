@@ -7,8 +7,8 @@ use std::{
 };
 
 use anyhow::Context;
-use folio_app::{Flow, Overlay, Workspace, attach, terminal::Other};
-use folio_editor::{Clipboard, Key, KeyPress, parse_keys};
+use folio_app::{Flow, Overlay, Workspace, clipboard, terminal::Other};
+use folio_editor::{Key, KeyPress, parse_keys};
 use folio_typst::Renderer;
 use glyphon::FontSystem;
 use winit::{
@@ -229,38 +229,6 @@ pub fn run(
     app.workspace.shutdown()?;
     event_result?;
     app.failure.map_or(Ok(()), Err)
-}
-
-/// The system clipboard, for the editor of a note to yank to and paste from.
-/// A picture on it is pasted as a link to a copy saved in the vault.
-pub fn system_clipboard(root: &Path, note: &str) -> Option<Box<dyn Clipboard>> {
-    struct System {
-        clipboard: arboard::Clipboard,
-        root: PathBuf,
-        note: String,
-    }
-    impl Clipboard for System {
-        fn get(&mut self) -> Option<String> {
-            if let Ok(text) = self.clipboard.get_text()
-                && !text.is_empty()
-            {
-                return Some(text);
-            }
-            let image = self.clipboard.get_image().ok()?;
-            let (width, height) = (image.width as u32, image.height as u32);
-            let saved = attach::save_pixels(&self.root, width, height, &image.bytes).ok()?;
-            Some(attach::image_link(&self.note, &saved, ""))
-        }
-        fn set(&mut self, text: &str) {
-            let _ = self.clipboard.set_text(text.to_owned());
-        }
-    }
-    let clipboard = arboard::Clipboard::new().ok()?;
-    Some(Box::new(System {
-        clipboard,
-        root: root.to_path_buf(),
-        note: note.to_owned(),
-    }))
 }
 
 impl App {
@@ -900,7 +868,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.modifiers.shift_key(),
                     );
                     if terminal_pastes(&event.logical_key, held) {
-                        if let Some(text) = copied_text() {
+                        if let Some(text) = clipboard::text() {
                             self.input(event_loop, |workspace| {
                                 workspace.terminal_paste(&text);
                                 Flow::Continue
@@ -916,11 +884,8 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 }
-                // Ctrl-V and Shift-Insert put what has been copied into a
-                // line of the window's own that is being typed in. (In the
-                // note they are the editor's keys, and pasting is `p`.)
                 if self.workspace.in_field() && pastes(&event, self.modifiers) {
-                    if let Some(text) = copied_text() {
+                    if let Some(text) = clipboard::text() {
                         self.input(event_loop, |workspace| {
                             workspace.text_input(&text);
                             Flow::Continue
@@ -1343,12 +1308,6 @@ fn terminal_other(key: &WinitKey) -> Option<Other> {
     Some(Other::Function(function.1))
 }
 
-/// The text that has been copied, if what has been copied is text.
-fn copied_text() -> Option<String> {
-    let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
-    (!text.is_empty()).then_some(text)
-}
-
 /// Turn a key event into editor key presses.
 fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
     let held = (
@@ -1439,6 +1398,8 @@ fn presses(
         {
             typed(text.unwrap_or_default(), false)
         }
+        WinitKey::Named(NamedKey::Paste) => vec![KeyPress::ctrl('v')],
+        WinitKey::Named(NamedKey::Insert) if shift && !ctrl && !alt => vec![KeyPress::ctrl('v')],
         WinitKey::Named(named) => {
             let key = match named {
                 NamedKey::Enter => Key::Enter,

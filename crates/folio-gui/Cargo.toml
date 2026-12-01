@@ -11,7 +11,6 @@ folio-core.workspace = true
 folio-editor.workspace = true
 folio-typst.workspace = true
 anyhow.workspace = true
-arboard.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
 betamax-fonts.workspace = true

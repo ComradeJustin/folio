@@ -55,6 +55,7 @@ pub fn press(event: &KeyEvent, keyboard: Keyboard) -> Option<KeyPress> {
         shift: false,
     };
     Some(match event.code {
+        KeyCode::Insert if shift && !ctrl && !alt => KeyPress::ctrl('v'),
         KeyCode::Enter => named(Key::Enter),
         KeyCode::Esc => named(Key::Esc),
         KeyCode::Backspace => named(Key::Backspace),

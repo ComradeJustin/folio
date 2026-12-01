@@ -166,7 +166,7 @@ fn run() -> anyhow::Result<()> {
         actor: args.actor.clone(),
         keymap,
         waker: app::waker(&event_loop.create_proxy()),
-        clipboard: Some(Arc::new(app::system_clipboard)),
+        clipboard: Some(Arc::new(folio_app::clipboard::for_note)),
         own: vaults::config_dir(),
         trust: Trust::Asked(Record::user()),
     };

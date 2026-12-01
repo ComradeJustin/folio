@@ -1,4 +1,4 @@
-"""Exercise window management and file drops in a private Sway session."""
+"""Exercise window management, file drops, and clipboard paste in a private Sway session."""
 import json
 import os
 from pathlib import Path
@@ -67,6 +67,52 @@ def test_file_drop(ipc, env, display, scratch, vault, target):
         if source.poll() is None:
             source.terminate()
             source.wait(timeout=10)
+
+
+def test_clipboard(ipc, env, display, scratch, vault, target_id):
+    original = scratch / "Clipboard chart.png"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "docs/note.png", original)
+    script = Path(__file__).with_name("gtk_clipboard_source.py")
+    source = subprocess.Popen([sys.executable, script, original], env=dict(env, GDK_BACKEND="wayland"))
+    try:
+        def source_node():
+            if source.poll() is not None:
+                raise RuntimeError(f"Clipboard source exited with status {source.returncode}")
+            return next((n for n in descendants(ipc("-t", "get_tree")) if n.get("pid") == source.pid), None)
+
+        def keys(*chords):
+            subprocess.run(["xdotool", "key", *chords], env=dict(env, DISPLAY=display), check=True)
+
+        source_id = wait_for(source_node, "GTK clipboard source")["id"]
+        def paste(offer, *chords):
+            ipc(f"[con_id={source_id}] focus")
+            wait_for(lambda: source_node()["focused"], "clipboard source focus")
+            keys(str(offer))
+            wait_for(lambda: source_node()["name"] == f"Copied {offer}", "clipboard ownership")
+            ipc(f"[con_id={target_id}] focus")
+            wait_for(lambda: any(n.get("id") == target_id and n["focused"]
+                                 for n in descendants(ipc("-t", "get_tree"))), "Folio focus")
+            keys(*chords)
+
+        note = vault / "inbox.md"
+        paste(1, "Escape", "ctrl+v")
+        image = wait_for(lambda: next((vault / "assets").glob("pasted-*.png"), None), "pasted PNG")
+        link = f"![](assets/{image.name})"
+        wait_for(lambda: link in note.read_text(), "pasted PNG link saved in the note")
+        def rgba(file):
+            return subprocess.check_output(["convert", str(file), "-depth", "8", "rgba:-"], env=env)
+        assert rgba(image) == rgba(original)
+        paste(2, "p")
+        image = wait_for(lambda: next((vault / "assets").glob("Clipboard-chart-*.png"), None), "copied file")
+        assert image.read_bytes() == original.read_bytes()
+        wait_for(lambda: f"![](assets/{image.name})" in note.read_text(), "copied file link")
+        assert "clipboard text" not in note.read_text()
+        paste(3, "a", "ctrl+v", "Escape")
+        wait_for(lambda: "clipboard text" in note.read_text(), "plain text pasted in Insert mode")
+    finally:
+        if source.poll() is None:
+            source.terminate()
+        source.wait(timeout=10)
 
 
 def test_window(gui, scratch, display):
@@ -143,6 +189,7 @@ def test_window(gui, scratch, display):
                      "compositor resize below the old minimum")
             wait_for(lambda: pixels(edge) != background, "resized frame on the output")
             test_file_drop(ipc, env, display, scratch, vault, window()["rect"])
+            test_clipboard(ipc, env, display, scratch, vault, node["id"])
             command("kill")
             assert app.wait(timeout=15) == 0
             saved = state.read_text().split()

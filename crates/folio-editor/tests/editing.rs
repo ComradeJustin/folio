@@ -368,6 +368,33 @@ fn the_system_clipboard_is_the_register() {
     assert_eq!(e.text(), "one twoEXT\nwhole line\r\nwhole line");
 }
 
+#[test]
+fn clipboard_paste_replaces_a_selection_only_when_content_is_available() {
+    for keymap in [Keymap::Modal, Keymap::Plain] {
+        let mut e = Editor::new(
+            Arc::new(NoteDoc::with_text("a word", "setup")),
+            "me",
+            keymap,
+        );
+        let clipboard = FakeClipboard::default();
+        e.set_clipboard(Box::new(clipboard.clone()));
+        e.select(2, 6);
+        e.feed("<C-v>");
+        assert_eq!(e.selection(), Some((2, 6)));
+        assert_eq!(e.text(), "a word");
+
+        *clipboard.0.borrow_mut() = Some("picture".into());
+        e.feed("<C-v>");
+        assert_eq!(e.text(), "a picture");
+        e.feed(if keymap == Keymap::Modal {
+            "u"
+        } else {
+            "<C-z>"
+        });
+        assert_eq!(e.text(), "a word");
+    }
+}
+
 // ---- more than one writer ---------------------------------------------------
 
 /// Two editors on replicas of the same note, exchanging updates by hand.

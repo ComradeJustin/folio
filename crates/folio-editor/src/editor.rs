@@ -116,6 +116,9 @@ pub enum Scroll {
 /// The system clipboard, as far as the editor is concerned.
 pub trait Clipboard {
     fn get(&mut self) -> Option<String>;
+    fn get_for_note(&mut self) -> Option<String> {
+        self.get()
+    }
     fn set(&mut self, text: &str);
 }
 

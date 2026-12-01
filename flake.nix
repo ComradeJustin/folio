@@ -59,6 +59,7 @@
         # linked library uses.
         postFixup = ''
           patchelf --add-rpath ${windowLibraries} $out/bin/folio-gui
+          patchelf --add-rpath ${pkgs.lib.makeLibraryPath [ pkgs.wayland ]} $out/bin/folio-tui
         '';
 
         meta.mainProgram = "folio-gui";

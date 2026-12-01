@@ -5,6 +5,7 @@ pub mod agent;
 pub mod assist;
 pub mod attach;
 pub mod check;
+pub mod clipboard;
 mod commands;
 mod config;
 pub mod extend;
