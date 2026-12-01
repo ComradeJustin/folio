@@ -96,14 +96,12 @@ been tried yet (see [Status](#status)).
 ## Status
 
 folio is usable day to day, and runs on Windows and on Linux. Its automated
-tests (about 470) and the checks of the window, which draw frames to
+tests (about 500) and the checks of the window, which draw frames to
 pictures, are run on Windows 11.
 
 - **macOS has not been tried.** Nothing in folio is written for one
   platform except the window's own title bar on Windows.
-- **In progress:** sync between machines, a terminal frontend, and
-  interactive output shown inside the window (it opens in the system's
-  browser meanwhile).
+- **In progress:** sync between machines, and a terminal frontend.
 
 The [roadmap](#roadmap) has the detail, and [Known limits](#known-limits)
 says what does not work the way you might expect.
@@ -1395,14 +1393,13 @@ A terminal frontend would replace only `folio-gui`.
 5. **Done** - Typst: math and Typst blocks typeset in place, LaTeX math
    converted, `.typ` notes with a live preview beside them, packages
    fetched, PDF export, and a click on a page leading to its source.
-6. **Code blocks, done but for one thing.** Running blocks in Jupyter
-   kernels, by a Python session or by a plain command; output shown as it
-   is printed, and with its pictures written into the note or only shown;
-   pictures in notes; line numbers, spell check and correction, suggestions
-   in prose, math and code; code checked as it is written; folders, presets
-   and pages for notes and settings. Still to come: interactive output
-   inside the window, in a web view embedded in the note. Today a block's
-   HTML output is saved and opened in the system's browser.
+6. **Done** - code blocks: running them in Jupyter kernels, by a Python
+   session or by a plain command; output shown as it is printed, and with
+   its pictures written into the note or only shown; what a block shows as
+   HTML alive under it, in a web view; pictures in notes; line numbers,
+   spell check and correction, suggestions in prose, math and code; code
+   checked as it is written; folders, presets and pages for notes and
+   settings.
 7. **Done** - agents: the vault as an MCP server; an agent panel over the
    Agent Client Protocol, with the vault's tools handed to the agent; what
    another writer changed marked and put back, in notes that are open and
