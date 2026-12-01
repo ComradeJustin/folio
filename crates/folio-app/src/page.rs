@@ -30,6 +30,7 @@ pub enum What {
     Kernels,
     Agent,
     Vault,
+    Sync,
 }
 
 /// What a row is changed with.

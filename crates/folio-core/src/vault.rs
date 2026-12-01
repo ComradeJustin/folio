@@ -744,13 +744,24 @@ impl Vault {
         self.manifest.import(updates)?;
         let after = self.manifest.all();
 
+        // From here on the map is as the other devices have it, and the
+        // folder is made to agree with it as far as it can be. A file that
+        // cannot be removed or moved just now (another program has it
+        // open) is left where it is, to be found again as a file nobody
+        // knows of: nothing is given up half way, and nothing is written
+        // over.
+
         // Notes that are no longer anywhere.
         for (id, was) in &before {
             if after.contains_key(id) {
                 continue;
             }
-            remove_if_present(&was.to_fs(&self.root))?;
-            self.put_away(*id, was)?;
+            if let Err(e) = remove_if_present(&was.to_fs(&self.root)) {
+                tracing::warn!(path = %was, error = %e, "could not remove a deleted note's file");
+            }
+            if let Err(e) = self.put_away(*id, was) {
+                tracing::warn!(path = %was, error = %e, "could not put a deleted note away");
+            }
             self.events.push(VaultEvent::Removed {
                 id: *id,
                 path: was.clone(),
@@ -764,23 +775,37 @@ impl Vault {
             if after.get(id).is_none_or(|now| now == was) {
                 continue;
             }
-            remove_if_present(&was.to_fs(&self.root))?;
+            if let Err(e) = remove_if_present(&was.to_fs(&self.root)) {
+                tracing::warn!(path = %was, error = %e, "could not remove a moved note's file");
+            }
             arriving.push((*id, Some(was.clone())));
         }
         // Notes that are new here, or back.
         for id in after.keys() {
             if !before.contains_key(id) {
-                self.take_out(*id)?;
+                if let Err(e) = self.take_out(*id) {
+                    tracing::warn!(%id, error = %e, "could not bring out what was kept of a note");
+                }
                 arriving.push((*id, None));
             }
         }
-        self.settle_paths(&before, &mut arriving, theirs, mine)?;
+        self.settle_paths(&before, &mut arriving, theirs, mine);
 
+        // A path that two notes still have (one of them could not be got
+        // out of the way) is written to by neither of them.
+        let mut claims: HashMap<String, usize> = HashMap::new();
+        for (_, path) in self.manifest.iter() {
+            *claims.entry(path.as_str().to_lowercase()).or_default() += 1;
+        }
         for (id, from) in arriving {
             // (Not one that turned out to be the same note as another.)
             let Some(path) = self.manifest.path_of(id).cloned() else {
                 continue;
             };
+            if claims.get(&path.as_str().to_lowercase()) != Some(&1) {
+                tracing::warn!(%path, "two notes are at one path; the one that arrived is not written");
+                continue;
+            }
             match self.load(id) {
                 // Its file is to be written, whatever was last known of it.
                 Ok(loaded) => {
@@ -856,7 +881,7 @@ impl Vault {
         arriving: &mut Vec<(DocId, Option<NotePath>)>,
         theirs: &str,
         mine: &str,
-    ) -> Result<()> {
+    ) {
         // (In the order of their ids, which is the order they were made
         // in: the first at a path is the one made first.)
         let mut claims: BTreeMap<String, Vec<DocId>> = BTreeMap::new();
@@ -869,43 +894,72 @@ impl Vault {
         for ids in claims.into_values().filter(|ids| ids.len() > 1) {
             let keeper = ids[0];
             for loser in &ids[1..] {
-                let loser = *loser;
-                let Some(path) = self.manifest.path_of(loser).cloned() else {
-                    continue;
-                };
-                let has_file = |id: DocId, arriving: &[(DocId, Option<NotePath>)]| {
-                    !arriving.iter().any(|(coming, _)| *coming == id)
-                };
-                if self.text_for_settling(keeper)? == self.text_for_settling(loser)? {
-                    // The same note, made twice: one is enough.
-                    if has_file(loser, arriving) && !has_file(keeper, arriving) {
-                        remove_if_present(&path.to_fs(&self.root))?;
-                    }
-                    self.manifest.remove(loser)?;
-                    self.put_away(loser, &path)?;
-                    if here.contains_key(&loser) {
-                        self.events.push(VaultEvent::Removed { id: loser, path });
-                    }
-                    continue;
-                }
-                let whose = match here.contains_key(&loser) {
+                let whose = match here.contains_key(loser) {
                     true => mine,
                     false => theirs,
                 };
-                let beside = self.free_beside(&path, whose)?;
-                if has_file(loser, arriving) && !has_file(keeper, arriving) {
-                    // Its file goes with it, and the path is the other's.
-                    self.move_note(loser, &path, &beside)?;
-                } else {
-                    self.manifest.set(loser, beside)?;
-                    if has_file(loser, arriving) {
-                        // (Two notes that had one file between them: this
-                        // one is written out where it is now.)
-                        self.load(loser)?;
-                        arriving.push((loser, Some(path)));
-                    }
+                let was_here = here.contains_key(loser);
+                if let Err(e) = self.settle(keeper, *loser, was_here, arriving, whose) {
+                    tracing::warn!(error = %e, "could not tell two notes at one path apart");
                 }
             }
+        }
+    }
+
+    /// Of two notes at one path, have the one made later (`loser`) give
+    /// way to the one made first (`keeper`): into the trash if they say
+    /// the same thing, and otherwise to a name beside, which says that it
+    /// came from the device called `whose`.
+    fn settle(
+        &mut self,
+        keeper: DocId,
+        loser: DocId,
+        was_here: bool,
+        arriving: &mut Vec<(DocId, Option<NotePath>)>,
+        whose: &str,
+    ) -> Result<()> {
+        let Some(path) = self.manifest.path_of(loser).cloned() else {
+            return Ok(());
+        };
+        let coming = |id: DocId| arriving.iter().any(|(coming, _)| *coming == id);
+        // Whether the file at the path is the later note's alone.
+        let in_the_way = !coming(loser) && coming(keeper);
+        // (A note that cannot be read is not the same as any other.)
+        let texts = (
+            self.text_for_settling(keeper),
+            self.text_for_settling(loser),
+        );
+        if let (Ok(first), Ok(later)) = &texts
+            && first == later
+        {
+            // The same note, made twice: one is enough.
+            if in_the_way && let Err(e) = remove_if_present(&path.to_fs(&self.root)) {
+                tracing::warn!(%path, error = %e, "could not remove the file of a note made twice");
+            }
+            self.manifest.remove(loser)?;
+            self.put_away(loser, &path)?;
+            if was_here {
+                self.events.push(VaultEvent::Removed { id: loser, path });
+            }
+            return Ok(());
+        }
+        let beside = self.free_beside(&path, whose)?;
+        if in_the_way {
+            // Its file goes with it, and the path is the other's. If the
+            // file cannot be moved, the note that is arriving goes beside
+            // it instead: either way there are two notes at two paths.
+            if let Err(e) = self.move_note(loser, &path, &beside) {
+                tracing::warn!(%path, error = %e, "could not move a note out of another's way");
+                self.manifest.set(keeper, beside)?;
+            }
+            return Ok(());
+        }
+        self.manifest.set(loser, beside)?;
+        if !coming(loser) {
+            // (Two notes that had one file between them: this one is
+            // written out where it is now.)
+            self.load(loser)?;
+            arriving.push((loser, Some(path)));
         }
         Ok(())
     }

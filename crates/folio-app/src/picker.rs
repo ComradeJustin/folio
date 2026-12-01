@@ -57,6 +57,9 @@ pub enum PickerKind {
     /// The notes that someone else has changed, to look at what they did
     /// or to put it back.
     Changed,
+    /// The code that takes the vault to another machine, a few groups of
+    /// it to a row.
+    Pairing,
 }
 
 /// What choosing an item does.
@@ -383,6 +386,7 @@ impl Picker {
             PickerKind::AgentSettings => "Agent options",
             PickerKind::AgentValues => "Agent option",
             PickerKind::Changed => "What they changed",
+            PickerKind::Pairing => "Pairing code",
         }
     }
 

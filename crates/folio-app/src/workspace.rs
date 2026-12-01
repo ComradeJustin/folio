@@ -18,7 +18,7 @@ use folio_editor::{
     Aside, Clipboard, Editor, Focus, Key, KeyPress, Keymap, LabelChange, Mode, Request, Scroll,
     parse_keys,
 };
-use folio_ipc::Note;
+use folio_ipc::{Note, SyncState, SyncStatus};
 use tokio::task::JoinHandle;
 
 use crate::{
@@ -553,6 +553,11 @@ pub struct Workspace {
     /// What shows a page of output: the system's browser, unless something
     /// else has been put in its place.
     opener: Opener,
+    /// How the vault stands with its relay, as last heard; and whether the
+    /// relay is known to be out of reach, which is said once when it is
+    /// lost and once when it is back.
+    sync: SyncStatus,
+    relay_lost: bool,
 }
 
 /// A PDF to be made of a Typst note. It is asked for here and made by the
@@ -656,7 +661,15 @@ impl Workspace {
             exported: channel(),
             exporting: 0,
             opener: Arc::new(|page| run::open_page(page).is_ok()),
+            sync: SyncStatus::off(),
+            relay_lost: false,
         };
+        // How the vault stands with its relay now, and word of it when
+        // that changes.
+        workspace.sync = workspace.session.sync_status();
+        workspace.relay_lost = workspace.sync.state == SyncState::Unreached;
+        let waker = workspace.options.waker.clone();
+        workspace.session.watch_sync(move || waker());
         // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
         workspace.saved = settings.clone();
@@ -1117,8 +1130,11 @@ impl Workspace {
             return self.open_labels(None);
         }
         let of_settings = |kind: PickerKind| {
-            use PickerKind::{Agents, DefaultPreset, Fonts, Themes, Vaults};
-            matches!(kind, Themes | Fonts | Agents | DefaultPreset | Vaults)
+            use PickerKind::{Agents, DefaultPreset, Fonts, Pairing, Themes, Vaults};
+            matches!(
+                kind,
+                Themes | Fonts | Agents | DefaultPreset | Vaults | Pairing
+            )
         };
         let back = self.from_settings
             && matches!(&self.overlay, Overlay::Picker(picker) if of_settings(picker.kind));
@@ -3188,6 +3204,7 @@ impl Workspace {
             self.switch_vault(&folder);
         }
         self.stay_connected();
+        self.pump_sync();
         self.pump_agent();
         self.pump_terminal();
         for tab in &mut self.tabs {
@@ -3283,6 +3300,30 @@ impl Workspace {
             }
         }
         self.refresh_panel();
+    }
+
+    /// Take in how the vault stands with its relay, if that has changed.
+    /// That the relay is out of reach is said once, and once that it is
+    /// reached again; the rest is on the page of settings for whoever
+    /// looks.
+    fn pump_sync(&mut self) {
+        let Some(status) = self.session.take_sync_news() else {
+            return;
+        };
+        self.sync = status;
+        match (self.sync.state, self.relay_lost) {
+            (SyncState::Unreached, false) => {
+                self.relay_lost = true;
+                self.message("Sync: relay not reached");
+            }
+            (SyncState::Connected, true) => {
+                self.relay_lost = false;
+                self.message("Sync: relay reached again");
+            }
+            (SyncState::Off, _) => self.relay_lost = false,
+            _ => {}
+        }
+        self.remake_settings();
     }
 
     pub fn shutdown(mut self) {
@@ -4498,6 +4539,7 @@ impl Workspace {
             PickerKind::Agents => self.agent_items(),
             PickerKind::Problems => self.problem_items(),
             PickerKind::Vaults => self.vault_items(),
+            PickerKind::Pairing => self.pairing_items(),
             // (The values of one are listed by what chooses it.)
             PickerKind::AgentValues => Vec::new(),
             PickerKind::AgentSettings => {
@@ -4987,6 +5029,13 @@ impl Workspace {
     /// Do what choosing something in a list does. `picker` is the list it
     /// was chosen in, which some choices put back up.
     fn act(&mut self, action: Action, mut picker: Picker) -> Flow {
+        // Any row of the pairing code is the code: choosing one copies all
+        // of it, and goes back to the settings it was asked for from.
+        if picker.kind == PickerKind::Pairing {
+            self.copy_pairing_code();
+            self.open_settings();
+            return Flow::Continue;
+        }
         // How the page of notes was, to come back to it as it was. (Going
         // to another folder is not coming back.)
         if picker.kind == PickerKind::Manage {
@@ -5883,12 +5932,20 @@ impl Workspace {
             },
             Section {
                 title: "Vault",
-                rows: vec![Row {
-                    what: What::Vault,
-                    name: "Vault",
-                    about: "These settings are this vault's",
-                    control: Control::Go(vaults::shown(root)),
-                }],
+                rows: vec![
+                    Row {
+                        what: What::Vault,
+                        name: "Vault",
+                        about: "These settings are this vault's",
+                        control: Control::Go(vaults::shown(root)),
+                    },
+                    Row {
+                        what: What::Sync,
+                        name: "Sync",
+                        about: "With this vault's other machines, through its relay",
+                        control: Control::Go(sync_said(&self.sync)),
+                    },
+                ],
             },
         ];
         // What has been typed narrows them down: to the settings whose
@@ -6157,6 +6214,16 @@ impl Workspace {
             (What::Agent, _) => return self.list_for_setting(PickerKind::Agents),
             (What::Vault, Change::Press) => return self.list_for_setting(PickerKind::Vaults),
             (What::Vault, _) => {}
+            // How it stands is as fresh as the asking; and a vault that is
+            // synced has a code to show.
+            (What::Sync, Change::Press) => {
+                self.sync = self.session.sync_status();
+                match self.session.pairing_code() {
+                    Some(_) => return self.list_for_setting(PickerKind::Pairing),
+                    None => self.message("Sync is started with: folio sync start"),
+                }
+            }
+            (What::Sync, _) => {}
             (What::Kernels, change) => {
                 let on = match change {
                     Change::Step(by) => by > 0,
@@ -6196,6 +6263,31 @@ impl Workspace {
         }
         self.overlay = Overlay::Settings(self.settings_page());
         flow
+    }
+
+    /// The code that takes the vault to another machine, as rows of a
+    /// list: four of its groups to a row, so that it can be read across
+    /// and typed.
+    fn pairing_items(&self) -> Vec<Item> {
+        let code = self.session.pairing_code().unwrap_or_default();
+        let groups: Vec<&str> = code.split('-').filter(|group| !group.is_empty()).collect();
+        let rows = groups.chunks(4);
+        rows.map(|row| Item::new(row.join("-"), "", Action::Back))
+            .collect()
+    }
+
+    /// Put the pairing code where it can be pasted from, if this window
+    /// has anywhere to put it.
+    fn copy_pairing_code(&mut self) {
+        let Some(code) = self.session.pairing_code() else {
+            return;
+        };
+        let made = self.options.clipboard.as_ref();
+        let clipboard = made.and_then(|make| make(self.session.root(), &self.tab().path));
+        if let Some(mut clipboard) = clipboard {
+            clipboard.set(&code);
+            self.message("Pairing code copied");
+        }
     }
 
     /// Put up a list of what a setting could be, with the page to come
@@ -6689,4 +6781,14 @@ fn tab_labels(paths: &[&str]) -> Vec<String> {
         }
     };
     paths.iter().zip(&names).map(label).collect()
+}
+
+/// How a vault stands with its relay, as a row of the settings says it.
+fn sync_said(status: &SyncStatus) -> String {
+    let said = status.said();
+    let mut letters = said.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => said,
+    }
 }

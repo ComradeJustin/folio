@@ -2734,6 +2734,7 @@ dependencies = [
  "folio-daemon",
  "folio-editor",
  "folio-ipc",
+ "folio-sync",
  "harper-core",
  "hmac",
  "png",

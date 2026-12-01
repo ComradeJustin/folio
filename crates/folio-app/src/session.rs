@@ -5,12 +5,15 @@
 //! open, so a single window "just works" and a second window, a CLI command
 //! or an agent can still join in.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Context;
 use folio_core::{Backlink, DocId, NotePath, NoteSummary, SearchHit, Vault};
 use folio_daemon::{Daemon, Options as DaemonOptions};
-use folio_ipc::{Client, ErrorKind, IpcError, Note};
+use folio_ipc::{Client, ErrorKind, Event, IpcError, Note, SyncStatus};
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 pub struct Session {
@@ -19,6 +22,9 @@ pub struct Session {
     /// Present when this process is the one running the vault's daemon.
     daemon: Option<Daemon>,
     client: Client,
+    /// How the vault stands with its relay, as the daemon last said it had
+    /// changed, until it is taken.
+    sync_news: Arc<Mutex<Option<SyncStatus>>>,
 }
 
 impl Session {
@@ -57,7 +63,46 @@ impl Session {
             runtime,
             daemon,
             client,
+            sync_news: Arc::default(),
         })
+    }
+
+    /// How the vault stands with its relay: whether it is synced with
+    /// other machines at all, and if it is, whether it is in step.
+    pub fn sync_status(&self) -> SyncStatus {
+        let asked = self.runtime.block_on(self.client.sync_status());
+        asked.unwrap_or_else(|_| SyncStatus::off())
+    }
+
+    /// Call `wake` whenever how the vault stands with its relay changes.
+    /// What it has changed to is then there to be taken.
+    pub fn watch_sync(&self, wake: impl Fn() + Send + 'static) {
+        let mut events = self.client.events();
+        let news = self.sync_news.clone();
+        self.runtime.spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match events.recv().await {
+                    Ok(Event::Sync(status)) => {
+                        *news.lock().unwrap() = Some(status);
+                        wake();
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    /// How the vault stands with its relay, if that has changed since this
+    /// was last asked.
+    pub fn take_sync_news(&self) -> Option<SyncStatus> {
+        self.sync_news.lock().unwrap().take()
+    }
+
+    /// The code that takes this vault to another machine, if it is synced.
+    pub fn pairing_code(&self) -> Option<String> {
+        folio_daemon::pairing_code(&self.root)
     }
 
     /// The vault's directory.
