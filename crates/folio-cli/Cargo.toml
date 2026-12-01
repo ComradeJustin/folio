@@ -13,6 +13,7 @@ path = "src/main.rs"
 folio-core.workspace = true
 folio-ipc.workspace = true
 folio-daemon.workspace = true
+folio-sync.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

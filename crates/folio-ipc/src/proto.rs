@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 /// Bumped on incompatible changes.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Largest accepted frame. A note's full history travels in one frame.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -98,6 +98,11 @@ pub enum Request {
         query: String,
         limit: u32,
     },
+    /// How the vault stands with its relay.
+    SyncStatus,
+    /// Read the vault's settings for syncing again, and do as they now
+    /// say: start, stop, or start afresh with another relay or key.
+    SyncReload,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -111,11 +116,14 @@ pub enum Response {
     },
     /// `update` is what the caller lacked; `version` is the daemon's version
     /// vector, so the caller can tell whether it has changes to push back.
+    /// `devices` names the replicas in the note that are on other devices,
+    /// each with what its device is called.
     Opened {
         doc: DocId,
         path: String,
         update: ByteBuf,
         version: ByteBuf,
+        devices: Vec<(u64, String)>,
     },
     /// `pending` means the update depended on changes the daemon has not
     /// seen; the client should resynchronise.
@@ -135,14 +143,18 @@ pub enum Response {
     Backlinks(Vec<Backlink>),
     Hits(Vec<SearchHit>),
     Overview(Vec<NoteSummary>),
+    Sync(SyncStatus),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
-    /// Someone else changed a note this connection has open.
+    /// Someone else changed a note this connection has open. If they are
+    /// on another device, `devices` names the replicas they wrote as, each
+    /// with what the device is called.
     Update {
         doc: DocId,
         update: ByteBuf,
+        devices: Vec<(u64, String)>,
     },
     Created {
         doc: DocId,
@@ -160,6 +172,74 @@ pub enum Event {
     /// This connection fell behind and events were dropped. Every open note
     /// must be resynchronised.
     Resync,
+    /// How the vault stands with its relay has changed.
+    Sync(SyncStatus),
+}
+
+/// Whether a vault is connected to its relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncState {
+    /// The vault is not synced.
+    Off,
+    /// The relay is being reached, or has been and is still saying what
+    /// happened while this device was away.
+    Connecting,
+    /// The relay is reached and everything it had has been heard.
+    Connected,
+    /// The relay could not be reached, or the connection to it was lost.
+    /// It is tried again by itself.
+    Unreached,
+}
+
+/// How a vault stands with its relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub state: SyncState,
+    /// How many changes are waiting: notes and files changed here that the
+    /// relay has not taken yet, and what the relay has that has not been
+    /// taken in here.
+    pub waiting: u32,
+    /// When this vault and its relay last had nothing to tell each other,
+    /// in seconds since the Unix epoch.
+    pub in_step_at: Option<i64>,
+    /// Where the relay is. Empty when the vault is not synced.
+    pub relay: String,
+    /// What this device is called on the others.
+    pub device: String,
+    /// Why the relay is not reached, or is not taking what it is sent,
+    /// when there is something to say of it.
+    pub trouble: Option<String>,
+}
+
+impl SyncStatus {
+    /// The status of a vault that is not synced.
+    pub fn off() -> SyncStatus {
+        SyncStatus {
+            state: SyncState::Off,
+            waiting: 0,
+            in_step_at: None,
+            relay: String::new(),
+            device: String::new(),
+            trouble: None,
+        }
+    }
+
+    /// Whether the vault and its relay have nothing to tell each other.
+    pub fn in_step(&self) -> bool {
+        self.state == SyncState::Connected && self.waiting == 0
+    }
+
+    /// The status in a few words, as it is said wherever it is said.
+    pub fn said(&self) -> String {
+        match (self.state, self.waiting) {
+            (SyncState::Off, _) => "off".to_owned(),
+            (SyncState::Unreached, _) => "relay not reached".to_owned(),
+            (SyncState::Connected, 0) => "in step".to_owned(),
+            (SyncState::Connecting, 0) => "connecting".to_owned(),
+            (_, 1) => "1 change waiting".to_owned(),
+            (_, waiting) => format!("{waiting} changes waiting"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

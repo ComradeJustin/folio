@@ -18,4 +18,4 @@ pub mod transport;
 
 pub use client::{Client, Note};
 pub use error::{IpcError, Result};
-pub use proto::{ErrorKind, Event, NoteRef, WireError};
+pub use proto::{ErrorKind, Event, NoteRef, SyncState, SyncStatus, WireError};

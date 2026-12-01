@@ -20,7 +20,8 @@ use tokio_util::bytes::Bytes;
 use crate::{
     IpcError, Result, codec,
     proto::{
-        Event, NoteRef, PROTOCOL_VERSION, Request, RequestFrame, Response, ServerFrame, WireError,
+        Event, NoteRef, PROTOCOL_VERSION, Request, RequestFrame, Response, ServerFrame, SyncStatus,
+        WireError,
     },
     transport::Endpoint,
 };
@@ -366,6 +367,23 @@ impl Client {
         }
     }
 
+    /// How the vault stands with its relay.
+    pub async fn sync_status(&self) -> Result<SyncStatus> {
+        match self.request(Request::SyncStatus).await? {
+            Response::Sync(status) => Ok(status),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Have the daemon read the vault's settings for syncing again, after
+    /// they were written or removed, and do as they now say.
+    pub async fn sync_reload(&self) -> Result<SyncStatus> {
+        match self.request(Request::SyncReload).await? {
+            Response::Sync(status) => Ok(status),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
     async fn expect_done(&self, request: Request) -> Result<()> {
         match self.request(request).await? {
             Response::Done => Ok(()),
@@ -435,7 +453,7 @@ impl Client {
 impl Inner {
     /// Runs on the reader task, in stream order, so that updates which follow
     /// an `Opened` response always find the replica already registered.
-    fn on_opened(&self, id: DocId, path: &str, update: &[u8]) {
+    fn on_opened(&self, id: DocId, path: &str, update: &[u8], devices: &[(u64, String)]) {
         let state = self
             .open
             .lock()
@@ -453,6 +471,8 @@ impl Inner {
             })
             .clone();
         *state.path.lock().unwrap() = path.to_owned();
+        // Whose the note's history is, before any of it is shown.
+        state.doc.name_replicas(devices.iter().cloned());
         if update.is_empty() {
             state.bump();
         } else if !state.receive(update) {
@@ -462,13 +482,18 @@ impl Inner {
 
     fn on_event(&self, event: Event) {
         match &event {
-            Event::Update { doc, update } => {
+            Event::Update {
+                doc,
+                update,
+                devices,
+            } => {
                 let state = self.open.lock().unwrap().get(doc).cloned();
-                if let Some(state) = state
-                    && !state.receive(update)
-                {
-                    // Something this update builds on never reached us.
-                    let _ = self.resync.send(Some(*doc));
+                if let Some(state) = state {
+                    state.doc.name_replicas(devices.iter().cloned());
+                    if !state.receive(update) {
+                        // Something this update builds on never reached us.
+                        let _ = self.resync.send(Some(*doc));
+                    }
                 }
                 return;
             }
@@ -486,7 +511,7 @@ impl Inner {
                 }
             }
             Event::Resync => drop(self.resync.send(None)),
-            Event::Created { .. } => {}
+            Event::Created { .. } | Event::Sync(_) => {}
         }
         let _ = self.events.send(event);
     }
@@ -519,10 +544,14 @@ async fn read_loop<R: AsyncRead + Unpin>(
         match codec::decode::<ServerFrame>(&bytes) {
             Ok(ServerFrame::Response { id, result }) => {
                 if let Ok(Response::Opened {
-                    doc, path, update, ..
+                    doc,
+                    path,
+                    update,
+                    devices,
+                    ..
                 }) = &result
                 {
-                    inner.on_opened(*doc, path, update);
+                    inner.on_opened(*doc, path, update, devices);
                 }
                 if let Some(reply) = inner.pending.lock().unwrap().remove(&id) {
                     let _ = reply.send(result);

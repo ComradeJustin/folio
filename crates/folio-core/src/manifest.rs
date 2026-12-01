@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use loro::{ExportMode, LoroDoc, LoroMap, LoroValue};
+use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, VersionVector};
 
 use crate::{DocId, Error, NotePath, Result, error::IoContext, fsutil::atomic_write};
 
@@ -45,22 +45,8 @@ impl Manifest {
     }
 
     fn rebuild_index(&mut self) {
-        self.by_id.clear();
+        self.by_id = read(&self.notes);
         self.by_path.clear();
-        let LoroValue::Map(entries) = self.notes.get_deep_value() else {
-            return;
-        };
-        for (key, value) in entries.iter() {
-            let (Ok(id), LoroValue::String(path)) = (key.parse::<DocId>(), value) else {
-                tracing::warn!(key, "ignoring malformed manifest entry");
-                continue;
-            };
-            let Ok(path) = NotePath::parse(path) else {
-                tracing::warn!(key, "ignoring manifest entry with an invalid path");
-                continue;
-            };
-            self.by_id.insert(id, path);
-        }
         // If two documents claim one path (possible after a merge between
         // devices), the oldest id keeps it; the other stays reachable by id.
         for (id, path) in &self.by_id {
@@ -110,6 +96,55 @@ impl Manifest {
         Ok(())
     }
 
+    // ---- for other devices ---------------------------------------------
+
+    /// Encoded version vector of the map: everything this replica of it
+    /// has seen.
+    pub fn version(&self) -> Vec<u8> {
+        self.doc.commit();
+        self.doc.oplog_vv().encode()
+    }
+
+    /// Everything this replica of the map has that one at `version` lacks.
+    pub fn export_since(&self, version: &[u8]) -> Result<Vec<u8>> {
+        let vv = if version.is_empty() {
+            VersionVector::default()
+        } else {
+            VersionVector::decode(version).map_err(Error::crdt)?
+        };
+        self.doc.commit();
+        self.doc
+            .export(ExportMode::updates(&vv))
+            .map_err(Error::crdt)
+    }
+
+    /// Every note with where it is.
+    pub fn all(&self) -> BTreeMap<DocId, NotePath> {
+        self.by_id.clone()
+    }
+
+    /// What the map would be with updates from another replica taken in,
+    /// without taking them in.
+    pub fn preview(&self, updates: &[Vec<u8>]) -> Result<BTreeMap<DocId, NotePath>> {
+        self.doc.commit();
+        let fork = self.doc.fork();
+        fork.import_batch(updates).map_err(Error::crdt)?;
+        Ok(read(&fork.get_map("notes")))
+    }
+
+    /// Take in updates from another replica of the map. Two replicas that
+    /// said different things of one note end up agreeing on one of them.
+    /// Says whether all of it could be taken in: not, if some of it builds
+    /// on changes this replica has not seen, which is then held back until
+    /// they arrive.
+    pub fn import(&mut self, updates: &[Vec<u8>]) -> Result<bool> {
+        self.doc.commit();
+        let status = self.doc.import_batch(updates).map_err(Error::crdt)?;
+        self.rebuild_index();
+        self.unsaved = true;
+        Ok(status.pending.is_none())
+    }
+
     pub fn remove(&mut self, id: DocId) -> Result<Option<NotePath>> {
         let Some(path) = self.by_id.remove(&id) else {
             return Ok(None);
@@ -121,4 +156,27 @@ impl Manifest {
         self.unsaved = true;
         Ok(Some(path))
     }
+}
+
+/// The notes a map names, each with its path. What is in the map but could
+/// not be a note here (a name that is not an id, a path that is not a
+/// note's) is passed over: another device, or a later folio, may have put
+/// it there.
+fn read(notes: &LoroMap) -> BTreeMap<DocId, NotePath> {
+    let mut by_id = BTreeMap::new();
+    let LoroValue::Map(entries) = notes.get_deep_value() else {
+        return by_id;
+    };
+    for (key, value) in entries.iter() {
+        let (Ok(id), LoroValue::String(path)) = (key.parse::<DocId>(), value) else {
+            tracing::warn!(key, "ignoring malformed manifest entry");
+            continue;
+        };
+        let Ok(path) = NotePath::parse(path) else {
+            tracing::warn!(key, "ignoring manifest entry with an invalid path");
+            continue;
+        };
+        by_id.insert(id, path);
+    }
+    by_id
 }

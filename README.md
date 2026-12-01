@@ -18,6 +18,7 @@ been tried yet (see [Status](#status)).
 - [Install](#install)
 - [First steps](#first-steps)
 - [The command line](#the-command-line)
+- [Sync](#sync): the same vault on several machines, through a relay you run
 - [Using the window](#using-the-window): every key, and what the window does in detail
 - [Editing keys](#editing-keys): what of Neovim is there, and what is not
 - [How it works](#how-it-works)
@@ -202,6 +203,9 @@ folio grep "some text"                                     # search every note
 folio backlinks today.md                                   # notes that link to it
 folio labels                                               # every label, with counts
 folio labels project                                       # notes with that label
+folio sync start --relay host:7878                         # sync this vault; prints its pairing code
+folio sync join CODE ~/notes                               # join it, on another machine
+folio sync status                                          # in step, or what is waiting
 ```
 
 `folio daemon` runs the vault's daemon on its own, without a window (the
@@ -209,6 +213,184 @@ window runs it itself if none is running). Other commands: `ls`, `new`,
 `cat`, `insert`, `replace`, `write`, `mv` (a note, or a folder with all that
 is in it; links follow), `rm`, `trash`, `restore`, `watch`, and `mcp`, which
 serves the vault to an agent (see Agents, below).
+
+`folio relay` runs a relay, through which the machines of a vault reach each
+other, and `folio sync` pairs a vault with one: `start`, `join`, `code`,
+`status` and `stop`. See [Sync](#sync).
+
+## Sync
+
+The same vault on several machines, each with its own copy, kept in step
+through a **relay** that you run yourself. What is written on one machine
+appears on the others, merged. Machines that were apart (switched off, on a
+train) catch up when they are back, and what each wrote meanwhile is all
+kept. The relay only passes things on: everything is encrypted on your
+machines, with a key the relay never has.
+
+It takes three steps.
+
+**1. Run the relay** somewhere all your machines can reach: a machine at
+home that is always on, or a small server.
+
+```sh
+folio relay --listen 0.0.0.0:7878 --data ~/folio-relay
+```
+
+**2. On the machine that has the notes,** in the vault:
+
+```sh
+folio sync start --relay relay.example.org:7878
+```
+
+It prints a pairing code, which looks like
+`04002-0G30G-2GC1R-81450-P30D1-…`. The code is the vault's key and the
+relay's address. Whoever has it can read the vault, so pass it on as you
+would a password. `folio sync code` prints it again, and so does the Sync
+row of the settings in the window.
+
+**3. On each other machine:**
+
+```sh
+folio sync join 04002-0G30G-2GC1R-81450-P30D1-… ~/notes
+```
+
+That makes the folder a vault (or uses the vault it is), fetches
+everything, and from then on keeps it in step. The code can be typed in
+either case, with or without its hyphens, and with O for 0 or I and L for
+1; one that was mistyped is refused, and nothing is joined.
+
+After that there is nothing to do. Syncing is the vault's daemon's work:
+while the window is open, or `folio daemon` is running, the vault is being
+synced. Editing never waits for the relay; what is written while it is out
+of reach is sent when it is reached again. `folio sync status` says how
+things stand:
+
+```
+Sync: in step
+  relay    relay.example.org:7878
+  device   laptop
+  in step  2026-11-30 10:22:03Z
+```
+
+In the window, the Sync row of the settings (`Space ,`) says the same in a
+few words: in step, so many changes waiting, relay not reached, or off.
+Enter on it lists the pairing code, and Enter there copies it. The status
+line says once when the relay is lost, and once when it is back.
+
+`folio sync stop` forgets the relay and the key on that machine. The notes
+stay, there and on the others.
+
+| | |
+|---|---|
+| `folio relay --listen ADDR --data DIR` | Run a relay. `--max-frame BYTES` is the largest change or file it takes in one piece (64 MB), `--idle-timeout SECONDS` how long a machine may be silent before it is taken to be gone (120), `--room-limit BYTES` how much one vault may keep on it (1 GB), `--max-rooms COUNT` how many vaults it takes (256) |
+| `folio sync start --relay HOST:PORT` | Make this vault's key, send the vault, print the pairing code. `--name NAME` says what this machine is called on the others; otherwise it is the machine's own name |
+| `folio sync join CODE [FOLDER]` | Join a vault from another machine: in a folder, or in this one. `--name NAME` as above |
+| `folio sync code` | Print the pairing code again |
+| `folio sync status` | Whether the relay is reached, when the vault was last in step, how much is waiting |
+| `folio sync stop` | Forget the relay and the key on this machine; the notes stay |
+
+**What is carried**
+
+- **Every note:** what is written in it, new notes, notes and folders
+  renamed and moved, notes deleted (a note deleted on one machine goes to
+  the trash on the others) and notes brought back. Two machines that
+  changed one note while apart both keep their changes: what they exchange
+  is the edits themselves, never whole files. A note renamed on one
+  machine and written in on another is the renamed note with what was
+  written.
+- **The files notes link to:** pictures (`![](assets/chart.png)`), anything
+  else a note links to by its path (a PDF, a table of data), and what a
+  note names between double quotes, as Typst does
+  (`image("plot.svg")`). A file is sent once a note links to it, and
+  fetched when a note that links to it arrives. A file changed on one
+  machine changes on the others. One changed on two machines while they
+  were apart is, from then on, whichever was sent first; the other is
+  kept on the machine it was changed on, beside it, as
+  `map (from desk).png`.
+- **Each note's history,** with who changed what. A change made on another
+  machine is that machine's: in `folio log`, in `Space n h`, and where the
+  window marks what another writer changed.
+
+**What is not carried**
+
+- The vault's settings (`.folio/settings.json`), its themes, presets and
+  plugins, conversations with agents, and everything else in `.folio`; and
+  never the key (`.folio/sync.json`).
+- Files that no note links to, hidden files, and a file larger than the
+  relay takes in one piece.
+- A linked file being deleted, renamed or moved: a picture removed on one
+  machine stays on the others.
+
+**Joining a folder that already has notes** merges them in. A note that is
+in both and says the same in both (the folder was copied across before) is
+one note. Two notes at one path that say different things are both kept:
+the one made first keeps the name, and the other is moved beside it, named
+for the machine it came from, as `inbox (from laptop).md`. The same happens
+when two machines each make a note of one name while apart: today's note,
+say. Nothing is merged by guessing, and nothing is dropped.
+
+**The relay** keeps, for each vault, a log of what its machines sent it,
+so that a machine that was away can ask for what it missed, and the files
+they sent it. It knows nothing of users or accounts: a vault is whoever
+has its key. It can be stopped and started, and machines find it again by
+themselves, waiting longer between tries the longer it is gone. If its
+disk is lost, the machines fill a new one from what they have.
+
+### What the relay and the network can see
+
+Each vault has one key: 32 random bytes from the system, made on the first
+machine, kept in `.folio/sync.json` and carried to other machines only in
+the pairing code. On Unix that file is readable by you alone; on Windows it
+is as private as the rest of your profile. From the key are derived, with
+HKDF-SHA256, three things that say nothing of each other or of the key: the
+name the relay knows the vault by, a token that lets a machine into the
+vault's room on the relay, and the key that everything is encrypted with.
+The relay is shown the first two and never has the third. It keeps a hash
+of the token, enough to know it again. Everything a machine sends is
+sealed with XChaCha20-Poly1305 under a fresh random nonce, bound to the
+vault and to what kind of thing it is, by the RustCrypto implementations.
+
+- **The relay, and anyone with its disk, cannot read** what notes say,
+  what they are called, where they are, how they are labelled, what is in
+  the files they link to or what those are called, or what your machines
+  are called. All of that is inside what is sealed. Nor can they change
+  any of it unnoticed: what does not open is passed over.
+- **They can see** that there is a vault, under a name that says nothing;
+  when each machine connects, and from what address; and how often it
+  sends, and how much. The sizes of changes and of files show, and so
+  roughly when you write and how much. They can tell that two files sent
+  to one vault are the same file, not what it is.
+- **They can get in the way without reading.** A relay can hold changes
+  back, send old ones again, or lose everything. Changes that arrive
+  twice or out of order do no harm. Changes that never arrive leave
+  machines out of step without their knowing it: run the relay yourself,
+  or have someone you trust run it.
+- **Someone watching the network** between a machine and the relay sees
+  what the relay sees, and also the token, which crosses plain TCP as it
+  is. With the token they could fetch the vault's sealed log, and add to
+  it: what they add opens nowhere and is passed over, but takes up the
+  vault's room on the relay. They still could not read a note, or forge
+  one. The relay is best put behind TLS, with a reverse proxy in front of
+  it, to hide from the network the little it shows: the token, the
+  vault's name, and the shape of the traffic. folio itself speaks plain
+  TCP, so each machine then needs the other end of that: a tunnel
+  (stunnel, `ssh -L`), or a private network such as WireGuard in place of
+  both. What notes say does not depend on any of this. It is sealed before
+  it leaves the machine it was written on and opened only on a machine
+  that has the key, whatever it passes through between.
+- **Losing the key loses access.** There are no accounts and nobody to
+  ask. A machine with neither the key nor a copy of the notes cannot get
+  them from the relay; every machine that has joined has both.
+- **A machine that has the key has all of it:** every note, as it was and
+  as it will be, and the means to change and delete them. One cannot be
+  shut out afterwards. To stop sharing with a machine, `folio sync stop`
+  on the others, and start again with a new key.
+- **The key is a file.** Whatever can read your files can read it, as it
+  can read your notes. The pairing code is the key, wherever it is typed,
+  pasted or shown.
+- **This design has not been audited.** It uses standard primitives and
+  invents none, but nobody independent has reviewed how they are put
+  together, or the code.
 
 ## Using the window
 
@@ -232,6 +414,7 @@ the menu rather than said beside everything it could be pressed on.
 | All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-M), label (Ctrl-L) or delete (Del); Right goes into a folder, Left back out; typing finds a note anywhere |
 | This note | `Space n`, then `r` rename, `m` move, `l` labels, `d` delete: the letters that, with Ctrl, do the same to any note in the list above |
 | Another vault | `Space v`: the vaults there are; open another, or make one |
+| Other machines | The Sync row of the settings says how the vault stands with its relay; Enter lists the pairing code. See [Sync](#sync) |
 | What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
 | Settings | `Space ,`, or the gear: a list of everything that can be switched or chosen. Type to find one, Up and Down choose, Enter changes it, Left and Right go to what is before or after, Esc leaves |
 | Full screen | F11, or `Space w f` |
@@ -1053,8 +1236,18 @@ else for the menu; wheel to scroll; drop a picture to put it in the note.
 - **The sidecar is disposable.** Delete `.folio` and you lose history, never
   content.
 - **One daemon owns a vault** (enforced by a lock file). More windows, more
-  agents and, later, other devices are all just more replicas, so they are one
+  agents and other devices are all just more replicas, so they are one
   problem solved once.
+- **Other machines are replicas reached through a relay.** A synced vault
+  has a room on its relay: a log that the vault's machines add to and read.
+  A daemon keeps count of the version of each note that the relay is known
+  to have, and sends whatever a note has beyond that, as an update for its
+  CRDT, sealed. What it hears it merges in as it merges any other writer's
+  updates. Which note is at which path is a CRDT too and travels the same
+  way, which is why a rename on one machine and an edit on another both
+  hold. Nothing depends on order, or on arriving once: a machine that was
+  away asks for the log after the last entry it took in, and one that was
+  killed asks again for a little it already had.
 - **The editor owns its replica.** Updates from other writers are queued and
   merged between keystrokes, never during one, so the text on screen and the
   text being edited are always the same text. The cursor is anchored to the
@@ -1083,7 +1276,8 @@ else for the menu; wheel to scroll; drop a picture to put it in the note.
 |---|---|
 | `folio-core` | The vault engine: note CRDTs, file projection, reconciling disk changes, crash recovery, links, labels and headings, search. No async, no networking. |
 | `folio-ipc` | Wire protocol (length-prefixed MessagePack), local-socket transport, async client with live replicas. |
-| `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher. |
+| `folio-sync` | Sync between machines, as far as it knows nothing of a vault: the relay, a vault's key and what is derived from it, sealing and opening, the pairing code, and a device's link to its relay. |
+| `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher, and what keeps a synced vault in step with its relay. |
 | `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
 | `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
 | `folio-app` | The application without a screen: tabs and panes, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, and a vault's own commands. Also tested by keystrokes, against a real daemon. |
@@ -1367,6 +1561,40 @@ A terminal frontend would replace only `folio-gui`.
   settings.
 - It has been run on Windows only. On Linux and macOS it is the same code
   on the system's own pseudo-terminals, and has not been tried.
+
+**Sync**
+
+- Pairing and joining are done at the command line. The window says how
+  things stand and shows the pairing code, and no more: nothing lists the
+  machines of a vault, or says which are connected.
+- The link to the relay is plain TCP; folio has no TLS of its own. What
+  that shows, and how to hide it, is under [Sync](#sync).
+- A machine cannot be taken out of a vault, and a vault's key cannot be
+  changed, short of stopping everywhere and starting again with a new key.
+- The relay's log only grows; nothing makes it shorter. A vault that fills
+  its room on the relay stops sending, and `folio sync status` says the
+  room is full, until the relay is given a larger `--room-limit`.
+- A change to a note, or a linked file, that is larger than the relay
+  takes in one piece is not carried, and nothing splits it.
+- Linked files are found by Markdown links and by paths in double quotes.
+  A file nothing links to is not carried. Nor is one being deleted,
+  renamed or moved: when a folder of notes moves, its pictures are sent
+  again from where they are now, and the other machines keep the old ones
+  too.
+- Two notes made apart at one path are both kept, one under another name;
+  folio does not offer to make one note of them, and links to the one that
+  was renamed still lead to the one that kept the name.
+- A machine that joins after a note was deleted does not have that note in
+  its trash.
+- Deleting is carried like everything else: a folder emptied by mistake
+  empties the others, and the notes are then in each machine's trash.
+- While the relay is out of reach, every note with something to send is
+  held in memory; and starting a synced vault reads what is saved of every
+  note, to see what there is to send.
+- A relay has no accounts: whoever can reach it can keep a vault of their
+  own on it, up to its `--max-rooms`.
+- It has been run between folders on one Windows machine, in the tests
+  and by hand; not yet between two machines, nor on Linux or macOS.
 
 **Vault**
 

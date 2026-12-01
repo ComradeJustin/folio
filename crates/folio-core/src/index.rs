@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::{
     DocId, Hash, NotePath,
-    links::{Backlink, LinkKind, Resolver, links_in_text},
+    links::{Backlink, LinkKind, Resolver, files_in_text, links_in_text},
     structure::{NoteSummary, headings, labels_in_text},
 };
 
@@ -17,6 +17,8 @@ struct Entry {
     /// Hash of the text this entry was built from.
     hash: Hash,
     links: Vec<IndexedLink>,
+    /// The files it names that are not notes, as it writes them.
+    files: Vec<String>,
     labels: Vec<String>,
     title: Option<String>,
 }
@@ -31,6 +33,8 @@ struct IndexedLink {
 #[derive(Default)]
 pub(crate) struct LinkIndex {
     entries: HashMap<DocId, Entry>,
+    /// Counts the times anything in the index changed.
+    changes: u64,
 }
 
 impl LinkIndex {
@@ -61,15 +65,28 @@ impl LinkIndex {
             .find_map(|typst| headings(text, typst).into_iter().next())
             .map(|heading| heading.text);
         let labels = labels_in_text(text);
+        let files = files_in_text(text);
+        self.changes += 1;
         self.entries.insert(
             id,
             Entry {
                 hash,
                 links,
+                files,
                 labels,
                 title,
             },
         );
+    }
+
+    /// The files a note names that are not notes, as it writes them.
+    pub fn files(&self, id: DocId) -> &[String] {
+        self.entries.get(&id).map_or(&[], |entry| &entry.files)
+    }
+
+    /// A number that is another whenever the index has changed.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// The notes with a link in them of which `asked` says yes. Each link
@@ -112,7 +129,9 @@ impl LinkIndex {
     }
 
     pub fn remove(&mut self, id: DocId) {
-        self.entries.remove(&id);
+        if self.entries.remove(&id).is_some() {
+            self.changes += 1;
+        }
     }
 
     /// Every link that resolves to `target`, given the notes that exist now.

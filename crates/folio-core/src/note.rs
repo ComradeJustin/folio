@@ -1,4 +1,4 @@
-use std::{ops::ControlFlow, sync::Mutex};
+use std::{collections::HashMap, ops::ControlFlow, sync::Mutex};
 
 use loro::{
     ExportMode, Frontiers, ID, LoroDoc, LoroText, UndoManager, UpdateOptions, UpdateTimeoutError,
@@ -30,6 +30,9 @@ pub struct NoteDoc {
     gate: Mutex<()>,
     /// Present once [`NoteDoc::enable_undo`] has been called.
     undo: Mutex<Option<UndoManager>>,
+    /// The replicas known to be on another device, and what that device is
+    /// called. See [`NoteDoc::name_replicas`].
+    devices: Mutex<HashMap<u64, String>>,
 }
 
 /// A position in a note that stays attached to the text around it while
@@ -50,7 +53,8 @@ pub struct ImportOutcome {
 pub struct ChangeInfo {
     /// Replica that made the change.
     pub peer: u64,
-    /// Who made it, as recorded at commit time (`fs`, a client name, ...).
+    /// Who made it, as recorded at commit time (`fs`, a client name, ...);
+    /// or, for a change made on another device, what that device is called.
     pub actor: Option<String>,
     /// Seconds since the Unix epoch.
     pub timestamp: i64,
@@ -105,7 +109,18 @@ impl NoteDoc {
             text,
             gate: Mutex::new(()),
             undo: Mutex::new(None),
+            devices: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Say which replicas are on another device, and what the device is
+    /// called. From then on [`NoteDoc::history`] gives a change that one of
+    /// them made as made by the device: whoever made it there (a window, a
+    /// command, an agent) is, from here, that device. Nothing in the note
+    /// changes; the names are this replica's own knowledge, and are told
+    /// to it by whoever knows where its updates came from.
+    pub fn name_replicas(&self, devices: impl IntoIterator<Item = (u64, String)>) {
+        self.devices.lock().unwrap().extend(devices);
     }
 
     pub fn text(&self) -> String {
@@ -338,12 +353,14 @@ impl NoteDoc {
         let _gate = self.gate.lock().unwrap();
         self.doc.commit();
         let heads: Vec<ID> = self.doc.oplog_frontiers().iter().collect();
+        let devices = self.devices.lock().unwrap();
         let mut out = Vec::new();
         self.doc
             .travel_change_ancestors(&heads, &mut |change| {
+                let device = devices.get(&change.id.peer).cloned();
                 out.push(ChangeInfo {
                     peer: change.id.peer,
-                    actor: change.message.as_deref().map(str::to_owned),
+                    actor: device.or_else(|| change.message.as_deref().map(str::to_owned)),
                     timestamp: change.timestamp,
                     lamport: change.lamport,
                     ops: change.len,
@@ -555,6 +572,27 @@ mine
         note.undo().unwrap();
         assert_eq!(note.text(), "");
         assert!(note.undo().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_made_on_another_device_is_that_devices_in_history() {
+        let note = NoteDoc::with_text("a", "editor");
+        // The same name, on another machine.
+        let elsewhere = NoteDoc::from_bytes(&note.snapshot().unwrap()).unwrap();
+        let update = elsewhere.append("editor", "b").unwrap();
+        note.import(&update).unwrap();
+        let actors = |note: &NoteDoc| -> Vec<String> {
+            let changes = note.history().unwrap();
+            changes.into_iter().filter_map(|c| c.actor).collect()
+        };
+        assert_eq!(actors(&note), ["editor", "editor"]);
+
+        let replica = note.history().unwrap()[0].peer;
+        note.name_replicas([(replica, "laptop".to_owned())]);
+        assert_eq!(actors(&note), ["laptop", "editor"]);
+        // The note itself is as it was: the name is not part of it.
+        let copy = NoteDoc::from_bytes(&note.snapshot().unwrap()).unwrap();
+        assert_eq!(actors(&copy), ["editor", "editor"]);
     }
 
     #[test]

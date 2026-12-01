@@ -7,13 +7,13 @@ use std::{
 
 use folio_core::{DocId, Error, NotePath, Vault, VaultEvent, search_files};
 use folio_ipc::{
-    ErrorKind, Event, NoteRef, WireError,
+    ErrorKind, Event, NoteRef, SyncStatus, WireError,
     codec::{self, Bytes},
     proto::{Request, Response, ServerFrame},
 };
 use tokio::sync::{broadcast, oneshot};
 
-use crate::Options;
+use crate::{Options, sync::Syncing};
 
 pub(crate) type ConnId = u64;
 
@@ -27,6 +27,21 @@ pub(crate) enum Command {
     },
     /// These files or directories may have changed.
     FsChanged(Vec<PathBuf>),
+    /// News from a link to the vault's relay: which link, since one that
+    /// has been let go may still have something to say, and what it says
+    /// is of a room the vault may no longer be in.
+    Sync {
+        link: u64,
+        inbound: folio_sync::link::Inbound,
+    },
+    /// The vault's settings for syncing were written or removed: do as
+    /// they now say. `commands` is where a new link's news is to go: the
+    /// vault's thread keeps no way to send to itself, so that it ends
+    /// when everyone else has gone.
+    SyncReload {
+        commands: std::sync::mpsc::Sender<Command>,
+        reply: oneshot::Sender<Result<Response, WireError>>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -57,7 +72,12 @@ pub(crate) fn run(
     inbox: Receiver<Command>,
     events: broadcast::Sender<Broadcast>,
     options: Options,
+    mut sync: Option<Syncing>,
+    runtime: tokio::runtime::Handle,
 ) {
+    if let Some(sync) = &mut sync {
+        sync.begin(&mut vault);
+    }
     let mut fs_pending: HashSet<PathBuf> = HashSet::new();
     let mut fs_first: Option<Instant> = None;
     let mut fs_due: Option<Instant> = None;
@@ -65,7 +85,8 @@ pub(crate) fn run(
 
     loop {
         let now = Instant::now();
-        let next_timer = [fs_due, flush_due].into_iter().flatten().min();
+        let sync_due = sync.as_ref().and_then(Syncing::due);
+        let next_timer = [fs_due, flush_due, sync_due].into_iter().flatten().min();
         let command = match next_timer {
             Some(due) if due <= now => None,
             Some(due) => match inbox.recv_timeout(due - now) {
@@ -100,18 +121,45 @@ pub(crate) fn run(
                         let _ = reply.send(Ok(Response::Hits(hits)));
                     });
                 } else {
-                    let result = handle(&mut vault, &events, conn, &actor, request);
+                    let result = handle(&mut vault, &events, conn, &actor, request, sync.as_ref());
                     publish(&mut vault, &events);
                     let _ = reply.send(result);
                 }
             }
+            Some(Command::Sync { link, inbound }) => {
+                if let Some(sync) = sync.as_mut().filter(|sync| sync.link() == link) {
+                    sync.handle(inbound, &mut vault, &events);
+                    publish(&mut vault, &events);
+                }
+            }
+            Some(Command::SyncReload { commands, reply }) => {
+                // The one there was is let go, having said how far it got:
+                // its link ends with it.
+                if let Some(mut old) = sync.take() {
+                    let _ = vault.flush();
+                    publish(&mut vault, &events);
+                    if !vault.has_unflushed() {
+                        old.save();
+                    }
+                }
+                sync = Syncing::start(vault.root(), &options.link, commands, &runtime);
+                if let Some(sync) = &mut sync {
+                    sync.begin(&mut vault);
+                }
+                let status = status_of(sync.as_ref());
+                send(&events, None, Scope::Everyone, Event::Sync(status.clone()));
+                let _ = reply.send(Ok(Response::Sync(status)));
+            }
             Some(Command::FsChanged(paths)) => {
+                if let Some(sync) = &mut sync {
+                    sync.files_changed(&paths);
+                }
                 fs_pending.extend(paths);
                 let first = *fs_first.get_or_insert(now);
                 fs_due = Some((now + options.fs_quiet).min(first + options.fs_max_delay));
             }
             Some(Command::Shutdown(done)) => {
-                final_flush(&mut vault);
+                final_flush(&mut vault, sync.as_mut());
                 let _ = done.send(());
                 return;
             }
@@ -140,18 +188,48 @@ pub(crate) fn run(
             }
         }
 
+        if let Some(sync) = &mut sync {
+            sync.tick(&mut vault, Some(&events));
+            if sync.save_is_due(Instant::now()) {
+                // What it saves says how much of the relay's log has been
+                // taken in, which must not be more than the vault has
+                // written down: so the vault writes first. (Unless
+                // something is still writing to the vault: then both
+                // wait.)
+                if vault.has_unflushed() && fs_due.is_none() {
+                    let _ = vault.flush();
+                    publish(&mut vault, &events);
+                }
+                match vault.has_unflushed() {
+                    false => sync.save(),
+                    true => sync.save_later(),
+                }
+            }
+        }
+
         if vault.has_unflushed() && flush_due.is_none() {
             flush_due = Some(Instant::now() + options.flush_delay);
         }
     }
 
-    final_flush(&mut vault);
+    final_flush(&mut vault, sync.as_mut());
 }
 
-fn final_flush(vault: &mut Vault) {
+fn final_flush(vault: &mut Vault, sync: Option<&mut Syncing>) {
     if let Err(e) = vault.flush() {
         tracing::error!(error = %e, "could not write pending changes on shutdown");
     }
+    if let Some(sync) = sync
+        && !vault.has_unflushed()
+    {
+        sync.save();
+    }
+}
+
+/// How the vault stands with its relay: not synced, if nothing is keeping
+/// it in step.
+fn status_of(sync: Option<&Syncing>) -> SyncStatus {
+    sync.map_or_else(SyncStatus::off, Syncing::status)
 }
 
 fn handle(
@@ -160,6 +238,7 @@ fn handle(
     conn: ConnId,
     actor: &str,
     request: Request,
+    sync: Option<&Syncing>,
 ) -> Result<Response, WireError> {
     match request {
         Request::List => Ok(Response::Notes(vault.list())),
@@ -183,21 +262,29 @@ fn handle(
                 .to_string();
             let update = vault.export_since(doc, &version)?;
             let version = vault.version(doc)?;
+            // Whose the note's history is, where it is another device's.
+            let devices = sync.map_or_else(Vec::new, |sync| sync.devices_of(&version));
             Ok(Response::Opened {
                 doc,
                 path,
                 update: update.into(),
                 version: version.into(),
+                devices,
             })
         }
         Request::Push { doc, update } => {
             let outcome = vault.import(doc, &update)?;
             // Everyone else with the note open gets the same blob.
+            let devices = Vec::new();
             send(
                 events,
                 Some(conn),
                 Scope::Subscribers(doc),
-                Event::Update { doc, update },
+                Event::Update {
+                    doc,
+                    update,
+                    devices,
+                },
             );
             Ok(Response::Pushed {
                 pending: outcome.pending,
@@ -238,7 +325,8 @@ fn handle(
             ErrorKind::Internal,
             "search is answered before requests reach this point",
         )),
-        Request::Hello { .. } | Request::Close { .. } => Err(WireError::new(
+        Request::SyncStatus => Ok(Response::Sync(status_of(sync))),
+        Request::Hello { .. } | Request::Close { .. } | Request::SyncReload => Err(WireError::new(
             ErrorKind::Protocol,
             "this request is handled by the connection",
         )),
@@ -254,6 +342,7 @@ fn publish(vault: &mut Vault, events: &broadcast::Sender<Broadcast>) {
                 Event::Update {
                     doc: id,
                     update: update.into(),
+                    devices: Vec::new(),
                 },
             ),
             VaultEvent::Created { id, path } => (
@@ -283,7 +372,12 @@ fn publish(vault: &mut Vault, events: &broadcast::Sender<Broadcast>) {
     }
 }
 
-fn send(events: &broadcast::Sender<Broadcast>, origin: Option<ConnId>, scope: Scope, event: Event) {
+pub(crate) fn send(
+    events: &broadcast::Sender<Broadcast>,
+    origin: Option<ConnId>,
+    scope: Scope,
+    event: Event,
+) {
     match codec::encode(&ServerFrame::Event(event)) {
         // An error here only means nobody is connected.
         Ok(frame) => drop(events.send(Broadcast {

@@ -31,6 +31,7 @@ pub enum What {
     EmbedOutput,
     Agent,
     Vault,
+    Sync,
 }
 
 /// What a row is changed with.
