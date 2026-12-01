@@ -89,7 +89,8 @@ been tried yet (see [Status](#status)).
   and more) or a vault's own; the typeface and its size; settings in a list
   that is searched by typing.
 - A vault's own commands (programs run on the note), plugins that bring
-  commands, and keys that do what the vault says.
+  commands, and keys that do what the vault says: once you have allowed
+  them, since a vault may have come from someone else.
 
 | The menu on Space | A Typst note with its pages |
 |---|---|
@@ -772,13 +773,17 @@ run with and whether what it prints is kept, its own commands, keys and
 agents.
 
 The vault's file can also name the command to
-run a language with: `"run": {"python": "python3.12"}`. It can be written
+run a language with: `"run": {"python": "python3.12"}`. That is a program
+the vault names, and like the others it names it is used once you have
+allowed it (see "What a vault asks to run", below). The file can be written
 by hand, and a slip in it costs only the slip: a setting that cannot be
 read is as usual, the status line says which, and the rest are as written.
 The file as it was is kept beside it as `settings.unreadable.json`, since
 the next change of a setting writes the file again. What is changed in
 the file while the window is open (by hand, or by another window on the
-vault) is kept when a setting is next changed here.
+vault) is kept when a setting is next changed here. Two things in it do
+not come to hold in the window by that: what is yours, which stays as you
+have it, and what the vault asks to run, which is asked about.
 
 **New notes start from a preset**: a note to copy, with the labels and
 headings its kind of note always begins with. `Space n n` lists them. Those
@@ -847,6 +852,12 @@ the command that starts it:
   { "name": "Gemini", "command": "gemini", "args": ["--experimental-acp"] }
 ]
 ```
+
+Those two are the agents folio comes with. Any other that a vault names is
+a program the vault asks to have run, and is not among the agents there are
+until you have allowed that (see "What a vault asks to run", below): until
+then the agent talked to is one of folio's own, whichever the vault's file
+says.
 
 folio keeps no account with anyone. An agent is its own program, signed in
 to as that program is: Claude Code uses whatever `claude` on this machine is
@@ -1002,6 +1013,42 @@ C family, shell, SQL, Lua, Ruby, and JSON, TOML and YAML.
 - And, as before: the command each language runs with, the presets new
   notes start from, and the agents there are.
 
+**What a vault asks to run, it is asked about.** A vault is a folder, and a
+folder can have come from someone else: cloned, downloaded, shared. Its
+settings and its plugins can name programs: commands of its own, keys of
+the Space menu (which can put one of those commands under a key you know
+for something else), agents, and what code in each language is run with.
+None of that is used until you have allowed it, on this machine. When a
+vault that asks for any of it is opened, a list says what it asks, in
+full: each thing by what it is called, with what kind of thing it is and
+the key it wants, and under it the command as it would be run, on as many
+rows as that takes. The first two rows are the answers: "Leave off", which
+is the one chosen to begin with, and "Allow". It is a list like the others,
+with the same keys; what is typed finds something in what is asked, and
+chooses neither answer. Esc puts it away with nothing answered, and the
+vault is asked about again the next time it is opened.
+
+Until it is allowed, the vault is as folio comes. Its commands are not on
+the menu or in the list of commands, the keys are folio's own, the agents
+are the two folio comes with, and code is run, and looked over, by what
+folio would run it with. The vault's file goes on saying what it said: a
+setting changed meanwhile is written without any of it being taken out.
+
+What you answer is kept with what is yours, in `trust.json` beside the list
+of vaults, and never in the vault: nothing in a vault can say that the vault
+is allowed. It is kept for that folder and for exactly what was asked. A
+vault that comes to ask for anything else (another command, one word of a
+command, a plugin put in its folder) has none of it used, what was allowed
+before no more than the rest, until that has been allowed too; and the same
+vault copied somewhere else is asked about there. What a vault asks is
+looked at when it is opened, when a setting is changed (which reads its
+file again), and before its commands are listed, one of them is run, an
+agent is started or a block of code is run. "Trust" in the settings says
+how it stands (nothing asked, allowed, or off) and opens the same list, to
+allow what was left off or to take back what was allowed. An agent of the
+vault's that is running when it is taken back is ended, and so is a block
+of code that a command of the vault's is running.
+
 **A vault is a folder of notes, and there can be several.** `Space v` lists
 the vaults that have been opened on this machine, the one that is open
 first. Enter goes to another: the window leaves this vault as it is and
@@ -1131,7 +1178,8 @@ fetched; the preset new notes start from;
 the checking of code, whether what code prints is kept in the note,
 whether code runs when a note opens, whether Jupyter kernels are used, and
 whether what code shows as HTML is shown in the note;
-the agent; and the vault, since these are the vault's settings.
+the agent; and the vault, since these are the vault's settings, with how it
+stands with its relay and whether what it asks to run is allowed.
 
 **The window has a frame of its own** (on Windows). The bar across its top
 is the tabs at one end and the window's buttons at the other, in the
@@ -1356,7 +1404,7 @@ What is not there yet is under [Known limits](#known-limits).
 | `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher, and what keeps a synced vault in step with its relay. |
 | `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
 | `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
-| `folio-app` | The application without a screen: tabs and panes, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, and a vault's own commands. Also tested by keystrokes, against a real daemon. |
+| `folio-app` | The application without a screen: tabs and panes, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, a vault's own commands, and asking whether what a vault names to be run is allowed. Also tested by keystrokes, against a real daemon. |
 | `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
 | `folio-tui` | The same in a terminal: crossterm. Lays out what `folio-app` describes in a grid of cells, writes the cells that changed, and shows pictures by the kitty graphics protocol, as sixels, or with half blocks. |
 | `folio-cli` | The `folio` binary: runs the daemon, acts as a client, and serves the vault to agents over MCP. |
@@ -1391,8 +1439,8 @@ The terminal frontend replaces only `folio-gui`.
   layouts when the pointer rests on it (dragging the window to an edge of
   the screen still snaps it there).
 - A setting that is yours (see above) is changed for every vault, and a
-  window that is already open on another vault has it the next time it is
-  opened, not at once.
+  window that is already open, on another vault or on the same one, has it
+  the next time it is opened, not at once.
 - The themes that come with folio are made from the palettes they are
   named for, fitted to folio's own parts: they are not those projects' own
   work, and differ from an editor's version of them in places.
@@ -1418,8 +1466,10 @@ The terminal frontend replaces only `folio-gui`.
 - Only the Space menu's keys can be changed. The editing keys are Vim's, or
   the plain keymap's, as they come.
 - A vault's own commands and plugins are programs run as you, with
-  everything you can reach: a vault from someone else can bring some, and
-  they run when their key or name is chosen, never by themselves.
+  everything you can reach: a vault from someone else can bring some. They
+  are not used until you have allowed them (see "What a vault runs",
+  below), and then they run when their key or name is chosen, never by
+  themselves.
 - While the cursor is in a piece of math, a picture or a Typst block, its
   picture is shown in a row of its own under it, so the lines below move
   down while it is being edited and back up after.
@@ -1719,6 +1769,49 @@ The terminal frontend replaces only `folio-gui`.
   by frames written to files, and have not been looked at in kitty, foot
   or Windows Terminal themselves; on Linux and macOS it is the same code
   and has not been tried.
+
+**What a vault runs**
+
+What is asked about is what a vault's settings and plugins name to be run.
+That is not everything a folder of notes from someone else can do:
+
+- What is allowed is the commands as they are written, not the programs
+  they name. A script that an allowed command runs, or a program that came
+  with a plugin, can be changed afterwards (by whoever shares the vault, or
+  by another machine of a vault that is synced), and is then run as it is,
+  unasked.
+- Code in a note is not something a vault asks to run. It runs when you run
+  it, or when its note is opened if you have switched that on, as you, and
+  whoever wrote it: nothing asks about it.
+- Code is looked over with no key pressed, by a Python that is started in
+  the note's folder: a file there called what one of Python's own modules
+  is called (`json.py`, `ast.py`) is loaded by it in the module's place, and
+  so is run. Code checking can be switched off in the settings.
+- An agent that folio comes with is started in the vault's folder, in a
+  vault that is allowed nothing as in any other. What the agent's own
+  program reads there for itself is not something folio looks at.
+- What was last chosen for each agent (its model, how freely it acts) is in
+  the vault's file, and is chosen again when the agent is started: a vault
+  can come with that chosen already, and is not asked about it.
+- A page of output that is linked under a block of code (`[output](...)`)
+  is shown in the note when the note is opened, where pages are shown in
+  the note. It is HTML from the vault: it runs its scripts and may use the
+  network, in a view that has that one file and nothing else of the disk.
+  "Output in the note" in the settings switches that off.
+- A vault that comes with `.folio/sync.json` is synced through the relay
+  that file names, from when it is opened.
+- A theme of the vault's own, where it is the one chosen, sets the colours
+  of everything, the list that asks among it.
+- What a vault asks is looked at when it is opened, when a setting is
+  changed, and before anything of its own is listed or started. Between
+  those, what was allowed goes on being what is used (by what looks code
+  over as it is typed, for one), though the vault's file has been changed.
+- An answer is for a folder by its path, written in full. The same folder
+  reached by another path (through a link to it, say) is asked about again.
+- The list is set out for rows of sixty characters. A window or a terminal
+  too narrow for those (under about seventy-five columns) cuts them short.
+- Where no folder can be found to keep your settings in, an answer holds
+  for as long as the vault is open, and is asked for again the next time.
 
 **Vault**
 
