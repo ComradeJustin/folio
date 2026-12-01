@@ -10,6 +10,7 @@ folio-core.workspace = true
 folio-daemon.workspace = true
 folio-editor.workspace = true
 folio-ipc.workspace = true
+folio-sync.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -28,5 +29,4 @@ zeromq.workspace = true
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-folio-sync.workspace = true
 tempfile.workspace = true

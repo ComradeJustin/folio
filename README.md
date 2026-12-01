@@ -222,7 +222,8 @@ serves the vault to an agent (see Agents, below).
 
 `folio relay` runs a relay, through which the machines of a vault reach each
 other, and `folio sync` pairs a vault with one: `start`, `join`, `code`,
-`status` and `stop`. See [Sync](#sync).
+`status` and `stop`. The window pairs a vault too, under `Space y`. See
+[Sync](#sync).
 
 ## Sync
 
@@ -242,28 +243,37 @@ home that is always on, or a small server.
 folio relay --listen 0.0.0.0:7878 --data ~/folio-relay
 ```
 
-**2. On the machine that has the notes,** in the vault:
+**2. On the machine that has the notes,** start syncing the vault. In the
+window, `Space y s` asks for the relay's address
+(`relay.example.org:7878`); or, at the command line, in the vault:
 
 ```sh
 folio sync start --relay relay.example.org:7878
 ```
 
-It prints a pairing code, which looks like
-`04002-0G30G-2GC1R-81450-P30D1-…`. The code is the vault's key and the
+Either gives a pairing code, which looks like
+`04002-0G30G-2GC1R-81450-P30D1-…`: the window lists it, and Enter there
+copies it; the command prints it. The code is the vault's key and the
 relay's address. Whoever has it can read the vault, so pass it on as you
-would a password. `folio sync code` prints it again, and so does the Sync
-row of the settings in the window.
+would a password. `Space y c` lists it again, and `folio sync code` prints
+it again.
 
-**3. On each other machine:**
+**3. On each other machine,** join. In the window, `Space v` lists the
+vaults, and "Join by pairing code" there asks for the code (Ctrl-V pastes
+it) and then for a folder; the window goes to the vault when it has been
+fetched. (If you went on typing meanwhile it leaves you where you are, and
+the vault is in that list.) Or, at the command line:
 
 ```sh
 folio sync join 04002-0G30G-2GC1R-81450-P30D1-… ~/notes
 ```
 
-That makes the folder a vault (or uses the vault it is), fetches
-everything, and from then on keeps it in step. The code can be typed in
-either case, with or without its hyphens, and with O for 0 or I and L for
-1; one that was mistyped is refused, and nothing is joined.
+Either makes the folder a vault (or uses the vault it is), fetches
+everything, and from then on keeps it in step. `Space y j` joins the vault
+that is open, as `folio sync join` with no folder joins the one it is run
+in. The code can be typed in either case, with or without its hyphens, and
+with O for 0 or I and L for 1; one that was mistyped is refused, and
+nothing is joined.
 
 After that there is nothing to do. Syncing is the vault's daemon's work:
 while the window is open, or `folio daemon` is running, the vault is being
@@ -280,11 +290,24 @@ Sync: in step
 
 In the window, the Sync row of the settings (`Space ,`) says the same in a
 few words: in step, so many changes waiting, relay not reached, or off.
-Enter on it lists the pairing code, and Enter there copies it. The status
-line says once when the relay is lost, and once when it is back.
+Enter on it lists what there is to do. For a vault that is synced that is
+its pairing code, where Enter copies it, and under the code a row that
+stops syncing. For one that is not, it is the ways to sync it: start,
+join, and what this machine is called on the others, which is its own name
+until another is given there. The same are on the Space menu, under `y`:
+`s` start, `j` join, `f` join in a folder, `c` the pairing code, `x` stop.
+The status line says once when the relay is lost, and once when it is
+back.
 
-`folio sync stop` forgets the relay and the key on that machine. The notes
-stay, there and on the others.
+The window never waits for the relay. A vault that was started or joined
+is sent or fetched while you go on writing: the row says how far it has
+got, and the status line says how it went, as the command would have. If
+the relay is not reached, a vault that was started keeps its key, and is
+sent when the relay is reached; one that was to be joined is left as it
+was, and nothing is joined.
+
+`Space y x` or `folio sync stop` forgets the relay and the key on that
+machine; the window asks first. The notes stay, there and on the others.
 
 | | |
 |---|---|
@@ -405,7 +428,8 @@ vault and to what kind of thing it is, by the RustCrypto implementations.
 often is one key away: find a note, search all notes, today's note. The rest
 is in groups, a second key away, with the keys of a kind together: `a` for
 an agent, `n` for the note, `r` for running code, `t` for what can be
-switched on and off, `w` for the window and its tabs. Pressing a group's key
+switched on and off, `w` for the window and its tabs, `y` for syncing with
+other machines. Pressing a group's key
 shows what is in it (Backspace goes back), so nothing has to be remembered,
 and no key needs Shift. `Space p` lists every command with all the keys that
 reach it.
@@ -420,8 +444,8 @@ the menu rather than said beside everything it could be pressed on.
 | New note from a preset | `Space n n`: choose what it starts from, then name it |
 | All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-M), label (Ctrl-L) or delete (Del); Right goes into a folder, Left back out; typing finds a note anywhere |
 | This note | `Space n`, then `r` rename, `m` move, `l` labels, `d` delete: the letters that, with Ctrl, do the same to any note in the list above |
-| Another vault | `Space v`: the vaults there are; open another, or make one |
-| Other machines | The Sync row of the settings says how the vault stands with its relay; Enter lists the pairing code. See [Sync](#sync) |
+| Another vault | `Space v`: the vaults there are; open another, make one, or join one that is on another machine by its pairing code |
+| Other machines | `Space y`, then `s` start syncing this vault through a relay, `j` join it to a vault by a pairing code, `f` join one in a folder, `c` this vault's pairing code, `x` stop. The Sync row of the settings says how the vault stands with its relay, and Enter there lists the same. See [Sync](#sync) |
 | What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
 | Settings | `Space ,`, or the gear: a list of everything that can be switched or chosen. Type to find one, Up and Down choose, Enter changes it, Left and Right go to what is before or after, Esc leaves |
 | Full screen | F11, or `Space w f` |
@@ -1019,7 +1043,9 @@ for a folder's path (Tab carries what is typed on as far as the folders
 there allow, and `~` is your own folder): any folder of Markdown notes will
 do, and its notes are left exactly as they are, with a `.folio` folder put
 beside them. "New vault" makes the folder too, and "Browse" asks with the
-system's own dialog for choosing a folder. A folder dropped on the
+system's own dialog for choosing a folder. "Join by pairing code" has a
+vault that is on another machine here too: see [Sync](#sync). A folder
+dropped on the
 window is offered the same way. Delete takes a vault off the list and
 leaves its folder alone. A vault whose folder has gone is marked missing,
 and choosing it makes nothing where it was. The folder all your files are
@@ -1362,7 +1388,7 @@ What is not there yet is under [Known limits](#known-limits).
 | `folio-core` | The vault engine: note CRDTs, file projection, reconciling disk changes, crash recovery, links, labels and headings, search. No async, no networking. |
 | `folio-ipc` | Wire protocol (length-prefixed MessagePack), local-socket transport, async client with live replicas. |
 | `folio-sync` | Sync between machines, as far as it knows nothing of a vault: the relay, a vault's key and what is derived from it, sealing and opening, the pairing code, and a device's link to its relay. |
-| `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher, and what keeps a synced vault in step with its relay. |
+| `folio-daemon` | The single thread that owns the vault, the socket server, the filesystem watcher, and what keeps a synced vault in step with its relay. Also what pairs a vault with a relay (start, join, stop), which the command line and the window both call. |
 | `folio-editor` | The editor core: modes, motions, operators, search, undo, lists and checkboxes, on a note replica. No UI, so it is tested by feeding it keystrokes. |
 | `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
 | `folio-app` | The application without a screen: tabs and panes, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, and a vault's own commands. Also tested by keystrokes, against a real daemon. |
@@ -1651,9 +1677,21 @@ The terminal frontend replaces only `folio-gui`.
 
 **Sync**
 
-- Pairing and joining are done at the command line. The window says how
-  things stand and shows the pairing code, and no more: nothing lists the
-  machines of a vault, or says which are connected.
+- Nothing lists the machines of a vault, or says which are connected. The
+  window starts, joins and stops, shows the pairing code and says how
+  things stand, and no more.
+- What a machine is called on the others is said when a vault is started
+  or joined, and is not changed afterwards short of stopping and joining
+  again. The window asks it in the list that a vault which is not synced
+  has, and remembers it until it is closed; `folio sync` takes it as
+  `--name`.
+- A vault joined in a folder from the window is gone to when it has been
+  fetched only if no key was typed in the window meanwhile; a click, or
+  the wheel, does not count as having gone on working. Closing the window
+  first ends the wait and not the join: the folder has the key, and goes
+  on fetching when it is next opened.
+- The relay is run from the command line (`folio relay`), not from the
+  window.
 - The link to the relay is plain TCP; folio has no TLS of its own. What
   that shows, and how to hide it, is under [Sync](#sync).
 - A machine cannot be taken out of a vault, and a vault's key cannot be

@@ -528,6 +528,88 @@ fn the_settings_are_a_list_with_what_each_is_at_its_right_hand_end() {
 }
 
 #[test]
+fn syncing_is_started_and_stopped_in_lists_and_lines_like_the_others() {
+    let (dir, mut ws) = workspace(&[("note.md", "# Note\n")]);
+    let mut screen = screen(&dir, 100, 24);
+    let theme = Theme::dark();
+
+    // The row of the settings lists the ways to sync a vault that is not
+    // synced, the first of them chosen.
+    ws.feed("<Space>,sync<CR>");
+    frame(&mut screen, &mut ws);
+    let grid = screen.grid();
+    let (title_x, title_y) = at(grid, "Sync");
+    assert_eq!(grid.cell(title_x - 3, title_y).unwrap().ch, '\u{256d}');
+    let (_, start_y) = at(grid, "Start\u{2026}");
+    assert_eq!(at(grid, "Join\u{2026}").1, start_y + 1);
+    assert_eq!(at(grid, "This machine").1, start_y + 2);
+    assert_eq!(style(grid, "Start\u{2026}").bg, theme.panel_selected);
+    assert_eq!(style(grid, "Join\u{2026}").bg, theme.panel);
+
+    // Start asks for the relay's address in a line, with how one is
+    // written under it and nothing else.
+    ws.feed("<CR>");
+    frame(&mut screen, &mut ws);
+    let grid = screen.grid();
+    let (_, title_y) = at(grid, "Relay");
+    let (typed_x, typed_y) = at(grid, "> ");
+    assert_eq!(typed_y, title_y + 1);
+    let (hint_x, hint_y) = at(grid, "host:port");
+    assert_eq!((hint_x, hint_y), (typed_x, typed_y + 1));
+    assert_eq!(style(grid, "host:port").fg, theme.dim);
+    assert_eq!(
+        grid.cell(typed_x - 2, hint_y + 1).unwrap().ch,
+        '\u{2570}',
+        "{}",
+        grid.text()
+    );
+
+    // Given one (nothing listens there, and nothing is waited for), the
+    // vault has a pairing code, which is listed a few groups to a row with
+    // the way to stop under it.
+    ws.feed("127.0.0.1:1<CR>");
+    frame(&mut screen, &mut ws);
+    let grid = screen.grid();
+    let Overlay::Picker(picker) = ws.overlay() else {
+        panic!("no list is up");
+    };
+    let rows: Vec<String> = picker.items.iter().map(|item| item.label.clone()).collect();
+    let (_, title_y) = at(grid, "Pairing code");
+    for (down, row) in rows.iter().enumerate() {
+        assert_eq!(at(grid, row).1, title_y + 2 + down, "{row}");
+    }
+    assert_eq!(rows.last().map(String::as_str), Some("Stop syncing"));
+    let (_, stop_y) = at(grid, "Stop syncing");
+    assert!(
+        grid.row_text(stop_y)
+            .contains("Stop syncing   on this machine")
+    );
+
+    // Stopping is a question like the others, the harmless answer chosen.
+    ws.feed("stop<CR>");
+    frame(&mut screen, &mut ws);
+    let grid = screen.grid();
+    let text = grid.text();
+    for said in [
+        "Are you sure?",
+        "Stop syncing on this machine   the notes stay",
+        "Keep syncing",
+        "y yes   n no",
+    ] {
+        assert!(text.contains(said), "{said} is not in:\n{text}");
+    }
+    assert_eq!(style(grid, "Keep syncing").bg, theme.panel_selected);
+    ws.feed("y");
+    frame(&mut screen, &mut ws);
+    let text = screen.grid().text();
+    assert!(
+        text.contains("Stopped syncing on this machine. The notes are as they were."),
+        "{text}"
+    );
+    ws.shutdown();
+}
+
+#[test]
 fn the_status_line_says_the_mode_where_the_note_is_and_what_there_is_to_tell() {
     let (dir, mut ws) = workspace(&[("work/plan.md", "one two\nthree\n")]);
     let mut screen = screen(&dir, 80, 10);

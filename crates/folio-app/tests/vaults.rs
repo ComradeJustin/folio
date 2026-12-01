@@ -105,7 +105,8 @@ fn another_vault_is_gone_to_and_come_back_to() {
             "Home",
             "Browse\u{2026}",
             "Open folder\u{2026}",
-            "New vault\u{2026}"
+            "New vault\u{2026}",
+            "Join by pairing code\u{2026}"
         ]
     );
     assert!(rows(&ws)[0].1.ends_with("Work"), "where it is");
