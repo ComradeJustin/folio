@@ -3,6 +3,8 @@
 //!
 //! By itself `folio` is the window: it starts `folio-gui`, which opens the
 //! vault that was open last. With a command it is a client of the vault.
+//! `folio tui` is the same program in the terminal it is typed in: it runs
+//! `folio-tui`, by the rules the window goes by.
 //!
 //! Every editing command is an ordinary client: it holds a replica, applies
 //! its change, and lets the daemon merge it with whatever else is going on.
@@ -57,6 +59,15 @@ enum Cmd {
     /// Open the window: at a note, on a folder as a vault, or (with neither)
     /// where it was left. `folio` by itself does the same.
     Open { path: Option<PathBuf> },
+    /// folio in this terminal instead of a window: at a note, on a folder
+    /// as a vault, or (with neither) where it was left.
+    Tui {
+        path: Option<PathBuf>,
+        /// How pictures are shown: kitty, sixel, blocks or none. The
+        /// terminal is asked which it can do if this does not say.
+        #[arg(long, value_name = "HOW")]
+        graphics: Option<String>,
+    },
     /// Turn a directory into a vault.
     Init {
         #[arg(default_value = ".")]
@@ -181,6 +192,9 @@ async fn main() -> anyhow::Result<()> {
     let command = match cli.command {
         None => return open_window(None, cli.vault.as_deref()),
         Some(Cmd::Open { path }) => return open_window(path.as_deref(), cli.vault.as_deref()),
+        Some(Cmd::Tui { path, graphics }) => {
+            return open_terminal(path.as_deref(), cli.vault.as_deref(), graphics.as_deref());
+        }
         Some(command) => command,
     };
 
@@ -249,6 +263,35 @@ fn open_window(path: Option<&Path>, vault: Option<&Path>) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Run folio in this terminal until it is quit: the `folio-tui` that is
+/// beside this program, or failing that whichever is found by that name.
+/// It has this terminal while it runs, and this program ends as it ends.
+fn open_terminal(
+    path: Option<&Path>,
+    vault: Option<&Path>,
+    graphics: Option<&str>,
+) -> anyhow::Result<()> {
+    let name = format!("folio-tui{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|this| Some(this.parent()?.join(&name)))
+        .filter(|program| program.is_file());
+    let mut terminal = std::process::Command::new(beside.unwrap_or_else(|| PathBuf::from(&name)));
+    if let Some(vault) = vault {
+        terminal.arg("--vault").arg(vault);
+    }
+    if let Some(graphics) = graphics {
+        terminal.arg("--graphics").arg(graphics);
+    }
+    if let Some(path) = path {
+        terminal.arg(path);
+    }
+    let ended = terminal
+        .status()
+        .with_context(|| format!("could not start folio in the terminal ({name})"))?;
+    std::process::exit(ended.code().unwrap_or(1));
+}
+
 fn vault_root(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
     match explicit {
         Some(dir) => Ok(dir.to_path_buf()),
@@ -290,6 +333,7 @@ async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
             unreachable!("handled by main")
         }
         Cmd::Relay(_) | Cmd::Sync { .. } => unreachable!("handled by main"),
+        Cmd::Tui { .. } => unreachable!("handled by main"),
         Cmd::Ls => {
             for note in client.list().await? {
                 println!("{}", note.path);

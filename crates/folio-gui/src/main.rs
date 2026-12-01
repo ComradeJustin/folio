@@ -36,7 +36,7 @@ use folio_app::{
     Command, Options, Overlay, Session, View, Workspace, locate,
     vaults::{self, Registry},
 };
-use folio_core::{NoteDoc, Vault};
+use folio_core::NoteDoc;
 use folio_editor::{Editor, Keymap};
 use folio_typst::Renderer;
 use glyphon::FontSystem;
@@ -135,7 +135,12 @@ fn run() -> anyhow::Result<()> {
     }
 
     let registry = Registry::user();
-    let place = place(&args, registry.as_ref())?;
+    // (Which vault and which note: by the rules a terminal goes by too.)
+    let place = vaults::place(
+        args.note.as_deref(),
+        args.vault.as_deref(),
+        registry.as_ref(),
+    )?;
     let event_loop = app::event_loop()?;
     let options = Options {
         actor: args.actor.clone(),
@@ -170,54 +175,6 @@ fn run() -> anyhow::Result<()> {
         web_data: vaults::config_dir().map(|folder| folder.join("web")),
     };
     app::run(event_loop, workspace, fonts, window)
-}
-
-/// Where to open: the vault, the note in it if one was asked for, and
-/// whether this is the first time, with nowhere yet said to hold notes.
-struct Place {
-    vault: PathBuf,
-    note: Option<String>,
-    first_time: bool,
-}
-
-/// Work out what to open from what was asked for.
-fn place(args: &Args, registry: Option<&Registry>) -> anyhow::Result<Place> {
-    let vault = |vault: PathBuf| Place {
-        vault,
-        note: None,
-        first_time: false,
-    };
-    match (&args.note, &args.vault) {
-        // A folder is a vault to open, and is made one if it is not.
-        (Some(folder), None) if folder.is_dir() => Ok(vault(vaults::prepare(folder)?)),
-        (None, Some(folder)) => Ok(vault(vaults::prepare(folder)?)),
-        // Nothing was said. The vault this was started in, if it was
-        // started in one; or the one that was open last; or, the first
-        // time, somewhere to begin, and the list of vaults to choose from.
-        (None, None) => {
-            let here = std::env::current_dir().ok();
-            if let Some(root) = here.and_then(|here| Vault::find_root(&here)) {
-                return Ok(vault(root));
-            }
-            if let Some(known) = registry.and_then(Registry::latest) {
-                return Ok(vault(known.path));
-            }
-            let starter = registry
-                .context("there is nowhere to keep notes: say which folder with --vault")?
-                .starter();
-            Ok(Place {
-                first_time: true,
-                ..vault(vaults::prepare(&starter)?)
-            })
-        }
-        _ => {
-            let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
-            Ok(Place {
-                note: Some(path),
-                ..vault(root)
-            })
-        }
-    }
 }
 
 /// Warnings and errors go to stderr; or, where nothing that is printed is

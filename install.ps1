@@ -46,12 +46,12 @@ Set-Location $PSScriptRoot
 if (-not $NoBuild) {
     # (Three jobs at a time: the compiler is a large one, and more at once
     # has run this machine out of memory.)
-    cargo build --release -j 3 -p folio-gui -p folio-cli
+    cargo build --release -j 3 -p folio-gui -p folio-tui -p folio-cli
     if ($LASTEXITCODE -ne 0) { throw 'the build failed' }
 }
 
 New-Item -ItemType Directory -Force $To | Out-Null
-foreach ($program in 'folio.exe', 'folio-gui.exe') {
+foreach ($program in 'folio.exe', 'folio-gui.exe', 'folio-tui.exe') {
     $built = Join-Path $PSScriptRoot "target\release\$program"
     if (-not (Test-Path $built)) { throw "$built is not there: build first" }
     $placed = Join-Path $To $program

@@ -368,6 +368,62 @@ pub fn first_note(session: &Session, remembered: Option<&str>) -> String {
     latest.map_or_else(|| crate::workspace::INBOX.to_owned(), str::to_owned)
 }
 
+/// Where a frontend is to open: the vault, the note in it if one was asked
+/// for, and whether this is the first time, with nowhere yet said to hold
+/// notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub vault: PathBuf,
+    pub note: Option<String>,
+    pub first_time: bool,
+}
+
+/// Work out what to open from what a frontend was started with: a note or
+/// a folder, a vault named outright, or neither. The window and the
+/// terminal go by the same rules.
+pub fn place(
+    note: Option<&Path>,
+    vault: Option<&Path>,
+    registry: Option<&Registry>,
+) -> anyhow::Result<Place> {
+    let at = |vault: PathBuf| Place {
+        vault,
+        note: None,
+        first_time: false,
+    };
+    match (note, vault) {
+        // A folder is a vault to open, and is made one if it is not.
+        (Some(folder), None) if folder.is_dir() => Ok(at(prepare(folder)?)),
+        (None, Some(folder)) => Ok(at(prepare(folder)?)),
+        // Nothing was said. The vault this was started in, if it was
+        // started in one; or the one that was open last; or, the first
+        // time, somewhere to begin, and the list of vaults to choose from.
+        (None, None) => {
+            let here = std::env::current_dir().ok();
+            if let Some(root) = here.and_then(|here| Vault::find_root(&here)) {
+                return Ok(at(root));
+            }
+            if let Some(known) = registry.and_then(Registry::latest) {
+                return Ok(at(known.path));
+            }
+            let starter = registry
+                .context("there is nowhere to keep notes: say which folder with --vault")?
+                .starter();
+            Ok(Place {
+                first_time: true,
+                ..at(prepare(&starter)?)
+            })
+        }
+        _ => {
+            let (root, path) = crate::locate(note, vault)?;
+            Ok(Place {
+                note: Some(path),
+                ..at(root)
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
