@@ -3091,6 +3091,13 @@ impl Workspace {
         (self.terminal.as_ref()).is_some_and(Terminal::focused)
     }
 
+    /// Close the terminal and end its shell, for a frontend with no pane
+    /// to show one in: the note has the keys again. Says whether there was
+    /// one to close.
+    pub fn close_terminal(&mut self) -> bool {
+        self.terminal.take().is_some()
+    }
+
     /// Have the keys go to the terminal, or back to the note: as a click on
     /// one or the other does.
     pub fn focus_terminal(&mut self, focused: bool) {

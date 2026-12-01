@@ -16,6 +16,17 @@ fn go_to(x: usize, y: usize) -> String {
     format!("\x1b[{};{}H", y + 1, x + 1)
 }
 
+/// A frame as it is to be written: its cells, the pictures that are not
+/// cells of it and how those are shown, the cursor, and the pictures that
+/// are kept no longer (by their numbers).
+pub struct Frame<'a> {
+    pub graphics: Graphics,
+    pub grid: &'a Grid,
+    pub pictures: &'a [Placement],
+    pub cursor: Option<Cursor>,
+    pub dropped: Vec<u32>,
+}
+
 /// What a terminal has been shown, and how it is written to.
 pub struct Painter {
     pen: Pen,
@@ -57,9 +68,25 @@ impl Painter {
     /// What to write for the terminal to show the frame a screen has laid
     /// out.
     pub fn frame(&mut self, screen: &mut Screen) -> String {
-        let graphics = screen.graphics();
         let dropped = screen.take_dropped();
-        let (grid, wanted) = (screen.grid(), screen.placements());
+        self.paint(Frame {
+            graphics: screen.graphics(),
+            grid: screen.grid(),
+            pictures: screen.placements(),
+            cursor: screen.cursor(),
+            dropped,
+        })
+    }
+
+    /// What to write for the terminal to show a frame.
+    pub fn paint(&mut self, frame: Frame<'_>) -> String {
+        let Frame {
+            graphics,
+            grid,
+            pictures: wanted,
+            cursor,
+            dropped,
+        } = frame;
         // Nothing of the frame is shown until all of it is written, where
         // the terminal can hold it back; and the cursor is out of sight
         // while it is moved about to write with.
@@ -159,7 +186,7 @@ impl Painter {
         }
 
         // The cursor, last: where it is, in the shape of the mode.
-        if let Some(Cursor { x, y, shape }) = screen.cursor() {
+        if let Some(Cursor { x, y, shape }) = cursor {
             out.push_str(&go_to(x, y));
             if self.shape != Some(shape) {
                 out.push_str(match shape {

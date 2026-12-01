@@ -103,6 +103,7 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
         workspace.set_registry(Registry::user());
     }
     workspace.feed(&dump.keys);
+    crate::run::no_terminal_pane(&mut workspace);
     // (Typst packages are fetched as the settings say, and a PDF the keys
     // asked for is made as it would be.)
     screen.set_fetching(workspace.settings().fetch_packages);
@@ -428,7 +429,7 @@ pub fn picture(
                 }
                 // (A wavy line, as dots.)
                 Underline::Curly => {
-                    for x in (left..left + cell.0).filter(|x| x / thick % 2 == 0) {
+                    for x in (left..left + cell.0).filter(|x| (x / thick).is_multiple_of(2)) {
                         (under..under + thick).for_each(|y| dot(x, y, line, 255));
                     }
                 }

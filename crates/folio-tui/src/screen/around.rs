@@ -453,7 +453,12 @@ impl Screen {
                 break;
             }
         }
-        if right.len() + 2 <= self.cols {
+        // (And where there is not room even for the mode beside it, the
+        // mode is what is said.)
+        if lead > room {
+            right.clear();
+        }
+        if !right.is_empty() && right.len() + 2 <= self.cols {
             let from = self.cols - 1 - right.len();
             draw(&mut self.grid, from, y, &right, self.cols);
             if right.ends_with(&run(menu, bar)) {

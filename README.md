@@ -20,6 +20,7 @@ run on Linux or macOS yet (see [Status](#status)).
 - [The command line](#the-command-line)
 - [Using the window](#using-the-window): every key, and what the window does in detail
 - [Editing keys](#editing-keys): what of Neovim is there, and what is not
+- [In a terminal](#in-a-terminal): the same program without a window
 - [How it works](#how-it-works)
 - [Known limits](#known-limits)
 - [Roadmap](#roadmap)
@@ -120,7 +121,7 @@ On Windows, from a clone of this repository:
 .\install.ps1
 ```
 
-That builds both programs, puts them in `%LOCALAPPDATA%\Programs\folio`,
+That builds the programs, puts them in `%LOCALAPPDATA%\Programs\folio`,
 adds that folder to your PATH and adds folio to the Start menu. After that
 `folio` in any terminal, or folio in the Start menu, brings the window up.
 `.\install.ps1 -Remove` takes it away again and leaves your notes alone.
@@ -130,6 +131,7 @@ Anywhere, without installing:
 ```sh
 cargo build --release -j 3
 target/release/folio-gui            # the window
+target/release/folio-tui            # the same in a terminal
 target/release/folio --help         # the command line
 ```
 
@@ -142,6 +144,7 @@ memory.)
 folio                          # the window: the vault that was open last, where it was left
 folio open ~/notes             # a folder, as a vault
 folio open ~/notes/today.md    # open (or create) a note in the vault it is in
+folio tui ~/notes              # the same in this terminal, without a window
 ```
 
 The first time, folio asks where your notes are: any folder of Markdown
@@ -974,6 +977,76 @@ give it the keys; click a page of a Typst note to go to where it was
 written; right-click a misspelled word for other spellings, and anywhere
 else for the menu; wheel to scroll; drop a picture to put it in the note.
 
+## In a terminal
+
+`folio tui` is folio in the terminal it is typed in, instead of in a window.
+It is the same program underneath, on the same vault and the same daemon:
+everything under [Using the window](#using-the-window) holds, key for key.
+The Space menu, the lists, the settings, the side panel, two panes, agents
+and running code are all there, and a terminal and a window can have one
+vault open at once, as any two writers can.
+
+```sh
+folio tui                      # the vault that was open last, where it was left
+folio tui ~/notes              # a folder, as a vault
+folio tui ~/notes/today.md     # a note in the vault it is in
+folio-tui --plain              # typing without modes, as in the window
+```
+
+**A note is shown as the window shows it, laid out in cells.** Headings
+are bold in their colour, emphasis is emphasis, links show their text,
+tasks have boxes, tables are in columns, code has the colours of its
+language, labels are chips, and the line the cursor is on is as it is
+written. Lines are broken at the width there is. Line numbers, selections,
+what a search found, what is misspelled and what is wrong in code are
+marked as they are in the window. The cursor is the terminal's own: a
+block in Normal mode, a bar where what is typed goes, and a line under the
+character that typing over replaces.
+
+**The pointer works too,** where the terminal reports it: a click puts the
+cursor, a drag selects, a second click takes a word and a third a line;
+tabs, lists, the menu, the side panel and an agent's answers can be
+clicked; and the wheel moves what it is over. What is pasted into the
+terminal goes in as text, wherever the typing is.
+
+**Colours are the vault's theme.** They are written as they are where the
+terminal takes any colour (it says so in `COLORTERM`), and otherwise as
+the nearest of 256, or of 16. `--colours true|256|16` says which.
+
+**Math and pictures are shown by the best means the terminal has,** which
+it is asked for when folio starts:
+
+- the **kitty graphics protocol** (kitty, Ghostty, WezTerm, Konsole): a
+  picture is given to the terminal once and put where it is wanted;
+- else **sixel** (foot, mlterm, xterm as a VT340, Windows Terminal from
+  1.22): the same pictures, each in 256 colours at most;
+- else **half blocks**, two pixels to a cell, which any terminal that has
+  colours can show. A picture, and a block of math or of Typst, are drawn
+  that way, large. Math within a line would make its line five rows tall,
+  and is left as it is written.
+
+`--graphics kitty|sixel|blocks|none` says which instead of asking
+(`folio tui --graphics sixel`); `none` shows everything as it is written.
+Math within a line has as many cells as its picture is wide, and as few
+rows as hold it; a block has rows of its own. The size of a cell in pixels
+is asked of the terminal, and taken to be 10 by 20 where it will not say
+(`--cell 9x18` says). A picture part-way off the screen is cut at the
+edge, and one that a list or the menu comes up over is taken off until
+that has gone.
+
+**Keys.** A terminal that has the kitty keyboard protocol is asked to use
+it, and then every key is told from every other. Without it some keys are
+one key, as they are to any program in a terminal: Ctrl-I is Tab, Ctrl-M
+is Enter, Ctrl-[ is Esc, and Shift is not told with Ctrl. On Windows the
+console hands the keys over itself, each with what is held down.
+
+Whatever way it ends (`:q`, the terminal closed, a failure), the terminal
+is given back as it was found: its own screen, cursor and colours. What it
+has to warn of meanwhile is added to `folio.log` beside the list of
+vaults, there being nowhere on the screen for it.
+
+What is not there yet is under [Known limits](#known-limits).
+
 ## How it works
 
 ```
@@ -1037,9 +1110,10 @@ else for the menu; wheel to scroll; drop a picture to put it in the note.
 | `folio-typst` | Typst inside folio: the compiler with fonts, files and packages wired up, LaTeX math converted to Typst, pieces and pages turned into pictures, and the background renderer that remembers them. |
 | `folio-app` | The application without a screen: tabs and panes, the picker, the Space menu, following links, going back, labels, daily notes and capture, the side panel's contents, how each line of Markdown is shown, running code, spelling, suggestions, the settings, the conversation with an agent (and the Agent Client Protocol under it), themes, and a vault's own commands. Also tested by keystrokes, against a real daemon. |
 | `folio-gui` | The window: winit, wgpu and glyphon. Lays out what `folio-app` describes, draws it, turns input into key presses. |
+| `folio-tui` | The same in a terminal: crossterm. Lays out what `folio-app` describes in a grid of cells, writes the cells that changed, and shows pictures by the kitty graphics protocol, as sixels, or with half blocks. |
 | `folio-cli` | The `folio` binary: runs the daemon, acts as a client, and serves the vault to agents over MCP. |
 
-A terminal frontend would replace only `folio-gui`.
+The terminal frontend replaces only `folio-gui`.
 
 ## Known limits
 
@@ -1295,6 +1369,46 @@ A terminal frontend would replace only `folio-gui`.
 - It has been run on Windows only. On Linux and macOS it is the same code
   on the system's own pseudo-terminals, and has not been tried.
 
+**In a terminal** (`folio tui`)
+
+- There is no terminal in a pane (`Space w t`): one is in a terminal
+  already, and the status line says so.
+- A `.typ` note is shown as it is written, without its pages. `Space n e`
+  still writes its PDF; what is wrong in it is not marked.
+- Text is one size: a heading is bold and in its colour, not larger. The
+  typeface, the size of the text, the whole screen and the gliding of the
+  view are the terminal's affair, and those settings do nothing here. The
+  view moves by rows.
+- Math in what an agent says is shown as it is written, and so is math
+  within a line where pictures are half blocks. With half blocks a block
+  of math that is wider than the text is shown as written too, since made
+  small enough to fit it could not be read.
+- Sixel has 256 colours to a picture: a photograph is shown in the nearest
+  of them, in bands. A picture is as many pixels as it is, whatever the
+  terminal's scaling.
+- What the terminal can do is asked once, when folio starts: after its
+  text is made larger or smaller, pictures are the size they were until
+  folio is started again (kitty fits them to their cells meanwhile).
+  Inside tmux or screen the terminal's answers do not come through, and
+  pictures are half blocks unless `--graphics` says otherwise.
+- A character two cells wide is taken to be as wide as Unicode says, which
+  not every terminal agrees with for every character. A table counts its
+  columns the window's way, which for some pictures that are characters is
+  a cell out.
+- The pointer shows nothing by moving: rows are not marked as it passes
+  over them. Nothing can be dropped on a terminal, and a picture is pasted
+  with `p`, not with the terminal's own paste.
+- On Windows what is pasted with the terminal's own paste arrives as keys
+  typed, a line break and all: paste with `p`, which reads the clipboard,
+  or while typing.
+- Over a network (ssh) there is no clipboard to reach: what is yanked
+  stays in folio's own registers.
+- It has been run on Windows only, under the system's pseudo-console with
+  half blocks. The kitty and sixel paths are checked by their encoders and
+  by frames written to files, and have not been looked at in kitty, foot
+  or Windows Terminal themselves; on Linux and macOS it is the same code
+  and has not been tried.
+
 **Vault**
 
 - Search is literal text, one hit per line, and reads every file each time.
@@ -1364,6 +1478,20 @@ Windows, with the window's own bar across the top (`--system-frame` leaves
 that off). Set `FOLIO_CONFIG_DIR` to a scratch folder for any such run that
 should not touch your own list of vaults, or the size your window was left
 at.
+
+The terminal frontend has the same, with no terminal: a frame is laid out
+in cells and written down three ways.
+
+```sh
+folio-tui --dump out --size 100x30 --keys "3jvee" some-note.md
+folio-tui --dump out --live --keys "<Space>" --graphics sixel vault/some-note.md
+```
+
+`out.txt` is the characters of the grid, a line to a row; `out.ansi` is
+what a terminal would have been written to show the frame, pictures and
+all; and `out.png` is a picture of the grid, each cell its background with
+its character drawn on it. `--graphics`, `--colours` and `--cell` say what
+kind of terminal the frame is for.
 
 To see what a piece of math or Typst comes out as, without the window:
 

@@ -2843,6 +2843,7 @@ dependencies = [
  "folio-typst",
  "png",
  "portable-pty",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

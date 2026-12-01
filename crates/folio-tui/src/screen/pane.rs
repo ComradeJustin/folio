@@ -158,6 +158,10 @@ impl Laid {
     }
 }
 
+/// Cells of the screen that some characters are in: for each character,
+/// the cell it starts at, its row, and how many cells it takes.
+type Cells = Vec<(usize, usize, usize)>;
+
 /// Where the cursor is among the rows laid out.
 #[derive(Debug, Clone, Copy)]
 struct Caret {
@@ -684,23 +688,21 @@ impl Screen {
         };
 
         // What block the first line is in (a code block, the front matter)
-        // depends on every line above it.
+        // depends on every line above it: read from the top of the note,
+        // or from where the view was last known to be, if that is above.
         let revision = editor.revision();
-        let block = match &self.pane.block_at_top {
+        let (known, mut block) = match &self.pane.block_at_top {
             Some((path, at, top, block))
-                if path == shown.path && *at == revision && *top == first =>
+                if path == shown.path && *at == revision && *top <= first =>
             {
-                *block
+                (*top, *block)
             }
-            _ => {
-                let mut block = Block::default();
-                (0..first).for_each(|line| markdown::skip_line(&line_text(line), &mut block));
-                if kept {
-                    self.pane.block_at_top = Some((shown.path.to_owned(), revision, first, block));
-                }
-                block
-            }
+            _ => (0, Block::default()),
         };
+        (known..first).for_each(|line| markdown::skip_line(&line_text(line), &mut block));
+        if kept {
+            self.pane.block_at_top = Some((shown.path.to_owned(), revision, first, block));
+        }
 
         let (shown_lines, under_cursor) = if typst_note {
             let written = lines.clone().map(|line| typst_line(&line_text(line)));
@@ -1384,7 +1386,7 @@ impl Screen {
 
     /// The cells of the screen that some displayed characters of a line
     /// are in: each with its row, where it starts, and how many it takes.
-    fn cells_of(&self, laid: &Laid, chars: Range<usize>) -> Vec<(usize, usize, usize)> {
+    fn cells_of(&self, laid: &Laid, chars: Range<usize>) -> Cells {
         let (left, width) = (self.pane.body_left, self.pane.text_width);
         let mut cells = Vec::new();
         for at in chars.start..chars.end.min(laid.places.len()) {
@@ -1427,7 +1429,7 @@ impl Screen {
     /// only looks wrong.
     fn mark_problems(&mut self, problems: &[Problem]) {
         let (wrong, doubtful) = (self.theme.error, self.theme.warning);
-        let mut marks: Vec<(Vec<(usize, usize, usize)>, Rgb)> = Vec::new();
+        let mut marks: Vec<(Cells, Rgb)> = Vec::new();
         for laid in self.pane.lines.iter().filter(|laid| laid.is_line()) {
             // Where a stretch of the source is shown: at least a cell of
             // it, since what is wrong may be at the very end of a line.

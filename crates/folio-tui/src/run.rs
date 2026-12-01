@@ -264,6 +264,16 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
     Ok(app.workspace)
 }
 
+/// The workspace can open a terminal in a pane of its window. Here there
+/// is no window, and whoever asks for one is in a terminal already: a
+/// shell that was started for one is ended, and the status line says so.
+pub fn no_terminal_pane(workspace: &mut Workspace) {
+    if workspace.close_terminal() {
+        let editor = &mut workspace.tab_mut().editor;
+        editor.set_message("This is a terminal already");
+    }
+}
+
 /// Have the system's ways of ending a program end this one by its own
 /// way out: a terminal that is closed, a system that is shutting down.
 fn watch_for_the_end(workspace: &Workspace, events: Sender<Event>) {
@@ -385,6 +395,7 @@ impl App {
     /// Bring what is around the workspace up to date with it, before a
     /// frame.
     fn refresh(&mut self) {
+        no_terminal_pane(&mut self.workspace);
         // Another vault is being shown: what was kept for the last one is
         // let go, and pictures are made from the files of this one.
         if self.workspace.take_vault_changed() {

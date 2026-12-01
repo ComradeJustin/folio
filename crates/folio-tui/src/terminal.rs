@@ -1,13 +1,13 @@
 //! The terminal itself: taking it over and giving it back as it was, and
 //! asking it what it can do.
 
+#[cfg(not(windows))]
+use std::io::Read;
+#[cfg(not(windows))]
+use std::sync::{Arc, mpsc};
 use std::{
-    io::{self, Read, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    io::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -142,7 +142,7 @@ fn answers_from() -> Box<dyn Read + Send> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn answers_from() -> Box<dyn Read + Send> {
     Box::new(io::stdin())
 }
@@ -155,6 +155,72 @@ pub fn ask(wait: Duration) -> Answers {
     if out.write_all(QUESTIONS.as_bytes()).is_err() || out.flush().is_err() {
         return Answers::default();
     }
+    read_answers(&heard(wait))
+}
+
+/// How long is waited, on Windows, for the answers that come after the
+/// last one.
+#[cfg(windows)]
+const LINGER: Duration = Duration::from_millis(150);
+
+/// What the terminal answers, as the console of Windows hands it over: as
+/// keys typed, a character to a key, which are taken as keys are and put
+/// together again. The console answers the last question itself, at once,
+/// while what it passed on to the terminal is still on its way back: so a
+/// little longer is waited after it, or those answers would be typed into
+/// the note.
+#[cfg(windows)]
+fn heard(wait: Duration) -> Vec<u8> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, poll, read};
+
+    let until = Instant::now() + wait;
+    let mut text = String::new();
+    let mut last: Option<Instant> = None;
+    loop {
+        let left = match last {
+            Some(last) => LINGER.saturating_sub(last.elapsed()),
+            None => until.saturating_duration_since(Instant::now()),
+        };
+        if !matches!(poll(left), Ok(true)) {
+            break;
+        }
+        let Ok(Event::Key(key)) = read() else {
+            continue;
+        };
+        match (key.kind, key.code) {
+            (KeyEventKind::Release, _) => {}
+            (_, KeyCode::Char(c)) => text.push(c),
+            (_, KeyCode::Esc) => text.push('\x1b'),
+            _ => {}
+        }
+        if last.is_none() && answered(&escaped(&text)) {
+            last = Some(Instant::now());
+        }
+    }
+    escaped(&text)
+}
+
+/// Answers as they were sent, from answers that may have lost the escape
+/// each starts with: the console of Windows hands over a key for every
+/// character of an answer but that one.
+#[cfg(any(windows, test))]
+fn escaped(text: &str) -> Vec<u8> {
+    let mut whole = Vec::with_capacity(text.len() + 8);
+    let mut before = '\0';
+    for c in text.chars() {
+        if c == '[' && before != '\x1b' {
+            whole.push(0x1b);
+        }
+        let mut piece = [0u8; 4];
+        whole.extend(c.encode_utf8(&mut piece).as_bytes());
+        before = c;
+    }
+    whole
+}
+
+/// What the terminal answers, read from it as bytes.
+#[cfg(not(windows))]
+fn heard(wait: Duration) -> Vec<u8> {
     // Reading waits for as long as there is nothing to read, so it is done
     // on a thread of its own, which stops at the last answer. If that
     // never comes it is told to stop, and does at the next byte it reads.
@@ -183,7 +249,7 @@ pub fn ask(wait: Duration) -> Answers {
         }
     }
     stop.store(true, Ordering::Relaxed);
-    read_answers(&bytes)
+    bytes
 }
 
 /// Take the terminal over: keys as they are pressed and not a line at a
@@ -315,6 +381,16 @@ mod tests {
         // A size that makes no sense is not believed.
         let odd = read_answers(b"\x1b[6;0;0t\x1b[?1c");
         assert_eq!(odd.cell_px(80, 24), None);
+
+        // The console of Windows hands answers over without the escape
+        // each starts with: they are the same answers.
+        let handed = escaped("[?61;4;6c[6;18;9t");
+        assert_eq!(handed, b"\x1b[?61;4;6c\x1b[6;18;9t");
+        assert!(answered(&escaped("[?61;4;6c")) && !answered(&escaped("[?61;4")));
+        let answers = read_answers(&handed);
+        assert!(answers.sixel && answers.cell == Some((9, 18)));
+        // (One that did come with its escape has not got two.)
+        assert_eq!(escaped("\x1b[?1c"), b"\x1b[?1c");
     }
 
     #[test]
