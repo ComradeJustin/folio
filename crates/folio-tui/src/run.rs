@@ -192,7 +192,10 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
     let said = options.graphics.is_some() && options.cell.is_some() && cfg!(windows);
     let answers = match said {
         true => terminal::Answers::default(),
-        false => terminal::ask(Duration::from_millis(800)),
+        // (A terminal answers in a moment. One that is a long way off is
+        // given time: an answer that came after the waiting was over would
+        // be taken for keys.)
+        false => terminal::ask(Duration::from_secs(2)),
     };
     let keyboard = terminal::keyboard(&answers);
     let depth = options
