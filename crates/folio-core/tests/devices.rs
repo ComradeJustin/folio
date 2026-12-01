@@ -458,6 +458,28 @@ fn a_note_whose_place_is_heard_of_before_its_text_fills_in_when_the_text_comes()
 }
 
 #[test]
+fn what_builds_on_changes_that_never_came_is_held_back_and_said_to_be() {
+    let (mut laptop, mut desk) = (device("laptop"), device("desk"));
+    let id = laptop.make("a.md", "one\n");
+    let first = laptop.vault.manifest_version();
+    let before = laptop.vault.version(id).unwrap();
+    laptop.vault.rename(id, note("b.md"), "editor").unwrap();
+    laptop.append(id, "two\n");
+
+    // Only the later part of each reaches the desk.
+    let moved = laptop.vault.manifest_export_since(&first).unwrap();
+    let outcome = desk.vault.import_manifest(&[moved], "laptop", "desk");
+    assert!(outcome.unwrap().pending);
+    assert!(desk.paths().is_empty(), "nothing is made of half a story");
+    let later = laptop.vault.export_since(id, &before).unwrap();
+    assert_eq!(desk.vault.import_remote(id, &later).unwrap(), Taken::Kept);
+
+    // With all of it, the desk has what the laptop has.
+    meet(&mut laptop, &mut desk);
+    assert_eq!(desk.read("b.md").unwrap(), "one\ntwo\n");
+}
+
+#[test]
 fn the_notes_another_device_may_lack_are_those_that_were_touched() {
     let (mut laptop, mut desk) = (device("laptop"), device("desk"));
     let a = laptop.make("a.md", "a\n");

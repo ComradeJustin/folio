@@ -171,10 +171,7 @@ pub fn files_in_text(text: &str) -> Vec<String> {
 /// something no path has in it.
 fn names_a_file(written: &str) -> bool {
     let name = written.rsplit(['/', '\\']).next().unwrap_or("");
-    let extension = name
-        .rsplit_once('.')
-        .map(|(stem, extension)| (stem, extension));
-    let ends_as_one = extension.is_some_and(|(stem, extension)| {
+    let ends_as_one = name.rsplit_once('.').is_some_and(|(stem, extension)| {
         !stem.is_empty()
             && (1..=10).contains(&extension.len())
             && extension.chars().all(|c| c.is_ascii_alphanumeric())

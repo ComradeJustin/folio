@@ -65,10 +65,16 @@ impl Config {
         let written: Written =
             serde_json::from_str(&text).map_err(|_| unreadable("could not be read"))?;
         let key = VaultKey::from_hex(&written.key).ok_or_else(|| unreadable("has no key in it"))?;
+        // (A name that was written into the file by hand is held to what a
+        // name may be, as one given on the command line is.)
+        let device = match device_name(&written.device) {
+            name if name.is_empty() => machine_name(),
+            name => name,
+        };
         Ok(Some(Config {
             relay: written.relay,
             key,
-            device: written.device,
+            device,
         }))
     }
 
@@ -264,6 +270,20 @@ mod tests {
         // It says which file, and nothing of what was in it.
         assert!(error.to_string().contains("sync.json"), "{error}");
         assert!(!error.to_string().contains("abc"), "{error}");
+    }
+
+    #[test]
+    fn a_name_written_into_the_file_by_hand_is_held_to_what_a_name_may_be() {
+        let dir = vault();
+        let key = VaultKey::generate().unwrap().to_hex();
+        let written = |device: &str| {
+            let text = format!(r#"{{"relay": "host:1", "key": "{key}", "device": "{device}"}}"#);
+            fs::write(Config::file(dir.path()), text).unwrap();
+            Config::load(dir.path()).unwrap().unwrap().device
+        };
+        assert_eq!(written("../../elsewhere"), "elsewhere");
+        assert_eq!(written("lap/top"), "laptop");
+        assert_eq!(written(""), machine_name());
     }
 
     #[test]

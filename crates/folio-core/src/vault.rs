@@ -695,9 +695,17 @@ impl Vault {
     /// `plan (from laptop).md`. Paths that differ only in the case of
     /// their letters are one path, as they are one file on most systems.
     /// Every device decides the same way, so they agree without asking.
-    pub fn import_manifest(&mut self, updates: &[Vec<u8>], theirs: &str, mine: &str) -> Result<()> {
+    ///
+    /// As for a note, the outcome says whether part of what was sent
+    /// builds on changes that have not been seen here, and is held back.
+    pub fn import_manifest(
+        &mut self,
+        updates: &[Vec<u8>],
+        theirs: &str,
+        mine: &str,
+    ) -> Result<ImportOutcome> {
         if updates.is_empty() {
-            return Ok(());
+            return Ok(ImportOutcome { pending: false });
         }
         // While the map is still as it was, so that it is known whose
         // each file is: whatever is in the files that are about to be left
@@ -741,7 +749,7 @@ impl Vault {
         }
         let before = self.manifest.all();
 
-        self.manifest.import(updates)?;
+        let whole = self.manifest.import(updates)?;
         let after = self.manifest.all();
 
         // From here on the map is as the other devices have it, and the
@@ -829,7 +837,8 @@ impl Vault {
                 None => self.events.push(VaultEvent::Created { id, path }),
             }
         }
-        self.save_manifest()
+        self.save_manifest()?;
+        Ok(ImportOutcome { pending: !whole })
     }
 
     /// Have a note that has come into the map of notes held in memory, as

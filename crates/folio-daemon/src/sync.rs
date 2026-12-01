@@ -95,13 +95,15 @@ struct Said {
     device: String,
     /// Whether the relay is known to have this saying.
     sent: bool,
+    /// What the file was, on the device that said it, before it was this.
+    was: Option<Hash>,
 }
 
 /// Something sent to the relay that it has not yet said it kept.
 enum Sent {
     Note { doc: DocId, version: Vec<u8> },
     Manifest { version: Vec<u8> },
-    File { path: String, clock: u64 },
+    File { path: String, hash: Hash },
 }
 
 pub(crate) struct Syncing {
@@ -393,20 +395,20 @@ impl Syncing {
                 continue;
             };
             let tag = self.tag();
-            let clock = said.clock;
             self.files_sending.insert(path.clone());
             self.sending.insert(
                 tag,
                 Sent::File {
                     path: path.clone(),
-                    clock,
+                    hash: said.hash,
                 },
             );
             let body = Body::File {
                 path,
                 hash: ByteBuf::from(said.hash.to_vec()),
                 size: said.size,
-                clock,
+                clock: said.clock,
+                was: said.was.map(|was| ByteBuf::from(was.to_vec())),
             };
             let _ = self.asks.send(Outbound::Append { conn, tag, body });
         }
@@ -587,7 +589,11 @@ impl Syncing {
                             hash,
                             size,
                             clock,
-                        } => self.file_said(path, &hash, size, clock, device),
+                            was,
+                        } => {
+                            let was = was.and_then(|was| Hash::try_from(was.as_ref()).ok());
+                            self.file_said(path, &hash, (size, clock, was), device);
+                        }
                     }
                     self.state.cursor = seq;
                 }
@@ -625,7 +631,7 @@ impl Syncing {
             let updates: Vec<Vec<u8>> = run.map(|(_, update)| update.clone()).collect();
             at += updates.len();
             match vault.import_manifest(&updates, &device, &self.config.device) {
-                Ok(()) => {}
+                Ok(outcome) => self.gaps |= outcome.pending,
                 Err(e @ folio_core::Error::Io { .. }) => {
                     tracing::warn!(error = %e, "could not take in where notes are; asking again");
                     again = true;
@@ -739,10 +745,11 @@ impl Syncing {
                     self.state.manifest = ByteBuf::from(merged);
                 }
             }
-            Some(Sent::File { path, clock }) => {
+            Some(Sent::File { path, hash }) => {
                 self.files_sending.remove(&path);
+                // (Unless something else has been said of it meanwhile.)
                 if let Some(said) = self.state.files.get_mut(&path)
-                    && said.clock == clock
+                    && said.hash == hash
                 {
                     said.sent = true;
                     self.unsaid.remove(&path);
@@ -841,7 +848,10 @@ impl Syncing {
             return;
         }
         let here = self.state.seen.get(path).map(|seen| seen.hash);
-        let there = self.state.files.get(path).map(|said| said.hash);
+        let said = self.state.files.get(path);
+        let there = said.map(|said| said.hash);
+        // What the file was, where the room's saying of it was made.
+        let was = said.and_then(|said| said.was);
         let agreed = self.state.agreed.get(path).copied();
         enum Do {
             Nothing,
@@ -860,14 +870,16 @@ impl Syncing {
             }
             (Some(here), None) => Do::Upload(here),
             (None, Some(there)) => Do::Fetch(there, false),
-            // They differ. The side that is not as it was when they last
-            // agreed is the one that changed;
+            // They differ. If the room says what this device had, it is
+            // this device's file that has changed since.
             (Some(here), Some(there)) if agreed == Some(there) => Do::Upload(here),
-            (Some(here), Some(there)) if agreed == Some(here) => Do::Fetch(there, false),
-            // and if both did, or they never agreed (a folder that had a
-            // file of that name before it joined), the room's is taken
-            // and this device's is kept beside it.
-            (Some(_), Some(there)) => Do::Fetch(there, true),
+            // Otherwise the room's is taken. Whoever said what the room
+            // says made it from a file that was something before: if that
+            // is what is here, nothing is lost by taking theirs. If it is
+            // not (both changed it while apart, or this folder had a file
+            // of that name before it joined), this device's is kept
+            // beside the one that arrives.
+            (Some(here), Some(there)) => Do::Fetch(there, was != Some(here)),
         };
         let conn = self.conn.filter(|_| self.caught_up && !self.full);
         match (todo, conn) {
@@ -907,12 +919,14 @@ impl Syncing {
             Ok(()) => {
                 let said = self.state.files.get(&path);
                 if said.map(|said| said.hash) != Some(hash) {
+                    let was = self.state.agreed.get(&path).copied();
                     let said = Said {
                         hash,
                         size: self.state.seen.get(&path).map_or(0, |seen| seen.len),
                         clock: said.map_or(0, |said| said.clock) + 1,
                         device: self.config.device.clone(),
                         sent: false,
+                        was: was.filter(|was| *was != hash),
                     };
                     self.state.files.insert(path.clone(), said);
                     self.unsaid.insert(path.clone());
@@ -955,8 +969,16 @@ impl Syncing {
         }
     }
 
-    /// A device said what the file at a path is.
-    fn file_said(&mut self, path: String, hash: &[u8], size: u64, clock: u64, device: String) {
+    /// A device said what the file at a path is: its hash, and with it how
+    /// long it is, which saying of the file this is, and what the file was
+    /// before.
+    fn file_said(
+        &mut self,
+        path: String,
+        hash: &[u8],
+        (size, clock, was): (u64, u64, Option<Hash>),
+        device: String,
+    ) {
         let Ok(hash) = Hash::try_from(hash) else {
             return;
         };
@@ -983,6 +1005,7 @@ impl Syncing {
             clock,
             device,
             sent: true,
+            was,
         };
         self.state.files.insert(path.clone(), said);
         self.unsaid.remove(&path);

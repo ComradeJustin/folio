@@ -134,12 +134,15 @@ impl Manifest {
 
     /// Take in updates from another replica of the map. Two replicas that
     /// said different things of one note end up agreeing on one of them.
-    pub fn import(&mut self, updates: &[Vec<u8>]) -> Result<()> {
+    /// Says whether all of it could be taken in: not, if some of it builds
+    /// on changes this replica has not seen, which is then held back until
+    /// they arrive.
+    pub fn import(&mut self, updates: &[Vec<u8>]) -> Result<bool> {
         self.doc.commit();
-        self.doc.import_batch(updates).map_err(Error::crdt)?;
+        let status = self.doc.import_batch(updates).map_err(Error::crdt)?;
         self.rebuild_index();
         self.unsaved = true;
-        Ok(())
+        Ok(status.pending.is_none())
     }
 
     pub fn remove(&mut self, id: DocId) -> Result<Option<NotePath>> {

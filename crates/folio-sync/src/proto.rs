@@ -168,12 +168,16 @@ pub enum Body {
     /// A file that notes link to is now this: the hash of its content, by
     /// which its blob is named. Of two said of one path, the one with the
     /// later `clock` stands; of two with the same, the one from the device
-    /// whose name sorts last.
+    /// whose name sorts last. `was` is the hash of what the file was on
+    /// the sending device before: a device whose file is that has nothing
+    /// to lose by taking the new one, and one whose file is something else
+    /// keeps its own beside it.
     File {
         path: String,
         hash: ByteBuf,
         size: u64,
         clock: u64,
+        was: Option<ByteBuf>,
     },
 }
 

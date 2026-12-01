@@ -52,8 +52,12 @@ struct Hub {
 
 impl Hub {
     async fn start() -> Hub {
+        Hub::with(Limits::default()).await
+    }
+
+    async fn with(limits: Limits) -> Hub {
         let data = TempDir::new().unwrap();
-        let relay = Relay::start("127.0.0.1:0", data.path(), Limits::default())
+        let relay = Relay::start("127.0.0.1:0", data.path(), limits)
             .await
             .unwrap();
         let address = relay.local_addr().to_string();
@@ -461,6 +465,94 @@ async fn a_picture_linked_from_a_note_arrives_with_it() {
     .await;
     laptop.in_step().await;
     desk.in_step().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_changed_on_both_machines_while_apart_is_kept_on_the_one_that_gives_way() {
+    let mut hub = Hub::start().await;
+    let key = VaultKey::generate().unwrap();
+    let laptop = Machine::new("laptop", &hub, &key).await;
+    let desk = Machine::new("desk", &hub, &key).await;
+    laptop.write("assets/map.png", b"the first map");
+    laptop
+        .client()
+        .create("trip.md", "![](assets/map.png)\n")
+        .await
+        .unwrap();
+    eventually("the desk has the first map", || async {
+        fs::read(desk.file("assets/map.png")).ok().as_deref() == Some(b"the first map")
+    })
+    .await;
+    laptop.in_step().await;
+    desk.in_step().await;
+
+    // Each draws the map again while the relay is away.
+    hub.stop().await;
+    laptop.write("assets/map.png", b"the laptop's map");
+    desk.write("assets/map.png", b"the desk's map");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hub.start_again().await;
+
+    // One of the two is the map from here on, on both machines alike:
+    // whichever was said to the room first.
+    let map = |machine: &Machine| fs::read(machine.file("assets/map.png")).unwrap_or_default();
+    eventually("both have the same one of the two maps", || async {
+        let (one, other) = (map(&laptop), map(&desk));
+        one == other && (one == b"the laptop's map" || one == b"the desk's map")
+    })
+    .await;
+    laptop.in_step().await;
+    desk.in_step().await;
+    // The other is still on the machine that drew it, beside the one that
+    // took its place; and the machine whose map it is has nothing beside.
+    let (gave_way, kept, theirs) = match map(&laptop) == b"the laptop's map" {
+        true => (&desk, &laptop, &b"the desk's map"[..]),
+        false => (&laptop, &desk, &b"the laptop's map"[..]),
+    };
+    let beside = format!("assets/map (from {}).png", gave_way.name);
+    assert_eq!(fs::read(gave_way.file(&beside)).unwrap(), theirs);
+    let files = |machine: &Machine| fs::read_dir(machine.file("assets")).unwrap().count();
+    assert_eq!((files(kept), files(gave_way)), (1, 2));
+
+    // A map drawn after that, by a machine that has the one there is,
+    // takes its place everywhere and leaves nothing beside it.
+    desk.write("assets/map.png", b"a third map");
+    eventually("the laptop has the third map", || async {
+        fs::read(laptop.file("assets/map.png")).ok().as_deref() == Some(b"a third map")
+    })
+    .await;
+    laptop.in_step().await;
+    assert_eq!((files(kept), files(gave_way)), (1, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_that_is_full_takes_no_more_and_the_machine_says_so() {
+    let limits = Limits {
+        room_bytes: 3000,
+        ..Limits::default()
+    };
+    let hub = Hub::with(limits).await;
+    let key = VaultKey::generate().unwrap();
+    let laptop = Machine::new("laptop", &hub, &key).await;
+    laptop.client().create("small.md", "fits\n").await.unwrap();
+    laptop.in_step().await;
+
+    let long = "more than the room has left\n".repeat(200);
+    laptop.client().create("large.md", &long).await.unwrap();
+    eventually("the machine says the room is full", || async {
+        let status = laptop.client().sync_status().await.unwrap();
+        let full = status
+            .trouble
+            .as_deref()
+            .is_some_and(|why| why.contains("full"));
+        full && status.waiting >= 1 && status.said().ends_with("waiting")
+    })
+    .await;
+    // Nothing is lost by it: the note is where it was written, and can be
+    // written in still.
+    assert_eq!(laptop.read("large.md").unwrap(), long);
+    laptop.append("small.md", "and still written in\n").await;
+    laptop.has("small.md", "fits\nand still written in\n").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

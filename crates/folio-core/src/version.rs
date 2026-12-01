@@ -36,7 +36,7 @@ pub struct Carried {
 /// without taking it in.
 pub fn carried(blob: &[u8]) -> Result<Carried> {
     let meta = LoroDoc::decode_import_blob_meta(blob, false).map_err(Error::crdt)?;
-    let mut replicas: Vec<u64> = meta.partial_end_vv.iter().map(|(peer, _)| *peer).collect();
+    let mut replicas: Vec<u64> = meta.partial_end_vv.keys().copied().collect();
     replicas.sort_unstable();
     Ok(Carried {
         version: meta.partial_end_vv.encode(),
@@ -59,7 +59,7 @@ pub fn covers(one: &[u8], other: &[u8]) -> Result<bool> {
 
 /// The replicas that have written anything by a version.
 pub fn replicas(version: &[u8]) -> Result<Vec<u64>> {
-    let mut replicas: Vec<u64> = decode(version)?.iter().map(|(peer, _)| *peer).collect();
+    let mut replicas: Vec<u64> = decode(version)?.keys().copied().collect();
     replicas.sort_unstable();
     Ok(replicas)
 }
