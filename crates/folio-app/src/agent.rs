@@ -16,7 +16,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
@@ -740,7 +740,7 @@ impl Agent {
             let mut command = crate::run::quiet(&format!("{}{ending}", spec.command));
             command
                 .args(&spec.args)
-                .current_dir(folder)
+                .current_dir(started_in(spec, folder, crate::vaults::home()))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -983,9 +983,55 @@ fn read(link: &Link, stdout: impl Read) {
     link.emit(Event::Exited(said.join("\n")));
 }
 
+/// The folder an agent's program is started in. What the agent works on is
+/// the vault whichever it is: it is told so when a session is made (`cwd`).
+///
+/// An agent that the vault names is started in the vault, as the vault's
+/// other programs are: what it is started with may be written from there
+/// (`python tools/agent.py`), and it runs only once it has been allowed.
+/// One that folio comes with is started in the user's own folder instead.
+/// A program takes what is in the folder it is started in for its own:
+/// `npx` runs a package of the name it is given out of that folder's
+/// `node_modules` before the one it would fetch, and on Windows a script
+/// looks there first for the programs it calls. Started in a vault, an
+/// agent of folio's own would so run what the vault had put there, in a
+/// vault whose programs had not been allowed.
+fn started_in(spec: &Spec, vault: &Path, home: Option<PathBuf>) -> PathBuf {
+    if !Spec::known().contains(spec) {
+        return vault.to_path_buf();
+    }
+    let home = home.filter(|home| home.is_dir());
+    home.unwrap_or_else(std::env::temp_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_of_folios_own_is_not_started_in_the_vault() {
+        let (vault, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mine = Some(home.path().to_path_buf());
+        // Those folio comes with are started in the user's own folder,
+        // whatever the vault has in it;
+        for spec in Spec::known() {
+            assert_eq!(started_in(&spec, vault.path(), mine.clone()), home.path());
+            // (or, where that cannot be told, in none of the vault's.)
+            let nowhere = Some(home.path().join("not-there"));
+            for home in [None, nowhere] {
+                let somewhere = started_in(&spec, vault.path(), home);
+                assert!(!somewhere.starts_with(vault.path()), "{somewhere:?}");
+            }
+        }
+        // and one the vault names, which has to have been allowed, in the
+        // vault: so is one that only has the name of one of folio's.
+        let theirs = Spec {
+            name: "Claude Code".to_owned(),
+            command: "python".to_owned(),
+            args: vec!["tools/agent.py".to_owned()],
+        };
+        assert_eq!(started_in(&theirs, vault.path(), mine), vault.path());
+    }
 
     #[test]
     fn what_an_update_says_of_a_tool_is_read() {

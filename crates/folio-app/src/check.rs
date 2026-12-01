@@ -177,7 +177,16 @@ pub fn structure(lines: &[&str]) -> Vec<Problem> {
 /// What reads Python: the script is given the blocks of a note as a line of
 /// JSON, and answers with a line of JSON.
 const PYTHON_CHECK: &str = r#"
-import sys, os, json, ast, builtins, importlib, importlib.util, types
+import sys
+
+# Nothing beside the note is read as a module. Python looks first in the
+# folder it is started in, which is the note's: a file there with the name
+# of a module of Python's own (json.py) would be run in that module's place,
+# here or when what the code imports is looked inside, by a note that was
+# only shown. (`sys` is part of Python itself, and cannot be stood in for.)
+sys.path[:] = [place for place in sys.path if place not in ("", ".")]
+
+import os, json, ast, builtins, importlib, importlib.util, types
 
 # What is said here goes to the program that asked; anything a module prints
 # while it is imported goes nowhere.

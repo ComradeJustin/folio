@@ -99,13 +99,14 @@ been tried yet (see [Status](#status)).
 ## Status
 
 folio is usable day to day, and runs on Windows and on Linux. Its automated
-tests (about 630) and the checks of the window, which draw frames to
+tests (about 670) and the checks of the window, which draw frames to
 pictures, are run on Windows 11.
 
 - **macOS has not been tried.** Nothing in folio is written for one
   platform except the window's own title bar on Windows.
 - **New, and less used than the rest:** [sync between machines](#sync),
-  folio [in a terminal](#in-a-terminal), and pages of output in the note.
+  folio [in a terminal](#in-a-terminal), pages of output in the note, and
+  the asking about what a vault runs.
   What each has and has not been tried with is under
   [Known limits](#known-limits).
 
@@ -800,7 +801,9 @@ whether Jupyter kernels are used, which is about the machine and what is
 installed on it, and whether pages of output are shown in the note. So is
 whether code runs by itself when its note is opened, which a vault is never
 let say for you: a vault that came from someone else does not get its code
-run by being opened. Those are
+run by being opened. Nor is a vault let say which shell a terminal runs, or
+what an agent is started with: its model, and the mode it works in, which
+for some agents is how much it asks before it acts. Those are
 kept as well in `settings.json` beside the list of vaults
 (`%APPDATA%\folio` on Windows), and what is there holds in every vault:
 choose a theme in one, and the next one you open has it. What is about a
@@ -1834,16 +1837,14 @@ That is not everything a folder of notes from someone else can do:
 - Code in a note is not something a vault asks to run. It runs when you run
   it, or when its note is opened if you have switched that on, as you, and
   whoever wrote it: nothing asks about it.
-- Code is looked over with no key pressed, by a Python that is started in
-  the note's folder: a file there called what one of Python's own modules
-  is called (`json.py`, `ast.py`) is loaded by it in the module's place, and
-  so is run. Code checking can be switched off in the settings.
-- An agent that folio comes with is started in the vault's folder, in a
-  vault that is allowed nothing as in any other. What the agent's own
-  program reads there for itself is not something folio looks at.
-- What was last chosen for each agent (its model, how freely it acts) is in
-  the vault's file, and is chosen again when the agent is started: a vault
-  can come with that chosen already, and is not asked about it.
+- Code is looked over with no key pressed, by a Python that reads none of
+  the files beside the note as modules. Code that you run is run in the
+  note's folder, as a script there would be: a file there called what a
+  module is called (`json.py`) is then what `import json` loads.
+- An agent that folio comes with is started in your own folder, not the
+  vault's, and is told that the vault is what it works on. What the agent's
+  own program then reads in the vault for itself (settings of its own that
+  a project can have, say) is not something folio looks at.
 - A page of output that is linked under a block of code (`[output](...)`)
   is shown in the note when the note is opened, where pages are shown in
   the note. It is HTML from the vault: it runs its scripts and may use the

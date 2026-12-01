@@ -521,6 +521,55 @@ fn code_is_looked_over_by_folios_own_python_until_the_vault_is_allowed() {
 }
 
 #[test]
+fn a_file_beside_a_note_is_not_run_by_the_note_being_shown() {
+    if python().is_none() {
+        return;
+    }
+    // Files beside the note with the names of modules of Python's own,
+    // each of which leaves a mark if it is ever run: one that the looking
+    // over of code uses itself, and one that the note's code imports.
+    let marks = |name: &str| {
+        format!(
+            "import os
+here = os.path.dirname(os.path.abspath(__file__))
+             open(os.path.join(here, '{name}.ran'), 'w').write('ran')
+"
+        )
+    };
+    let note = "```python
+import colorsys
+print(colorsys.nowhere, nowhere_defined)
+```
+";
+    let dir = vault(
+        &[
+            ("lab/note.md", note),
+            ("lab/json.py", &marks("json")),
+            ("lab/ast.py", &marks("ast")),
+            ("lab/colorsys.py", &marks("colorsys")),
+        ],
+        &json!({}),
+    );
+    let config = TempDir::new().unwrap();
+    let mut ws = open(dir.path(), config.path(), "lab/note.md");
+    // The vault asks to run nothing, and nothing is asked about it.
+    assert!(asked(&ws).is_none());
+    // The note's code is looked over, with no key pressed: Python's own
+    // modules are what is used for that, and what the code is found to
+    // import is looked inside as Python's own too.
+    wait(&mut ws, "the code is looked over", |ws| {
+        !ws.view().problems.is_empty()
+    });
+    assert!(ws.view().problems[0].message.contains("nowhere_defined"));
+    quiet(&mut ws);
+    let ran: Vec<PathBuf> = (files(&dir.path().join("lab")).into_iter())
+        .filter(|file| file.extension().is_some_and(|kind| kind == "ran"))
+        .collect();
+    assert!(ran.is_empty(), "run by a note being shown: {ran:?}");
+    ws.shutdown();
+}
+
+#[test]
 fn a_vaults_agent_is_not_started_until_it_is_allowed() {
     let Some(python) = python() else {
         return;
