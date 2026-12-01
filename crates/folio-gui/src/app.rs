@@ -278,6 +278,15 @@ impl App {
             .with_active(!self.options.no_focus);
         #[cfg(not(target_os = "linux"))]
         let attributes = attributes.with_min_inner_size(LogicalSize::new(420.0, 300.0));
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesExtWayland};
+            if event_loop.is_wayland() {
+                attributes.with_name(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_NAME"))
+            } else {
+                attributes
+            }
+        };
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;

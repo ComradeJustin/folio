@@ -71,6 +71,7 @@ def test_window(gui, scratch):
                                                env=env, timeout=8)
 
             node = wait_for(window, "Folio window")
+            assert node["app_id"] == "folio-gui", node
             def command(action):
                 reply = ipc(f'[con_id={node["id"]}] {action}')
                 assert reply[0]["success"], reply
