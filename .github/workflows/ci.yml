@@ -1,0 +1,93 @@
+# What is checked of every change: that the code is formatted, that clippy
+# has nothing to say of it, and that the tests pass, on Linux and on
+# Windows. macOS is checked when it is asked for, from the Actions page
+# ("Run workflow"): it costs many times what the others do.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Check on macOS as well
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A newer change to a branch takes the place of the one being checked.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The Rust the code is written with: raise it when the code is brought
+  # up to a newer one, so that a new lint is met when it is looked for.
+  RUST_TOOLCHAIN: "1.99.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Nothing here is debugged: without what a debugger would want, the
+  # build is quicker and a great deal smaller.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.macos && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The window shows pages of output in the system's web view, and
+      # fetches Typst packages over TLS: on Linux those are built against.
+      - name: Install what the window is built against
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component clippy --component rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+
+      # (What was built is kept when a test fails too: it is as good then
+      # as when none does.)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # Code blocks are run by Python, and in a Jupyter kernel where there
+      # is one: the tests of that pass themselves over where there is not.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install a Jupyter kernel
+        shell: bash
+        run: |
+          python -m pip install --quiet ipykernel
+          python -m ipykernel install --user
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # (Run whatever the lint said, so that one run says all there is.)
+      - name: Test
+        if: success() || failure()
+        run: cargo test --workspace --no-fail-fast --locked

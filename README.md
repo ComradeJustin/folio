@@ -44,6 +44,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
+CI runs formatting, Clippy and the workspace tests on Linux and Windows. The workflow also supports a manual macOS run.
+
 The GUI and TUI can render a frame headlessly. See the [frame capture examples](docs/guide.md#frame-capture). On memory-constrained machines, lower Cargo’s parallelism with `-j`.
 
 ## License
