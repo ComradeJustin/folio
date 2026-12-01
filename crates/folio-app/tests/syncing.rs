@@ -568,6 +568,28 @@ fn a_vault_is_joined_in_a_new_folder_from_the_list_of_vaults() {
         read(desk.path(), "plan.md") == "the plan\nfrom the second\n"
     });
 
+    // A window that is typed in meanwhile is not taken from what is being
+    // typed. The folder is joined all the same, and is on the list of
+    // vaults, after this one, to be gone to from there.
+    let third = dirs.path().join("notes").join("third");
+    ws.feed("<Space>yf");
+    ws.text_input(&pairing);
+    ws.feed("<CR><C-u>");
+    ws.text_input(&third.to_string_lossy());
+    ws.feed("<CR>Goand typed on<Esc>");
+    until(&mut ws, "the third folder has been joined", |_| {
+        registry.find(&third).is_some()
+    });
+    assert!(vaults::same(ws.session().root(), &second), "not gone to");
+    assert!(!ws.take_vault_changed());
+    assert!(ws.tab().editor.text().ends_with("and typed on\n"));
+    assert_eq!(read(&third, "index.md"), "# Index\n");
+    let listed: Vec<String> = registry.list().iter().map(vaults::Known::name).collect();
+    assert_eq!(listed[..2], ["second", "third"]);
+    ws.feed("<Space>vthird<CR>");
+    assert!(vaults::same(ws.session().root(), &third));
+    assert!(ws.take_vault_changed());
+
     ws.shutdown();
     runtime.block_on(async {
         desk_daemon.shutdown().await;

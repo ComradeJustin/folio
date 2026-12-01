@@ -261,7 +261,8 @@ it again.
 **3. On each other machine,** join. In the window, `Space v` lists the
 vaults, and "Join by pairing code" there asks for the code (Ctrl-V pastes
 it) and then for a folder; the window goes to the vault when it has been
-fetched. Or, at the command line:
+fetched. (If you went on typing meanwhile it leaves you where you are, and
+the vault is in that list.) Or, at the command line:
 
 ```sh
 folio sync join 04002-0G30G-2GC1R-81450-P30D1-… ~/notes
@@ -1675,9 +1676,10 @@ The terminal frontend replaces only `folio-gui`.
   has, and remembers it until it is closed; `folio sync` takes it as
   `--name`.
 - A vault joined in a folder from the window is gone to when it has been
-  fetched, whatever is being done in the window by then. Closing the
-  window first ends the wait and not the join: the folder has the key, and
-  goes on fetching when it is next opened.
+  fetched only if no key was typed in the window meanwhile; a click, or
+  the wheel, does not count as having gone on working. Closing the window
+  first ends the wait and not the join: the folder has the key, and goes
+  on fetching when it is next opened.
 - The relay is run from the command line (`folio relay`), not from the
   window.
 - The link to the relay is plain TCP; folio has no TLS of its own. What

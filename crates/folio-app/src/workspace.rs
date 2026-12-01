@@ -179,6 +179,8 @@ struct Paired {
     said: Result<String, String>,
     /// Whether it is a folder that was joined: a vault to go to, if it was.
     open: bool,
+    /// How many keys had been typed in the window when it was asked for.
+    asked: u64,
 }
 
 /// One open note.
@@ -622,6 +624,11 @@ pub struct Workspace {
     /// started or joined from here, if that has been said: otherwise it is
     /// what the machine calls itself.
     device: Option<String>,
+    /// How many times something has been typed here: a key, or text that
+    /// arrived whole. Whoever has gone on typing since asking for a folder
+    /// to be joined has not waited for it, and is not taken there from
+    /// what they are typing when it is done.
+    typed: u64,
 }
 
 /// A PDF to be made of a Typst note. It is asked for here and made by the
@@ -734,6 +741,7 @@ impl Workspace {
             paired: channel(),
             pairing: 0,
             device: None,
+            typed: 0,
         };
         // How the vault stands with its relay now, and word of it when
         // that changes.
@@ -1199,6 +1207,9 @@ impl Workspace {
     // ---- input ---------------------------------------------------------
 
     pub fn key(&mut self, press: KeyPress) -> Flow {
+        // (Counted before what has arrived is taken in: a key is never
+        // typed into a vault that was gone to under it.)
+        self.typed = self.typed.wrapping_add(1);
         // Act on the latest text, not on what it was before others edited.
         self.pump();
         if matches!(self.overlay, Overlay::None) && self.talking() {
@@ -1272,6 +1283,7 @@ impl Workspace {
 
     /// Text that arrives whole: an input method's committed text, or a paste.
     pub fn text_input(&mut self, text: &str) {
+        self.typed = self.typed.wrapping_add(1);
         self.pump();
         // (To a terminal that has the keys it goes as it is.)
         if matches!(self.overlay, Overlay::None)
@@ -3585,11 +3597,24 @@ impl Workspace {
             }
             let stopped = here && self.sync.state == SyncState::Off;
             let said = match (done.said, done.open, here) {
-                (Ok(said), true, false) => {
+                // The window goes to a folder that was joined, if that
+                // was waited for. Whoever went on typing meanwhile is left
+                // where they are typing: the vault is on the list of
+                // vaults, to be gone to from there.
+                (Ok(said), true, false) if done.asked == self.typed => {
                     self.switch_vault(&done.root);
                     // (If it could not be opened, that is what was said.)
                     if !vaults::same(&done.root, self.session.root()) {
                         continue;
+                    }
+                    said
+                }
+                (Ok(said), true, false) => {
+                    if let Some(registry) = &self.registry {
+                        registry.remember(&done.root, None);
+                        // (This vault is still the one that is open, and
+                        // the one to start in.)
+                        self.remember_vault();
                     }
                     said
                 }
@@ -3694,6 +3719,8 @@ impl Workspace {
         // from every vault.)
         next.paired = std::mem::replace(&mut self.paired, channel());
         next.device = self.device.take();
+        // (Going to another vault is not waiting for the one being joined.)
+        next.typed = self.typed.wrapping_add(1);
         next.remember_vault();
         next.vault_changed = true;
         let name = vaults::name(next.session.root());
@@ -6845,7 +6872,7 @@ impl Workspace {
             self.pairing += 1;
         }
         let (results, waker) = (self.paired.0.clone(), self.options.waker.clone());
-        let who = self.options.actor.clone();
+        let (who, asked) = (self.options.actor.clone(), self.typed);
         std::thread::spawn(move || {
             let open = matches!(wait, Wait::Joined { open: true });
             let went = (|| -> anyhow::Result<String> {
@@ -6863,7 +6890,13 @@ impl Workspace {
                 })
             })();
             let said = went.map_err(|e| format!("{e:#}"));
-            if results.send(Paired { root, said, open }).is_ok() {
+            let done = Paired {
+                root,
+                said,
+                open,
+                asked,
+            };
+            if results.send(done).is_ok() {
                 waker();
             }
         });
