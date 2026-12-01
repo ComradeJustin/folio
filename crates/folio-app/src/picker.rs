@@ -1,8 +1,4 @@
-//! The picker: type a few characters, choose from what matches.
-//!
-//! One mechanism serves notes, headings, labels, search results, backlinks
-//! and commands. Search results come from the daemon as the query changes;
-//! everything else is filtered here with a fuzzy match.
+//! The daemon supplies full-text search results. Other pickers filter their items locally.
 
 use std::ops::Range;
 
@@ -16,57 +12,32 @@ pub enum PickerKind {
     Search,
     Outline,
     Labels,
-    /// Every label in the vault, to see what has it, to give it another
-    /// name, or to take it off everything.
     VaultLabels,
     Backlinks,
     Commands,
-    /// Other spellings of a word.
     Spelling,
-    /// How things are written.
+    /// Formatting and math reference.
     Reference,
-    /// Every note, to open, add to, rename or delete.
     Manage,
-    /// What a new note can start from.
     Presets,
-    /// The same, to say which of them a new note usually starts from.
     DefaultPreset,
-    /// The typefaces there are to show notes in.
     Fonts,
-    /// A question to answer before something that cannot be taken back with
-    /// undo.
     Confirm,
-    /// The folders there are, to put a note in.
     Folders,
-    /// What was found wrong with the note's code.
     Problems,
-    /// The notes that have been deleted, to bring one back.
     Trash,
-    /// The agents there are to talk to.
     Agents,
-    /// The colours there are for the window.
     Themes,
-    /// The vaults there are, to go to another or to make one.
     Vaults,
-    /// What the note was before, a version to a row.
     History,
-    /// What an agent lets be chosen about a session.
     AgentSettings,
-    /// The values one of those can have: its models, say.
     AgentValues,
-    /// The notes that someone else has changed, to look at what they did
-    /// or to put it back.
     Changed,
-    /// The code that takes the vault to another machine, a few groups of
-    /// it to a row; and the way to stop syncing.
     Pairing,
-    /// The ways to sync a vault that is not synced: start, or join.
     Sync,
-    /// What the vault asks to run, in full, to be allowed or left off.
     Trust,
 }
 
-/// What choosing an item does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     /// Open a note, optionally at a zero-based line and column.
@@ -77,7 +48,6 @@ pub(crate) enum Action {
     Create {
         path: String,
     },
-    /// Put a label on the current note, or take it off.
     ToggleLabel(String),
     /// Keep a label in the vault that no note has yet.
     KeepLabel(String),
@@ -95,92 +65,63 @@ pub(crate) enum Action {
         text: &'static str,
         back: usize,
     },
-    /// Show another list.
     OpenPicker(PickerKind),
-    /// Ask what to call a new note that starts from this preset.
     NewNote {
         preset: String,
     },
-    /// Open a preset to change it.
     EditPreset(String),
-    /// Make a preset the one new notes usually start from.
     SetPreset(String),
-    /// Ask what a note should be called.
     RenameNote {
         path: String,
     },
-    /// List the labels there are, to put on a note or take off it.
     LabelNote {
         path: String,
     },
-    /// List the notes that have a label.
     NotesLabelled(String),
-    /// Ask what a label should be called, in every note that has it.
     RenameLabel(String),
-    /// Ask whether a label should really be taken off every note that has
-    /// it: this many of them.
     DeleteLabel {
         label: String,
         notes: usize,
     },
-    /// Take it off them.
     ConfirmDeleteLabel(String),
-    /// Leave things as they are, and go back to where this was asked from.
     Back,
-    /// Ask whether a note should really be deleted.
     DeleteNote {
         path: String,
     },
-    /// Delete it.
     ConfirmDelete {
         path: String,
     },
     SetFont(String),
-    /// Show a folder on the page of all notes.
     Browse(String),
-    /// Start a note in the folder being shown.
     NewNoteHere,
-    /// Ask what to call a new folder.
     NewFolder,
-    /// Ask where a folder should move to.
     RenameFolder {
         path: String,
     },
-    /// Ask whether a folder and what is in it should really be deleted.
     DeleteFolder {
         path: String,
     },
     ConfirmDeleteFolder {
         path: String,
     },
-    /// Ask which folder a note should go in.
     MoveNote {
         path: String,
     },
-    /// Put it there.
     MoveTo {
         path: String,
         folder: String,
     },
-    /// Take a word as spelled correctly from now on.
     AcceptWord(String),
-    /// Bring a deleted note back.
     Restore(DocId),
-    /// Choose the agent that is talked to.
     SetAgent(String),
-    /// Choose the colours of the window.
     SetTheme(String),
     /// Run one of the vault's own commands, by where it is among them.
     Custom(usize),
-    /// Leave this vault for another: the folder it is in.
     OpenVault(std::path::PathBuf),
-    /// Take a vault off the list of those there are.
     ForgetVault(std::path::PathBuf),
-    /// Ask for the folder of a vault to open, or of a new one to make.
     AskVault {
         new: bool,
     },
-    /// Ask for a vault's folder with the system's dialog for choosing one.
     BrowseVault,
     /// Make the note what it was just after one of its changes: the
     /// replica that made the change, and the last of its operations.
@@ -188,50 +129,38 @@ pub(crate) enum Action {
         peer: u64,
         counter: i32,
     },
-    /// List the values one of an agent's settings can have.
     AgentSetting(String),
-    /// Have one of an agent's settings be a value.
     SetAgentValue {
         id: String,
         value: String,
     },
-    /// Open a note that someone else has changed, with what they changed
-    /// marked.
     ShowChange {
         path: String,
     },
-    /// Put a note back as it was before someone else changed it.
     UndoChange {
         path: String,
     },
-    /// Ask where the relay is, to start syncing the vault through it.
     AskRelay,
     /// Ask for the pairing code of a vault to join: in the vault that is
     /// open, or in a folder, which is asked for next.
     AskCode {
         folder: bool,
     },
-    /// Ask what this machine is to be called on the others.
     AskDevice,
-    /// Put the vault's pairing code where it can be pasted from.
     CopyCode,
-    /// Ask whether to stop syncing the vault on this machine.
     StopSync,
-    /// Stop it.
     ConfirmStopSync,
-    /// Leave it syncing, and go back to where stopping was asked for.
     KeepSyncing,
-    /// Allow what the vault asks to run, or leave it off: what was listed
-    /// when this was chosen, by its fingerprint.
+    /// Apply the answer only to the fingerprint the user reviewed.
     Trust {
         allow: bool,
         asked: String,
     },
     /// Nothing: a row that is there to be read, and the list stays up.
     Read,
+    TrustHeading,
 }
 
-/// When a row is listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum When {
     #[default]
@@ -260,9 +189,7 @@ pub struct Item {
     /// Characters of `detail` to emphasise: where, in a line that a search
     /// found, what was searched for is.
     pub found: Range<usize>,
-    /// For things that are on or off: which it is.
     pub checked: Option<bool>,
-    /// What else can be done with it, for a pointer to press.
     pub buttons: Vec<Button>,
     pub(crate) action: Action,
     pub(crate) when: When,
@@ -282,7 +209,6 @@ impl Item {
         }
     }
 
-    /// What the row is a picture of, going by what choosing it does.
     pub fn icon(&self) -> Icon {
         match &self.action {
             Action::Open { .. } => Icon::Note,
@@ -331,7 +257,7 @@ impl Item {
             Action::CopyCode => Icon::Key,
             Action::StopSync | Action::ConfirmStopSync => Icon::Stop,
             Action::KeepSyncing => Icon::Back,
-            Action::Trust { .. } | Action::Read => Icon::Terminal,
+            Action::Trust { .. } | Action::Read | Action::TrustHeading => Icon::Terminal,
         }
     }
 
@@ -360,7 +286,6 @@ pub struct Picker {
     /// What is listed now, best match first.
     pub items: Vec<Item>,
     pub selected: usize,
-    /// True while a search is on its way.
     pub loading: bool,
     /// Where in the vault the list is of, when it is of one place: the
     /// folder being looked round.
@@ -373,7 +298,17 @@ pub struct Picker {
     pub(crate) generation: u64,
 }
 
+/// Keep the selected row visible while preserving the current scroll position when possible.
+pub fn first_visible_row(previous: usize, selected: usize, visible: usize, total: usize) -> usize {
+    let visible = visible.max(1);
+    let selected = selected.min(total.saturating_sub(1));
+    let first = previous.min(total.saturating_sub(visible));
+    first.clamp(selected.saturating_sub(visible - 1), selected)
+}
+
 impl Picker {
+    pub const MAX_VISIBLE_ROWS: usize = 12;
+
     pub(crate) fn new(kind: PickerKind, source: Vec<Item>) -> Self {
         let mut picker = Picker {
             kind,
@@ -398,8 +333,6 @@ impl Picker {
 
     pub fn title(&self) -> &'static str {
         match self.kind {
-            // (A list is called what the command that brings it up is
-            // called: one name for one thing.)
             PickerKind::Notes => "Find note",
             PickerKind::Search => "Search notes",
             PickerKind::Outline => "Headings",
@@ -447,12 +380,9 @@ impl Picker {
             return None;
         }
         let thing = |item: &&Item| match &item.action {
-            // (What a vault asks to run is set out over as many rows as it
-            // takes: the row that says what kind of thing it is is the
-            // thing. Not all of them may be in sight, and the number says
-            // how many there are to read.)
             Action::Trust { .. } => false,
-            Action::Read => !item.detail.is_empty(),
+            Action::Read => false,
+            Action::TrustHeading => true,
             Action::Create { .. }
             | Action::NewNoteHere
             | Action::NewFolder
@@ -717,6 +647,22 @@ fn match_word(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_stays_where_it_is_while_what_is_selected_is_in_view() {
+        assert_eq!(first_visible_row(0, 5, 12, 40), 0);
+        assert_eq!(first_visible_row(0, 11, 12, 40), 0);
+        assert_eq!(first_visible_row(0, 12, 12, 40), 1);
+        assert_eq!(first_visible_row(0, 30, 12, 40), 19);
+        assert_eq!(first_visible_row(19, 22, 12, 40), 19);
+        assert_eq!(first_visible_row(19, 19, 12, 40), 19);
+        assert_eq!(first_visible_row(19, 10, 12, 40), 10);
+        assert_eq!(first_visible_row(100, 39, 12, 40), 28);
+        assert_eq!(first_visible_row(100, 3, 12, 40), 3);
+        assert_eq!(first_visible_row(7, 2, 12, 5), 0);
+        assert_eq!(first_visible_row(7, 0, 12, 0), 0);
+        assert_eq!(first_visible_row(3, 0, 0, 9), 0);
+    }
 
     #[test]
     fn a_list_counts_what_it_is_of_and_not_the_ways_to_make_more() {

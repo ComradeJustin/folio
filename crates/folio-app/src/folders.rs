@@ -128,6 +128,70 @@ pub fn children<'a>(folders: &'a [String], of: &str) -> Vec<&'a str> {
     inside
 }
 
+pub struct TreeRow<'a> {
+    pub path: &'a str,
+    pub label: String,
+    pub depth: usize,
+    pub icon: crate::Icon,
+    pub current: bool,
+}
+
+pub fn visible_rows<'a>(
+    panel: &'a crate::Panel,
+    showing: &str,
+    mut visit: impl FnMut(TreeRow<'a>),
+) {
+    fn visit_folder<'a>(
+        panel: &'a crate::Panel,
+        folder: &str,
+        depth: usize,
+        showing: &str,
+        visit: &mut impl FnMut(TreeRow<'a>),
+    ) {
+        for path in children(&panel.folders, folder) {
+            let closed = panel.folded.iter().any(|folded| folded == path);
+            let label = if closed {
+                let count = panel
+                    .notes
+                    .iter()
+                    .filter(|note| note.path.is_at_or_under(path))
+                    .count();
+                format!("{}  {count}", name(path))
+            } else {
+                name(path).to_owned()
+            };
+            visit(TreeRow {
+                path,
+                label,
+                depth,
+                icon: if closed {
+                    crate::Icon::Folder
+                } else {
+                    crate::Icon::FolderOpen
+                },
+                current: false,
+            });
+            if !closed {
+                visit_folder(panel, path, depth + 1, showing, visit);
+            }
+        }
+        for note in panel
+            .notes
+            .iter()
+            .filter(|note| note.path.parent() == folder)
+        {
+            visit(TreeRow {
+                path: note.path.as_str(),
+                label: note.path.stem().to_owned(),
+                depth,
+                icon: crate::Icon::Note,
+                current: note.path.as_str() == showing,
+            });
+        }
+    }
+    visit_folder(panel, "", 0, showing, &mut visit);
+}
+
 fn on_disk(root: &Path, folder: &str) -> PathBuf {
     let mut path = root.to_path_buf();
     path.extend(folder.split('/').filter(|part| !part.is_empty()));

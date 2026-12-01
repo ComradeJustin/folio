@@ -1044,17 +1044,25 @@ fn a_note_can_be_made_what_it_was() {
     let mut ws = open(&dir, "note.md");
     ws.feed("Gotwo<Esc>");
     // Someone else adds to it, and then it is written in here again.
-    let other = Session::connect(dir.path(), "ana").unwrap();
-    let (theirs, _) = other.open("note.md", String::new).unwrap();
+    let theirs = ws.session().runtime().block_on(async {
+        let client = folio_ipc::Client::connect(dir.path(), "ana").await.unwrap();
+        client.open("note.md").await.unwrap()
+    });
     wait(&mut ws, "they have what was typed", |_| {
         theirs.doc().text() == "one\ntwo\n"
     });
-    other.runtime().block_on(theirs.append("three\n")).unwrap();
+    ws.session()
+        .runtime()
+        .block_on(theirs.append("three\n"))
+        .unwrap();
     wait(&mut ws, "their line arrives", |ws| {
         ws.tab().editor.text().ends_with("three\n")
     });
     ws.feed("Gofour<Esc>");
     assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\nfour\n");
+    wait(&mut ws, "the peer receives the fourth line", |_| {
+        theirs.text() == "one\ntwo\nthree\nfour\n"
+    });
 
     // Space n h lists what the note has been: a row for each stretch of
     // one writer's work, the latest first, with how much it changed.
@@ -1083,8 +1091,7 @@ fn a_note_can_be_made_what_it_was() {
     // The version that is the note as it is changes nothing.
     ws.feed("<Space>nh<CR>");
     assert_eq!(message(&ws), "The note is as it was then");
-    other.close(theirs);
-    other.shutdown();
+    ws.session().runtime().block_on(theirs.close()).unwrap();
     ws.shutdown();
 }
 

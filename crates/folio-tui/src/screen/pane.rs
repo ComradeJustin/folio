@@ -12,7 +12,7 @@ use folio_core::Anchor;
 use folio_editor::{Editor, Mode, Scroll, line_end, line_start};
 use folio_typst::{MathSyntax, Outcome, Picture};
 
-use super::{Cursor, MAX_COLUMNS, SHOWN_ROWS, Screen, Shape, syntax, wrapped, written_lines};
+use super::{Cursor, MAX_COLUMNS, Screen, Shape, syntax, wrapped, written_lines};
 use crate::{
     colour::Rgb,
     grid::{Style, Underline, columns},
@@ -194,14 +194,9 @@ pub(super) struct Pane {
     pub lift_of: String,
     /// How many rows the wheel has still to move the view, down the note.
     pub wheel: isize,
-    /// The cursor and text for which the wheel left the cursor out of
-    /// sight, there being no line wholly in view to put it on: the view
-    /// stays where the wheel put it until one of them changes.
+    /// Cursor and revision at the last manual scroll. Resume following on a change to either.
     adrift: Option<(usize, u64)>,
-    /// For the pane that has not got the keys: the text its first line was
-    /// the first line of, and a marker on that line. What is typed in the
-    /// other pane, above here in the same note, moves the lines down the
-    /// note and not down the pane, as in Vim.
+    /// Revision and anchor of the inactive pane's first visible line.
     held: Option<(u64, Anchor)>,
     lines: Vec<Laid>,
     /// The block state at `top_line`, so that a frame of a long note does
@@ -211,9 +206,7 @@ pub(super) struct Pane {
     /// is.
     pub math: MathSyntax,
     pub folder: String,
-    /// The last picture shown of a piece being edited, and which piece (the
-    /// note, its first line, and where in the line it starts): shown until
-    /// the picture of what it has become is made.
+    /// Keep the old preview during rendering. The key is the note, opening line and source offset.
     last_preview: Option<((String, usize, usize), Arc<Picture>)>,
     /// Where the text starts across the screen, and how wide it is.
     pub body_left: usize,
@@ -274,8 +267,7 @@ impl Pane {
             .lines
             .iter()
             .find(|laid| (laid.top..laid.top + laid.tall()).contains(&row))?;
-        // A click on a row that is not a line of the note (the room under
-        // a piece, what code printed) is a click on the line it is under.
+        // Map output and preview rows to their source line.
         if !laid.is_line() {
             return Some((laid.line, 0, false));
         }
@@ -486,10 +478,6 @@ fn fetching(package: &str) -> String {
 }
 
 impl Screen {
-    /// Lay a note out in the pane whose turn it is, which is `self.pane`
-    /// for as long as this takes: its text from where its view is, moved
-    /// as far as was asked and as its cursor needs; what is drawn around
-    /// the text; and its cursor.
     pub(super) fn lay_pane(
         &mut self,
         editor: &mut Editor,
@@ -517,16 +505,11 @@ impl Screen {
         self.pane.body_left = self.pane.left + (spare / 2).max(margin.min(spare));
         let rows = self.body_rows;
 
-        // What a command asked the view to move by is the wheel's to see
-        // to, in the pane the keys are in now.
         if keys {
             self.pane.wheel += std::mem::take(&mut self.pending_rows);
         }
         let last_line = editor.rope().len_lines() - 1;
-        // The pane without the keys stays on the text it was showing: if
-        // the note has changed since (what is typed in the other pane is
-        // typed in this note too, where both show it), the line that was
-        // first in view is found again, wherever it is now.
+        // Resolve the scroll anchor after edits in the other pane.
         if let Some((revision, first)) = self.pane.held.take()
             && !keys
             && revision != editor.revision()
@@ -621,10 +604,7 @@ impl Screen {
         }
         self.build(editor, shown);
         *scroll_top = self.pane.top_line;
-        // The editor is told how many of the note's lines are in view, for
-        // the keys that go by that (`H`, `M`, `L`, a page up or down): the
-        // lines that are wholly in view, not how many rows of text would
-        // fit, since a wrapped line or a picture takes several.
+        // Page motions count fully visible document lines. A wrapped line or an image can occupy several rows.
         let foot = self.pane.lift + rows;
         let whole = self.pane.lines.iter().filter(|laid| laid.is_line());
         let in_view = whole
@@ -634,8 +614,6 @@ impl Screen {
 
         self.draw_pane(editor, &showing, shared);
 
-        // Where this pane's first line is, to find it by if the note
-        // changes under a pane that has not got the keys.
         let rope = editor.rope();
         let first = line_start(rope, self.pane.top_line.min(last_line));
         self.pane.held = editor.anchor(first).map(|first| (editor.revision(), first));
@@ -759,19 +737,8 @@ impl Screen {
                 }
             }
 
-            // What code printed that is only shown goes under its block.
             for output in shown.outputs.iter().filter(|output| output.after == line) {
-                let printed: Vec<&str> = output.text.lines().collect();
-                let kept = match printed.len() > SHOWN_ROWS {
-                    true => SHOWN_ROWS - 1,
-                    false => printed.len(),
-                };
-                let more = (printed.len() > kept).then(|| {
-                    let more = printed.len() - kept;
-                    format!("\u{2026} {more} more lines")
-                });
-                let texts = printed[..kept].iter().map(|text| (*text).to_owned());
-                for text in texts.chain(more) {
+                for text in output.preview_lines() {
                     laid.push(self.lay_line(line, What::Under, printed_line(text), false));
                 }
                 for picture in &output.pictures {
@@ -1117,8 +1084,6 @@ impl Screen {
         let (top, rows) = (self.body_top, self.body_rows);
         let (cursor_line, cursor_col) = editor.line_col();
         let written = written_lines(editor.rope());
-        // (A pane that has not got the keys is drawn at rest, whatever its
-        // note was in the middle of when it was last typed in.)
         let visual = keys && matches!(editor.mode(), Mode::Visual | Mode::VisualLine);
         let typst_note = showing.path.ends_with(".typ");
         // The cells beside the text that a line's ground reaches into, and
@@ -1301,8 +1266,6 @@ impl Screen {
         // cursor to show.)
         if editor.prompt().is_none() && !shared.covered && !shared.elsewhere {
             let shape = match (editor.mode(), editor.replacing()) {
-                // Typing over what is there has a line under the character
-                // that the next one typed takes the place of, as in Neovim.
                 (Mode::Insert, true) => Shape::Underline,
                 (Mode::Insert, false) => Shape::Bar,
                 _ => Shape::Block,

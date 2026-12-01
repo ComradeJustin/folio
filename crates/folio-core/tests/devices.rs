@@ -503,7 +503,13 @@ fn the_notes_another_device_may_lack_are_those_that_were_touched() {
     let Device { dir, vault, .. } = laptop;
     drop(vault);
     let reopened = Vault::open(dir.path()).unwrap();
-    assert_eq!(reopened.versions(), before);
+    let after = reopened.versions();
+    assert_eq!(after.len(), before.len());
+    for ((old_id, old), (new_id, new)) in before.iter().zip(&after) {
+        assert_eq!(old_id, new_id);
+        assert!(folio_core::version::covers(old, new).unwrap());
+        assert!(folio_core::version::covers(new, old).unwrap());
+    }
     assert_eq!(before.len(), 3);
 
     // What arrives from another device is touched too, there: whoever

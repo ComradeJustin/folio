@@ -181,8 +181,6 @@ impl Theme {
             };
             *place = colour;
         }
-        // A theme with colours of its own has its labels in them: each of
-        // its hues, on a ground that is mostly the page's.
         if !colours.set.is_empty() {
             let hues = [
                 theme.accent,

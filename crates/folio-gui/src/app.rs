@@ -464,8 +464,6 @@ impl App {
         // Typst packages are fetched, or not, as the settings now say.
         let fetched = self.workspace.settings().fetch_packages;
         screen.ui.set_fetching(fetched);
-        // A PDF that was asked for is made by what typesets, off to one
-        // side; the workspace is told when it is written.
         if let Some(export) = self.workspace.take_export() {
             screen.ui.export(export);
         }
@@ -530,10 +528,7 @@ impl App {
         }
     }
 
-    /// What is under the pointer, for a press of a button. A press in the
-    /// pane that has not got the keys gives it them first: what is under
-    /// the pointer is then found in that pane as it is in any that has
-    /// them, and the press is a press on it.
+    /// Focus the clicked pane before hit-testing its contents.
     fn pressed_on(&mut self) -> Option<Target> {
         let under = |app: &App| {
             let rope = app.workspace.tab().editor.rope();
@@ -607,7 +602,10 @@ impl App {
 
         // What is to be drawn is worked out first, since the theme says
         // which format it is drawn in.
-        ui.layout(&mut self.fonts, &mut self.workspace.view());
+        ui.layout(
+            &mut self.fonts,
+            &mut self.workspace.view_for_width(ui.picker_columns()),
+        );
         // Each page of output is put where room was made for it, or out
         // of sight: a web view is not drawn here, but is a window of its
         // own over what is.

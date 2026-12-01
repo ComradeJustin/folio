@@ -1,20 +1,6 @@
-// A window, not a program of the terminal: started from a shortcut or by
-// name, it brings no console up with it. (Started from a terminal, what it
-// has to say is still said there: see `console`.)
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! `folio-gui`: the window.
-//!
-//! `folio-gui` by itself opens the vault that was open last, at the note
-//! it was left at; `folio-gui notes/` opens a folder as a vault, and
-//! `folio-gui notes/today.md` a note in the vault it is in. If no daemon is
-//! running for the vault, the window runs one while it is open.
-//!
-//! `--screenshot out.png` draws a single frame off-screen instead of opening a
-//! window, optionally after typing `--keys`. By default it works on a copy of
-//! the note held in memory, needing no vault and changing nothing. With
-//! `--live` it opens the real vault session first, so tabs, pickers and the
-//! menu can be drawn too, and the keys are really typed into the vault.
+//! GPU editor window.
 
 mod app;
 mod console;
@@ -30,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::Parser;
 use folio_app::{
     Command, Options, Overlay, Session, Trust, View, Workspace, locate,
@@ -42,75 +28,102 @@ use folio_editor::{Editor, Keymap};
 use folio_typst::Renderer;
 use glyphon::FontSystem;
 
-#[derive(Parser)]
-#[command(name = "folio-gui", version, about = "The folio editor window")]
-struct Args {
-    /// The note to open, or a folder to open as a vault. With neither, the
-    /// vault this is started in, or the one that was open last.
+#[derive(clap::Args)]
+struct Launch {
+    /// Note or vault folder. Defaults to the current or last vault.
     note: Option<PathBuf>,
-
-    /// Vault directory. Defaults to the nearest vault enclosing the note.
-    #[arg(long, value_name = "DIR")]
+    /// Open this vault.
+    #[arg(long, global = true, value_name = "DIR")]
     vault: Option<PathBuf>,
-
-    /// Name recorded in note history for edits made in this window.
-    #[arg(long = "as", value_name = "NAME", default_value = "editor")]
-    actor: String,
-
-    /// Type directly, without Vim-style modes.
-    #[arg(long)]
+    /// Type without Vim modes.
+    #[arg(long, global = true)]
     plain: bool,
-
-    /// Draw one frame to this PNG file instead of opening a window.
-    #[arg(long, value_name = "FILE")]
-    screenshot: Option<PathBuf>,
-
-    /// With --screenshot: use the real vault instead of a copy of the note.
-    #[arg(long, requires = "screenshot")]
-    live: bool,
-
-    /// Keys to type on startup, in Vim notation (`ihello<Esc>`).
+    #[arg(long = "as", global = true, hide = true, default_value = "editor")]
+    actor: String,
     #[arg(
         long,
-        value_name = "KEYS",
+        global = true,
+        hide = true,
         default_value = "",
         allow_hyphen_values = true
     )]
     keys: String,
-
-    /// Size of a screenshot in pixels.
-    #[arg(long, value_name = "WxH", default_value = "1040x760")]
-    size: String,
-
-    /// Display scale of a screenshot.
-    #[arg(long, default_value_t = 1.0)]
-    scale: f32,
-
-    /// Close the window by itself after this many milliseconds.
-    #[arg(long, hide = true)]
-    exit_after_ms: Option<u64>,
-
-    /// Print the note's text when the window closes.
-    #[arg(long, hide = true)]
-    dump_text: bool,
-
-    /// Open the window without giving it keyboard focus.
-    #[arg(long, hide = true)]
-    no_focus: bool,
-
-    /// Leave the window's title bar and buttons to the system.
-    #[arg(long)]
+    /// Use the operating system title bar.
+    #[arg(long, global = true)]
     system_frame: bool,
+    #[arg(long, global = true, hide = true)]
+    exit_after_ms: Option<u64>,
+    #[arg(long, global = true, hide = true)]
+    dump_text: bool,
+    #[arg(long, global = true, hide = true)]
+    no_focus: bool,
+}
 
-    /// With --screenshot: what an input method is in the middle of composing.
-    #[arg(long, hide = true, default_value = "", requires = "screenshot")]
-    preedit: String,
-
-    /// With --screenshot --live: go on taking in what arrives for this many
-    /// milliseconds after the keys, before the frame is drawn. A shell in a
-    /// terminal has printed nothing the moment it is started.
+#[derive(clap::Args)]
+struct FrameOptions {
+    /// Render the real vault session. Scripted keys can edit its notes.
+    #[arg(long)]
+    live: bool,
+    /// Frame dimensions in pixels.
+    #[arg(long, default_value = "1040x760")]
+    size: String,
     #[arg(long, hide = true, requires = "live")]
     settle_ms: Option<u64>,
+    /// Display scale.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
+    #[arg(long, default_value = "", hide = true)]
+    preedit: String,
+}
+
+#[derive(clap::Subcommand)]
+enum CommandLine {
+    /// Render a frame to a PNG.
+    #[command(after_help = "Use --keys <KEYS> to replay editor input before capture.")]
+    Screenshot {
+        out: PathBuf,
+        note: Option<PathBuf>,
+        #[command(flatten)]
+        options: FrameOptions,
+    },
+}
+
+#[derive(Parser)]
+#[command(name = "folio-gui", version, about = "The folio editor window")]
+struct Args {
+    #[command(flatten)]
+    launch: Launch,
+    #[command(subcommand)]
+    command: Option<CommandLine>,
+}
+
+// Accept previously documented capture flags, including options before the output path.
+#[derive(Parser)]
+struct LegacyCapture {
+    #[command(flatten)]
+    launch: Launch,
+    #[arg(long = "screenshot")]
+    out: PathBuf,
+    #[command(flatten)]
+    options: FrameOptions,
+}
+
+impl Args {
+    fn read() -> Self {
+        Self::try_parse().unwrap_or_else(|err| {
+            if let Ok(old) = LegacyCapture::try_parse() {
+                return Self {
+                    launch: old.launch,
+                    command: Some(CommandLine::Screenshot {
+                        out: old.out,
+                        note: None,
+                        options: old.options,
+                    }),
+                };
+            }
+            err.exit()
+        })
+    }
 }
 
 fn main() {
@@ -124,19 +137,25 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     init_logging();
-    let args = Args::parse();
+    let Args {
+        launch: mut args,
+        command,
+    } = Args::read();
     let keymap = if args.plain {
         Keymap::Plain
     } else {
         Keymap::Modal
     };
 
-    if let Some(file) = &args.screenshot {
-        return screenshot(&args, keymap, file);
+    if let Some(CommandLine::Screenshot { out, note, options }) = command {
+        if note.is_some() && args.note.is_some() {
+            bail!("specify one note to render");
+        }
+        args.note = note.or(args.note);
+        return screenshot(&args, &options, keymap, &out);
     }
 
     let registry = Registry::user();
-    // (Which vault and which note: by the rules a terminal goes by too.)
     let place = vaults::place(
         args.note.as_deref(),
         args.vault.as_deref(),
@@ -154,7 +173,6 @@ fn run() -> anyhow::Result<()> {
     let fonts = load_fonts();
     let session = Session::connect(&place.vault, &args.actor)?;
     let note = place.note.unwrap_or_else(|| {
-        // The note it was left at, the last time it was open.
         let known = registry.as_ref().and_then(|list| list.find(&place.vault));
         vaults::first_note(&session, known.and_then(|known| known.note).as_deref())
     });
@@ -162,10 +180,8 @@ fn run() -> anyhow::Result<()> {
     workspace.set_fonts(font_names(&fonts));
     workspace.set_registry(registry);
     if place.first_time {
-        // Nowhere has been said to hold notes yet: ask.
         workspace.run_command(Command::Vaults);
     }
-    // The size the window is left at is kept for the next time.
     let state = vaults::config_dir().map(|folder| folder.join("window"));
     let window = app::Options {
         keys: args.keys,
@@ -209,8 +225,7 @@ fn init_logging() {
         .init();
 }
 
-/// The most that is kept of what has been warned of: past this the file is
-/// started again, so that it does not grow for ever.
+/// Truncate the log on open when it exceeds this size.
 const LOG_BYTES: u64 = 1 << 20;
 
 /// The file that warnings are added to where there is no terminal.
@@ -250,8 +265,13 @@ fn load_fonts() -> FontSystem {
     fonts
 }
 
-fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
-    let (width, height) = args
+fn screenshot(
+    args: &Launch,
+    frame: &FrameOptions,
+    keymap: Keymap,
+    file: &Path,
+) -> anyhow::Result<()> {
+    let (width, height) = frame
         .size
         .split_once('x')
         .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
@@ -271,17 +291,15 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
     // the top, where the window has one.
     let chrome = (cfg!(windows) && !args.system_frame).then(view::Chrome::default);
 
-    if args.live {
+    if frame.live {
         // The real thing, minus the window.
         let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
         let renderer = Renderer::new(Some(&root), || {});
-        let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
-        ui.set_preedit(&args.preedit);
+        let mut ui = view::Ui::new(&mut fonts, renderer, width, height, frame.scale);
+        ui.set_preedit(&frame.preedit);
         ui.set_chrome(chrome);
-        // (A frame drawn once keeps a list of vaults, and what was answered
-        // when a vault asked to run something, only where it has been told
-        // where to keep them, and never touches the user's own.)
-        let told = std::env::var_os("FOLIO_CONFIG_DIR").is_some();
+        // Use persistent trust records and a vault registry only with an explicit config directory.
+        let told = vaults::config_override().is_some();
         let options = Options {
             actor: args.actor.clone(),
             keymap,
@@ -297,8 +315,11 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         }
         // (A terminal that the keys open is the size its pane will be, as
         // one opened in a window is.)
-        if args.settle_ms.is_some() {
-            ui.layout(&mut fonts, &mut workspace.view());
+        if frame.settle_ms.is_some() {
+            ui.layout(
+                &mut fonts,
+                &mut workspace.view_for_width(ui.picker_columns()),
+            );
             if let Some((rows, columns)) = ui.terminal_grid() {
                 workspace.resize_terminal(rows, columns);
             }
@@ -310,8 +331,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         if let Some(export) = workspace.take_export() {
             ui.export(export);
         }
-        // Let a search that the keys started, what the side panel asked the
-        // vault for, or code that was set running, come back.
+        // Wait for asynchronous results before capturing the frame.
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             workspace.pump();
@@ -335,7 +355,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
         // And what is still on its way in a terminal, for as long as asked.
-        let settled = Instant::now() + Duration::from_millis(args.settle_ms.unwrap_or(0));
+        let settled = Instant::now() + Duration::from_millis(frame.settle_ms.unwrap_or(0));
         while Instant::now() < settled {
             workspace.pump();
             std::thread::sleep(Duration::from_millis(10));
@@ -343,7 +363,10 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         if let Some(scroll) = workspace.take_scroll() {
             ui.scroll(scroll);
         }
-        ui.layout_complete(&mut fonts, &mut workspace.view());
+        ui.layout_complete(
+            &mut fonts,
+            &mut workspace.view_for_width(ui.picker_columns()),
+        );
         let mut painter = painter(&ui);
         let drawn = gfx::render_to_png(
             &gpu,
@@ -375,8 +398,8 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         // Files a Typst note refers to are looked for beside it.
         let folder = args.note.as_deref().and_then(Path::parent);
         let renderer = Renderer::new(folder.filter(|folder| folder.is_dir()), || {});
-        let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
-        ui.set_preedit(&args.preedit);
+        let mut ui = view::Ui::new(&mut fonts, renderer, width, height, frame.scale);
+        ui.set_preedit(&frame.preedit);
         ui.set_chrome(chrome);
         let typst_math = folio_core::structure::front_matter_value(&editor.text(), "math")
             .is_some_and(|value| value.eq_ignore_ascii_case("typst"));

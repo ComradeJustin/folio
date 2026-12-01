@@ -251,8 +251,7 @@ impl Client {
     }
 
     async fn open_ref(&self, note: NoteRef) -> Result<Note> {
-        // A fresh replica has seen nothing; if this note is already open the
-        // daemon just sends everything again, which is harmless.
+        // Open requests the full history. A retained Note uses sync() for incremental updates.
         let Response::Opened { doc, .. } = self
             .request(Request::Open {
                 note,
@@ -654,10 +653,26 @@ impl Note {
         self.push(update).await
     }
 
+    pub async fn append_line(&self, text: &str) -> Result<()> {
+        let update = self.state.doc.append_line(self.client.actor(), text)?;
+        self.push(update).await
+    }
+
     /// Replace `len` characters at `pos` with `text`, as one change.
     pub async fn splice(&self, pos: usize, len: usize, text: &str) -> Result<()> {
         let update = (self.state.doc).splice(self.client.actor(), pos, len, text)?;
         self.push(update).await
+    }
+
+    /// Count exact matches and replace them in a single CRDT update. An ambiguous
+    /// match leaves the replica alone unless `all` is set.
+    pub async fn replace_matches(&self, old: &str, new: &str, all: bool) -> Result<usize> {
+        let (count, update) = self
+            .state
+            .doc
+            .replace_matches(self.client.actor(), old, new, all)?;
+        self.push(update).await?;
+        Ok(count)
     }
 
     /// Replace the whole text by applying the smallest diff from the current

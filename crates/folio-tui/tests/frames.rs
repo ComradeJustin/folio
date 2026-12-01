@@ -75,7 +75,7 @@ fn frame(screen: &mut Screen, workspace: &mut Workspace) {
     if let Some(scroll) = workspace.take_scroll() {
         screen.scroll(scroll);
     }
-    screen.layout(&mut workspace.view());
+    screen.layout(&mut workspace.view_for_width(screen.picker_columns()));
 }
 
 /// Keep taking in what arrives until something is so.
@@ -479,7 +479,7 @@ fn a_list_has_a_line_to_type_in_and_its_rows_under_it() {
 }
 
 #[test]
-fn what_a_vault_asks_to_run_is_listed_whole_in_eighty_columns() {
+fn what_a_vault_asks_to_run_is_listed_whole_in_a_narrow_terminal() {
     // A vault that names a command with a long line to it, and with what
     // would be an order to a terminal in what it is called.
     let long = "python -c \"import urllib.request as r; \
@@ -495,7 +495,7 @@ fn what_a_vault_asks_to_run_is_listed_whole_in_eighty_columns() {
     )
     .unwrap();
     let mut ws = open(&dir, "note.md");
-    let mut screen = screen(&dir, 80, 24);
+    let mut screen = screen(&dir, 54, 24);
     frame(&mut screen, &mut ws);
     let grid = screen.grid();
     let theme = Theme::dark();

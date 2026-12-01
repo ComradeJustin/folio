@@ -1,11 +1,4 @@
-//! A conversation with an agent, as a window shows it: what was said on
-//! each side, what the agent did, what it means to do, and what it is
-//! waiting to be told.
-//!
-//! What was said is kept with the vault, in its sidecar, a file to a
-//! conversation (`.folio/talks/claude-code.json`): the next time the agent
-//! is talked to there, the conversation is as it was left. A conversation
-//! that is put away, to begin another, goes to `.folio/talks/kept`.
+//! Agent conversations and their on-disk transcripts.
 
 use std::{
     path::{Path, PathBuf},
@@ -19,17 +12,13 @@ use serde_json::Value;
 
 use crate::agent::{Agent, Choice, Event, Setting, ToolUpdate};
 
-/// One thing in the conversation, in the order they happened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Entry {
-    /// What was said to the agent.
     You(String),
     /// What it said: Markdown, as it wrote it.
     Agent(String),
-    /// What it thought on the way.
     Thought(String),
-    /// Something it did.
     Tool {
         id: String,
         title: String,
@@ -38,7 +27,6 @@ pub enum Entry {
         kind: String,
         /// `pending`, `in_progress`, `completed` or `failed`.
         status: String,
-        /// The files it had to do with.
         paths: Vec<String>,
     },
     /// Something folio has to say of it: that it stopped, or could not be
@@ -48,13 +36,9 @@ pub enum Entry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// Started, and not yet ready to be talked to.
     Starting,
-    /// Waiting to be told something.
     Ready,
-    /// Answering.
     Working,
-    /// Gone, or never there.
     Stopped,
 }
 
@@ -62,7 +46,6 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asking {
     pub(crate) request: Value,
-    /// What it wants to do.
     pub title: String,
     pub choices: Vec<Choice>,
 }
@@ -72,45 +55,32 @@ pub struct Asking {
 /// the key away.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keys {
-    /// Gives the panel the keys.
     pub talk: String,
-    /// Puts the panel out of sight, and brings it back.
     pub hide: String,
-    /// Ends the session.
     pub end: String,
 }
 
 pub struct Talk {
-    /// What the agent is called.
     pub agent: String,
     /// Which of the agents in the settings it is.
     pub spec: String,
-    /// What can be chosen about the session: its model, and so on.
     pub settings: Vec<Setting>,
     pub keys: Keys,
     pub entries: Vec<Entry>,
-    /// What it means to do, a step at a time, each with how far it has got.
     pub plan: Vec<(String, String)>,
-    /// What is being typed to it.
     pub input: String,
     /// How far back from the end of that the cursor is, in characters.
     pub back: usize,
-    /// Whether the keys go to that, rather than to the note.
     pub focused: bool,
     /// Put out of sight for now; the agent goes on with what it is doing.
     pub hidden: bool,
     pub status: Status,
     pub asking: Option<Asking>,
-    /// Goes up whenever there is something new to show. Each conversation
-    /// counts up from a number of its own, and again from another when it
-    /// is shown after another conversation was: its upper half says which
-    /// showing of which conversation this is, and its lower half how far
-    /// that has got.
+    /// Revision used to invalidate frontend layout across sessions.
     pub version: u64,
     pub(crate) link: Option<Agent>,
     /// What was said before the agent was ready to hear it.
     pub(crate) unsaid: Vec<Vec<Value>>,
-    /// What the agent calls its session, to ask it for that one again.
     pub(crate) session: Option<String>,
     /// How much had been said when the agent was last started: what is
     /// before that was said in a session it may no longer have.
@@ -118,27 +88,21 @@ pub struct Talk {
     /// Whether anything has been said since the conversation was last
     /// written down, and when that was.
     unkept: bool,
-    kept_at: Option<Instant>,
+    last_save: Option<(Instant, bool)>,
 }
 
-/// What folio says in a conversation where a session could not be taken up
-/// again: the agent was not there for what is above it.
 pub const REMEMBERS_FROM_HERE: &str = "The agent remembers from here.";
 
 /// How often, at most, a conversation is written down while an answer is
 /// coming, a few words at a time.
 const KEEP_EVERY: Duration = Duration::from_secs(2);
 
-/// A number for a conversation to count up from that none has counted up
-/// from before. Whoever lays conversations out tells by the number whether
-/// what it laid out last is still what there is to show, so no two
-/// conversations may ever have had the same one.
+/// Start each session in a distinct range of layout revisions.
 fn fresh_version() -> u64 {
     static STARTED: AtomicU64 = AtomicU64::new(1);
     STARTED.fetch_add(1, Ordering::Relaxed) << 32
 }
 
-/// A conversation as it is written down.
 #[derive(Serialize)]
 struct Keeping<'a> {
     agent: &'a str,
@@ -158,7 +122,6 @@ struct Kept {
     entries: Vec<Value>,
 }
 
-/// The folder of a vault that its conversations are kept in.
 fn folder(root: &Path) -> PathBuf {
     root.join(SIDECAR_DIR).join("talks")
 }
@@ -190,7 +153,6 @@ pub(crate) fn put_away(root: &Path, spec: &str) -> std::io::Result<Option<PathBu
     std::fs::create_dir_all(&kept)?;
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
     let when = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    // (Two put away in the same second are both kept.)
     let mut to = kept.join(format!("{stem}-{when}.json"));
     let mut again = 1;
     while to.exists() {
@@ -202,9 +164,7 @@ pub(crate) fn put_away(root: &Path, spec: &str) -> std::io::Result<Option<PathBu
 }
 
 impl Talk {
-    /// The conversation with one of a vault's agents: as it was kept, if
-    /// one was, and otherwise with nothing said. The agent has yet to be
-    /// started.
+    /// Restore the transcript for this configured agent.
     pub(crate) fn open(root: &Path, agent: String) -> Talk {
         let mut talk = Talk {
             spec: agent.clone(),
@@ -225,7 +185,7 @@ impl Talk {
             session: None,
             since: 0,
             unkept: false,
-            kept_at: None,
+            last_save: None,
         };
         let file = file(root, &talk.spec);
         let Ok(text) = std::fs::read_to_string(&file) else {
@@ -284,12 +244,14 @@ impl Talk {
         if !self.unkept {
             return;
         }
-        let lately = self.kept_at.is_some_and(|at| at.elapsed() < KEEP_EVERY);
-        if !now && self.status == Status::Working && lately {
+        if !now
+            && self.last_save.is_some_and(|(at, failed)| {
+                (failed || self.status == Status::Working) && at.elapsed() < KEEP_EVERY
+            })
+        {
             return;
         }
         self.unkept = false;
-        self.kept_at = Some(Instant::now());
         // (A conversation in which nothing has been said is not one yet.)
         if self.entries.is_empty() {
             return;
@@ -300,20 +262,12 @@ impl Talk {
             entries: &self.entries,
         };
         let file = file(root, &self.spec);
-        // Written beside where it goes and then put there, so that what is
-        // there is never half of a conversation.
-        let written = (|| -> std::io::Result<()> {
-            let text = serde_json::to_string(&keeping)?;
-            std::fs::create_dir_all(folder(root))?;
-            let beside = file.with_extension("json.new");
-            std::fs::write(&beside, text.as_bytes())?;
-            if std::fs::rename(&beside, &file).is_err() {
-                std::fs::write(&file, text.as_bytes())?;
-                let _ = std::fs::remove_file(&beside);
-            }
-            Ok(())
-        })();
+        let written = serde_json::to_vec(&keeping)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| folio_core::atomic_write(&folder(root), &file, &bytes));
+        self.last_save = Some((Instant::now(), written.is_err()));
         if let Err(e) = written {
+            self.unkept = true;
             tracing::warn!("could not keep {}: {e}", file.display());
         }
     }

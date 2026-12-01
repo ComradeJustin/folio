@@ -43,6 +43,8 @@ while True:
         break
     if word == "quit":
         break
+    elif word == "\x1b":
+        print("got Escape", flush=True)
     elif word == "size":
         size = os.get_terminal_size()
         print("size", size.lines, size.columns, flush=True)
@@ -169,7 +171,9 @@ fn a_shell_runs_in_the_terminal_and_has_every_key_until_it_is_left() {
     ws.feed("hello there<CR>");
     wait_for(&mut ws, "got hello there");
     assert!(matches!(ws.overlay(), Overlay::None));
-    ws.feed("<Esc>");
+    ws.feed("<Esc><CR>");
+    #[cfg(unix)]
+    wait_for(&mut ws, "got Escape");
     assert!(ws.in_terminal());
     assert_eq!(
         ws.tab().editor.text(),

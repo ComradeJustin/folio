@@ -8,24 +8,13 @@ use folio_app::{
 };
 
 use super::{
-    Cursor, PICKER_ROWS, Rect, Screen, Shape, Target,
+    Cursor, Rect, Screen, Shape, Target,
     around::{Run, draw, run},
     cut, cut_start, wide,
 };
 use crate::grid::{Style, columns};
 
-/// The first row to show of a list: where it was, moved just far enough
-/// for the row that is selected to be among the `most` rows shown, and
-/// never so far that there is room left empty below the last row.
-fn list_first(was: usize, selected: usize, most: usize, rows: usize) -> usize {
-    let most = most.max(1);
-    let first = was.min(rows.saturating_sub(most));
-    first.clamp((selected + 1).saturating_sub(most), selected)
-}
-
-/// Where a box put itself, for what goes inside it.
 struct BoxFrame {
-    /// The cells what is in it may use, across.
     left: usize,
     right: usize,
     /// The row its rows start at, under the line being typed.
@@ -33,18 +22,22 @@ struct BoxFrame {
 }
 
 impl Screen {
-    /// The Space menu: a strip above the status line listing each quick
-    /// action beside the key that runs it. Each can be clicked too.
+    fn box_width(&self) -> usize {
+        84.min(self.cols.saturating_sub(4)).max(self.cols.min(20))
+    }
+
+    pub fn picker_columns(&self) -> usize {
+        // Two cells of padding on each side, the check mark, and the row margin.
+        self.box_width().saturating_sub(7)
+    }
+
     pub(super) fn layout_menu(&mut self, menu: &Menu) {
         let theme = self.theme.clone();
         let count = menu.entries.len();
-        // As wide as the longest of what is listed, within reason.
         let longest = menu.entries.iter().map(|entry| wide(&entry.label));
         let across = (longest.max().unwrap_or(0) + 8).clamp(22, 40);
         let columns_fit = (self.cols.saturating_sub(2) / across).clamp(1, 4);
         let rows = count.div_ceil(columns_fit);
-        // A group says what it is, over what is in it; the menu itself
-        // has no need to.
         let head = usize::from(!menu.title.is_empty());
         // On a screen too short for that many rows there are more columns,
         // each of them narrower: everything on the menu is on it, and none
@@ -81,8 +74,6 @@ impl Screen {
                 continue;
             }
             let limit = (x + across - 1).min(self.cols);
-            // What switches something has a mark while that thing is on,
-            // and nothing while it is off.
             let lead = match entry.on {
                 None => format!("{:<5}", entry.key),
                 Some(true) => format!("{:<3}\u{2713} ", entry.key),
@@ -104,10 +95,7 @@ impl Screen {
         }
     }
 
-    /// The frame shared by lists and lines to type into: a box near the
-    /// top with what it is on its upper edge, and under that the line
-    /// being typed. `also` is said at the other end of the upper edge.
-    /// Returns where what goes under the typed line starts.
+    /// Draw a bordered overlay with a title and input field.
     fn layout_box(
         &mut self,
         title: &str,
@@ -125,7 +113,7 @@ impl Screen {
             };
         }
         let theme = self.theme.clone();
-        let width = 84.min(self.cols.saturating_sub(4)).max(self.cols.min(20));
+        let width = self.box_width();
         let left = (self.cols - width) / 2;
         let top = (self.tab_rows + 1).min(self.rows.saturating_sub(4));
         let head = usize::from(typed.is_some());
@@ -135,7 +123,6 @@ impl Screen {
         self.overlay_frame = Some(frame);
         self.covers.push(frame);
 
-        // Its edges, with rounded corners, and what it is on the upper one.
         let ground = Style::new(theme.text, theme.panel);
         let edge = ground.ink(theme.panel_border);
         self.grid.fill((left, top), (right, foot), ground);
@@ -179,7 +166,6 @@ impl Screen {
                 content_top: top + 1,
             };
         };
-        // The line being typed, on a darker field, with the cursor in it.
         let y = top + 1;
         let field = Style::new(theme.text, theme.background);
         self.grid.fill((left + 1, y), (right - 1, y + 1), field);
@@ -189,9 +175,7 @@ impl Screen {
         let room = inner_right.saturating_sub(text_left);
         // Where the cursor is: after what is typed, until it is moved back.
         let before = wide(&typed[..caret.min(typed.len())]);
-        // More than the box is wide goes out at its start, so that the end
-        // of what is typed stays in the box: but never so far that the
-        // cursor, and a character or two before it, go out with it.
+        // Scroll the input horizontally while keeping context before the caret.
         let to_end = (wide(typed) + 1).saturating_sub(room);
         let over = to_end.min(before.saturating_sub(2));
         let mut at = 0;
@@ -214,45 +198,38 @@ impl Screen {
         }
     }
 
-    /// How many rows a box has for what goes under its typed line.
     fn box_room(&self, head: usize) -> usize {
         let top = (self.tab_rows + 1).min(self.rows.saturating_sub(4));
         // (Its two edges, and under it the status line.)
         self.rows.saturating_sub(top + 3 + head)
     }
 
-    /// A picker: a line to type in and the matches under it. A row can be
-    /// clicked to choose it; the row that is selected shows what else can
-    /// be done with it.
     pub(super) fn layout_picker(&mut self, picker: &Picker) {
         let theme = self.theme.clone();
         // (A question has answers to choose from: nothing is typed to find
         // one.)
         let asked = picker.kind == PickerKind::Confirm;
-        // How many things it is a list of: not counting the ways to make
-        // another, or to go somewhere else.
         let title = match picker.count() {
             Some(count) if count > 0 => format!("{}  ({count})", picker.heading()),
             _ => picker.heading(),
         };
         let hint = picker.hint();
         let extra = usize::from(!hint.is_empty());
-        // As many rows as fit down the screen, and no more than a list
-        // shows at once.
         let head = usize::from(!asked);
         let fits = self.box_room(head).saturating_sub(extra).max(1);
-        let most = fits.min(PICKER_ROWS);
+        let most = fits.min(Picker::MAX_VISIBLE_ROWS);
         let listed = picker.items.len().clamp(1, most);
         let typed = (!asked).then_some((picker.query.as_str(), picker.caret()));
         let frame = self.layout_box(&title, "", typed, listed + extra);
         let ground = Style::new(theme.text, theme.panel);
-        // How many cells a row has room for.
         let across = frame.right.saturating_sub(frame.left).max(4);
 
-        // The matches, moved just far enough for the selected one to be in
-        // view: the list stays where it is while the selection moves about
-        // within what is shown.
-        let first = list_first(self.list_first, picker.selected, most, picker.items.len());
+        let first = folio_app::first_visible_row(
+            self.list_first,
+            picker.selected,
+            most,
+            picker.items.len(),
+        );
         self.list_first = first;
         if picker.items.is_empty() {
             let text = cut(picker.empty_text(), across);
@@ -277,15 +254,12 @@ impl Screen {
                 self.grid.fill((rect.left, y), (rect.right, y + 1), on);
             }
             self.overlay_targets.push((rect, Target::Row(at)));
-            // Things that are on or off show which.
             let mark = match item.checked {
                 Some(true) => "\u{2713} ",
                 Some(false) => "  ",
                 None => "",
             };
-            // A row is no longer than its box, and the one that is chosen
-            // stops short of its buttons: what does not fit is cut, with a
-            // mark that it was, rather than run on under them.
+            // Reserve space for action buttons on the selected row.
             let buttons: usize = match chosen {
                 true => (item.buttons.iter())
                     .map(|button| wide(button.label) + 3)
@@ -313,9 +287,6 @@ impl Screen {
             }
             if !detail.is_empty() {
                 text.extend(run("   ", on));
-                // And, in a line that a search found, what was searched
-                // for: if it is in the part of the line there was room to
-                // show.
                 let kept = detail.chars().count() - usize::from(detail != item.detail);
                 let found = match !item.found.is_empty() && item.found.end <= kept {
                     true => item.found.clone(),
@@ -331,8 +302,6 @@ impl Screen {
             }
             draw(&mut self.grid, frame.left, y, &text, frame.right);
 
-            // What else can be done with the selected row, as buttons at
-            // its right-hand end.
             if chosen {
                 let mut right = frame.right;
                 for (index, button) in item.buttons.iter().enumerate().rev() {
@@ -358,7 +327,6 @@ impl Screen {
         }
     }
 
-    /// A single line to type into, such as a quick capture.
     pub(super) fn layout_input(&mut self, input: &InputBox) {
         let typed = Some((input.text.as_str(), input.caret()));
         let hint = input.hint();
@@ -370,14 +338,9 @@ impl Screen {
         }
     }
 
-    /// The settings, as a list over the note: a line to type in, which
-    /// narrows them down, and under it sections of rows, each with what it
-    /// is called on the left and what changes it on the right. The row that
-    /// is chosen says what it does.
+    /// Lay out settings grouped by section and filtered by the query.
     pub(super) fn layout_settings(&mut self, page: &SettingsPage) {
         let theme = self.theme.clone();
-        // Where everything goes down the list: the name of each section,
-        // and under it its rows.
         let mut listed: Vec<Option<usize>> = Vec::new();
         let mut index = 0;
         for section in &page.sections {
@@ -388,15 +351,11 @@ impl Screen {
             }
         }
         let tall = listed.len().max(1);
-        // As much of it as fits down the screen is shown at once, in the
-        // box that lists and questions have.
         let room = tall.min(self.box_room(1)).max(1);
         let caret = page.query.len();
         let frame = self.layout_box("Settings", &page.vault, Some((&page.query, caret)), room);
         let ground = Style::new(theme.text, theme.panel);
 
-        // The list moves just far enough for the chosen row to be in view,
-        // and with the first row of a section the section's name.
         if let Some(at) = listed.iter().position(|row| *row == Some(page.selected)) {
             let first = at > 0 && listed[at - 1].is_none();
             let above = if first { at - 1 } else { at };
@@ -419,7 +378,6 @@ impl Screen {
         let mut sections = page.sections.iter();
         let mut rows = page.rows();
         for (down, row) in listed.iter().enumerate() {
-            // (Each is taken in turn, in view or not.)
             let (title, setting) = match row {
                 None => (sections.next().map(|section| section.title), None),
                 Some(index) => (None, rows.next().map(|row| (*index, row))),
@@ -432,7 +390,6 @@ impl Screen {
                 continue;
             };
             if let Some(title) = title {
-                // The name of a section, ruled off to the edge of the box.
                 let end = self
                     .grid
                     .put(frame.left, y, title, ground.ink(theme.dim), frame.right);
@@ -505,8 +462,6 @@ impl Screen {
             };
         match control {
             Control::Switch(is_on) => {
-                // A track with a knob in it: at the right-hand end, and in
-                // the colour of what is chosen, when it is on.
                 let (text, ink) = match is_on {
                     true => ("\u{2501}\u{2501}\u{25cf}", theme.accent),
                     false => ("\u{25cf}\u{2501}\u{2501}", theme.dim),
@@ -595,7 +550,8 @@ impl Screen {
         if shown == 0 {
             return;
         }
-        let first = list_first(0, completion.selected, shown, completion.items.len());
+        let first =
+            folio_app::first_visible_row(0, completion.selected, shown, completion.items.len());
         let from = match below {
             true => y + 1,
             false => y - shown,
@@ -620,23 +576,5 @@ impl Screen {
             text.extend(run(&item.hint, on.ink(theme.dim)));
             draw(&mut self.grid, left + 1, y, &text, left + width - 1);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_list_stays_where_it_is_while_what_is_selected_is_in_view() {
-        // Twenty rows, twelve of them shown.
-        assert_eq!(list_first(0, 0, 12, 20), 0);
-        assert_eq!(list_first(0, 11, 12, 20), 0);
-        assert_eq!(list_first(0, 12, 12, 20), 1);
-        assert_eq!(list_first(5, 7, 12, 20), 5);
-        assert_eq!(list_first(5, 2, 12, 20), 2);
-        // Never so far that there is room left empty below the last row.
-        assert_eq!(list_first(15, 19, 12, 20), 8);
-        assert_eq!(list_first(3, 0, 12, 4), 0);
     }
 }

@@ -73,65 +73,11 @@ enum SideRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     None,
-    /// A line of a block of code.
     Code,
-    /// A rule across.
     Rule,
 }
 
-/// The rows of the side panel for what is in a folder: the folders in it,
-/// each followed by what is in it unless it is closed up, and then its
-/// notes.
-fn folder_rows(
-    panel: &Panel,
-    folder: &str,
-    depth: usize,
-    showing: &str,
-    theme: &Theme,
-    rows: &mut Vec<SideRow>,
-) {
-    let indent = "  ".repeat(depth);
-    for inner in folders::children(&panel.folders, folder) {
-        let closed = panel.folded.iter().any(|folded| folded == inner);
-        // An arrow that points along at a folder that is closed up, with
-        // how much is in it, and down at one that is open.
-        let text = if closed {
-            let notes = panel.notes.iter();
-            let count = notes.filter(|note| note.path.is_at_or_under(inner)).count();
-            format!("{indent}\u{25b8} {}  {count}", folders::name(inner))
-        } else {
-            format!("{indent}\u{25be} {}", folders::name(inner))
-        };
-        rows.push(SideRow::Item {
-            text,
-            color: theme.status_text,
-            target: Some(Target::Folder(inner.to_owned())),
-            current: false,
-            chip: None,
-        });
-        if !closed {
-            folder_rows(panel, inner, depth + 1, showing, theme, rows);
-        }
-    }
-    for note in panel
-        .notes
-        .iter()
-        .filter(|note| note.path.parent() == folder)
-    {
-        rows.push(SideRow::Item {
-            text: format!("{indent}{}", note.path.stem()),
-            color: theme.text,
-            target: Some(Target::Note(note.path.to_string())),
-            current: note.path.as_str() == showing,
-            chip: None,
-        });
-    }
-}
-
 impl Screen {
-    /// The row of tabs. The tab that the pane with the keys shows is
-    /// marked, and more faintly the one the other pane shows, where there
-    /// are two panes.
     pub(super) fn layout_tabs(
         &mut self,
         tabs: &[String],
@@ -182,9 +128,6 @@ impl Screen {
         }
     }
 
-    /// The side panel: buttons for what is done most, then the note's
-    /// outline and labels, what links to it, and the vault's notes, each
-    /// under a heading of its own. Everything in it can be clicked.
     pub(super) fn layout_side(
         &mut self,
         panel: Option<&Panel>,
@@ -282,7 +225,25 @@ impl Screen {
         }
         rows.push(SideRow::Gap);
         rows.push(SideRow::Header("ALL NOTES", panel.notes.len()));
-        folder_rows(panel, "", 0, path, &theme, &mut rows);
+        folders::visible_rows(panel, path, |entry| {
+            let icon = match entry.icon {
+                folio_app::Icon::Folder => "▸ ",
+                folio_app::Icon::FolderOpen => "▾ ",
+                _ => "",
+            };
+            let note = entry.icon == folio_app::Icon::Note;
+            rows.push(SideRow::Item {
+                text: format!("{}{icon}{}", "  ".repeat(entry.depth), entry.label),
+                color: if note { theme.text } else { theme.status_text },
+                target: Some(if note {
+                    Target::Note(entry.path.to_owned())
+                } else {
+                    Target::Folder(entry.path.to_owned())
+                }),
+                current: entry.current,
+                chip: None,
+            });
+        });
 
         // One column of rows that scrolls under the buttons.
         let list_top = (top + 2).min(foot);
@@ -417,8 +378,7 @@ impl Screen {
             (true, ..) => (" AGENT ", theme.accent),
             (_, Keymap::Plain, _) => ("", theme.mode_insert),
             (_, _, Mode::Normal) => (" NORMAL ", theme.mode_normal),
-            // (Typing over what is there is typing: the editor calls it
-            // Insert mode, and says by itself that it is this kind.)
+            // Replace mode is a submode of Insert.
             (_, _, Mode::Insert) if editor.replacing() => (" REPLACE ", theme.mode_insert),
             (_, _, Mode::Insert) => (" INSERT ", theme.mode_insert),
             (_, _, Mode::Visual) => (" VISUAL ", theme.mode_visual),
@@ -471,9 +431,6 @@ impl Screen {
         }
 
         if let Some(prompt) = prompt {
-            // A line being typed that is longer than there is room for
-            // goes out at its start, so that its end, where the typing is,
-            // is seen.
             let over = (wide(&prompt) + 1).saturating_sub(room);
             let shown: String = prompt.chars().skip(over).collect();
             let end = self.grid.put(1, y, &shown, bar.ink(theme.text), 1 + room);
@@ -484,9 +441,7 @@ impl Screen {
             });
             return;
         }
-        // And what still does not fit is cut to the room there is, with a
-        // mark that it was: a message at its end, and where the note is at
-        // its start, since it is the note's own name that tells it apart.
+        // Keep the filename when truncating a path, and the beginning when truncating a message.
         let fit = room.saturating_sub(lead);
         let said = match is_path {
             true => cut_start(&said, fit),
@@ -501,10 +456,6 @@ impl Screen {
         self.grid.put(at, y, &said, bar.ink(said_ink), 1 + room);
     }
 
-    /// The conversation with an agent, in a panel down the right-hand
-    /// side: what it is and whether it is busy, what it means to do, what
-    /// was said and done, what it is asking leave for, and what is being
-    /// typed to it.
     pub(super) fn layout_agent(&mut self, talk: Option<&Talk>) {
         let Some(talk) = talk.filter(|_| self.agent_width > 0) else {
             return;

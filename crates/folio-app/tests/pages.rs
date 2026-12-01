@@ -1502,7 +1502,8 @@ A Quick note.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         ws.pump();
-        if matches!(ws.overlay(), Overlay::Picker(picker) if picker.items.len() == 2) {
+        if matches!(ws.overlay(), Overlay::Picker(picker) if !picker.loading && picker.items.len() == 2)
+        {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "nothing was found");

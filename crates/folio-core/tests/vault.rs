@@ -239,7 +239,7 @@ fn creating_over_an_existing_file_is_refused() {
 }
 
 #[test]
-fn losing_the_sidecar_loses_only_history() {
+fn flushed_note_text_survives_rebuilding_the_sidecar() {
     let (dir, mut vault) = new_vault();
     let id = vault.create(note("a.md"), "kept", "test").unwrap();
     drop(vault);
@@ -606,4 +606,77 @@ fn a_folder_moves_with_everything_in_it() {
         dir.path().join("projects/client/Plan.md").exists(),
         "nothing moved"
     );
+}
+
+#[test]
+fn folder_move_checks_attachments_before_moving_notes() {
+    let (dir, mut vault) = new_vault();
+    let id = vault
+        .create(note("work/report.md"), "![chart](chart.png)", "test")
+        .unwrap();
+    write(&dir, "work/chart.png", "original");
+    write(&dir, "archive/chart.png", "other");
+    assert!(matches!(
+        vault.rename_folder("work", "archive", "test"),
+        Err(Error::AlreadyExists(_))
+    ));
+    assert_eq!(vault.resolve(&note("work/report.md")), Some(id));
+    assert_eq!(read(&dir, "work/chart.png"), "original");
+    assert_eq!(read(&dir, "archive/chart.png"), "other");
+    assert!(!dir.path().join("archive/report.md").exists());
+}
+
+#[test]
+fn folder_moves_validate_both_paths() {
+    let (_dir, mut vault) = new_vault();
+    for (from, to) in [
+        ("..", "new"),
+        (".folio", "new"),
+        ("work", "../new"),
+        ("work", ".folio"),
+    ] {
+        assert!(matches!(
+            vault.rename_folder(from, to, "test"),
+            Err(Error::InvalidPath { .. })
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inaccessible_folder_keeps_its_notes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mut vault) = new_vault();
+    let path = note("private/draft.md");
+    let id = vault.create(path.clone(), "draft", "test").unwrap();
+    let folder = dir.path().join("private");
+    let previous = folder.metadata().unwrap().permissions();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = vault.reconcile_all();
+    fs::set_permissions(&folder, previous).unwrap();
+    result.unwrap();
+    assert_eq!(vault.resolve(&path), Some(id));
+    assert!(vault.trashed().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_atomic_replacement_preserves_existing_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir, "locked/note.md", "old");
+    let folder = dir.path().join("locked");
+    let previous = folder.metadata().unwrap().permissions();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let held = folder.join("note.md");
+    fs::hard_link(&held, dir.path().join("original")).unwrap();
+    // Administrators may still replace the file.
+    let result = folio_core::atomic_write(&dir.path().join("tmp"), &folder.join("note.md"), b"new");
+    fs::set_permissions(&folder, previous).unwrap();
+    assert_eq!(read(&dir, "original"), "old");
+    if result.is_ok() {
+        assert_eq!(read(&dir, "locked/note.md"), "new");
+    } else {
+        assert_eq!(read(&dir, "locked/note.md"), "old");
+    }
 }

@@ -1,17 +1,4 @@
-//! `folio-tui`: folio in a terminal.
-//!
-//! `folio-tui` by itself opens the vault that was open last, at the note
-//! it was left at; `folio-tui notes/` opens a folder as a vault, and
-//! `folio-tui notes/today.md` a note in the vault it is in: the rules the
-//! window goes by. If no daemon is running for the vault, this runs one
-//! while it is open.
-//!
-//! `--dump out` lays out a single frame instead of taking the terminal
-//! over, optionally after typing `--keys`, and writes it as `out.txt`,
-//! `out.ansi` and `out.png`. By default it works on a copy of the note held
-//! in memory, needing no vault and changing nothing. With `--live` it opens
-//! the real vault session first, so tabs, lists and the menu can be drawn
-//! too, and the keys are really typed into the vault.
+//! Terminal editor.
 
 use std::{
     io::IsTerminal,
@@ -36,69 +23,97 @@ use folio_tui::{
     terminal,
 };
 
-#[derive(Parser)]
-#[command(name = "folio-tui", version, about = "folio in a terminal")]
-struct Args {
-    /// The note to open, or a folder to open as a vault. With neither, the
-    /// vault this is started in, or the one that was open last.
+#[derive(clap::Args)]
+struct Launch {
+    /// Note or vault folder. Defaults to the current or last vault.
     note: Option<PathBuf>,
-
-    /// Vault directory. Defaults to the nearest vault enclosing the note.
-    #[arg(long, value_name = "DIR")]
+    /// Open this vault.
+    #[arg(long, global = true, value_name = "DIR")]
     vault: Option<PathBuf>,
-
-    /// Name recorded in note history for edits made here.
-    #[arg(long = "as", value_name = "NAME", default_value = "editor")]
-    actor: String,
-
-    /// Type directly, without Vim-style modes.
-    #[arg(long)]
+    /// Type without Vim modes.
+    #[arg(long, global = true)]
     plain: bool,
-
-    /// How pictures are shown: kitty, sixel, blocks or none. The terminal
-    /// is asked which it can do if this does not say.
-    #[arg(long, value_name = "HOW")]
-    graphics: Option<String>,
-
-    /// How many colours the terminal has: true, 256 or 16. What the
-    /// terminal says of itself is gone by if this does not say.
-    #[arg(long, value_name = "HOW MANY")]
-    colours: Option<String>,
-
-    /// How many pixels a cell of the terminal is, for pictures. The
-    /// terminal is asked if this does not say.
-    #[arg(long, value_name = "WxH")]
-    cell: Option<String>,
-
-    /// Keys to type on startup, in Vim notation (`ihello<Esc>`).
+    #[arg(long = "as", global = true, hide = true, default_value = "editor")]
+    actor: String,
     #[arg(
         long,
-        value_name = "KEYS",
+        global = true,
+        hide = true,
         default_value = "",
         allow_hyphen_values = true
     )]
     keys: String,
+    /// Override terminal image detection (kitty, sixel, blocks, none).
+    #[arg(long, global = true, value_name = "MODE")]
+    graphics: Option<String>,
+    #[arg(long, global = true, hide = true)]
+    colours: Option<String>,
+    #[arg(long, global = true, hide = true)]
+    cell: Option<String>,
+}
 
-    /// Lay out one frame and write it to OUT.txt, OUT.ansi and OUT.png
-    /// instead of taking the terminal over.
-    #[arg(long, value_name = "OUT")]
-    dump: Option<PathBuf>,
-
-    /// With --dump: use the real vault instead of a copy of the note.
-    #[arg(long, requires = "dump")]
+#[derive(clap::Args)]
+struct FrameOptions {
+    /// Render the real vault session. Scripted keys can edit its notes.
+    #[arg(long)]
     live: bool,
-
-    /// With --dump: the size of the frame in cells.
-    #[arg(long, value_name = "COLSxROWS", default_value = "100x30")]
+    /// Frame dimensions in terminal cells.
+    #[arg(long, default_value = "100x30")]
     size: String,
-
-    /// With --dump --live: go on taking in what arrives for this many
-    /// milliseconds after the keys, before the frame is laid out.
     #[arg(long, hide = true, requires = "live")]
     settle_ms: Option<u64>,
 }
 
-/// Two numbers written with an `x` between them.
+#[derive(clap::Subcommand)]
+enum CommandLine {
+    /// Write a frame as text, ANSI, and PNG.
+    #[command(after_help = "Use --keys <KEYS> to replay editor input before capture.")]
+    Dump {
+        out: PathBuf,
+        note: Option<PathBuf>,
+        #[command(flatten)]
+        options: FrameOptions,
+    },
+}
+
+#[derive(Parser)]
+#[command(name = "folio-tui", version, about = "folio in a terminal")]
+struct Args {
+    #[command(flatten)]
+    launch: Launch,
+    #[command(subcommand)]
+    command: Option<CommandLine>,
+}
+
+// Accept previously documented capture flags, including options before the output path.
+#[derive(Parser)]
+struct LegacyCapture {
+    #[command(flatten)]
+    launch: Launch,
+    #[arg(long = "dump")]
+    out: PathBuf,
+    #[command(flatten)]
+    options: FrameOptions,
+}
+
+impl Args {
+    fn read() -> Self {
+        Self::try_parse().unwrap_or_else(|err| {
+            if let Ok(old) = LegacyCapture::try_parse() {
+                return Self {
+                    launch: old.launch,
+                    command: Some(CommandLine::Dump {
+                        out: old.out,
+                        note: None,
+                        options: old.options,
+                    }),
+                };
+            }
+            err.exit()
+        })
+    }
+}
+
 fn pair(written: &str) -> Option<(usize, usize)> {
     let (one, other) = written.split_once(['x', 'X'])?;
     Some((one.trim().parse().ok()?, other.trim().parse().ok()?))
@@ -106,8 +121,6 @@ fn pair(written: &str) -> Option<(usize, usize)> {
 
 fn main() {
     if let Err(error) = run() {
-        // (However it went wrong, what is said is said on a terminal that
-        // has been given back.)
         terminal::give_back();
         eprintln!("folio-tui: {error:#}");
         std::process::exit(1);
@@ -115,7 +128,10 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let Args {
+        launch: mut args,
+        command,
+    } = Args::read();
     let keymap = match args.plain {
         true => Keymap::Plain,
         false => Keymap::Modal,
@@ -143,24 +159,26 @@ fn run() -> anyhow::Result<()> {
         None => None,
     };
 
-    if let Some(out) = &args.dump {
+    if let Some(CommandLine::Dump { out, note, options }) = command {
+        if note.is_some() && args.note.is_some() {
+            bail!("specify one note to render");
+        }
+        args.note = note.or(args.note);
         init_logging(false);
-        let (cols, rows) = pair(&args.size)
+        let (cols, rows) = pair(&options.size)
             .filter(|(cols, rows)| (1..=1000).contains(cols) && (1..=500).contains(rows))
             .context("--size must look like 100x30")?;
         return dump::dump(&Dump {
-            out: out.clone(),
+            out,
             note: args.note.clone(),
             vault: args.vault.clone(),
             actor: args.actor.clone(),
             keymap,
             keys: args.keys.clone(),
-            live: args.live,
-            settle: args.settle_ms.map(Duration::from_millis),
+            live: options.live,
+            settle: options.settle_ms.map(Duration::from_millis),
             cols,
             rows,
-            // (With no terminal to ask: the best there is, at the usual
-            // size of a cell, in every colour.)
             graphics: graphics.unwrap_or(Graphics::Kitty),
             cell: cell.unwrap_or(terminal::USUAL_CELL),
             depth: depth.unwrap_or(Depth::True),
@@ -168,11 +186,10 @@ fn run() -> anyhow::Result<()> {
     }
 
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
-        bail!("this is not a terminal (to look at a frame without one, see --dump)");
+        bail!("this is not a terminal (to look at a frame without one, see folio-tui dump --help)");
     }
     init_logging(true);
     let registry = Registry::user();
-    // (Which vault and which note: by the rules the window goes by.)
     let place = vaults::place(
         args.note.as_deref(),
         args.vault.as_deref(),
@@ -210,8 +227,7 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The most that is kept of what has been warned of: past this the file is
-/// started again, so that it does not grow for ever.
+/// Truncate the log on open when it exceeds this size.
 const LOG_BYTES: u64 = 1 << 20;
 
 /// Warnings and errors go to stderr while a frame is only being written

@@ -842,6 +842,7 @@ fn what_a_vault_asks_is_all_there_to_be_read_and_what_is_typed_allows_nothing() 
     let dir = vault(&[("note.md", "# Note\n")], &settings);
     let config = TempDir::new().unwrap();
     let mut ws = open(dir.path(), config.path(), "note.md");
+    ws.view_for_width(44);
     let list = asked(&ws).expect("asked about");
     // (How many things are asked is said, however many rows they take.)
     assert_eq!(list.count(), Some(2));
@@ -862,7 +863,7 @@ fn what_a_vault_asks_is_all_there_to_be_read_and_what_is_typed_allows_nothing() 
     assert!(command.len() >= 4, "{command:?}");
     for row in command {
         assert!(
-            row.starts_with("  ") && row.chars().count() <= 60,
+            row.starts_with("  ") && row.chars().count() <= 44,
             "{row:?}"
         );
     }

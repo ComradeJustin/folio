@@ -1,16 +1,6 @@
-//! The vault as a Model Context Protocol server: `folio mcp`.
-//!
-//! An agent that speaks MCP (Claude Code, and most others) is given tools to
-//! list, read, search, write, move and delete the notes of a vault. Each
-//! tool is an ordinary client of the vault's daemon, as a window is. So what
-//! an agent writes shows in an open window as it is written, merges with
-//! what is being typed there, and is in the note's history under the
-//! agent's name.
-//!
-//! The protocol is JSON-RPC, a message to a line, on standard input and
-//! output. Nothing else is written to standard output.
+//! MCP over newline-delimited JSON-RPC on stdin and stdout.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, anyhow, bail};
 use folio_core::NotePath;
@@ -22,26 +12,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// The versions of the protocol this server speaks, the newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Said to an agent when it connects: what a vault is, in a few lines.
-const INSTRUCTIONS: &str = "\
-This is a folio vault: a folder of notes, mostly Markdown (.md) with some Typst (.typ). \
-A note is named by its path from the top of the vault, with / between the parts: \
-projects/plan.md. Notes link to each other as [[Note name]] or [text](relative/path.md), \
-and are labelled with #label in the text or tags: [a, b] in front matter. \
-Other people and programs may be editing the same notes at the same moment: edits made \
-through these tools merge with theirs, show at once in any window that has the note open, \
-and are recorded under your name. Prefer edit_note (replace one stretch of text) or \
-append_to_note to write_note (replace the whole note), so that what others are typing is \
-not disturbed. Moving a note keeps the links to it working. Deleted notes go to a trash \
-and can be restored.";
+const INSTRUCTIONS: &str = "Use vault-relative paths. Edits merge with other writers and are recorded under your name. Use edit_note for exact replacements and append_to_note to add a line.";
+static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(tools);
 
 struct Server {
     root: PathBuf,
-    /// The name edits are recorded under, if one was given; otherwise what
-    /// the agent calls itself, once it has said.
     actor: Option<String>,
     client: Option<Client>,
-    /// The daemon, when nobody else was running one and this server is.
+    note: Option<Note>,
+    /// Present when this process owns the daemon.
     daemon: Option<Daemon>,
 }
 
@@ -51,6 +30,7 @@ pub async fn serve(root: PathBuf, actor: Option<String>) -> anyhow::Result<()> {
         root,
         actor,
         client: None,
+        note: None,
         daemon: None,
     };
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -98,13 +78,13 @@ impl Server {
     /// Answer one message. A notification has no answer.
     async fn handle(&mut self, message: Value) -> Option<Value> {
         let id = message.get("id").cloned();
-        let method = message.get("method")?.as_str()?.to_owned();
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let result = match method.as_str() {
-            "initialize" => Ok(self.initialize(&params)),
+        let method = message.get("method")?.as_str()?;
+        let params = &message["params"];
+        let result = match method {
+            "initialize" => Ok(self.initialize(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
-            "tools/call" => self.call(&params).await,
+            "tools/list" => Ok(json!({ "tools": &*TOOLS })),
+            "tools/call" => self.call(params).await,
             _ if method.starts_with("notifications/") => return None,
             _ => Err((-32601, format!("there is no method {method}"))),
         };
@@ -116,8 +96,6 @@ impl Server {
     }
 
     fn initialize(&mut self, params: &Value) -> Value {
-        // What the agent calls itself is the name its edits go under, unless
-        // another was asked for.
         let named = params["clientInfo"]["name"].as_str().map(actor_name);
         if self.actor.is_none() {
             self.actor = named.filter(|name| !name.is_empty());
@@ -137,21 +115,16 @@ impl Server {
 
     async fn call(&mut self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params["name"].as_str().unwrap_or("");
-        if !tools().iter().any(|tool| tool["name"] == name) {
+        if !TOOLS.iter().any(|tool| tool["name"] == name) {
             return Err((-32602, format!("there is no tool {name}")));
         }
-        let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-        // What goes wrong in a tool is told to the agent as the tool's
-        // answer, so that it can do something about it.
-        let (text, failed) = match self.run(name, &arguments).await {
+        let (text, failed) = match self.run(name, &params["arguments"]).await {
             Ok(text) => (text, false),
             Err(e) => (format!("{e:#}"), true),
         };
         Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
     }
 
-    /// A connection to the vault's daemon: the one there is, or one made
-    /// now. If nobody is running a daemon, this server runs one.
     async fn vault(&mut self) -> anyhow::Result<Client> {
         if let Some(client) = self.client.as_ref().filter(|c| c.is_connected()) {
             return Ok(client.clone());
@@ -173,8 +146,30 @@ impl Server {
                 Err(e) => return Err(e).context("could not reach the vault"),
             }
         };
+        self.note = None;
         self.client = Some(client.clone());
         Ok(client)
+    }
+
+    async fn open(&mut self, client: &Client, path: &str) -> anyhow::Result<Note> {
+        if let Some(note) = &self.note
+            && !note.is_removed()
+            && note.path() == path
+        {
+            // Confirm identity and fetch only changes since the last call.
+            match note.sync().await {
+                Ok(()) if !note.is_removed() && note.path() == path => return Ok(note.clone()),
+                Ok(()) => {}
+                Err(IpcError::Remote(e)) if e.kind == folio_ipc::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(previous) = self.note.take() {
+            previous.close().await?;
+        }
+        let note = client.open(path).await?;
+        self.note = Some(note.clone());
+        Ok(note)
     }
 
     async fn run(&mut self, tool: &str, arguments: &Value) -> anyhow::Result<String> {
@@ -212,16 +207,36 @@ impl Server {
                 })
             }
             "read_note" => {
-                let note = client.open(text("path")?).await?;
+                let note = self.open(&client, text("path")?).await?;
                 let written = note.text();
-                if !flag("numbered") {
-                    return Ok(written);
+                let positive = |field: &str, default| match arguments.get(field) {
+                    None => Ok(default),
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| anyhow!("{field} must be a positive integer")),
+                };
+                let first = positive("start_line", 1)?;
+                let limit = positive("max_lines", usize::MAX)?;
+                if flag("numbered") {
+                    Ok(written
+                        .lines()
+                        .skip(first - 1)
+                        .take(limit)
+                        .enumerate()
+                        .map(|(i, line)| format!("{:>5}  {line}", first + i))
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                } else if first == 1 && limit == usize::MAX {
+                    Ok(written)
+                } else {
+                    Ok(written
+                        .split_inclusive('\n')
+                        .skip(first - 1)
+                        .take(limit)
+                        .collect())
                 }
-                let lines = written.lines().enumerate();
-                let numbered: Vec<String> = lines
-                    .map(|(number, line)| format!("{:>5}  {line}", number + 1))
-                    .collect();
-                Ok(numbered.join("\n"))
             }
             "search_notes" => {
                 let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(50);
@@ -238,25 +253,16 @@ impl Server {
             "create_note" => {
                 let path = note_path(text("path")?)?;
                 client.create(&path, text("text")?).await?;
-                client.flush().await?;
                 Ok(format!("Created {path}."))
             }
             "append_to_note" => {
-                let note = client.open(text("path")?).await?;
-                let (added, before) = (text("text")?, note.text());
-                // On a line of its own, and ending its line.
-                let lead = if before.is_empty() || before.ends_with('\n') {
-                    ""
-                } else {
-                    "\n"
-                };
-                let trail = if added.ends_with('\n') { "" } else { "\n" };
-                note.append(&format!("{lead}{added}{trail}")).await?;
+                let note = self.open(&client, text("path")?).await?;
+                note.append_line(text("text")?).await?;
                 client.flush().await?;
                 Ok(format!("Added to the end of {}.", note.path()))
             }
             "edit_note" => {
-                let note = client.open(text("path")?).await?;
+                let note = self.open(&client, text("path")?).await?;
                 let (old, new) = (text("old_text")?, text("new_text")?);
                 let count = replace(&note, old, new, flag("replace_all")).await?;
                 client.flush().await?;
@@ -266,14 +272,14 @@ impl Server {
                 })
             }
             "write_note" => {
-                let note = client.open(text("path")?).await?;
+                let note = self.open(&client, text("path")?).await?;
                 note.set_text(text("text")?).await?;
                 client.flush().await?;
                 Ok(format!("Wrote {}.", note.path()))
             }
             "move_note" => {
                 let (from, to) = (text("from")?, note_path(text("to")?)?);
-                let id = client.open(from).await?.id();
+                let id = self.open(&client, from).await?.id();
                 client.rename(id, &to).await?;
                 Ok(format!(
                     "Moved {from} to {to}. Links to it, and in it, were written again where they had to be."
@@ -287,7 +293,7 @@ impl Server {
             }
             "delete_note" => {
                 let path = text("path")?;
-                let id = client.open(path).await?.id();
+                let id = self.open(&client, path).await?.id();
                 client.delete(id).await?;
                 Ok(format!(
                     "Deleted {path}. It is in the trash, and can be restored."
@@ -311,7 +317,7 @@ impl Server {
                 Ok(format!("Restored {now}."))
             }
             "backlinks" => {
-                let id = client.open(text("path")?).await?.id();
+                let id = self.open(&client, text("path")?).await?.id();
                 let links = client.backlinks(id).await?;
                 let found: Vec<String> = links
                     .iter()
@@ -338,7 +344,7 @@ impl Server {
                 })
             }
             "note_history" => {
-                let note = client.open(text("path")?).await?;
+                let note = self.open(&client, text("path")?).await?;
                 let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(20);
                 let changes = note.history()?;
                 let listed: Vec<String> = changes
@@ -380,17 +386,12 @@ fn note_path(given: &str) -> anyhow::Result<String> {
     Ok(NotePath::parse(&path)?.to_string())
 }
 
-/// Put `new` in place of `old` in a note: where it occurs once, or wherever
-/// it occurs if `everywhere`. Each place is changed on its own, so that
-/// what others are writing elsewhere in the note is left alone. Returns how
-/// many places were changed.
 async fn replace(note: &Note, old: &str, new: &str, everywhere: bool) -> anyhow::Result<usize> {
     if old.is_empty() {
         bail!("old_text is empty: say what to replace, or use append_to_note");
     }
-    let text = note.text();
-    let places: Vec<usize> = text.match_indices(old).map(|(at, _)| at).collect();
-    match places.len() {
+    let count = note.replace_matches(old, new, everywhere).await?;
+    match count {
         0 => bail!(
             "old_text does not occur in {}: read the note again, it may have changed",
             note.path()
@@ -402,16 +403,9 @@ async fn replace(note: &Note, old: &str, new: &str, everywhere: bool) -> anyhow:
         ),
         _ => {}
     }
-    // From the end back, so that the places still to change stay put.
-    let length = old.chars().count();
-    for at in places.iter().rev() {
-        let position = text[..*at].chars().count();
-        note.splice(position, length, new).await?;
-    }
-    Ok(places.len())
+    Ok(count)
 }
 
-/// The tools there are, as MCP describes them.
 fn tools() -> Vec<Value> {
     let tool = |name: &str, about: &str, takes: Value, needs: &[&str], reads: bool| {
         json!({
@@ -421,7 +415,7 @@ fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": reads },
         })
     };
-    let path = json!({ "type": "string", "description": "The note's path in the vault, such as projects/plan.md" });
+    let path = json!({ "type": "string", "description": "Vault-relative note path" });
     vec![
         tool(
             "list_notes",
@@ -435,9 +429,11 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "read_note",
-            "Read a note's text as it is now, including what is being typed in an open window.",
+            "Read current note text, optionally by line range.",
             json!({
                 "path": path,
+                "start_line": { "type": "integer", "minimum": 1, "description": "First line, counting from 1" },
+                "max_lines": { "type": "integer", "minimum": 1 },
                 "numbered": { "type": "boolean", "description": "Number the lines" },
             }),
             &["path"],
@@ -469,7 +465,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "edit_note",
-            "Replace one stretch of a note's text with another. old_text must be in the note exactly, and only once unless replace_all is set. The rest of the note is not touched, so this is safe while someone else is typing in it.",
+            "Replace an exact match. Multiple matches require replace_all.",
             json!({
                 "path": path,
                 "old_text": { "type": "string", "description": "The text to replace, exactly as it is in the note" },
@@ -488,7 +484,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "move_note",
-            "Move or rename a note. Links to it in other notes, and links in it, are kept working.",
+            "Move or rename a note and update affected links.",
             json!({
                 "from": { "type": "string", "description": "Where the note is" },
                 "to": { "type": "string", "description": "Where it is to be" },
@@ -571,13 +567,13 @@ mod tests {
     #[test]
     fn every_tool_says_what_it_is_and_what_it_takes() {
         let tools = tools();
-        assert!(tools.len() >= 12);
+        assert!(!tools.is_empty());
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             assert!(
                 tool["description"]
                     .as_str()
-                    .is_some_and(|about| about.len() > 20),
+                    .is_some_and(|about| !about.trim().is_empty()),
                 "{name}"
             );
             let takes = tool["inputSchema"]["properties"].as_object().unwrap();

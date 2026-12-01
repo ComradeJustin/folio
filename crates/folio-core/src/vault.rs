@@ -350,9 +350,7 @@ impl Vault {
         if from == to {
             return Ok(());
         }
-        // Who links to what is known from what is on disk: have that be
-        // everything, as far as it can be.
-        let _ = self.flush();
+        self.flush()?;
         let before = self.everywhere();
         self.move_note(id, &from, &to)?;
         self.save_manifest()?;
@@ -365,21 +363,38 @@ impl Vault {
     /// folders in it, and whatever else is there. Links follow, as they do
     /// when one note moves. Returns how many notes moved.
     pub fn rename_folder(&mut self, from: &str, to: &str, actor: &str) -> Result<usize> {
-        // A folder can be named whatever a note in it could be reached by.
-        NotePath::parse(&format!("{to}/note.md"))?;
-        let under = |path: &str, folder: &str| {
-            path == folder
-                || (path.starts_with(folder) && path.as_bytes().get(folder.len()) == Some(&b'/'))
-        };
-        if from.is_empty() || under(to, from) {
+        let source = NotePath::parse(&format!("{from}/note.md"))?;
+        let target = NotePath::parse(&format!("{to}/note.md"))?;
+        let (from, to) = (source.parent(), target.parent());
+        if from.is_empty() || to.is_empty() || target.is_at_or_under(from) {
             return Err(Error::InvalidPath {
                 path: to.to_owned(),
-                reason: "a folder cannot be moved into itself",
+                reason: "a folder cannot be moved into itself or the vault root",
             });
         }
-        let _ = self.flush();
+        let old = checked_directory(&self.root, from)?;
+        let new = checked_directory(&self.root, to)?;
+        let resolved_source = old.canonicalize().at(&old)?;
+        // Also catch aliases on case-insensitive filesystems.
+        for ancestor in new.ancestors() {
+            if ancestor
+                .canonicalize()
+                .is_ok_and(|path| path == resolved_source)
+            {
+                return Err(Error::InvalidPath {
+                    path: to.to_owned(),
+                    reason: "destination is inside the source",
+                });
+            }
+        }
+        check_folder_move(&old, &new)?;
+        self.flush()?;
         let before = self.everywhere();
-        let moved = |path: &str| under(path, from).then(|| format!("{to}{}", &path[from.len()..]));
+        let moved = |path: &str| {
+            path.strip_prefix(from)
+                .filter(|tail| tail.is_empty() || tail.starts_with('/'))
+                .map(|tail| format!("{to}{tail}"))
+        };
         // Every note in it, with where it goes; none of which may be taken.
         let mut inside = Vec::new();
         for (id, was) in &before {
@@ -396,14 +411,6 @@ impl Vault {
             self.move_note(*id, was, now)?;
         }
         self.save_manifest()?;
-        // What else is in the folder goes with it, and what that leaves
-        // empty goes.
-        let directory = |folder: &str| {
-            let mut path = self.root.clone();
-            path.extend(folder.split('/'));
-            path
-        };
-        let (old, new) = (directory(from), directory(to));
         carry(&old, &new).at(&old)?;
         self.follow_moves(&before, &moved, actor);
         Ok(inside.len())
@@ -1168,7 +1175,20 @@ impl Vault {
 
         let mut missing = Vec::new();
         for (id, path) in known {
-            if on_disk.remove(&path) || path.to_fs(&self.root).is_file() {
+            let abs = path.to_fs(&self.root);
+            let present = if on_disk.remove(&path) {
+                true
+            } else {
+                match fs::symlink_metadata(&abs) {
+                    Ok(meta) => meta.is_file(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        tracing::warn!(%path, error = %e, "could not check note; skipping");
+                        continue;
+                    }
+                }
+            };
+            if present {
                 match self.sync_file(id) {
                     Ok(Some(update)) => self.events.push(VaultEvent::Updated { id, update }),
                     Ok(None) => {}
@@ -1547,24 +1567,58 @@ fn modified(file: &Path) -> Option<i64> {
     i64::try_from(since.as_secs()).ok()
 }
 
-/// Move what is still in one directory into another, and take away what
-/// that leaves empty. A file that is in the way is left where it was.
-fn carry(from: &Path, to: &Path) -> io::Result<()> {
-    if !from.is_dir() {
-        return Ok(());
+fn checked_directory(root: &Path, relative: &str) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    for component in relative.split('/') {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(Error::InvalidPath {
+                    path: relative.to_owned(),
+                    reason: "expected a directory inside the vault",
+                });
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(&path),
+            _ => {}
+        }
     }
+    Ok(path)
+}
+
+fn check_folder_move(from: &Path, to: &Path) -> Result<()> {
+    for entry in fs::read_dir(from).at(from)? {
+        let entry = entry.at(from)?;
+        let target = to.join(entry.file_name());
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() && entry.file_type().at(from)?.is_dir() => {
+                check_folder_move(&entry.path(), &target)?;
+            }
+            Ok(_) => return Err(Error::AlreadyExists(target.display().to_string())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).at(&target),
+        }
+    }
+    Ok(())
+}
+
+fn carry(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             carry(&entry.path(), &target)?;
-        } else if !target.exists() {
+        } else {
+            if target.try_exists()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    target.display().to_string(),
+                ));
+            }
             fs::rename(entry.path(), target)?;
         }
     }
-    let _ = fs::remove_dir(from);
-    Ok(())
+    fs::remove_dir(from)
 }
 
 fn remove_if_present(file: &Path) -> Result<()> {
