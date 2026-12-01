@@ -530,26 +530,64 @@ impl Painter {
                 None,
             ));
         }
+        let as_light = self.format.is_srgb();
         for (layer, renderer) in scene.layers.iter().zip(&mut self.text) {
-            let areas = layer.texts.iter().map(|block| TextArea {
-                buffer: block.buffer,
-                left: block.x,
-                top: block.y,
-                scale: 1.0,
-                bounds: TextBounds {
+            let mut areas = Vec::with_capacity(layer.texts.len());
+            for block in &layer.texts {
+                let within = TextBounds {
                     left: block.clip[0].floor() as i32,
                     top: block.clip[1].floor() as i32,
                     right: block.clip[2].ceil() as i32,
                     bottom: block.clip[3].ceil() as i32,
-                },
-                default_color: glyphon::Color::rgba(
-                    block.color.0,
-                    block.color.1,
-                    block.color.2,
-                    block.color.3,
-                ),
-                custom_glyphs: &[],
-            });
+                };
+                let area = |bounds: TextBounds| TextArea {
+                    buffer: block.buffer,
+                    left: block.x,
+                    top: block.y,
+                    scale: 1.0,
+                    bounds,
+                    default_color: glyphon::Color::rgba(
+                        block.color.0,
+                        block.color.1,
+                        block.color.2,
+                        block.color.3,
+                    ),
+                    custom_glyphs: &[],
+                };
+                areas.push(area(within));
+                // Letters that the target would leave thin (see [`thin`])
+                // are drawn a second time over themselves, which fills
+                // their soft edges in by about as much as the other way of
+                // mixing would have: each stretch of them by itself, so
+                // that the letters beside them are drawn once.
+                let own = [block.color.0, block.color.1, block.color.2];
+                let mut last: Option<([u8; 3], bool)> = None;
+                for run in block.buffer.layout_runs() {
+                    let glyphs = run.glyphs.iter().map(|glyph| {
+                        let ink = glyph
+                            .color_opt
+                            .map_or(own, |ink| [ink.r(), ink.g(), ink.b()]);
+                        let is_thin = match last {
+                            Some((same, is_thin)) if same == ink => is_thin,
+                            _ => thin(ink, scene.background, as_light),
+                        };
+                        last = Some((ink, is_thin));
+                        (glyph.x, glyph.w, is_thin)
+                    });
+                    let (top, bottom) = (run.line_top, run.line_top + run.line_height);
+                    for (from, to) in stretches(glyphs) {
+                        let bounds = TextBounds {
+                            left: within.left.max((block.x + from).floor() as i32),
+                            top: within.top.max((block.y + top).floor() as i32),
+                            right: within.right.min((block.x + to).ceil() as i32),
+                            bottom: within.bottom.min((block.y + bottom).ceil() as i32),
+                        };
+                        if bounds.left < bounds.right && bounds.top < bounds.bottom {
+                            areas.push(area(bounds));
+                        }
+                    }
+                }
+            }
             renderer
                 .prepare(
                     &gpu.device,
@@ -639,6 +677,60 @@ pub fn target_format(
         (true, Some(plain)) => plain,
         _ => usual,
     }
+}
+
+/// How bright a colour is, as light: from nothing to one.
+fn brightness([red, green, blue]: [u8; 3]) -> f32 {
+    let light = |v: u8| {
+        let v = v as f32 / 255.0;
+        match v <= 0.04045 {
+            true => v / 12.92,
+            false => ((v + 0.055) / 1.055).powf(2.4),
+        }
+    };
+    0.2126 * light(red) + 0.7152 * light(green) + 0.0722 * light(blue)
+}
+
+/// Whether letters of a colour come out thin in a target, which mixes
+/// their soft edges with what is behind them either as light or as colours
+/// (see [`target_format`]). Mixed as light, letters darker than what they
+/// are on are thin; mixed as colours, letters lighter than it are.
+///
+/// What they are on is the ground of the scene, unless they are much the
+/// colour of that ground themselves. Then they are on something else, or
+/// they could not be read: on a fill that stands out from the ground, as
+/// the mark of the mode does, which is lighter than a dark ground and
+/// darker than a light one.
+pub fn thin(ink: [u8; 3], ground: Rgba, as_light: bool) -> bool {
+    /// How little two colours differ in brightness, as a ratio, for one to
+    /// be much the colour of the other.
+    const ALIKE: f32 = 1.5;
+    /// The brightest a ground can be and still be a dark one.
+    const DARK: f32 = 0.2;
+    let (ink, ground) = (brightness(ink), brightness([ground.0, ground.1, ground.2]));
+    let alike = (ink.max(ground) + 0.05) / (ink.min(ground) + 0.05) < ALIKE;
+    let darker = match alike {
+        true => ground < DARK,
+        false => ink < ground,
+    };
+    darker == as_light
+}
+
+/// The stretches of a line whose letters are marked, each from where it
+/// starts to where it ends across the line. Each letter is given as where
+/// it starts, how wide it is, and whether it is marked.
+fn stretches(letters: impl IntoIterator<Item = (f32, f32, bool)>) -> Vec<(f32, f32)> {
+    let mut found: Vec<(f32, f32)> = Vec::new();
+    let mut open = false;
+    for (at, wide, marked) in letters {
+        match (marked, open, found.last_mut()) {
+            (true, true, Some(last)) => *last = (last.0.min(at), last.1.max(at + wide)),
+            (true, ..) => found.push((at, at + wide)),
+            (false, ..) => {}
+        }
+        open = marked;
+    }
+    found
 }
 
 /// The formats of the off-screen target used for screenshots: the usual
@@ -739,4 +831,56 @@ pub fn render_to_png(
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(&pixels)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_that_a_target_leaves_thin_are_told_from_those_it_does_not() {
+        let (dark, light) = (Rgba::rgb(40, 40, 40), Rgba::rgb(250, 249, 246));
+        let (pale, inky) = ([235, 219, 178], [50, 48, 47]);
+        // Mixed as light, as a dark theme is: light letters on the dark
+        // ground are full, and letters of the ground's own colour, which
+        // are on some lighter fill, are thin.
+        assert!(!thin(pale, dark, true));
+        assert!(thin(inky, dark, true));
+        assert!(thin([0, 0, 0], dark, true));
+        // What only recedes is still lighter than the ground it is on.
+        assert!(!thin([146, 131, 116], dark, true));
+        // Mixed as colours, as a light theme is: dark letters on the light
+        // ground are as they should be, and letters of the ground's own
+        // colour, on some darker fill, are thin.
+        assert!(!thin(inky, light, false));
+        assert!(thin([232, 231, 226], light, false));
+        assert!(thin([255, 255, 255], light, false));
+        // And where a theme has to be mixed the other way from its own (a
+        // target with one format only), it is all its ordinary letters
+        // that are thin, and those on a fill that are not.
+        assert!(thin(inky, light, true));
+        assert!(!thin([232, 231, 226], light, true));
+        assert!(thin(pale, dark, false));
+        assert!(!thin(inky, dark, false));
+    }
+
+    #[test]
+    fn letters_that_are_marked_are_gathered_into_stretches() {
+        assert_eq!(stretches([]), []);
+        assert_eq!(stretches([(0.0, 8.0, false), (8.0, 8.0, false)]), []);
+        // One stretch for letters that follow each other, and another
+        // after a letter that is not marked.
+        let line = [
+            (0.0, 8.0, true),
+            (8.0, 8.0, true),
+            (16.0, 8.0, false),
+            (24.0, 8.0, true),
+        ];
+        assert_eq!(stretches(line), [(0.0, 16.0), (24.0, 32.0)]);
+        // Letters that run from right to left are a stretch all the same.
+        assert_eq!(
+            stretches([(16.0, 8.0, true), (8.0, 8.0, true)]),
+            [(8.0, 24.0)]
+        );
+    }
 }
