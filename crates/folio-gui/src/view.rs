@@ -141,6 +141,8 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Terminal => "\u{f120}",
         Icon::Clock => "\u{f017}",
         Icon::Menu => "\u{f0c9}",
+        Icon::Sync => "\u{f021}",
+        Icon::Key => "\u{f084}",
     }
 }
 

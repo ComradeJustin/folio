@@ -58,8 +58,10 @@ pub enum PickerKind {
     /// or to put it back.
     Changed,
     /// The code that takes the vault to another machine, a few groups of
-    /// it to a row.
+    /// it to a row; and the way to stop syncing.
     Pairing,
+    /// The ways to sync a vault that is not synced: start, or join.
+    Sync,
 }
 
 /// What choosing an item does.
@@ -198,6 +200,23 @@ pub(crate) enum Action {
     UndoChange {
         path: String,
     },
+    /// Ask where the relay is, to start syncing the vault through it.
+    AskRelay,
+    /// Ask for the pairing code of a vault to join: in the vault that is
+    /// open, or in a folder, which is asked for next.
+    AskCode {
+        folder: bool,
+    },
+    /// Ask what this machine is to be called on the others.
+    AskDevice,
+    /// Put the vault's pairing code where it can be pasted from.
+    CopyCode,
+    /// Ask whether to stop syncing the vault on this machine.
+    StopSync,
+    /// Stop it.
+    ConfirmStopSync,
+    /// Leave it syncing, and go back to where stopping was asked for.
+    KeepSyncing,
 }
 
 /// When a row is listed.
@@ -294,6 +313,12 @@ impl Item {
             Action::SetAgentValue { .. } => Icon::Model,
             Action::ShowChange { .. } => Icon::Note,
             Action::UndoChange { .. } => Icon::Undo,
+            Action::AskRelay => Icon::Sync,
+            Action::AskCode { .. } => Icon::Link,
+            Action::AskDevice => Icon::Rename,
+            Action::CopyCode => Icon::Key,
+            Action::StopSync | Action::ConfirmStopSync => Icon::Stop,
+            Action::KeepSyncing => Icon::Back,
         }
     }
 
@@ -387,6 +412,7 @@ impl Picker {
             PickerKind::AgentValues => "Agent option",
             PickerKind::Changed => "What they changed",
             PickerKind::Pairing => "Pairing code",
+            PickerKind::Sync => "Sync",
         }
     }
 
@@ -415,6 +441,13 @@ impl Picker {
             | Action::BrowseVault
             | Action::AcceptWord(_)
             | Action::Back => false,
+            // (Nor the rows of a code, which is one thing; nor what is done
+            // about syncing.)
+            Action::AskRelay
+            | Action::AskCode { .. }
+            | Action::AskDevice
+            | Action::CopyCode
+            | Action::StopSync => false,
             // (The way back up out of a folder; a label yet to be made.)
             Action::Browse(_) => item.label != "..",
             Action::ToggleLabel(_) => item.checked.is_some(),

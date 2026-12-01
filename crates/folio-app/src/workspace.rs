@@ -14,6 +14,7 @@ use folio_core::{
     links::{Resolver, default_path},
     structure::{Heading, front_matter_value, headings},
 };
+use folio_daemon::pair::{self, Refused};
 use folio_editor::{
     Aside, Clipboard, Editor, Focus, Key, KeyPress, Keymap, LabelChange, Mode, Request, Scroll,
     parse_keys,
@@ -110,7 +111,9 @@ impl InputBox {
     /// guessed. (That Enter is yes and Esc is no is true of every line.)
     pub fn hint(&self) -> &'static str {
         match self.purpose {
-            Purpose::Vault { .. } => "Tab completes",
+            Purpose::Vault { .. } | Purpose::JoinFolder { .. } => "Tab completes",
+            // (How an address is written.)
+            Purpose::Relay => "host:port",
             _ => "",
         }
     }
@@ -141,6 +144,41 @@ enum Purpose {
     RenameLabel {
         label: String,
     },
+    /// Say where the relay is, to start syncing the vault through it.
+    Relay,
+    /// Give the pairing code of a vault to join: in the vault that is open,
+    /// or in a folder, which is asked for next.
+    Code {
+        folder: bool,
+    },
+    /// Say which folder to join a vault in. The code that was given is kept
+    /// here meanwhile, and nowhere else.
+    JoinFolder {
+        code: String,
+    },
+    /// Say what this machine is to be called on the others.
+    Device,
+}
+
+/// What a vault that was started or joined is waited for to do, off to one
+/// side: to be sent to its relay, or fetched from it.
+enum Wait {
+    Started(folio_sync::Config),
+    Joined {
+        /// Whether the vault is one to go to when it has been fetched: a
+        /// folder that was joined, not the vault that was open.
+        open: bool,
+    },
+}
+
+/// How something asked of syncing went, once the relay was waited for.
+struct Paired {
+    /// The vault it was asked of.
+    root: PathBuf,
+    /// How it went, as it is said; or why it could not be done.
+    said: Result<String, String>,
+    /// Whether it is a folder that was joined: a vault to go to, if it was.
+    open: bool,
 }
 
 /// One open note.
@@ -575,6 +613,15 @@ pub struct Workspace {
     /// lost and once when it is back.
     sync: SyncStatus,
     relay_lost: bool,
+    /// What was asked of syncing and is waiting on the relay, off to one
+    /// side: how each went, on its way back; and how many of them were
+    /// asked of this vault and have yet to come back.
+    paired: (Sender<Paired>, Receiver<Paired>),
+    pairing: usize,
+    /// What this machine is to be called on the others by a vault that is
+    /// started or joined from here, if that has been said: otherwise it is
+    /// what the machine calls itself.
+    device: Option<String>,
 }
 
 /// A PDF to be made of a Typst note. It is asked for here and made by the
@@ -684,6 +731,9 @@ impl Workspace {
             output_held: false,
             sync: SyncStatus::off(),
             relay_lost: false,
+            paired: channel(),
+            pairing: 0,
+            device: None,
         };
         // How the vault stands with its relay now, and word of it when
         // that changes.
@@ -1294,10 +1344,14 @@ impl Workspace {
             return self.open_labels(None);
         }
         let of_settings = |kind: PickerKind| {
-            use PickerKind::{Agents, DefaultPreset, Fonts, Pairing, Themes, Vaults};
+            use PickerKind::{
+                Agents, Confirm, DefaultPreset, Fonts, Pairing, Sync, Themes, Vaults,
+            };
+            // (The one question that is asked from there is whether to stop
+            // syncing.)
             matches!(
                 kind,
-                Themes | Fonts | Agents | DefaultPreset | Vaults | Pairing
+                Themes | Fonts | Agents | DefaultPreset | Vaults | Pairing | Sync | Confirm
             )
         };
         let back = self.from_settings
@@ -1311,9 +1365,15 @@ impl Workspace {
                 PickerKind::Labels => self.labelling.is_some(),
                 _ => false,
             },
-            Overlay::Input(input) => {
-                !matches!(input.purpose, Purpose::Capture | Purpose::Vault { .. })
-            }
+            Overlay::Input(input) => !matches!(
+                input.purpose,
+                Purpose::Capture
+                    | Purpose::Vault { .. }
+                    | Purpose::Relay
+                    | Purpose::Code { .. }
+                    | Purpose::JoinFolder { .. }
+                    | Purpose::Device
+            ),
             _ => false,
         };
         let to_page = self.from_page && of_page;
@@ -3383,6 +3443,7 @@ impl Workspace {
         }
         self.stay_connected();
         self.pump_sync();
+        self.pump_pairing();
         self.pump_agent();
         self.pump_terminal();
         for tab in &mut self.tabs {
@@ -3492,7 +3553,11 @@ impl Workspace {
         match (self.sync.state, self.relay_lost) {
             (SyncState::Unreached, false) => {
                 self.relay_lost = true;
-                self.message("Sync: relay not reached");
+                // (A vault that was just started or joined says for itself
+                // how that went, when it has been waited for.)
+                if self.pairing == 0 {
+                    self.message("Sync: relay not reached");
+                }
             }
             (SyncState::Connected, true) => {
                 self.relay_lost = false;
@@ -3502,6 +3567,42 @@ impl Workspace {
             _ => {}
         }
         self.remake_settings();
+    }
+
+    /// Take in how what was asked of syncing went, now that the relay has
+    /// been waited for: it is said on the status line, in the words `folio
+    /// sync` has for it. A folder that was joined is a vault to go to.
+    fn pump_pairing(&mut self) {
+        while let Ok(done) = self.paired.1.try_recv() {
+            let here = vaults::same(&done.root, self.session.root());
+            if here {
+                // How the vault stands is as fresh as this: what is heard
+                // of it later is not news.
+                self.pairing = self.pairing.saturating_sub(1);
+                self.sync = self.session.sync_status();
+                self.relay_lost = self.sync.state == SyncState::Unreached;
+                self.remake_settings();
+            }
+            let stopped = here && self.sync.state == SyncState::Off;
+            let said = match (done.said, done.open, here) {
+                (Ok(said), true, false) => {
+                    self.switch_vault(&done.root);
+                    // (If it could not be opened, that is what was said.)
+                    if !vaults::same(&done.root, self.session.root()) {
+                        continue;
+                    }
+                    said
+                }
+                // What was asked of a vault that has been left since is
+                // that vault's affair; and one that was stopped again
+                // before its relay answered has no more to say.
+                (_, false, false) => continue,
+                (Ok(_), _, _) if stopped => continue,
+                (Ok(said), _, _) => said,
+                (Err(why), _, _) => sentence(&why),
+            };
+            self.message(said);
+        }
     }
 
     pub fn shutdown(mut self) {
@@ -3588,6 +3689,11 @@ impl Workspace {
         next.fonts = std::mem::take(&mut self.fonts);
         next.fullscreen = self.fullscreen;
         next.registry = self.registry.take();
+        // (A folder that is still being joined is heard of wherever the
+        // window has gone meanwhile; and this machine is called the same
+        // from every vault.)
+        next.paired = std::mem::replace(&mut self.paired, channel());
+        next.device = self.device.take();
         next.remember_vault();
         next.vault_changed = true;
         let name = vaults::name(next.session.root());
@@ -3675,6 +3781,12 @@ impl Workspace {
             "New vault\u{2026}",
             "",
             Action::AskVault { new: true },
+        ));
+        // (A vault that is on another machine, to have here too.)
+        items.push(Item::new(
+            "Join by pairing code\u{2026}",
+            "",
+            Action::AskCode { folder: true },
         ));
         items
     }
@@ -3903,6 +4015,11 @@ impl Workspace {
                 None => self.message("No agent running"),
             },
             Command::Vaults => self.open_picker(PickerKind::Vaults),
+            Command::SyncStart => self.ask_relay(),
+            Command::SyncJoin => self.ask_code(false),
+            Command::SyncJoinFolder => self.ask_code(true),
+            Command::SyncCode => self.open_picker(self.sync_list()),
+            Command::SyncStop => self.ask_stop_sync(),
             Command::ToggleSmoothScroll => {
                 self.settings.smooth_scroll = !self.settings.smooth_scroll;
                 self.save_settings();
@@ -4687,11 +4804,29 @@ impl Workspace {
                         let now = if to.is_empty() { label } else { to };
                         self.open_labels(Some(&now));
                     }
+                    Purpose::Relay => self.start_sync(input),
+                    Purpose::Code { .. } => self.take_code(input),
+                    Purpose::JoinFolder { .. } => self.take_join_folder(input),
+                    Purpose::Device => {
+                        // (No name is the machine's own.)
+                        let named = folio_sync::config::device_name(&input.text);
+                        self.device = Some(named).filter(|name| !name.is_empty());
+                        self.open_picker(PickerKind::Sync);
+                        if let Overlay::Picker(picker) = &mut self.overlay {
+                            let row = |item: &Item| item.action == Action::AskDevice;
+                            picker.selected = picker.items.iter().position(row).unwrap_or(0);
+                        }
+                    }
                 }
             }
             // A folder's path is carried on as far as the folders there are
             // allow.
-            (Key::Tab, _) if matches!(input.purpose, Purpose::Vault { .. }) => {
+            (Key::Tab, _)
+                if matches!(
+                    input.purpose,
+                    Purpose::Vault { .. } | Purpose::JoinFolder { .. }
+                ) =>
+            {
                 if let Some(more) = vaults::complete(&input.text) {
                     input.text = more;
                     input.back = 0;
@@ -4719,6 +4854,7 @@ impl Workspace {
             PickerKind::Problems => self.problem_items(),
             PickerKind::Vaults => self.vault_items(),
             PickerKind::Pairing => self.pairing_items(),
+            PickerKind::Sync => self.sync_items(),
             // (The values of one are listed by what chooses it.)
             PickerKind::AgentValues => Vec::new(),
             PickerKind::AgentSettings => {
@@ -5208,13 +5344,6 @@ impl Workspace {
     /// Do what choosing something in a list does. `picker` is the list it
     /// was chosen in, which some choices put back up.
     fn act(&mut self, action: Action, mut picker: Picker) -> Flow {
-        // Any row of the pairing code is the code: choosing one copies all
-        // of it, and goes back to the settings it was asked for from.
-        if picker.kind == PickerKind::Pairing {
-            self.copy_pairing_code();
-            self.open_settings();
-            return Flow::Continue;
-        }
         // How the page of notes was, to come back to it as it was. (Going
         // to another folder is not coming back.)
         if picker.kind == PickerKind::Manage {
@@ -5517,6 +5646,33 @@ impl Workspace {
                 }
                 Err(e) => self.message(format!("Could not bring it back: {e:#}")),
             },
+            Action::AskRelay => self.ask_relay(),
+            Action::AskCode { folder } => self.ask_code(folder),
+            Action::AskDevice => {
+                self.overlay = Overlay::Input(InputBox {
+                    title: "This machine".to_owned(),
+                    text: pair::device(self.device.as_deref()),
+                    back: 0,
+                    purpose: Purpose::Device,
+                });
+            }
+            // Any row of the pairing code is the code: choosing one copies
+            // all of it, and goes back to the settings if it was asked for
+            // from there.
+            Action::CopyCode => {
+                let back = self.from_settings;
+                self.copy_pairing_code();
+                if back {
+                    self.open_settings();
+                }
+            }
+            Action::StopSync => self.ask_stop_sync(),
+            Action::ConfirmStopSync => self.stop_sync(),
+            Action::KeepSyncing => {
+                if self.from_settings {
+                    self.open_settings();
+                }
+            }
         }
         Flow::Continue
     }
@@ -6399,14 +6555,11 @@ impl Workspace {
             (What::Agent, _) => return self.list_for_setting(PickerKind::Agents),
             (What::Vault, Change::Press) => return self.list_for_setting(PickerKind::Vaults),
             (What::Vault, _) => {}
-            // How it stands is as fresh as the asking; and a vault that is
-            // synced has a code to show.
+            // How it stands is as fresh as the asking. A vault that is
+            // synced has a code to show; one that is not has ways to be.
             (What::Sync, Change::Press) => {
                 self.sync = self.session.sync_status();
-                match self.session.pairing_code() {
-                    Some(_) => return self.list_for_setting(PickerKind::Pairing),
-                    None => self.message("Sync is started with: folio sync start"),
-                }
+                return self.list_for_setting(self.sync_list());
             }
             (What::Sync, _) => {}
             (What::Kernels, change) => {
@@ -6461,15 +6614,51 @@ impl Workspace {
         flow
     }
 
+    // ---- other machines ------------------------------------------------------
+    //
+    // What `folio sync start`, `join` and `stop` do, done from here by what
+    // the command line calls ([`pair`]). Writing a vault's settings is done
+    // at once. Waiting for the relay is not: a thread off to one side does
+    // that, and says how it went when it has ([`Workspace::pump_pairing`]).
+    // Meanwhile the vault's daemon says how the vault stands, as it does
+    // of any synced vault, and the row of the settings shows it.
+
+    /// Which list there is for syncing: the pairing code, of a vault that
+    /// is synced; and of one that is not, the ways to sync it.
+    fn sync_list(&self) -> PickerKind {
+        match self.session.pairing_code() {
+            Some(_) => PickerKind::Pairing,
+            None => PickerKind::Sync,
+        }
+    }
+
+    /// The ways to sync a vault that is not synced, and what this machine
+    /// would be called on the others.
+    fn sync_items(&self) -> Vec<Item> {
+        let device = pair::device(self.device.as_deref());
+        vec![
+            Item::new("Start\u{2026}", "", Action::AskRelay),
+            Item::new("Join\u{2026}", "", Action::AskCode { folder: false }),
+            Item::new("This machine", device, Action::AskDevice),
+        ]
+    }
+
     /// The code that takes the vault to another machine, as rows of a
     /// list: four of its groups to a row, so that it can be read across
-    /// and typed.
+    /// and typed. Under it, the way to stop syncing.
     fn pairing_items(&self) -> Vec<Item> {
         let code = self.session.pairing_code().unwrap_or_default();
         let groups: Vec<&str> = code.split('-').filter(|group| !group.is_empty()).collect();
         let rows = groups.chunks(4);
-        rows.map(|row| Item::new(row.join("-"), "", Action::Back))
-            .collect()
+        let mut items: Vec<Item> = rows
+            .map(|row| Item::new(row.join("-"), "", Action::CopyCode))
+            .collect();
+        items.push(Item::new(
+            "Stop syncing",
+            "on this machine",
+            Action::StopSync,
+        ));
+        items
     }
 
     /// Put the pairing code where it can be pasted from, if this window
@@ -6484,6 +6673,239 @@ impl Workspace {
             clipboard.set(&code);
             self.message("Pairing code copied");
         }
+    }
+
+    /// Whether the vault is synced already. If it is, that is said, and
+    /// its pairing code is shown: where what can be done about it is.
+    fn synced_already(&mut self) -> bool {
+        let Ok(Some(config)) = folio_sync::Config::load(self.session.root()) else {
+            return false;
+        };
+        self.open_picker(PickerKind::Pairing);
+        self.message(format!("This vault already syncs through {}", config.relay));
+        true
+    }
+
+    /// Ask where the relay is, to start syncing the vault through it.
+    fn ask_relay(&mut self) {
+        if self.synced_already() {
+            return;
+        }
+        self.overlay = Overlay::Input(InputBox {
+            title: "Relay".to_owned(),
+            text: String::new(),
+            back: 0,
+            purpose: Purpose::Relay,
+        });
+    }
+
+    /// Ask for the pairing code of a vault to join: in the vault that is
+    /// open, or in a folder, which is asked for once the code is given.
+    fn ask_code(&mut self, folder: bool) {
+        // (A vault is one vault: this one cannot be made another as well.)
+        if !folder && self.synced_already() {
+            return;
+        }
+        self.overlay = Overlay::Input(InputBox {
+            title: "Pairing code".to_owned(),
+            text: String::new(),
+            back: 0,
+            purpose: Purpose::Code { folder },
+        });
+    }
+
+    /// Start syncing the vault through the relay whose address was typed,
+    /// as `folio sync start` does: its key is made and its settings
+    /// written, and its pairing code is shown, to be copied. Sending the
+    /// vault is waited for off to one side.
+    fn start_sync(&mut self, input: InputBox) {
+        let root = self.session.root().to_path_buf();
+        let config = match pair::start(&root, input.text.trim(), self.device.as_deref()) {
+            Ok(config) => config,
+            Err(e) => {
+                let why = match e.downcast_ref::<Refused>() {
+                    // (What was typed is not said back: it may be the
+                    // pairing code, put in the wrong line.)
+                    Some(Refused::Address(_)) => {
+                        "That is not a relay's address: it is written host:port".to_owned()
+                    }
+                    _ => sentence(&format!("{e:#}")),
+                };
+                // The line stays, to be put right.
+                self.overlay = Overlay::Input(input);
+                return self.message(why);
+            }
+        };
+        self.syncing_as(&config);
+        self.pair_aside(root, Wait::Started(config));
+        self.open_picker(PickerKind::Pairing);
+    }
+
+    /// A pairing code was typed, or pasted. One that was mistyped is
+    /// refused here, in the words `folio sync join` has for it, before
+    /// anything is asked or made.
+    fn take_code(&mut self, input: InputBox) {
+        if let Err(e) = folio_sync::code::decode(&input.text) {
+            let why = sentence(&e.to_string());
+            // The line stays, to be put right.
+            self.overlay = Overlay::Input(input);
+            return self.message(why);
+        }
+        match input.purpose {
+            Purpose::Code { folder: true } => {
+                // Starting from the user's own folder, as a vault's folder
+                // is asked for anywhere.
+                let stroke = std::path::MAIN_SEPARATOR;
+                let from = vaults::home()
+                    .map_or(String::new(), |home| format!("{}{stroke}", home.display()));
+                self.overlay = Overlay::Input(InputBox {
+                    title: "Join: its folder".to_owned(),
+                    text: from,
+                    back: 0,
+                    purpose: Purpose::JoinFolder { code: input.text },
+                });
+            }
+            _ => {
+                let root = self.session.root().to_path_buf();
+                self.join_sync(&input.text, &root);
+            }
+        }
+    }
+
+    /// The folder to join a vault in was typed: one that is there, or a
+    /// new one to be made.
+    fn take_join_folder(&mut self, input: InputBox) {
+        let refused = match vaults::typed(&input.text) {
+            None => Some("A vault needs a folder".to_owned()),
+            Some(root) if !vaults::could_hold_notes(&root, vaults::home().as_deref()) => {
+                Some(format!(
+                    "{} is not a folder of notes: name one in it",
+                    root.display()
+                ))
+            }
+            Some(_) => None,
+        };
+        if let Some(why) = refused {
+            // The line stays, and the code with it.
+            self.overlay = Overlay::Input(input);
+            return self.message(why);
+        }
+        let (Purpose::JoinFolder { code }, Some(root)) =
+            (input.purpose, vaults::typed(&input.text))
+        else {
+            return;
+        };
+        self.join_sync(&code, &root);
+    }
+
+    /// Join the vault a pairing code is of, in a folder, as `folio sync
+    /// join` does. In the vault that is open, what it has is merged with
+    /// what the others have. Another folder is made a vault if it is not
+    /// one, and is gone to when it has been fetched. Fetching is waited for
+    /// off to one side.
+    fn join_sync(&mut self, code: &str, root: &Path) {
+        let here = vaults::same(root, self.session.root());
+        let (root, config) = match pair::join(code, root, self.device.as_deref()) {
+            Ok(joined) => joined,
+            Err(e) => return self.message(sentence(&format!("{e:#}"))),
+        };
+        match here {
+            true => {
+                self.syncing_as(&config);
+                if self.from_settings {
+                    self.open_settings();
+                }
+            }
+            // (Another folder was asked for from the list of vaults, which
+            // is not gone back to.)
+            false => self.from_settings = false,
+        }
+        self.message(format!("Joining {}\u{2026}", vaults::name(&root)));
+        self.pair_aside(root, Wait::Joined { open: !here });
+    }
+
+    /// The vault has settings to sync by, which its daemon is about to be
+    /// told of: it is as good as connecting, and is said to be.
+    fn syncing_as(&mut self, config: &folio_sync::Config) {
+        self.sync = SyncStatus {
+            state: SyncState::Connecting,
+            relay: config.relay.clone(),
+            device: config.device.clone(),
+            ..SyncStatus::off()
+        };
+        self.relay_lost = false;
+        self.remake_settings();
+    }
+
+    /// Wait for the relay off to one side, for a vault that was started or
+    /// joined: the window goes on working meanwhile, however long the
+    /// network takes. How it went comes back to be said.
+    fn pair_aside(&mut self, root: PathBuf, wait: Wait) {
+        if vaults::same(&root, self.session.root()) {
+            self.pairing += 1;
+        }
+        let (results, waker) = (self.paired.0.clone(), self.options.waker.clone());
+        let who = self.options.actor.clone();
+        std::thread::spawn(move || {
+            let open = matches!(wait, Wait::Joined { open: true });
+            let went = (|| -> anyhow::Result<String> {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    match &wait {
+                        Wait::Started(config) => {
+                            pair::started(&root, config, &who, &mut |_| {}).await
+                        }
+                        Wait::Joined { .. } => pair::joined(&root, &who, &mut |_| {}).await,
+                    }
+                })
+            })();
+            let said = went.map_err(|e| format!("{e:#}"));
+            if results.send(Paired { root, said, open }).is_ok() {
+                waker();
+            }
+        });
+    }
+
+    /// Ask whether to stop syncing the vault on this machine.
+    fn ask_stop_sync(&mut self) {
+        // (Of a vault that is not synced there is nothing to ask.)
+        if self.session.pairing_code().is_none() {
+            return self.stop_sync();
+        }
+        let ask = vec![
+            Item::new(
+                "Stop syncing on this machine",
+                "the notes stay",
+                Action::ConfirmStopSync,
+            ),
+            Item::new("Keep syncing", "", Action::KeepSyncing),
+        ];
+        let mut confirm = Picker::new(PickerKind::Confirm, ask);
+        // The harmless answer is the one a stray Enter gives.
+        confirm.selected = 1;
+        self.overlay = Overlay::Picker(confirm);
+    }
+
+    /// Stop syncing the vault on this machine, as `folio sync stop` does:
+    /// the relay and the key are forgotten here, and the notes stay.
+    /// (Nothing in it waits on the relay: the settings are a file, and the
+    /// vault's daemon is on this machine.)
+    fn stop_sync(&mut self) {
+        let root = self.session.root().to_path_buf();
+        let who = self.options.actor.clone();
+        let went = self.session.runtime().block_on(pair::stop(&root, &who));
+        self.sync = self.session.sync_status();
+        let back = self.from_settings;
+        if back {
+            self.open_settings();
+        }
+        self.message(match went {
+            Ok(said) => said.to_owned(),
+            Err(e) => sentence(&format!("{e:#}")),
+        });
     }
 
     /// Put up a list of what a setting could be, with the page to come
@@ -6981,10 +7403,15 @@ fn tab_labels(paths: &[&str]) -> Vec<String> {
 
 /// How a vault stands with its relay, as a row of the settings says it.
 fn sync_said(status: &SyncStatus) -> String {
-    let said = status.said();
+    sentence(&status.said())
+}
+
+/// Something said as the command line says it, as it is said here: with a
+/// capital to begin with.
+fn sentence(said: &str) -> String {
     let mut letters = said.chars();
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
-        None => said,
+        None => String::new(),
     }
 }
