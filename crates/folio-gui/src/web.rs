@@ -438,11 +438,13 @@ fn style(look: &Look) -> String {
 /// where links go; gives the keys back at Ctrl-\ and then Ctrl-N, and at
 /// once if the page was not asked to have them (a click in it would
 /// otherwise leave them there); and passes the wheel on where the page has
-/// nowhere to scroll. `STYLE` stands for the rules of style.
+/// nowhere to scroll. Until it has been told how it stands, which it is
+/// each time it is loaded, it does not know whether it was asked, and
+/// gives nothing back. `STYLE` stands for the rules of style.
 const SCRIPT: &str = r#"(function () {
   if (window.top !== window) return;
   var asked = false, fits = true, cut = 0, last = -1;
-  var armed = false, held = false, dressed = false;
+  var armed = false, held = false, dressed = false, told = false;
   function post(text) {
     try { window.ipc.postMessage(text); } catch (e) {}
   }
@@ -470,7 +472,7 @@ const SCRIPT: &str = r#"(function () {
     if (now > 0 && now !== last) { last = now; post('height:' + now); }
   }
   function back() {
-    if (!asked && !held && document.hasFocus()) post('keys');
+    if (told && !asked && !held && document.hasFocus()) post('keys');
   }
   function scrolls(element, down) {
     var how = getComputedStyle(element).overflowY;
@@ -482,6 +484,7 @@ const SCRIPT: &str = r#"(function () {
   Object.defineProperty(window, '__folio', { value: function (a, f, c, again) {
     asked = !!a;
     fits = !!f;
+    told = true;
     if (!asked) armed = false;
     dress();
     c = +c || 0;
