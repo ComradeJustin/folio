@@ -3,7 +3,6 @@
 
 use std::{
     io::Write,
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,8 +12,8 @@ use std::{
 };
 
 use crossterm::event::{Event as Input, MouseButton, MouseEvent, MouseEventKind};
-use folio_app::{Flow, Overlay, Workspace, attach};
-use folio_editor::{Clipboard, parse_keys};
+use folio_app::{Flow, Overlay, Workspace};
+use folio_editor::parse_keys;
 use folio_typst::Renderer;
 
 use crate::{
@@ -84,40 +83,6 @@ pub struct Options {
     pub depth: Option<Depth>,
     /// How many pixels a cell is, if that was said.
     pub cell: Option<(usize, usize)>,
-}
-
-/// The system clipboard, for the editor of a note to yank to and paste
-/// from. A picture on it is pasted as a link to a copy saved in the vault.
-/// (Where there is no clipboard to be had, as on a machine reached over a
-/// network, the editor keeps what is yanked to itself.)
-pub fn system_clipboard(root: &Path, note: &str) -> Option<Box<dyn Clipboard>> {
-    struct System {
-        clipboard: arboard::Clipboard,
-        root: PathBuf,
-        note: String,
-    }
-    impl Clipboard for System {
-        fn get(&mut self) -> Option<String> {
-            if let Ok(text) = self.clipboard.get_text()
-                && !text.is_empty()
-            {
-                return Some(text);
-            }
-            let image = self.clipboard.get_image().ok()?;
-            let (width, height) = (image.width as u32, image.height as u32);
-            let saved = attach::save_pixels(&self.root, width, height, &image.bytes).ok()?;
-            Some(attach::image_link(&self.note, &saved, ""))
-        }
-        fn set(&mut self, text: &str) {
-            let _ = self.clipboard.set_text(text.to_owned());
-        }
-    }
-    let clipboard = arboard::Clipboard::new().ok()?;
-    Some(Box::new(System {
-        clipboard,
-        root: root.to_path_buf(),
-        note: note.to_owned(),
-    }))
 }
 
 /// A click on the note's text: when it was, where in the text and where on

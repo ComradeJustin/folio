@@ -17,7 +17,7 @@ folio-editor = { path = "crates/folio-editor" }
 folio-typst = { path = "crates/folio-typst" }
 
 anyhow = "1"
-arboard = { version = "3", default-features = false, features = ["image-data"] }
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }

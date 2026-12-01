@@ -200,7 +200,7 @@ fn run() -> anyhow::Result<()> {
         actor: args.actor.clone(),
         keymap,
         waker: wakes.waker(),
-        clipboard: Some(Arc::new(run::system_clipboard)),
+        clipboard: Some(Arc::new(folio_app::clipboard::for_note)),
         own: vaults::config_dir(),
         trust: Trust::Asked(Record::user()),
     };

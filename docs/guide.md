@@ -79,7 +79,7 @@ Where it differs from Neovim on purpose:
 
 - Space opens the quick-action menu instead of moving right.
 - Enter on a link follows it.
-- Yanks and deletes go to the system clipboard, and `p` pastes from it.
+- Yanks and deletes go to the system clipboard. Use Ctrl-V to paste, or `p` in Normal mode. Pasting a copied image or image file saves it in the vault and inserts a Markdown image link.
 - `p` over a selection keeps the register, as Neovim's `P` does: what was
   pasted can be pasted again.
 - Marks and the last selection (`gv`, `'<`, `'>`) stay on the text they were
@@ -108,7 +108,7 @@ Where it differs from Neovim on purpose:
   in it is selected no longer, also where both panes show the one note
   (Neovim carries a selection across two windows of one buffer).
 
-Not there yet: block selection (Ctrl-V), macros, `gj`/`gk` on wrapped lines
+Not there yet: block selection, macros, `gj`/`gk` on wrapped lines
 (they move by whole lines), and confirming each substitution (`:s/a/b/c`
 is refused rather than done unasked). Of windows: more than two, one above
 another, resizing them and moving them about (`Ctrl-W x`, `r`, `H`, `<`,

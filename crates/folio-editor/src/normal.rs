@@ -366,7 +366,11 @@ impl Editor {
             Key::Char('i') => Some(Request::Forward),
             Key::Char('p') => Some(Request::FindNote),
             Key::Char('v') => {
-                self.message = Some("Block selection is not supported yet".into());
+                self.register_name = Some('+');
+                let (text, linewise) = self.paste_source();
+                if !text.is_empty() {
+                    self.paste_contents(text, linewise, false, 1);
+                }
                 None
             }
             // The key that follows says what is wanted of the window. (A
@@ -613,7 +617,7 @@ impl Editor {
                 'V' => self.mode = Mode::VisualLine,
                 'o' | 'O' => std::mem::swap(&mut self.cursor, &mut self.visual_start),
                 'J' => self.join_selection(true),
-                'p' | 'P' => self.paste_over_selection(count),
+                'p' | 'P' => self.paste(false, count),
                 ':' => {
                     self.leave_visual();
                     self.open_prompt(':');
@@ -1984,7 +1988,7 @@ impl Editor {
             Some('+' | '*') => self
                 .clipboard
                 .as_mut()
-                .and_then(|c| c.get())
+                .and_then(|c| c.get_for_note())
                 .map(from_clipboard)
                 .unwrap_or_default(),
             Some(name) if name != '"' => {
@@ -1995,7 +1999,7 @@ impl Editor {
                     .unwrap_or_default();
                 (register.text, register.linewise)
             }
-            _ => match self.clipboard.as_mut().and_then(|c| c.get()) {
+            _ => match self.clipboard.as_mut().and_then(|c| c.get_for_note()) {
                 Some(text) if text != unnamed.text && !text.is_empty() => from_clipboard(text),
                 _ => (unnamed.text, unnamed.linewise),
             },
@@ -2004,6 +2008,13 @@ impl Editor {
 
     fn paste(&mut self, before: bool, count: usize) {
         let (text, linewise) = self.paste_source();
+        self.paste_contents(text, linewise, before, count);
+    }
+
+    fn paste_contents(&mut self, text: String, linewise: bool, before: bool, count: usize) {
+        if self.is_visual() {
+            return self.paste_over_selection(text, linewise, count);
+        }
         if text.is_empty() {
             return;
         }
@@ -2052,8 +2063,7 @@ impl Editor {
     /// register of characters put over whole lines becomes a line of its
     /// own, and a register of lines put over part of a line splits the line
     /// and goes between the halves.
-    fn paste_over_selection(&mut self, count: usize) {
-        let (mut text, linewise) = self.paste_source();
+    fn paste_over_selection(&mut self, mut text: String, linewise: bool, count: usize) {
         let (lo, hi) = (
             self.cursor.min(self.visual_start),
             self.cursor.max(self.visual_start),
