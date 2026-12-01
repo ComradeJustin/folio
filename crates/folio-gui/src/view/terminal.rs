@@ -579,6 +579,7 @@ mod tests {
             problem: None,
             outputs: &[],
             outputs_version: 0,
+            in_output: false,
             font: "",
             font_size: 15.0,
             connected: true,

@@ -29,7 +29,10 @@ use glyphon::{
     cosmic_text::{Hinting, LineEnding},
 };
 
-use crate::scene::{Image, Layer, Quad, Rgba, Scene, TextBlock};
+use crate::{
+    scene::{Image, Layer, Quad, Rgba, Scene, TextBlock},
+    web,
+};
 
 mod terminal;
 
@@ -706,6 +709,8 @@ struct BodyKey {
     pictures: u64,
     /// Which showing of what code printed this was built with.
     outputs: u64,
+    /// And which sayings of how tall its pages are.
+    pages: u64,
 }
 
 /// Room made in the text, under a piece that is being edited, for the
@@ -778,6 +783,11 @@ struct Pane {
     /// The rows of the body that are not lines of the note, in order: the
     /// room, and what code printed that is shown without being in the note.
     extras: Vec<usize>,
+    /// Those of them that are the rooms of pages of output: the row, the
+    /// page (its path in the vault), and which run made it.
+    pages: Vec<(usize, String, u64)>,
+    /// Which pane this is: the left one or the only one, or the right one.
+    side: usize,
     /// The last picture shown of a piece being edited, and which piece (the
     /// note, its first line, and where in the line it starts): shown until
     /// the picture of what it has become is made.
@@ -808,6 +818,8 @@ impl Pane {
             folder: String::new(),
             room: None,
             extras: Vec::new(),
+            pages: Vec::new(),
+            side: 0,
             last_preview: None,
             body_left: 0.0,
             text_width: 0.0,
@@ -952,6 +964,14 @@ pub struct Ui {
     agent_said: Option<Said>,
     /// The terminal's pane: where it is, and its grid laid out.
     terminal: terminal::Pane,
+    /// Pages of output shown in the note: how tall each has said it is, in
+    /// its own pixels, by the page and the pane it is in; a number that
+    /// changes when any of that does; what the last layout has to say of
+    /// them to what shows them; and whether one of them has the keys.
+    page_heights: HashMap<(String, usize), f32>,
+    pages_version: u64,
+    pages: web::Frame,
+    in_output: bool,
     /// What floats over the note: the picture of the piece being edited, and
     /// what the preview has to say. Rectangles, pictures, text.
     float_quads: Vec<Quad>,
@@ -1057,6 +1077,10 @@ impl Ui {
             agent_text: Vec::new(),
             agent_said: None,
             terminal: terminal::Pane::default(),
+            page_heights: HashMap::new(),
+            pages_version: 0,
+            pages: web::Frame::default(),
+            in_output: false,
             float_quads: Vec::new(),
             float_images: Vec::new(),
             float_text: Vec::new(),
@@ -1143,6 +1167,7 @@ impl Ui {
         self.renderer = renderer;
         self.pane.forget();
         self.other = None;
+        self.page_heights.clear();
         self.counted = None;
         self.preview_pages.clear();
         self.preview_path.clear();
@@ -1335,7 +1360,8 @@ impl Ui {
 
     /// Whether a point across the window is over the side panel.
     pub fn over_side(&self, x: f32) -> bool {
-        x < self.side_width
+        // (A pointer that has left the window is over nothing in it.)
+        (0.0..self.side_width).contains(&x)
     }
 
     /// Scroll the side panel by lines of text.
@@ -1592,13 +1618,32 @@ impl Ui {
         self.float_text.clear();
         self.gliding = false;
         self.typing_at = None;
+        // What there is to say of pages of output is said afresh too: the
+        // notes in the panes, and every page in them, in view or not.
+        self.in_output = view.in_output;
+        self.pages = web::Frame {
+            covered: !matches!(view.overlay, Overlay::None),
+            scale: self.scale,
+            ..web::Frame::default()
+        };
+        let shown = [
+            Some((view.path, view.outputs)),
+            (view.other.as_ref()).map(|other| (other.path, other.outputs)),
+        ];
+        for (note, outputs) in shown.into_iter().flatten() {
+            self.pages.notes.push(note.to_owned());
+            let pages = outputs.iter().filter_map(|output| output.page.as_ref());
+            (self.pages.pages).extend(pages.map(|(page, _)| (note.to_owned(), page.clone())));
+        }
         let shared = Shared {
             rendered: view.rendered,
             smooth: view.smooth,
             spelling: view.spelling,
             completion: view.completion,
             covered: !matches!(view.overlay, Overlay::None),
-            elsewhere: view.agent.is_some_and(|talk| talk.focused) || self.terminal.has_keys,
+            elsewhere: view.agent.is_some_and(|talk| talk.focused)
+                || self.terminal.has_keys
+                || view.in_output,
             moment: self.frame_time(),
             below,
         };
@@ -1645,6 +1690,7 @@ impl Ui {
                     outputs: (other.outputs, other.outputs_version),
                     keys: false,
                     typing: None,
+                    side: usize::from(!other.left),
                 };
                 match &mut other.note {
                     Beside::Note(editor) => {
@@ -1695,6 +1741,8 @@ impl Ui {
             outputs: (view.outputs, view.outputs_version),
             keys: true,
             typing: None,
+            // (To the right of the other pane, if that is to its left.)
+            side: usize::from(keys_right == Some(true)),
         };
         self.lay_pane(fonts, view.editor, view.scroll_top, showing, shared);
 
@@ -1740,6 +1788,11 @@ impl Ui {
             Overlay::Settings(page) => self.layout_settings(fonts, page, pad, status_height),
         }
         self.layout_preedit(fonts);
+        // What floats over the note, which a page of output cannot be
+        // under: suggestions, and what is being composed.
+        let floats = self.float_quads.iter().chain(&self.ime_quads);
+        (self.pages.floats)
+            .extend(floats.map(|quad| [quad.x, quad.y, quad.x + quad.w, quad.y + quad.h]));
     }
 
     /// Lay a note out in the pane whose turn it is, which is `self.pane`
@@ -1758,6 +1811,7 @@ impl Ui {
         let pad = (28.0 * self.scale).round();
         let line_px = self.line_px();
         let typst_note = showing.path.ends_with(".typ");
+        self.pane.side = showing.side;
         self.pane.math = if showing.typst_math {
             MathSyntax::Typst
         } else {
@@ -1974,6 +2028,7 @@ impl Ui {
         }
 
         self.decorate();
+        self.place_pages(showing.path, keys);
 
         // What floats over the note: suggestions for what is being typed.
         // (The picture of a piece being edited does not float: it has room
@@ -2410,6 +2465,7 @@ impl Ui {
             numbers: self.numbers,
             pictures: self.renderer.generation(),
             outputs: outputs_version,
+            pages: self.pages_version,
         };
         if self.pane.body_key.as_ref() == Some(&key) {
             return;
@@ -2630,8 +2686,10 @@ impl Ui {
         }
 
         // Rows that are not lines of the note, each lot with the row it
-        // goes in before, and whether it is the room.
-        let mut added: Vec<(usize, bool, Vec<Row>)> = Vec::new();
+        // goes in before, and whether it is the room; and the page of
+        // output that the last of them is the room of, if it is of one.
+        type Added = (usize, bool, Vec<Row>, Option<(String, u64)>);
+        let mut added: Vec<Added> = Vec::new();
 
         // What code printed that is only shown goes under its block.
         for output in outputs {
@@ -2672,7 +2730,18 @@ impl Ui {
                 let buffer = BufferLine::new(" ", LineEnding::Lf, styles, Shaping::Advanced);
                 under_block.push((picture_line(piece), buffer));
             }
-            added.push((under + 1, false, under_block));
+            // A page of what it showed is under all that, in a room as
+            // tall as the page has said it is: what shows the page puts it
+            // there, and it is not drawn here.
+            if let Some((page, _)) = &output.page {
+                let said = self.page_heights.get(&(page.clone(), self.pane.side));
+                let room = web::room_height(said.copied(), self.scale, self.body_height, line_px);
+                let tall = Metrics::new(1.0, room + 2.0 * self.page_gap());
+                let styles = AttrsList::new(&attrs.clone().metrics(tall));
+                let buffer = BufferLine::new(" ", LineEnding::Lf, styles, Shaping::Advanced);
+                under_block.push((room_line(), buffer));
+            }
+            added.push((under + 1, false, under_block, output.page.clone()));
         }
 
         // The piece the cursor is in is shown as written, so its picture
@@ -2757,7 +2826,7 @@ impl Ui {
                 let row = above + 1;
                 let styles = AttrsList::new(&attrs.clone().metrics(Metrics::new(1.0, height)));
                 let blank = BufferLine::new(" ", LineEnding::Lf, styles, Shaping::Advanced);
-                added.push((row, true, vec![(room_line(), blank)]));
+                added.push((row, true, vec![(room_line(), blank)], None));
                 let centred = matches!(typeset, Typeset::Display(_));
                 self.pane.room = Some(Room {
                     row,
@@ -2771,15 +2840,18 @@ impl Ui {
         // Put what was added in among the lines, noting which rows they
         // come to be.
         self.pane.extras.clear();
+        self.pane.pages.clear();
         if !added.is_empty() {
-            added.sort_by_key(|(before, room, _)| (*before, !*room));
-            let count = lines.len() + added.iter().map(|(.., rows)| rows.len()).sum::<usize>();
+            added.sort_by_key(|(before, room, ..)| (*before, !*room));
+            let rows_added = added.iter().map(|(_, _, rows, _)| rows.len());
+            let count = lines.len() + rows_added.sum::<usize>();
             let mut all_lines = Vec::with_capacity(count);
             let mut all_buffers = Vec::with_capacity(count);
             let mut added = added.into_iter().peekable();
             let originals = lines.into_iter().zip(buffer_lines).map(Some).chain([None]);
             for (index, original) in originals.enumerate() {
-                while let Some((_, is_room, rows)) = added.next_if(|(before, ..)| *before <= index)
+                while let Some((_, is_room, rows, page)) =
+                    added.next_if(|(before, ..)| *before <= index)
                 {
                     if let (true, Some(room)) = (is_room, self.pane.room.as_mut()) {
                         room.row = all_lines.len();
@@ -2788,6 +2860,10 @@ impl Ui {
                         self.pane.extras.push(all_lines.len());
                         all_lines.push(line);
                         all_buffers.push(buffer);
+                    }
+                    // (The room of a page is the last of its block's rows.)
+                    if let Some((page, run)) = page {
+                        self.pane.pages.push((all_lines.len() - 1, page, run));
                     }
                 }
                 if let Some((line, buffer)) = original {
@@ -3140,6 +3216,100 @@ impl Ui {
             }
         }
         self.fill_room(room_at);
+    }
+
+    /// How much is left clear above and below a page of output, in its
+    /// row.
+    fn page_gap(&self) -> f32 {
+        (self.line_px() * 0.3).round()
+    }
+
+    /// Say where the rooms of pages of output are in this pane, for what
+    /// shows the pages there ([`Ui::pages`]); and mark each room, which is
+    /// what there is to see of a page while it is out of sight, or is not
+    /// there yet.
+    fn place_pages(&mut self, note: &str, keys: bool) {
+        if self.pane.pages.is_empty() {
+            return;
+        }
+        let (left, top) = (self.pane.body_left, self.text_top());
+        let (clip, gap) = (self.body_clip(), self.page_gap());
+        // (As wide as a block of code is drawn: the text's width, and the
+        // margin a block has either side of it.)
+        let margin = (10.0 * self.scale).round();
+        let mut rooms: Vec<(String, u64, Rect)> = Vec::new();
+        for run in self.pane.body.layout_runs() {
+            let of = |(row, ..): &&(usize, String, u64)| *row == run.line_i;
+            let Some((_, page, made)) = self.pane.pages.iter().find(of) else {
+                continue;
+            };
+            let room = [
+                left - margin,
+                top + run.line_top + gap,
+                left + self.pane.text_width + margin,
+                top + run.line_top + run.line_height - gap,
+            ];
+            rooms.push((page.clone(), *made, room));
+        }
+        for (page, run, room) in rooms {
+            if let Some(quad) = clipped_quad(room, clip) {
+                let color = self.theme.code_background;
+                let radius = (4.0 * self.scale).round();
+                round_quad(
+                    &mut self.quads,
+                    &mut self.rounds,
+                    Quad { color, ..quad },
+                    radius,
+                );
+            }
+            let said = self.page_heights.get(&(page.clone(), self.pane.side));
+            let scrolls = web::scrolls(said.copied(), self.scale, room[3] - room[1]);
+            self.pages.places.push(web::Place {
+                note: note.to_owned(),
+                page,
+                run,
+                pane: self.pane.side,
+                keys,
+                room,
+                clip,
+                scrolls,
+            });
+        }
+    }
+
+    /// What the last layout has to say of pages of output: where each one
+    /// in view belongs, and what there is over them.
+    pub fn pages(&self) -> &web::Frame {
+        &self.pages
+    }
+
+    /// A page of output, in a pane, says how tall it is, in its own
+    /// pixels: its room is made that tall at the next layout. Returns
+    /// whether that is news.
+    pub fn set_page_height(&mut self, page: &str, pane: usize, tall: f32) -> bool {
+        let was = self.page_heights.insert((page.to_owned(), pane), tall);
+        let news = was != Some(tall);
+        if news {
+            self.pages_version += 1;
+        }
+        news
+    }
+
+    /// How a page of output is to look where it does not say for itself:
+    /// as a block of code does in the note, in the note's colours and at
+    /// the size of its text.
+    pub fn page_look(&self) -> web::Look {
+        let theme = &self.theme;
+        let plain = |Rgba(red, green, blue, _): Rgba| [red, green, blue];
+        web::Look {
+            light: self.is_light(),
+            background: plain(theme.code_background),
+            text: plain(theme.text),
+            accent: plain(theme.accent),
+            rule: plain(theme.rule),
+            band: plain(mixed(theme.code_background, theme.text, 0.06)),
+            size: self.font_size,
+        }
     }
 
     /// Draw what is in the room under the piece being edited: its picture,
@@ -4363,6 +4533,8 @@ impl Ui {
             (true, ..) => (" AGENT ", theme.accent),
             // Or a terminal's.
             _ if self.terminal.has_keys => (" TERMINAL ", theme.accent),
+            // Or a page of output's.
+            _ if self.in_output => (" OUTPUT ", theme.accent),
             (_, Keymap::Plain, _) => ("", theme.mode_insert),
             (_, _, Mode::Normal) => (" NORMAL ", theme.mode_normal),
             // (Typing over what is there is typing: the editor calls it
@@ -6508,6 +6680,8 @@ struct Showing<'a> {
     /// For a pane that has not: the line and column at which text is being
     /// typed into its note, from the pane that has.
     typing: Option<(usize, usize)>,
+    /// Which pane it is: the left one or the only one, or the right one.
+    side: usize,
 }
 
 /// What every pane of a frame is laid out with.
@@ -6958,6 +7132,7 @@ mod tests {
             problem: None,
             outputs: &[],
             outputs_version: 0,
+            in_output: false,
             font: "",
             font_size: 15.0,
             connected: true,
@@ -8057,6 +8232,7 @@ mod tests {
             after: 2,
             text: "one\n\ntwo".to_owned(),
             pictures: Vec::new(),
+            page: None,
         }];
         let mut shown = View {
             outputs: &outputs,
@@ -8128,6 +8304,7 @@ mod tests {
             after: 2,
             text: (1..=40).map(|n| format!("line {n}\n")).collect(),
             pictures: Vec::new(),
+            page: None,
         }];
         let mut cut = View {
             outputs: &long,
@@ -8162,6 +8339,7 @@ mod tests {
             after: 3,
             text: "1".to_owned(),
             pictures: Vec::new(),
+            page: None,
         }];
         let mut both = View {
             outputs: &outputs,
@@ -8187,6 +8365,318 @@ mod tests {
             Some(4),
             "the output belongs to the fence above it"
         );
+    }
+
+    /// What a block showed, with a page of it, under the block that ends on
+    /// a line.
+    fn paged(after: usize, text: &str) -> [Output; 1] {
+        [Output {
+            after,
+            text: text.to_owned(),
+            pictures: Vec::new(),
+            page: Some(("assets/run-1.html".to_owned(), 1)),
+        }]
+    }
+
+    #[test]
+    fn a_page_of_output_has_a_room_under_its_block_and_the_layout_says_where() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("```python\ntable\n```\nafter\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 500, 1.0);
+        let outputs = paged(2, "a table");
+        let mut shown = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut shown);
+
+        // Under the block: what it printed, and then the room of its page.
+        assert_eq!(ui.pane.extras, [3, 4]);
+        assert_eq!(ui.pane.lines[3].text, "a table");
+        assert_eq!(ui.pane.pages, [(4, "assets/run-1.html".to_owned(), 1)]);
+        assert_eq!(ui.pane.lines[5].text, "after");
+        // What shows pages is told of the note, of the page, and of where
+        // its room is: in the only pane, which has the keys.
+        let frame = ui.pages().clone();
+        assert_eq!(frame.notes, ["a.md"]);
+        let page = ("a.md".to_owned(), "assets/run-1.html".to_owned());
+        assert_eq!(frame.pages, [page]);
+        assert!(!frame.covered && frame.floats.is_empty());
+        assert_eq!(frame.scale, 1.0);
+        let [place] = frame.places.as_slice() else {
+            panic!("not one room: {frame:?}")
+        };
+        assert_eq!(
+            (place.note.as_str(), place.page.as_str(), place.run),
+            ("a.md", "assets/run-1.html", 1)
+        );
+        assert_eq!((place.pane, place.keys, place.scrolls), (0, true, false));
+        // The room is as wide as a block of code is drawn, and a few lines
+        // tall until the page has said how tall it is.
+        let tall = |place: &web::Place| place.room[3] - place.room[1];
+        assert_eq!(place.room[0], ui.pane.body_left - 10.0);
+        assert_eq!(place.room[2], ui.pane.body_left + ui.pane.text_width + 10.0);
+        assert_eq!(tall(place), 4.0 * ui.line_px());
+        assert_eq!(place.clip, ui.body_clip());
+        // It is below what was printed, and the line after is below it.
+        let row = |ui: &Ui, row: usize| {
+            let mut runs = ui.pane.body.layout_runs();
+            let run = runs.find(|run| run.line_i == row).unwrap();
+            let top = ui.text_top() + run.line_top;
+            (top, top + run.line_height)
+        };
+        assert!(row(&ui, 3).1 <= place.room[1] && place.room[3] <= row(&ui, 5).0);
+        // All of it is in view, so that is where the page's view goes.
+        assert!(web::seen(place).is_some_and(|at| at.whole));
+        // And the room is marked: it is what is seen of a page that is
+        // out of sight, or not there yet.
+        let marks = |ui: &Ui, place: &web::Place| {
+            let quads = ui.quads.iter();
+            let at = |quad: &&Quad| {
+                quad.color == ui.theme.code_background
+                    && (quad.x, quad.y) == (place.room[0], place.room[1])
+                    && quad.h == place.room[3] - place.room[1]
+            };
+            quads.filter(at).count()
+        };
+        assert_eq!(marks(&ui, place), 1);
+
+        // The page says how tall it is: its room is that tall.
+        assert!(ui.set_page_height("assets/run-1.html", 0, 206.0));
+        assert!(!ui.set_page_height("assets/run-1.html", 0, 206.0));
+        let mut shown = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut shown);
+        let place = &ui.pages().places[0];
+        assert_eq!((tall(place), place.scrolls), (206.0, false));
+        // One taller than most of the pane has six tenths of the pane, and
+        // scrolls in that.
+        ui.set_page_height("assets/run-1.html", 0, 5000.0);
+        let mut shown = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut shown);
+        let place = &ui.pages().places[0];
+        assert_eq!(tall(place), (ui.body_height * 0.6).round());
+        assert!(place.scrolls);
+
+        // With a menu up, the room is where it was, and it is said that
+        // the note is covered.
+        let room = place.room;
+        let menu = Overlay::Menu(Menu::new());
+        let mut under = View {
+            overlay: &menu,
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut under);
+        assert!(ui.pages().covered);
+        assert_eq!(ui.pages().places[0].room, room);
+
+        // Without a page, what a block printed is all there is under it.
+        let plain = [Output {
+            page: None,
+            ..outputs[0].clone()
+        }];
+        let mut shown = View {
+            outputs: &plain,
+            outputs_version: 2,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut shown);
+        assert_eq!(ui.pane.extras, [3]);
+        assert!(ui.pane.pages.is_empty() && ui.pages().places.is_empty());
+        assert!(ui.pages().pages.is_empty());
+    }
+
+    #[test]
+    fn the_room_of_a_page_moves_with_the_note_and_is_cut_at_the_top_of_its_pane() {
+        let mut fonts = fonts();
+        let lines: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+        let mut editor = editor_with(&format!("```python\ntable\n```\n{lines}"));
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 500, 1.0);
+        let outputs = paged(2, "");
+        ui.set_page_height("assets/run-1.html", 0, 200.0);
+        let mut turn = |ui: &mut Ui, lines: isize| {
+            let mut shown = View {
+                outputs: &outputs,
+                outputs_version: 1,
+                ..view(&mut editor, &mut top, true)
+            };
+            ui.scroll_lines(&mut fonts, &mut shown, lines);
+        };
+        turn(&mut ui, 0);
+        let before = ui.pages().places[0].room;
+        assert_eq!(before[3] - before[1], 200.0);
+
+        // The wheel moves the note by two lines: the room goes with it,
+        // to the pixel.
+        turn(&mut ui, 2);
+        let after = ui.pages().places[0].room;
+        assert_eq!(before[1] - after[1], 2.0 * ui.line_px());
+        assert_eq!(before[3] - after[3], 2.0 * ui.line_px());
+        // Further, and its top is above the pane: the view of the page is
+        // what is left of the room, with that much cut off its top.
+        turn(&mut ui, 5);
+        let place = &ui.pages().places[0];
+        assert!(place.room[1] < place.clip[1] && place.room[3] > place.clip[1]);
+        let at = web::seen(place).expect("some of it is in view");
+        assert_eq!(at.y as f32, place.clip[1]);
+        assert_eq!(at.cut, place.clip[1] - place.room[1].round());
+        assert_eq!(at.height as f32, place.room[3].round() - place.clip[1]);
+        assert!(!at.whole);
+        // Past it altogether, there is no room laid out; but the page is
+        // still one of the note's, to be come back to.
+        turn(&mut ui, 20);
+        assert!(ui.pages().places.is_empty());
+        assert_eq!(ui.pages().pages.len(), 1);
+        turn(&mut ui, -40);
+        assert_eq!(ui.pages().places[0].room, before);
+    }
+
+    #[test]
+    fn a_page_in_a_note_that_both_panes_show_has_a_room_in_each() {
+        let mut fonts = fonts();
+        let mut one = editor_with("```python\ntable\n```\nafter\n");
+        let (mut top, mut other_top) = (0, 0);
+        let mut ui = window(&mut fonts, 1201, 500, 1.0);
+        let outputs = paged(2, "");
+        let mut aside = one.aside();
+        for left in [false, true] {
+            let shown = View {
+                outputs: &outputs,
+                outputs_version: 1,
+                ..view(&mut one, &mut top, true)
+            };
+            let mut split = beside(
+                shown,
+                (0, "a.md"),
+                Beside::Same(&mut aside),
+                &mut other_top,
+                left,
+            );
+            if let Some(other) = split.other.as_mut() {
+                (other.outputs, other.outputs_version) = (&outputs, 1);
+            }
+            ui.layout(&mut fonts, &mut split);
+            // The other pane is laid out first; the one with the keys is
+            // on the side the workspace says.
+            let places = &ui.pages().places;
+            let [theirs, mine] = places.as_slice() else {
+                panic!("not two rooms: {places:?}")
+            };
+            assert!(mine.keys && !theirs.keys);
+            assert_eq!(
+                (mine.pane, theirs.pane),
+                (usize::from(left), usize::from(!left))
+            );
+            // Each room is in its own pane's stretch of the window.
+            for place in [theirs, mine] {
+                assert!(place.clip[0] <= place.room[0] && place.room[2] <= place.clip[2]);
+                assert!(web::seen(place).is_some());
+            }
+            let (left_pane, right_pane) = match left {
+                true => (theirs, mine),
+                false => (mine, theirs),
+            };
+            assert!(left_pane.clip[2] < right_pane.clip[0]);
+        }
+        // A page says how tall it is in the pane it is in: the same page
+        // in the other pane, at another width, may be another height.
+        ui.set_page_height("assets/run-1.html", 1, 200.0);
+        let shown = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut one, &mut top, true)
+        };
+        let mut split = beside(
+            shown,
+            (0, "a.md"),
+            Beside::Same(&mut aside),
+            &mut other_top,
+            true,
+        );
+        if let Some(other) = split.other.as_mut() {
+            (other.outputs, other.outputs_version) = (&outputs, 1);
+        }
+        ui.layout(&mut fonts, &mut split);
+        let tall = |pane: usize| {
+            let places = ui.pages().places.iter();
+            let place = places.filter(|place| place.pane == pane).next().unwrap();
+            place.room[3] - place.room[1]
+        };
+        assert_eq!((tall(0), tall(1)), (4.0 * ui.line_px(), 200.0));
+    }
+
+    #[test]
+    fn what_floats_over_the_note_is_said_so_that_no_page_is_shown_under_it() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("so $x = \\s\n```python\n```\nafter\n");
+        editor.feed("A");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 500, 1.0);
+        let outputs = paged(2, "");
+        let completion = Completion {
+            items: folio_app::assist::commands("s"),
+            selected: 0,
+            line: 0,
+            start: 8,
+        };
+        assert!(completion.items.len() > 4, "enough to reach the page");
+        let open = ["a.md".to_owned()];
+        let mut typing = View {
+            completion: Some(&completion),
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut typing);
+        // The list is under the line being typed, and so over the room of
+        // the page: no view is wanted there while it is.
+        assert!(!ui.pages().floats.is_empty());
+        assert_eq!(ui.pages().places.len(), 1);
+        assert_eq!(web::plan(&[], ui.pages(), &open, web::MOST), []);
+        // With nothing floating, one is.
+        let mut plain = View {
+            outputs: &outputs,
+            outputs_version: 1,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout_complete(&mut fonts, &mut plain);
+        assert!(ui.pages().floats.is_empty());
+        let steps = web::plan(&[], ui.pages(), &open, web::MOST);
+        assert!(
+            matches!(steps[..], [web::Step::Make { place: 0, .. }]),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_line_says_when_a_page_of_output_has_the_keys() {
+        let mut fonts = fonts();
+        let mut editor = editor();
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 400, 1.0);
+        let mut shown = View {
+            in_output: true,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout(&mut fonts, &mut shown);
+        assert!(ui.status_left.lines[0].text().contains("OUTPUT"));
+        // The note has no cursor meanwhile: what is typed does not go there.
+        assert!(ui.typing_at().is_none());
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert!(ui.status_left.lines[0].text().contains("NORMAL"));
+        assert!(ui.typing_at().is_some());
     }
 
     #[test]

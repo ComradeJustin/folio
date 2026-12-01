@@ -706,7 +706,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
         titles,
         ["Appearance", "Window", "Writing", "Code", "Agent", "Vault"]
     );
-    assert_eq!(listed(&ws).len(), 20);
+    assert_eq!(listed(&ws).len(), 21);
 
     // What is typed narrows them down, as it does notes and commands: a
     // setting is found by its name,
@@ -735,7 +735,8 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
             "Code checking",
             "Keep code output",
             "Run on open",
-            "Jupyter kernels"
+            "Jupyter kernels",
+            "Output in the note"
         ]
     );
     // The keys that go about a list go about this one.
@@ -754,12 +755,23 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(!ws.settings().kernels, "off already");
     ws.feed("<Right>");
     assert!(ws.settings().kernels);
+    // And so is whether what code shows as HTML is shown in the note.
+    ws.feed("<C-u>output in");
+    assert_eq!(listed(&ws), ["Output in the note"]);
+    assert_eq!(control(&ws, "Output in the note"), Control::Switch(true));
+    ws.feed("<CR>");
+    assert_eq!(control(&ws, "Output in the note"), Control::Switch(false));
+    assert!(!ws.settings().embed_output);
+    ws.feed("<Left>");
+    assert!(!ws.settings().embed_output, "off already");
+    ws.feed("<Right>");
+    assert!(ws.settings().embed_output);
     // Nothing found is nothing to choose, and no harm.
     ws.feed("<C-u>zzzz");
     assert!(page(&ws).is_empty());
     ws.feed("<CR><Left><Down>");
     ws.feed("<C-w>");
-    assert_eq!(listed(&ws).len(), 20);
+    assert_eq!(listed(&ws).len(), 21);
 
     // Text size goes down and up with Left and Right, or by its ends.
     ws.feed("size");
@@ -834,7 +846,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.feed("<Space>,");
     assert_eq!((chosen(&ws), page(&ws).query.as_str()), ("Theme", ""));
-    assert_eq!(listed(&ws).len(), 20);
+    assert_eq!(listed(&ws).len(), 21);
     // And a click away from it puts it away, as it does any list.
     ws.click(None);
     assert!(matches!(ws.overlay(), Overlay::None));

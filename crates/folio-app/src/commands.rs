@@ -28,6 +28,9 @@ pub enum Command {
     /// Show what the block the cursor is in showed that can only be shown
     /// as HTML, in the system's browser.
     OpenOutput,
+    /// Give the keys to what the block the cursor is in showed as HTML,
+    /// where that is shown in the note as a page.
+    IntoOutput,
     TogglePanel,
     ToggleRendered,
     TogglePreview,
@@ -194,6 +197,7 @@ impl Command {
             Command::StopRun => Icon::Stop,
             Command::RestartKernel => Icon::Undo,
             Command::OpenOutput => Icon::Open,
+            Command::IntoOutput => Icon::Window,
             Command::TogglePanel => Icon::Panel,
             Command::ToggleRendered => Icon::Markdown,
             Command::TogglePreview => Icon::Eye,
@@ -366,6 +370,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::StopRun, "rs", "Run: stop", ""),
     info(Command::RestartKernel, "rt", "Run: restart", ""),
     info(Command::OpenOutput, "ro", "Run: open output in browser", ""),
+    info(Command::IntoOutput, "ri", "Run: into output", ""),
     info(
         Command::ToggleBlockOutput,
         "rk",

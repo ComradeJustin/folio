@@ -28,6 +28,7 @@ pub enum What {
     KeepOutput,
     RunOnOpen,
     Kernels,
+    EmbedOutput,
     Agent,
     Vault,
 }

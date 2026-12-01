@@ -22,6 +22,7 @@ mod gfx;
 mod icon;
 mod scene;
 mod view;
+mod web;
 
 use std::{
     path::{Path, PathBuf},
@@ -166,6 +167,7 @@ fn run() -> anyhow::Result<()> {
         no_focus: args.no_focus,
         system_frame: args.system_frame,
         state,
+        web_data: vaults::config_dir().map(|folder| folder.join("web")),
     };
     app::run(event_loop, workspace, fonts, window)
 }
@@ -445,6 +447,7 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
             problem: None,
             outputs: &[],
             outputs_version: 0,
+            in_output: false,
             font: "",
             font_size: 15.0,
             connected: true,

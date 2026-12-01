@@ -189,6 +189,7 @@ fn what_a_block_prints_can_be_shown_without_being_kept() {
         after,
         text: text.to_owned(),
         pictures: Vec::new(),
+        page: None,
     };
     assert_eq!(shown(&mut ws), [output("42", 4)]);
 

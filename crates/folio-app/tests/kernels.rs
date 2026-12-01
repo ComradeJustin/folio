@@ -641,3 +641,55 @@ fn html_a_kernel_shows_is_saved_as_a_page_to_open() {
     assert!(text.contains("\n[output](../assets/run-"), "{text}");
     ws.shutdown();
 }
+
+#[test]
+fn a_page_a_kernel_made_is_given_to_a_frontend_that_shows_pages() {
+    if !python_kernel() {
+        return;
+    }
+    let code = "from IPython.display import HTML\nHTML('<b>shown</b>')";
+    let note = format!("```python\n{code}\n```\n");
+    let (dir, mut ws) = workspace(&note);
+    // (A window that shows pages in the note says that it does.)
+    ws.set_embedding(true);
+    let page_of = |ws: &mut Workspace| -> (usize, String, u64) {
+        let [output] = shown(ws).try_into().expect("one output");
+        let (page, run) = output.page.expect("a page");
+        (output.after, page, run)
+    };
+
+    // Kept: the page is linked under the output in the note, and is to be
+    // shown under its link, as a run of this window made it.
+    let text = run(&mut ws, "<Space>rr");
+    let link = text.lines().position(|line| line.starts_with("[output]("));
+    let (after, page, first) = page_of(&mut ws);
+    assert_eq!(Some(after), link, "{text}");
+    assert!(
+        page.starts_with("assets/run-") && first > 0,
+        "{page} {first}"
+    );
+    assert!(dir.path().join(&page).is_file());
+    // Run again, it is the same page, since it shows the same: and one
+    // made again, to be shown afresh.
+    assert_eq!(run(&mut ws, "<Space>rr"), text);
+    let (_, again, second) = page_of(&mut ws);
+    assert_eq!(again, page);
+    assert!(second > first, "{second} after {first}");
+
+    // Only shown: what it printed is under the block, and its page with
+    // that, out of the way of the notes.
+    ws.feed("<Space>rk");
+    run(&mut ws, "<Space>rr");
+    let outputs = shown(&mut ws);
+    assert_eq!(outputs[0].text, "<IPython.core.display.HTML object>");
+    let (after, page, third) = page_of(&mut ws);
+    assert_eq!(after, 3, "under the block");
+    assert!(
+        page.starts_with(".folio/run/run-") && third > second,
+        "{page}"
+    );
+    // And the keys can be given to it.
+    ws.feed("<Space>ri");
+    assert_eq!(ws.in_output(), Some(page.as_str()));
+    ws.shutdown();
+}
