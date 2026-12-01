@@ -1031,6 +1031,9 @@ impl Host for System {
 
     fn make(&mut self, making: Making<'_>) -> Result<Page, String> {
         gtk_loop::ready(&self.window)?;
+        // (Whether the machine has a web view at all is asked first: it is
+        // otherwise found out with a view half made.)
+        wry::webview_version().map_err(|e| e.to_string())?;
         let Making {
             id,
             file,
@@ -1086,9 +1089,14 @@ impl Host for System {
                 .with_browser_accelerator_keys(false)
                 .with_default_context_menus(false)
         };
-        let view = builder
-            .build_as_child(&*self.window)
-            .map_err(|e| e.to_string())?;
+        let before = holders::of(&self.window);
+        let view = match builder.build_as_child(&*self.window) {
+            Ok(view) => view,
+            Err(e) => {
+                holders::take_away(&self.window, &before);
+                return Err(e.to_string());
+            }
+        };
         Ok(Page {
             view,
             id,
@@ -1135,6 +1143,80 @@ impl Surface for Page {
     fn unfocus(&self) {
         let _ = self.view.focus_parent();
     }
+}
+
+/// On Windows `wry` makes a window in the window to hold a web view, and
+/// then the view; and where the view cannot be made, the window that was to
+/// hold it is left there, a blank over the note. So the ones there are, are
+/// noted before a view is tried for, and one that is there after a view
+/// could not be made is taken away.
+#[cfg(windows)]
+mod holders {
+    use std::ffi::c_void;
+
+    use winit::{
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        window::Window,
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowExW(
+            parent: *mut c_void,
+            after: *mut c_void,
+            class: *const u16,
+            title: *const u16,
+        ) -> *mut c_void;
+        fn DestroyWindow(window: *mut c_void) -> i32;
+    }
+
+    /// What `wry` calls the kind of window that holds a web view.
+    const CLASS: &str = "WRY_WEBVIEW";
+
+    /// The windows in a window that hold a web view, or were to.
+    pub fn of(window: &Window) -> Vec<isize> {
+        let handle = window.window_handle().map(|handle| handle.as_raw());
+        let Ok(RawWindowHandle::Win32(handle)) = handle else {
+            return Vec::new();
+        };
+        let parent = handle.hwnd.get() as *mut c_void;
+        let class: Vec<u16> = CLASS.encode_utf16().chain([0]).collect();
+        let mut found = Vec::new();
+        let mut last = std::ptr::null_mut();
+        loop {
+            // SAFETY: a call into the system with a window of ours, the
+            // window it last gave (or none), and a name that ends in a
+            // nought and outlives the call.
+            last = unsafe { FindWindowExW(parent, last, class.as_ptr(), std::ptr::null()) };
+            if last.is_null() {
+                return found;
+            }
+            found.push(last as isize);
+        }
+    }
+
+    /// Take away those that were not there before.
+    pub fn take_away(window: &Window, before: &[isize]) {
+        for holder in of(window) {
+            if !before.contains(&holder) {
+                // SAFETY: the window is one the system has just said is
+                // there, a child of ours, made on this thread.
+                unsafe { DestroyWindow(holder as *mut c_void) };
+            }
+        }
+    }
+}
+
+/// Elsewhere nothing is left behind.
+#[cfg(not(windows))]
+mod holders {
+    use winit::window::Window;
+
+    pub fn of(_window: &Window) -> Vec<isize> {
+        Vec::new()
+    }
+
+    pub fn take_away(_window: &Window, _before: &[isize]) {}
 }
 
 /// Turn GTK's own loop, where the web view is GTK's (Linux): it does
