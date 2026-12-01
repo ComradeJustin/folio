@@ -62,7 +62,11 @@ jobs:
             --component clippy --component rustfmt
           rustup default "$RUST_TOOLCHAIN"
 
+      # (What was built is kept when a test fails too: it is as good then
+      # as when none does.)
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # Code blocks are run by Python, and in a Jupyter kernel where there
       # is one: the tests of that pass themselves over where there is not.
