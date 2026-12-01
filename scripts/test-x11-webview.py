@@ -6,6 +6,8 @@ import sys
 import tempfile
 import time
 
+from x11_display import private_display
+
 
 def test_webview(gui, scratch):
     env = dict(os.environ)
@@ -22,13 +24,8 @@ def test_webview(gui, scratch):
                     "[output](assets/run-1.html)\n\nafter\n")
     # A note path is opened in its enclosing vault.
     (vault / ".folio").mkdir()
-    reader, writer = os.pipe()
-    display = subprocess.Popen(["Xvfb", "-displayfd", str(writer), "-screen", "0",
-                                "1024x768x24", "-nolisten", "tcp"], pass_fds=(writer,), env=env)
-    os.close(writer)
-    try:
-        with os.fdopen(reader) as fd:
-            env["DISPLAY"] = ":" + fd.readline().strip()
+    with private_display(env, "1024x768") as display:
+        env["DISPLAY"] = display
         app = subprocess.Popen([gui, "--exit-after-ms", "13000", note], env=env)
         try:
             pixels = 0
@@ -47,9 +44,6 @@ def test_webview(gui, scratch):
             if app.poll() is None:
                 app.terminate()
                 app.wait(timeout=10)
-    finally:
-        display.terminate()
-        display.wait(timeout=10)
 
 
 if __name__ == "__main__":

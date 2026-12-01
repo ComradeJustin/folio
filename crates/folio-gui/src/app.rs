@@ -31,6 +31,8 @@ pub enum UserEvent {
     /// Something arrived for the workspace: an edit from another writer, or
     /// search results.
     Wake,
+    #[cfg(target_os = "linux")]
+    FileDrop,
     Quit,
 }
 
@@ -126,6 +128,8 @@ struct Screen {
     /// The pages of output shown in the note: web views, each a child of
     /// the window.
     pages: web::Views<web::System>,
+    #[cfg(target_os = "linux")]
+    file_drops: Option<guth_wayland_dnd::FileDnd>,
     // Declared last so that it is dropped after the surface that draws to
     // it, and after the views that are its children.
     window: Arc<Window>,
@@ -366,6 +370,17 @@ impl App {
         // it shows them.
         let host = web::System::new(window.clone(), self.options.web_data.clone());
         let pages = web::Views::new(host, waker(&self.proxy));
+        #[cfg(target_os = "linux")]
+        let file_drops = {
+            let proxy = self.proxy.clone();
+            let drops = guth_wayland_dnd::FileDnd::attach(window.as_ref(), move || {
+                let _ = proxy.send_event(UserEvent::FileDrop);
+            });
+            if let Some(drops) = &drops {
+                drops.set_incoming_drop_policy(false, guth_wayland_dnd::DropAction::Copy);
+            }
+            drops
+        };
         self.workspace.set_embedding(self.embedding);
         Ok(Screen {
             ui,
@@ -377,6 +392,8 @@ impl App {
             cursor: CursorIcon::Default,
             formats: (format, plain),
             pages,
+            #[cfg(target_os = "linux")]
+            file_drops,
             window,
         })
     }
@@ -395,6 +412,19 @@ impl App {
             self.enter_vault();
         }
         self.refresh();
+    }
+
+    fn drop_files(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        files: impl IntoIterator<Item = PathBuf>,
+    ) {
+        self.input(event_loop, |workspace| {
+            for path in files {
+                workspace.drop_file(&path);
+            }
+            Flow::Continue
+        });
     }
 
     /// Another vault is being shown: what the window kept for the last one
@@ -724,6 +754,26 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Quit => event_loop.exit(),
+            #[cfg(target_os = "linux")]
+            UserEvent::FileDrop => {
+                use guth_wayland_dnd::DndEvent;
+                if let Some(drops) = self.screen.as_ref().and_then(|s| s.file_drops.as_ref()) {
+                    for event in drops.poll() {
+                        match event {
+                            DndEvent::Dropped { paths, .. } => self.drop_files(event_loop, paths),
+                            DndEvent::DropFailed { reason }
+                            | DndEvent::WorkerUnavailable { reason } => {
+                                self.workspace
+                                    .tab_mut()
+                                    .editor
+                                    .set_message(format!("File drop failed: {reason}"));
+                                self.refresh();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             UserEvent::Wake => {
                 self.workspace.pump();
                 // (What arrived may have been a folder to open as a vault.)
@@ -761,12 +811,7 @@ impl ApplicationHandler<UserEvent> for App {
     ) {
         match event {
             WindowEvent::CloseRequested => self.input(event_loop, Workspace::request_quit),
-            WindowEvent::DroppedFile(file) => {
-                self.input(event_loop, |workspace| {
-                    workspace.drop_file(&file);
-                    Flow::Continue
-                });
-            }
+            WindowEvent::DroppedFile(file) => self.drop_files(event_loop, [file]),
             WindowEvent::Resized(size) => {
                 // (A window put away has no size, and nothing to draw.)
                 if size.width == 0 || size.height == 0 {
