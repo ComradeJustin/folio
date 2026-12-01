@@ -149,8 +149,9 @@ fn until(ws: &mut Workspace, what: &str, check: impl Fn(&Workspace) -> bool) {
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting until {what}; the status line says {:?}",
-            message(ws)
+            "timed out waiting until {what}; the status line says {:?}, and the vault's daemon {:?}",
+            message(ws),
+            ws.session().sync_status()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -216,7 +217,8 @@ fn a_vault_that_is_not_synced_offers_to_start_or_to_join() {
     assert_eq!(
         rows(&ws),
         [
-            ("Start\u{2026}".to_owned(), String::new()),
+            ("Start nearby".to_owned(), String::new()),
+            ("Start with a relay\u{2026}".to_owned(), String::new()),
             ("Join\u{2026}".to_owned(), String::new()),
             ("This machine".to_owned(), machine.clone()),
         ]
@@ -230,15 +232,15 @@ fn a_vault_that_is_not_synced_offers_to_start_or_to_join() {
     assert_eq!(asked(&ws), ("This machine".to_owned(), machine.clone(), ""));
     ws.feed("<C-u>lap/top<CR>");
     assert_eq!(
-        rows(&ws)[2],
+        rows(&ws)[3],
         ("This machine".to_owned(), "laptop".to_owned())
     );
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("no list is up");
     };
-    assert_eq!(picker.selected, 2, "on the row that was changed");
+    assert_eq!(picker.selected, 3, "on the row that was changed");
     ws.feed("<CR><C-u><CR>");
-    assert_eq!(rows(&ws)[2].1, machine);
+    assert_eq!(rows(&ws)[3].1, machine);
     // (Still a list of the settings: Esc goes back to them.)
     ws.feed("<Esc>");
     assert_eq!(sync_row(&ws), "Off");
@@ -295,7 +297,8 @@ fn syncing_is_in_the_menu_and_in_the_list_of_commands() {
     assert_eq!(
         shown,
         [
-            ("s", "Start"),
+            ("n", "Start nearby"),
+            ("s", "Start with a relay"),
             ("j", "Join"),
             ("f", "Join in a folder"),
             ("c", "Pairing code"),
@@ -314,13 +317,14 @@ fn syncing_is_in_the_menu_and_in_the_list_of_commands() {
             ("Sync: join", "Space y j"),
             ("Sync: join in a folder", "Space y f"),
             ("Sync: pairing code", "Space y c"),
-            ("Sync: start", "Space y s"),
+            ("Sync: start nearby", "Space y n"),
+            ("Sync: start with a relay", "Space y s"),
             ("Sync: stop", "Space y x"),
         ]
         .map(|(name, keys)| (name.to_owned(), keys.to_owned()))
     );
     // Chosen there, one does what its key does.
-    ws.feed("<C-u>sync: start<CR>");
+    ws.feed("<C-u>sync: start with<CR>");
     assert_eq!(asked(&ws).0, "Relay");
     ws.feed("<Esc>");
     // By name, as a frontend's own menus and a vault's settings say them.
@@ -345,10 +349,10 @@ fn a_vault_is_started_from_the_settings_and_joined_by_the_code_it_shows() {
     let mut ws = open(&desk, "index.md", &copied);
     ws.feed("<Space>,sync<CR>machine<CR><C-u>desk<CR>");
 
-    // Start asks where the relay is. What is no address is refused where
-    // it is typed: the line stays to be put right, nothing is written, and
-    // what was typed is not said back.
-    ws.feed("start<CR>");
+    // Starting with a relay asks where the relay is. What is no address is
+    // refused where it is typed: the line stays to be put right, nothing
+    // is written, and what was typed is not said back.
+    ws.feed("relay<CR>");
     assert_eq!(asked(&ws), ("Relay".to_owned(), String::new(), "host:port"));
     ws.feed("relay.example.org<CR>");
     assert_eq!(asked(&ws).1, "relay.example.org");
@@ -949,4 +953,56 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
         desk_daemon.shutdown().await.unwrap();
         relay.shutdown().await;
     });
+}
+
+#[test]
+fn a_vault_is_started_with_no_relay_when_that_is_asked_for() {
+    let dir = vault(&[("index.md", "# Index\n")]);
+    let mut ws = open(&dir, "index.md", &Copied::default());
+
+    // An empty line is no relay's address, and starts nothing: a vault is
+    // not started without a relay by leaving the address out.
+    ws.feed("<Space>ys<CR>");
+    assert_eq!(
+        message(&ws),
+        "That is not a relay's address: it is written host:port"
+    );
+    assert_eq!(asked(&ws).0, "Relay");
+    assert_eq!(Config::load(dir.path()).unwrap(), None);
+    ws.feed("<Esc>");
+
+    // Asked for, it is: the first of the ways to sync a vault. Its key is
+    // made, and its code is shown, which carries the key and no address.
+    ws.feed("<Space>,sync<CR>");
+    assert_eq!(rows(&ws)[0], ("Start nearby".to_owned(), String::new()));
+    ws.feed("<CR>");
+    let config = Config::load(dir.path()).unwrap().expect("settings");
+    assert_eq!(config.relay, "");
+    let (key, relay) = folio_sync::code::decode(&code_shown(&ws)).unwrap();
+    assert_eq!((key, relay.as_str()), (config.key.clone(), ""));
+    until(&mut ws, "starting says how the vault is synced", |ws| {
+        message(ws).starts_with("Syncing as ")
+    });
+    assert!(
+        message(&ws).contains("other machines on the same network"),
+        "{}",
+        message(&ws)
+    );
+    // The row says how it stands. (As the tests are run nothing is looked
+    // for on the network, so nobody is found.)
+    ws.feed("<Esc>");
+    until(&mut ws, "the row says nobody is near", |ws| {
+        sync_row(ws) == "No device nearby"
+    });
+
+    // It is not started twice, by the menu's key either: the code is
+    // shown, and it is said how the vault syncs already.
+    ws.feed("<Esc><Space>yn");
+    assert_eq!(kind(&ws), Some(PickerKind::Pairing));
+    assert_eq!(
+        message(&ws),
+        "This vault already syncs with its other machines on the same network"
+    );
+    assert_eq!(Config::load(dir.path()).unwrap(), Some(config));
+    ws.shutdown().unwrap();
 }

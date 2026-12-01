@@ -1,7 +1,9 @@
 //! The pairing code: one string that takes a vault to another device.
 //!
 //! It carries the vault's key and the relay's address, and four bytes that
-//! check them, written in base 32 in groups of five:
+//! check them, written in base 32 in groups of five. The code of a vault
+//! that has no relay, and is synced only with its devices on the same
+//! network, carries no address:
 //!
 //! ```text
 //! 04002-0G30G-2GC1R-81450-P30D1-R7H04-...
@@ -34,7 +36,8 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// not one from being read as something enormous.
 const MAX_RELAY: usize = 300;
 
-/// The code for a vault's key and where its relay is.
+/// The code for a vault's key and where its relay is: nowhere, if the vault
+/// has none.
 pub fn encode(key: &VaultKey, relay: &str) -> String {
     let mut bytes = Vec::with_capacity(1 + KEY_LEN + relay.len() + CHECK_LEN);
     bytes.push(VERSION);
@@ -53,10 +56,10 @@ pub fn encode(key: &VaultKey, relay: &str) -> String {
 }
 
 /// The key and the relay's address a code carries, if it is a code and was
-/// typed as it was given.
+/// typed as it was given. The address is empty if the vault has no relay.
 pub fn decode(code: &str) -> Result<(VaultKey, String)> {
     let bytes = from_base32(code)?;
-    if bytes.len() < 1 + KEY_LEN + 1 + CHECK_LEN {
+    if bytes.len() < 1 + KEY_LEN + CHECK_LEN {
         return Err(Error::Code("it is too short"));
     }
     let (said, checked) = bytes.split_at(bytes.len() - CHECK_LEN);
@@ -160,11 +163,13 @@ mod tests {
 
     #[test]
     fn a_code_carries_the_key_and_the_address_there_and_back() {
+        // (The last is the code of a vault that has no relay.)
         for relay in [
             "127.0.0.1:7878",
             "relay.example.org:443",
             "[2001:db8::1]:7878",
             "a:1",
+            "",
         ] {
             let code = encode(&key(), relay);
             let (back, address) = decode(&code).unwrap();

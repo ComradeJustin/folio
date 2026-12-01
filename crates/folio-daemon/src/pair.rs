@@ -1,6 +1,11 @@
 //! Pairing a vault with a relay, and with its other machines: what `folio
 //! sync start`, `join` and `stop` do.
 //!
+//! A vault can be synced without a relay: its machines then find each
+//! other when they are on the same network, and one of them carries the
+//! vault for the rest. Its relay's address is empty, here and in its
+//! pairing code.
+//!
 //! It is here, and not in the command line, so that a window does the same
 //! and says the same: there is one way to start, one to join and one to
 //! stop, whoever asks. The syncing itself is the daemon's work. What is
@@ -48,6 +53,9 @@ pub enum Refused {
     Elsewhere { root: PathBuf, relay: String },
     /// The relay of the vault to join was not reached. Nothing was joined.
     Unreached { relay: String, trouble: String },
+    /// The vault to join has no relay, and none of its machines was found
+    /// on this network. Nothing was joined.
+    Nobody,
 }
 
 impl fmt::Display for Refused {
@@ -62,8 +70,9 @@ impl fmt::Display for Refused {
             }
             Refused::Started { relay } => write!(
                 f,
-                "this vault already syncs through {relay}; `folio sync code` prints its pairing \
-                 code, and `folio sync stop` forgets it"
+                "this vault already syncs {}; `folio sync code` prints its pairing code, and \
+                 `folio sync stop` forgets it",
+                through(relay)
             ),
             Refused::Address(relay) => write!(
                 f,
@@ -71,14 +80,27 @@ impl fmt::Display for Refused {
             ),
             Refused::Elsewhere { root, relay } => write!(
                 f,
-                "{} already syncs through {relay}; `folio sync stop` there first",
-                root.display()
+                "{} already syncs {}; `folio sync stop` there first",
+                root.display(),
+                through(relay)
             ),
             Refused::Unreached { relay, trouble } => write!(
                 f,
                 "the relay at {relay} was not reached ({trouble}); nothing was joined"
             ),
+            Refused::Nobody => f.write_str(
+                "none of this vault's other machines was found on this network; nothing was \
+                 joined",
+            ),
         }
+    }
+}
+
+/// How a vault is said to sync: through its relay, or without one.
+pub fn through(relay: &str) -> String {
+    match relay.is_empty() {
+        true => "with its other machines on the same network".to_owned(),
+        false => format!("through {relay}"),
     }
 }
 
@@ -104,10 +126,11 @@ fn check_address(relay: &str) -> Result<(), Refused> {
     }
 }
 
-/// Start syncing a vault through a relay: make its key and write its
-/// settings. The pairing code that takes the vault to another machine is
-/// the settings' ([`Config::code`]). Nothing has been sent yet:
-/// [`started`] sees to that.
+/// Start syncing a vault: through a relay, or, given no address, with its
+/// other machines whenever they are on the same network. Its key is made
+/// and its settings written. The pairing code that takes the vault to
+/// another machine is the settings' ([`Config::code`]). Nothing has been
+/// sent yet: [`started`] sees to that.
 pub fn start(root: &Path, relay: &str, name: Option<&str>) -> anyhow::Result<Config> {
     if !root.join(SIDECAR_DIR).is_dir() {
         return Err(Refused::NotAVault(root.to_path_buf()).into());
@@ -116,7 +139,10 @@ pub fn start(root: &Path, relay: &str, name: Option<&str>) -> anyhow::Result<Con
         let relay = config.relay;
         return Err(Refused::Started { relay }.into());
     }
-    check_address(relay)?;
+    let relay = relay.trim();
+    if !relay.is_empty() {
+        check_address(relay)?;
+    }
     let config = Config {
         relay: relay.to_owned(),
         key: VaultKey::generate()?,
@@ -135,12 +161,28 @@ pub async fn started(
     who: &str,
     progress: &mut dyn FnMut(&SyncStatus),
 ) -> anyhow::Result<String> {
+    // A vault with no relay has nowhere to be sent until another machine
+    // joins it: there is nothing to wait for.
+    if config.relay.is_empty() {
+        reload_if_running(root, who).await;
+        return Ok(format!(
+            "Syncing as {} with this vault's other machines on the same network, while its \
+             window or daemon runs.",
+            config.device
+        ));
+    }
     let status = take_up(root, who, START_PATIENCE, progress).await?;
     Ok(match status.state {
         SyncState::Unreached => format!(
             "The relay at {} was not reached ({}). The vault will be sent when it is.",
             config.relay,
             status.trouble.as_deref().unwrap_or("no answer"),
+        ),
+        _ if status.in_step() && !status.nearby.is_empty() => format!(
+            "The relay at {} was not reached. In step with {} on this network as {}.",
+            config.relay,
+            status.nearby.join(", "),
+            config.device
         ),
         _ if status.in_step() => format!("In step with {} as {}.", config.relay, config.device),
         _ => format!(
@@ -178,9 +220,10 @@ pub fn join(code: &str, root: &Path, name: Option<&str>) -> anyhow::Result<(Path
     Ok((root, config))
 }
 
-/// Have a vault that was just joined fetched from its relay, and say how
-/// that went. If the relay is not reached nothing was joined: the folder
-/// is left as it was found, without a relay it cannot reach.
+/// Have a vault that was just joined fetched, and say how that went: from
+/// its relay, or from its machines on this network if it has no relay or
+/// the relay is not reached. If neither is reached nothing was joined: the
+/// folder is left as it was found, without settings it cannot sync by.
 pub async fn joined(
     root: &Path,
     who: &str,
@@ -192,7 +235,10 @@ pub async fn joined(
         reload_if_running(root, who).await;
         let trouble = status.trouble.unwrap_or_else(|| "no answer".to_owned());
         let relay = status.relay;
-        return Err(Refused::Unreached { relay, trouble }.into());
+        return Err(match relay.is_empty() {
+            true => Refused::Nobody.into(),
+            false => Refused::Unreached { relay, trouble }.into(),
+        });
     }
     Ok(match status.in_step() {
         true => format!("Joined as {}: {}", status.device, root.display()),
@@ -305,6 +351,21 @@ mod tests {
             Some(Refused::Address(_))
         ));
         assert_eq!(Config::load(dir.path()).unwrap(), None);
+
+        // Nor is another relay taken once it syncs without one, which it
+        // does when no address is given.
+        let near = tempfile::TempDir::new().unwrap();
+        Vault::init(near.path()).unwrap();
+        let config = start(near.path(), "  ", Some("desk")).unwrap();
+        assert_eq!(config.relay, "");
+        let refused = start(near.path(), "host:1", None).unwrap_err();
+        assert!(
+            refused.to_string().contains("on the same network"),
+            "{refused}"
+        );
+        // Its code takes the key and no address.
+        let (key, relay) = code::decode(&config.code()).unwrap();
+        assert_eq!((key, relay.as_str()), (config.key.clone(), ""));
 
         // Started, it has a key; and it is not started twice.
         let config = start(dir.path(), "host:1", Some("desk")).unwrap();

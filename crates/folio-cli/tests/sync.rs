@@ -240,6 +240,21 @@ fn a_relays_address_is_checked_where_it_is_typed() {
         assert!(!ok && why.contains("HOST:PORT"), "{wrong:?}: {why}");
         assert!(!dir.path().join(".folio/sync.json").exists());
     }
+    // With none given at all the vault is started without a relay: its
+    // code is printed, and it is said how it is synced.
+    let (ok, code, said) = folio(&["--vault", &vault, "sync", "start", "--name", "desk"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains("Syncing as desk with this vault's other machines on the same network"),
+        "{said}"
+    );
+    let (_, relay) = folio_sync::code::decode(code.trim()).unwrap();
+    assert_eq!(relay, "");
+    // How it stands is said without a relay to name. (As the tests are
+    // run, nothing is looked for on the network.)
+    let (ok, status, _) = folio(&["--vault", &vault, "sync", "status"]);
+    assert!(ok && status.contains("device   desk"), "{status}");
+    assert!(!status.contains("relay"), "{status}");
     // And a folder that is no vault is not made one by starting.
     let other = TempDir::new().unwrap();
     let folder = other.path().to_string_lossy().into_owned();

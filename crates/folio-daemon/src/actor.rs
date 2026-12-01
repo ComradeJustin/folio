@@ -13,7 +13,11 @@ use folio_ipc::{
 };
 use tokio::sync::{broadcast, oneshot};
 
-use crate::{Options, sync::Syncing};
+use crate::{
+    Options,
+    seek::Found,
+    synced::{self, Synced},
+};
 
 pub(crate) type ConnId = u64;
 
@@ -33,6 +37,15 @@ pub(crate) enum Command {
     Sync {
         link: u64,
         inbound: folio_sync::link::Inbound,
+    },
+    /// Where the vault is to be kept in step has been found, or is found
+    /// to have changed: by which seeker, since one that has been let go
+    /// may still have something to say. `commands` is where a new link's
+    /// news is to go.
+    Found {
+        seeker: u64,
+        found: Found,
+        commands: std::sync::mpsc::Sender<Command>,
     },
     /// The vault's settings for syncing were written or removed: do as
     /// they now say. `commands` is where a new link's news is to go: the
@@ -72,7 +85,7 @@ pub(crate) fn run(
     inbox: Receiver<Command>,
     events: broadcast::Sender<Broadcast>,
     options: Options,
-    mut sync: Option<Syncing>,
+    mut sync: Option<Synced>,
     runtime: tokio::runtime::Handle,
 ) -> folio_core::Result<()> {
     if let Some(sync) = &mut sync {
@@ -85,7 +98,7 @@ pub(crate) fn run(
 
     loop {
         let now = Instant::now();
-        let sync_due = sync.as_ref().and_then(Syncing::due);
+        let sync_due = sync.as_ref().and_then(Synced::due);
         let next_timer = [fs_due, flush_due, sync_due].into_iter().flatten().min();
         let command = match next_timer {
             Some(due) if due <= now => None,
@@ -127,22 +140,30 @@ pub(crate) fn run(
                 }
             }
             Some(Command::Sync { link, inbound }) => {
-                if let Some(sync) = sync.as_mut().filter(|sync| sync.link() == link) {
-                    sync.handle(inbound, &mut vault, &events);
+                if let Some(sync) = &mut sync {
+                    sync.handle(link, inbound, &mut vault, &events);
+                    publish(&mut vault, &events);
+                }
+            }
+            Some(Command::Found {
+                seeker,
+                found,
+                commands,
+            }) => {
+                if let Some(sync) = sync.as_mut().filter(|sync| sync.seeker() == seeker) {
+                    sync.found(found, commands, &mut vault, &runtime);
                     publish(&mut vault, &events);
                 }
             }
             Some(Command::SyncReload { commands, reply }) => {
                 // The one there was is let go, having said how far it got:
-                // its link ends with it.
-                if let Some(mut old) = sync.take() {
-                    let _ = vault.flush();
+                // its link ends with it, and it stops looking.
+                if let Some(old) = sync.take() {
+                    old.stop(&mut vault, &runtime);
                     publish(&mut vault, &events);
-                    if !vault.has_unflushed() {
-                        old.save();
-                    }
                 }
-                sync = Syncing::start(vault.root(), &options.link, commands, &runtime);
+                synced::forget_if_stopped(vault.root());
+                sync = Synced::start(vault.root(), &options, commands, &runtime);
                 if let Some(sync) = &mut sync {
                     sync.begin(&mut vault);
                 }
@@ -209,10 +230,10 @@ pub(crate) fn run(
     }
 
     let flushed = vault.flush();
-    if flushed.is_ok()
-        && let Some(sync) = &mut sync
-    {
-        sync.save();
+    // Stopping saves how far syncing got, if the vault wrote everything,
+    // and has what was looking on the network say that it has gone.
+    if let Some(sync) = sync.take() {
+        sync.stop(&mut vault, &runtime);
     }
     folio_ipc::transport::Endpoint::unpublish(vault.root());
     flushed
@@ -220,8 +241,8 @@ pub(crate) fn run(
 
 /// How the vault stands with its relay: not synced, if nothing is keeping
 /// it in step.
-fn status_of(sync: Option<&Syncing>) -> SyncStatus {
-    sync.map_or_else(SyncStatus::off, Syncing::status)
+fn status_of(sync: Option<&Synced>) -> SyncStatus {
+    sync.map_or_else(SyncStatus::off, Synced::status)
 }
 
 fn handle(
@@ -230,7 +251,7 @@ fn handle(
     conn: ConnId,
     actor: &str,
     request: Request,
-    sync: Option<&Syncing>,
+    sync: Option<&Synced>,
 ) -> Result<Response, WireError> {
     match request {
         Request::List => Ok(Response::Notes(vault.list())),

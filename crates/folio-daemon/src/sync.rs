@@ -6,6 +6,12 @@
 //! thread, between its other work, and decides what the link is asked to
 //! do and what becomes of what the link brings.
 //!
+//! The relay is the one the vault's settings name, or one that a device of
+//! the vault on the same network runs for the others ([`Place`]): which of
+//! them, and when, is decided elsewhere ([`crate::synced`]). What is here
+//! keeps a vault in step with one of them, and keeps count for each apart,
+//! since each has a log of its own.
+//!
 //! It keeps count, for each note and for the map of notes, of the version
 //! the relay is known to have: what the relay said it kept of what was sent
 //! from here, and what it sent here. Whatever a note has beyond that is
@@ -26,6 +32,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -53,9 +60,39 @@ use crate::actor::{self, Broadcast, Command, Scope};
 /// again what it sent since: neither does any harm.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
-/// How often, at most, clients are told that the count of what is waiting
-/// has changed. That the relay was lost or found is told at once.
-const TELL_EVERY: Duration = Duration::from_millis(250);
+/// Where a vault's devices meet: what a device's link is to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// The relay the vault's settings name.
+    Relay,
+    /// One of the vault's devices on this network, which carries the vault
+    /// for the others there: this one, perhaps.
+    Device { id: u64, addr: SocketAddr },
+}
+
+/// What a device knows of the vault whichever place it is kept in step at:
+/// whose each replica is, and what the linked files were when last looked
+/// at. It goes with the device from one place to the next.
+#[derive(Clone, Default)]
+pub(crate) struct Carried {
+    devices: HashMap<u64, String>,
+    mine: BTreeSet<u64>,
+    seen: BTreeMap<String, Seen>,
+    /// The hash each linked file had when this device and the place it
+    /// was last at had the same one. At a place it has never been, that
+    /// is what tells a file it has changed since from one it has not.
+    agreed: BTreeMap<String, Hash>,
+}
+
+impl Carried {
+    /// The replicas of a version that are on other devices, each with what
+    /// its device is called.
+    pub fn devices_of(&self, version: &[u8]) -> Vec<(u64, String)> {
+        let replicas = version::replicas(version).unwrap_or_default();
+        let named = |replica: &u64| Some((*replica, self.devices.get(replica)?.clone()));
+        replicas.iter().filter_map(named).collect()
+    }
+}
 
 /// What a device keeps count of between runs: `.folio/sync/state`.
 #[derive(Default, Serialize, Deserialize)]
@@ -119,6 +156,10 @@ static LINKS: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Syncing {
     root: PathBuf,
     config: Config,
+    /// Where what is kept count of is saved: a file to a place.
+    file: PathBuf,
+    /// Where the place is, as it is said.
+    at: String,
     /// Which link this is keeping count for.
     link: u64,
     asks: tokio::sync::mpsc::UnboundedSender<Outbound>,
@@ -173,20 +214,49 @@ pub(crate) struct Syncing {
     /// Sayings of files that the relay has yet to be sent.
     unsaid: BTreeSet<String>,
     files_sending: HashSet<String>,
-
-    told: Option<(SyncState, String)>,
-    told_at: Instant,
 }
 
-fn state_file(root: &Path) -> PathBuf {
-    Config::state_dir(root).join("state")
+/// What begins the name of the file a device keeps count in for a device
+/// that carries the vault. For the relay, the file is `state`.
+const NEAR_STATE: &str = "near-";
+
+fn state_file(root: &Path, place: &Place) -> PathBuf {
+    let name = match place {
+        Place::Relay => "state".to_owned(),
+        Place::Device { id, .. } => format!("{NEAR_STATE}{id:016x}"),
+    };
+    Config::state_dir(root).join(name)
+}
+
+/// Every file a device keeps count in: one for each place it has kept the
+/// vault in step at, the last written of them last.
+fn state_files(root: &Path) -> Vec<PathBuf> {
+    let Ok(kept) = std::fs::read_dir(Config::state_dir(root)) else {
+        return Vec::new();
+    };
+    let is_state = |file: &PathBuf| {
+        let name = file.file_name().map(|name| name.to_string_lossy());
+        name.is_some_and(|name| name == "state" || name.starts_with(NEAR_STATE))
+    };
+    let written = |file: &PathBuf| {
+        let meta = std::fs::metadata(file);
+        meta.and_then(|meta| meta.modified()).ok()
+    };
+    let files = kept.flatten().map(|entry| entry.path());
+    let mut files: Vec<PathBuf> = files
+        .filter(|file| file.is_file() && is_state(file))
+        .collect();
+    files.sort_by_key(written);
+    files
 }
 
 /// What a device kept count of, for whoever asks while no daemon is
-/// running: how much was waiting, and when it was last in step.
+/// running: how much was waiting, and when it was last in step. Of the
+/// places it has kept the vault in step at, the one it was last at.
 pub fn kept_status(root: &Path) -> Option<SyncStatus> {
     let config = Config::load(root).ok().flatten()?;
-    let state = load_state(root);
+    let last = state_files(root).pop();
+    let state = last.map_or_else(State::default, |file| load_state(&file));
     Some(SyncStatus {
         state: SyncState::Off,
         waiting: state.waiting,
@@ -194,40 +264,62 @@ pub fn kept_status(root: &Path) -> Option<SyncStatus> {
         relay: config.relay,
         device: config.device,
         trouble: None,
+        nearby: Vec::new(),
+        looking: false,
     })
 }
 
-fn load_state(root: &Path) -> State {
-    let saved = std::fs::read(state_file(root)).ok();
+fn load_state(file: &Path) -> State {
+    let saved = std::fs::read(file).ok();
     let read = saved.and_then(|bytes| rmp_serde::from_slice(&bytes).ok());
     // (Nothing kept, or nothing readable: everything is asked for again.)
     read.unwrap_or_default()
 }
 
-fn now() -> i64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |since| since.as_secs() as i64)
+/// What a device knows of the vault whichever place it is at, as it was
+/// last saved: put together from what was kept for every place.
+pub(crate) fn load_carried(root: &Path) -> Carried {
+    let mut carried = Carried::default();
+    for file in state_files(root) {
+        let state = load_state(&file);
+        carried.mine.extend(state.mine);
+        for (replica, device) in state.devices {
+            carried.devices.entry(replica).or_insert(device);
+        }
+        for (path, seen) in state.seen {
+            carried.seen.entry(path).or_insert(seen);
+        }
+        // (Of the place it was last at.)
+        carried.agreed = state.agreed;
+    }
+    // What was written here stays written here, whoever else calls it
+    // theirs.
+    let Carried { devices, mine, .. } = &mut carried;
+    devices.retain(|replica, _| !mine.contains(replica));
+    carried
 }
 
 impl Syncing {
-    /// Start keeping a vault in step, if it has settings to sync by. The
-    /// link's news comes back as commands for the vault's thread.
+    /// Start keeping a vault in step at a place. The link's news comes
+    /// back as commands for the vault's thread. `carried` is what the
+    /// device knew at the place it was at before: without it, that is read
+    /// from what was saved.
     pub fn start(
         root: &Path,
+        config: Config,
+        place: &Place,
+        carried: Option<Carried>,
         options: &LinkOptions,
         commands: mpsc::Sender<Command>,
         runtime: &tokio::runtime::Handle,
-    ) -> Option<Syncing> {
-        let config = match Config::load(root) {
-            Ok(config) => config?,
-            Err(e) => {
-                tracing::warn!(error = %e, "this vault's settings for syncing cannot be read");
-                return None;
-            }
+    ) -> Syncing {
+        let at = match place {
+            Place::Relay => config.relay.clone(),
+            Place::Device { addr, .. } => addr.to_string(),
         };
         let device = Device {
             root: root.to_path_buf(),
-            relay: config.relay.clone(),
+            relay: at.clone(),
             keys: Keys::derive(&config.key),
             name: config.device.clone(),
         };
@@ -236,13 +328,26 @@ impl Syncing {
         let (asks, _task) = link::spawn(device, options.clone(), move |inbound| {
             let _ = commands.send(Command::Sync { link, inbound });
         });
-        tracing::info!(relay = %config.relay, device = %config.device, "syncing");
-        Some(Syncing {
+        tracing::info!(%at, device = %config.device, "syncing");
+        let file = state_file(root, place);
+        let mut state = load_state(&file);
+        let carried = carried.unwrap_or_else(|| load_carried(root));
+        state.devices = carried.devices;
+        state.mine = carried.mine;
+        state.seen = carried.seen;
+        // A place the device has never been knows nothing of its files:
+        // what it last agreed on anywhere says which it has changed since.
+        if state.epoch.is_none() {
+            state.agreed = carried.agreed;
+        }
+        Syncing {
             root: root.to_path_buf(),
             config,
+            file,
+            at,
             link,
             asks,
-            state: load_state(root),
+            state,
             unsaved: None,
             conn: None,
             caught_up: false,
@@ -269,9 +374,18 @@ impl Syncing {
             unsettled: BTreeSet::new(),
             unsaid: BTreeSet::new(),
             files_sending: HashSet::new(),
-            told: None,
-            told_at: Instant::now(),
-        })
+        }
+    }
+
+    /// What the device knows of the vault whichever place it is at, to go
+    /// with it to the next.
+    pub fn carried(&self) -> Carried {
+        Carried {
+            devices: self.state.devices.clone(),
+            mine: self.state.mine.clone(),
+            seen: self.state.seen.clone(),
+            agreed: self.state.agreed.clone(),
+        }
     }
 
     /// Find what there is to send that was written while nothing was
@@ -287,7 +401,7 @@ impl Syncing {
             .filter(|(_, said)| !said.sent)
             .map(|(path, _)| path.clone())
             .collect();
-        self.tick(vault, None);
+        self.tick(vault);
     }
 
     /// Which link's news is this one's to hear.
@@ -321,7 +435,7 @@ impl Syncing {
     /// Look at what has changed in the vault since the last look, and ask
     /// the link to send what can be sent. Called after everything the
     /// vault's thread does.
-    pub fn tick(&mut self, vault: &mut Vault, events: Option<&broadcast::Sender<Broadcast>>) {
+    pub fn tick(&mut self, vault: &mut Vault) {
         // What was touched since the last look was touched from here: by a
         // window, a command, another program writing the file. (What the
         // relay sent is taken count of as it is taken in.)
@@ -337,7 +451,6 @@ impl Syncing {
         self.unwritten = vault.has_unflushed();
         self.refresh_wanted(vault);
         self.send_what_can_go(vault);
-        self.tell(events);
     }
 
     /// Whatever replicas of a version are not known to be another
@@ -452,11 +565,7 @@ impl Syncing {
 
     /// When this next has something to do by itself, if it has.
     pub fn due(&self) -> Option<Instant> {
-        let save = self.unsaved.map(|since| since + SAVE_EVERY);
-        let tell = (self.told.as_ref())
-            .filter(|told| **told != self.told_now())
-            .map(|_| self.told_at + TELL_EVERY);
-        [save, tell].into_iter().flatten().min()
+        self.unsaved.map(|since| since + SAVE_EVERY)
     }
 
     /// Whether what is kept count of has been unsaved for long enough.
@@ -480,14 +589,12 @@ impl Syncing {
             self.unsaved = None;
             return;
         }
-        let status = self.status();
-        self.state.waiting = status.waiting;
-        self.state.in_step_at = status.in_step_at;
+        self.state.waiting = self.status().waiting;
         let Ok(bytes) = rmp_serde::to_vec_named(&self.state) else {
             return;
         };
-        let (tmp, file) = (self.root.join(".folio/tmp"), state_file(&self.root));
-        match atomic_write(&tmp, &file, &bytes) {
+        let tmp = self.root.join(".folio/tmp");
+        match atomic_write(&tmp, &self.file, &bytes) {
             Ok(()) => self.unsaved = None,
             Err(e) => {
                 tracing::warn!(error = %e, "could not save how far syncing has got");
@@ -534,13 +641,16 @@ impl Syncing {
                 if self.state.epoch != Some(epoch) || self.state.cursor > head {
                     if self.state.epoch.is_some() {
                         tracing::info!("the relay's room is new: sending it everything again");
+                        // (What was agreed with the room that is no more.
+                        // A device that was never in any room here keeps
+                        // what it agreed where it last was.)
+                        self.state.agreed.clear();
                     }
                     self.state.epoch = Some(epoch);
                     self.state.cursor = 0;
                     self.state.manifest = ByteBuf::new();
                     self.state.notes.clear();
                     self.state.files.clear();
-                    self.state.agreed.clear();
                     self.unsaid.clear();
                     self.unsettled.clear();
                     self.pending = vault.list().into_iter().map(|note| note.id).collect();
@@ -837,7 +947,7 @@ impl Syncing {
 
     fn room_is_full(&mut self) {
         if !self.full {
-            tracing::warn!(relay = %self.config.relay, "the relay's room for this vault is full");
+            tracing::warn!(at = %self.at, "the relay's room for this vault is full");
         }
         self.full = true;
         self.trouble = Some("the relay's room for this vault is full".to_owned());
@@ -974,10 +1084,15 @@ impl Syncing {
                 let said = self.state.files.get(&path);
                 if said.map(|said| said.hash) != Some(hash) {
                     let was = self.state.agreed.get(&path).copied();
+                    // The first saying of a file in a room is one later if
+                    // the file is known to have changed since it was last
+                    // agreed on, somewhere else: so that it stands over
+                    // the saying of a device that still has the old one.
+                    let changed = was.is_some_and(|was| was != hash);
                     let said = Said {
                         hash,
                         size: self.state.seen.get(&path).map_or(0, |seen| seen.len),
-                        clock: said.map_or(0, |said| said.clock) + 1,
+                        clock: said.map_or(u64::from(changed), |said| said.clock) + 1,
                         device: self.config.device.clone(),
                         sent: false,
                         was: was.filter(|was| *was != hash),
@@ -1093,47 +1208,30 @@ impl Syncing {
             + looking
             + self.unsaid.len()
             + behind;
-        let mut status = SyncStatus {
+        SyncStatus {
             state,
             waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
             in_step_at: self.state.in_step_at,
             relay: self.config.relay.clone(),
             device: self.config.device.clone(),
             trouble: self.trouble.clone(),
-        };
-        if status.in_step() {
-            status.in_step_at = Some(now());
+            nearby: Vec::new(),
+            looking: false,
         }
-        status
     }
 
-    fn told_now(&self) -> (SyncState, String) {
-        let status = self.status();
-        (status.state, status.said())
-    }
-
-    /// Tell clients how things stand, if that is not what they were last
-    /// told: at once if the relay was lost or found, and otherwise not
-    /// more often than they could make anything of.
-    fn tell(&mut self, events: Option<&broadcast::Sender<Broadcast>>) {
-        let status = self.status();
-        if status.in_step() && self.state.in_step_at != status.in_step_at {
-            self.state.in_step_at = status.in_step_at;
+    /// The vault and the place it is at have nothing to tell each other,
+    /// as of now.
+    pub fn in_step_at(&mut self, at: i64) {
+        if self.state.in_step_at != Some(at) {
+            self.state.in_step_at = Some(at);
             self.changed();
         }
-        let now = (status.state, status.said());
-        let Some(events) = events else {
-            self.told = Some(now);
-            return;
-        };
-        let connection_changed = self.told.as_ref().map(|told| told.0) != Some(now.0);
-        if self.told.as_ref() == Some(&now)
-            || (!connection_changed && self.told_at.elapsed() < TELL_EVERY)
-        {
-            return;
-        }
-        self.told = Some(now);
-        self.told_at = Instant::now();
-        actor::send(events, None, Scope::Everyone, Event::Sync(status));
     }
+}
+
+/// Now, in seconds since the Unix epoch.
+pub(crate) fn now() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs() as i64)
 }

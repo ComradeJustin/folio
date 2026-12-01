@@ -608,15 +608,16 @@ fn syncing_is_started_and_stopped_in_lists_and_lines_like_the_others() {
     let grid = screen.grid();
     let (title_x, title_y) = at(grid, "Sync");
     assert_eq!(grid.cell(title_x - 3, title_y).unwrap().ch, '\u{256d}');
-    let (_, start_y) = at(grid, "Start\u{2026}");
-    assert_eq!(at(grid, "Join\u{2026}").1, start_y + 1);
-    assert_eq!(at(grid, "This machine").1, start_y + 2);
-    assert_eq!(style(grid, "Start\u{2026}").bg, theme.panel_selected);
+    let (_, start_y) = at(grid, "Start nearby");
+    assert_eq!(at(grid, "Start with a relay\u{2026}").1, start_y + 1);
+    assert_eq!(at(grid, "Join\u{2026}").1, start_y + 2);
+    assert_eq!(at(grid, "This machine").1, start_y + 3);
+    assert_eq!(style(grid, "Start nearby").bg, theme.panel_selected);
     assert_eq!(style(grid, "Join\u{2026}").bg, theme.panel);
 
-    // Start asks for the relay's address in a line, with how one is
-    // written under it and nothing else.
-    ws.feed("<CR>");
+    // Starting with a relay asks for the relay's address in a line, with
+    // how one is written under it and nothing else.
+    ws.feed("<Down><CR>");
     frame(&mut screen, &mut ws);
     let grid = screen.grid();
     let (_, title_y) = at(grid, "Relay");

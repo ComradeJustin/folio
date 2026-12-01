@@ -11,7 +11,7 @@ In Normal mode, Space opens the command menu. In the plain keymap, use Ctrl-Spac
 | All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-M), label (Ctrl-L) or delete (Del); Right goes into a folder, Left back out; typing finds a note anywhere |
 | This note | `Space n`, then `r` rename, `m` move, `l` labels, `d` delete: the letters that, with Ctrl, do the same to any note in the list above |
 | Another vault | `Space v`: the vaults there are; open another, make one, or join one that is on another machine by its pairing code |
-| Other machines | `Space y`, then `s` start syncing this vault through a relay, `j` join it to a vault by a pairing code, `f` join one in a folder, `c` this vault's pairing code, `x` stop. The Sync row of the settings says how the vault stands with its relay, and Enter there lists the same. See [Sync](sync.md) |
+| Other machines | `Space y`, then `n` start syncing this vault with its machines on the same network, `s` start syncing it through a relay, `j` join it to a vault by a pairing code, `f` join one in a folder, `c` this vault's pairing code, `x` stop. The Sync row of the settings says how the vault stands, and Enter there lists the same. See [Sync](sync.md) |
 | What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
 | Settings | `Space ,`, or the gear: a list of everything that can be switched or chosen. Type to find one, Up and Down choose, Enter changes it, Left and Right go to what is before or after, Esc leaves |
 | Full screen | F11, or `Space w f` |

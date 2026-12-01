@@ -20,6 +20,9 @@
 //! - [`relay`]: the relay.
 //! - [`link`]: a device's connection to its relay.
 //! - [`files`]: the files notes link to, on a device's disk.
+//! - [`near`]: finding the vault's other devices on the same network, for
+//!   a vault that has no relay or cannot reach it. One of them then runs
+//!   the relay for the rest.
 //!
 //! What a device does with its vault as changes come and go is the vault's
 //! daemon's business, and is in `folio-daemon`.
@@ -29,6 +32,7 @@ pub mod config;
 pub mod files;
 pub mod keys;
 pub mod link;
+pub mod near;
 pub mod proto;
 pub mod relay;
 mod store;

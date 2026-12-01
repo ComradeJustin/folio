@@ -111,6 +111,9 @@ pub enum Command {
     Terminal,
     /// Start syncing the vault with other machines, through a relay.
     SyncStart,
+    /// Start syncing it with them without one: whenever they are on the
+    /// same network, where they find each other.
+    SyncStartNear,
     /// Join a vault from another machine, by its pairing code: in the vault
     /// that is open, which keeps what it has.
     SyncJoin,
@@ -257,7 +260,7 @@ impl Command {
             Command::Settings => Icon::Gear,
             Command::ToggleFullscreen => Icon::Window,
             Command::Terminal => Icon::Terminal,
-            Command::SyncStart => Icon::Sync,
+            Command::SyncStart | Command::SyncStartNear => Icon::Sync,
             Command::SyncJoin => Icon::Link,
             Command::SyncJoinFolder => Icon::FolderOpen,
             Command::SyncCode => Icon::Key,
@@ -451,7 +454,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Save, "ww", "Window: save", ":w"),
     info(Command::Quit, "wq", "Window: quit", ":qa"),
     // Other machines.
-    info(Command::SyncStart, "ys", "Sync: start", ""),
+    info(Command::SyncStartNear, "yn", "Sync: start nearby", ""),
+    info(Command::SyncStart, "ys", "Sync: start with a relay", ""),
     info(Command::SyncJoin, "yj", "Sync: join", ""),
     info(Command::SyncJoinFolder, "yf", "Sync: join in a folder", ""),
     info(Command::SyncCode, "yc", "Sync: pairing code", ""),

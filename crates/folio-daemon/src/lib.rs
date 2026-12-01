@@ -12,7 +12,10 @@
 //!
 //! A vault that is synced with other machines has a fourth, which feeds the
 //! same queue: a link to the vault's relay, and on the actor's thread what
-//! decides what goes over it (`sync.rs`).
+//! decides what goes over it (`sync.rs`). The relay is the one the vault's
+//! settings name, or, when there is none or it is not reached, one that a
+//! device of the vault on the same network runs for the others: `seek.rs`
+//! finds which, and `synced.rs` moves the vault from one to the other.
 //!
 //! Pairing such a vault with its relay and its other machines (starting,
 //! joining, stopping) is in [`pair`], for the command line and for a window
@@ -22,8 +25,10 @@
 
 mod actor;
 pub mod pair;
+mod seek;
 mod server;
 mod sync;
+mod synced;
 mod watcher;
 
 use std::{
@@ -38,10 +43,10 @@ use folio_core::Vault;
 use folio_ipc::transport::Endpoint;
 use tokio::sync::broadcast;
 
-pub use folio_sync::link::LinkOptions;
+pub use folio_sync::{link::LinkOptions, near::NearOptions};
 
-pub use crate::sync::kept_status;
-use crate::{actor::Command, sync::Syncing};
+use crate::{actor::Command, synced::Synced};
+pub use crate::{seek::Nearby, sync::kept_status};
 
 /// Timing knobs. The defaults suit interactive use; tests shorten them.
 #[derive(Debug, Clone)]
@@ -55,6 +60,9 @@ pub struct Options {
     pub fs_max_delay: Duration,
     /// How the link to the vault's relay waits, if the vault is synced.
     pub link: LinkOptions,
+    /// How the vault's other devices on the same network are looked for,
+    /// when it has no relay or its relay is not reached.
+    pub nearby: Nearby,
 }
 
 impl Default for Options {
@@ -64,6 +72,7 @@ impl Default for Options {
             fs_quiet: Duration::from_millis(100),
             fs_max_delay: Duration::from_secs(1),
             link: LinkOptions::default(),
+            nearby: Nearby::default(),
         }
     }
 }
@@ -105,10 +114,10 @@ impl Daemon {
             .publish(&root)
             .context("could not record the daemon's endpoint")?;
 
-        // A vault that has settings to sync by is kept in step with its
-        // relay from here on.
+        // A vault that has settings to sync by is kept in step from here
+        // on: with its relay, or with its devices on this network.
         let runtime = tokio::runtime::Handle::current();
-        let sync = Syncing::start(&root, &options.link, commands.clone(), &runtime);
+        let sync = Synced::start(&root, &options, commands.clone(), &runtime);
 
         let (events, _) = broadcast::channel(1024);
         let actor = thread::Builder::new().name("folio-vault".into()).spawn({
