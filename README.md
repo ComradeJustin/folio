@@ -19,7 +19,7 @@ Press **Space** in Normal mode to see the commands. Use **Space f** to find or c
 
 On Windows, run `.\install.ps1` from a checkout. It builds the programs, adds them to your PATH, and creates a Start menu entry. Use `.\install.ps1 -Remove` to uninstall.
 
-With Nix on x86-64 Linux, `nix build` produces all three programs and `nix run` opens the window. For a source build, install a recent stable Rust toolchain. Linux also needs pkg-config, the OpenSSL development files, GTK 3, and WebKitGTK 4.1. Windows uses WebView2 and macOS uses the system WebKit. The macOS build is unverified.
+With Nix on x86-64 Linux, `nix build` produces all three programs and `nix run` opens the window. For a source build, install a recent stable Rust toolchain. Linux also needs pkg-config, the OpenSSL development files, GTK 3, and WebKitGTK 4.1. On X11, install the libxkbcommon-x11 runtime as well. Windows uses WebView2 and macOS uses the system WebKit. The macOS build is unverified.
 
 ```sh
 cargo build --release
