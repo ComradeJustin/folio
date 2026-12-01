@@ -31,7 +31,7 @@ def test_file_drop(ipc, env, display, scratch, vault, target):
     originals = [scratch / "Chart one.png", scratch / "Chart two.png"]
     for path in originals:
         shutil.copyfile(Path(__file__).resolve().parents[1] / "docs/note.png", path)
-    source = subprocess.Popen(["dragon-drop", "--all-compact", "--and-exit", *originals],
+    source = subprocess.Popen([sys.executable, Path(__file__).with_name("gtk_drag_source.py"), *originals],
                               env=dict(env, GDK_BACKEND="wayland"))
     try:
         def source_node():
