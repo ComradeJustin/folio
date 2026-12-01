@@ -4,21 +4,24 @@
 //! reach. `folio sync` pairs a vault with it and with the vault's other
 //! machines; the syncing itself is done by the vault's daemon, so these
 //! commands write the vault's settings for it, tell the daemon they have
-//! changed, and say how things stand. Where no daemon is running, one is
-//! run here for as long as it takes to send or fetch what there is.
+//! changed, and say how things stand. Starting, joining and stopping are
+//! done as a window does them, by what both call ([`folio_daemon::pair`]):
+//! this is the asking and the printing.
 
 use std::{
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
-use folio_core::Vault;
-use folio_daemon::{Daemon, Options};
-use folio_ipc::{Client, IpcError, SyncState, SyncStatus};
-use folio_sync::{Config, Limits, Relay, VaultKey, code, config};
+use folio_daemon::pair;
+use folio_ipc::{Client, IpcError, SyncStatus};
+use folio_sync::{Config, Limits, Relay};
+
+/// What these commands are to the vault's daemon.
+const WHO: &str = "cli";
 
 #[derive(Args)]
 pub struct RelayArgs {
@@ -110,88 +113,25 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     // What this machine is called: what the command says, or what was said
     // with `--as`, or what the machine calls itself.
-    let device = |name: Option<String>| {
-        let asked = name.as_deref().or(said_name).map(config::device_name);
-        let named = asked.filter(|name| !name.is_empty());
-        named.unwrap_or_else(config::machine_name)
-    };
+    let asked = |name: &Option<String>| name.as_deref().or(said_name).map(str::to_owned);
     match command {
         SyncCmd::Start { relay, name } => {
             let root = crate::vault_root(vault)?;
-            if !root.join(folio_core::SIDECAR_DIR).is_dir() {
-                bail!("{} is not a vault; run `folio init` first", root.display());
-            }
-            if let Some(config) = Config::load(&root)? {
-                bail!(
-                    "this vault already syncs through {}; `folio sync code` prints its pairing \
-                     code, and `folio sync stop` forgets it",
-                    config.relay
-                );
-            }
-            check_address(&relay)?;
-            let config = Config {
-                relay,
-                key: VaultKey::generate()?,
-                device: device(name),
-            };
-            config.save(&root)?;
+            let config = pair::start(&root, &relay, asked(&name).as_deref())?;
             println!("{}", config.code());
-            let status = take_up(&root, Duration::from_secs(120)).await?;
-            match status.state {
-                SyncState::Unreached => eprintln!(
-                    "The relay at {} was not reached ({}). The vault will be sent when it is.",
-                    config.relay,
-                    status.trouble.as_deref().unwrap_or("no answer"),
-                ),
-                _ if status.in_step() => {
-                    eprintln!("In step with {} as {}.", config.relay, config.device)
-                }
-                _ => eprintln!(
-                    "Still sending to {}; it goes on while the vault's daemon or window runs.",
-                    config.relay
-                ),
-            }
+            let mut waiting = Waiting::new();
+            let went = pair::started(&root, &config, WHO, &mut |status| waiting.say(status)).await;
+            waiting.over();
+            eprintln!("{}", went?);
         }
         SyncCmd::Join { code, folder, name } => {
-            let (key, relay) = code::decode(&code)?;
             let root = folder.or_else(|| vault.map(Path::to_path_buf));
             let root = root.unwrap_or_else(|| PathBuf::from("."));
-            std::fs::create_dir_all(&root)
-                .with_context(|| format!("could not create {}", root.display()))?;
-            let root = std::path::absolute(&root)?;
-            Vault::init(&root)?;
-            match Config::load(&root)? {
-                Some(config) if config.key == key && config.relay == relay => {}
-                Some(config) => bail!(
-                    "{} already syncs through {}; `folio sync stop` there first",
-                    root.display(),
-                    config.relay
-                ),
-                None => {
-                    let device = device(name);
-                    Config { relay, key, device }.save(&root)?;
-                }
-            }
-            let status = take_up(&root, Duration::from_secs(600)).await?;
-            if status.state == SyncState::Unreached {
-                // Nothing was joined: the folder is left as it was found,
-                // without a relay it cannot reach.
-                Config::remove(&root)?;
-                reload_if_running(&root).await;
-                bail!(
-                    "the relay at {} was not reached ({}); nothing was joined",
-                    status.relay,
-                    status.trouble.as_deref().unwrap_or("no answer"),
-                );
-            }
-            match status.in_step() {
-                true => eprintln!("Joined as {}: {}", status.device, root.display()),
-                false => eprintln!(
-                    "Joined as {}; still fetching, which goes on while the vault's daemon or \
-                     window runs.",
-                    status.device
-                ),
-            }
+            let (root, _) = pair::join(&code, &root, asked(&name).as_deref())?;
+            let mut waiting = Waiting::new();
+            let went = pair::joined(&root, WHO, &mut |status| waiting.say(status)).await;
+            waiting.over();
+            eprintln!("{}", went?);
         }
         SyncCmd::Code => {
             let root = crate::vault_root(vault)?;
@@ -202,7 +142,7 @@ pub async fn run(
         }
         SyncCmd::Status => {
             let root = crate::vault_root(vault)?;
-            let status = match Client::connect(&root, "cli").await {
+            let status = match Client::connect(&root, WHO).await {
                 Ok(client) => Some(client.sync_status().await?),
                 Err(IpcError::NotRunning(_)) => None,
                 Err(e) => return Err(e.into()),
@@ -217,27 +157,39 @@ pub async fn run(
         }
         SyncCmd::Stop => {
             let root = crate::vault_root(vault)?;
-            match Config::remove(&root)? {
-                true => {
-                    reload_if_running(&root).await;
-                    println!("Stopped syncing on this machine. The notes are as they were.");
-                }
-                false => println!("This vault was not synced."),
-            }
+            println!("{}", pair::stop(&root, WHO).await?);
         }
     }
     Ok(())
 }
 
-/// A relay's address is a host and a port. Said here, where it is typed,
-/// rather than found out when nothing connects.
-fn check_address(relay: &str) -> anyhow::Result<()> {
-    let port = relay
-        .rsplit_once(':')
-        .map(|(host, port)| (host, port.parse::<u16>()));
-    match port {
-        Some((host, Ok(_))) if !host.is_empty() => Ok(()),
-        _ => bail!("{relay:?} is not a relay's address: it is written HOST:PORT"),
+/// How far a vault has got with its relay while that is waited for, on one
+/// line of a terminal that is written over.
+struct Waiting {
+    shown: bool,
+    said: String,
+}
+
+impl Waiting {
+    fn new() -> Waiting {
+        Waiting {
+            shown: std::io::stderr().is_terminal(),
+            said: String::new(),
+        }
+    }
+
+    fn say(&mut self, status: &SyncStatus) {
+        if self.shown && status.said() != self.said {
+            self.said = status.said();
+            eprint!("\r{:<40}", self.said);
+        }
+    }
+
+    /// The wait is over: the line is given back, empty.
+    fn over(&self) {
+        if self.shown && !self.said.is_empty() {
+            eprint!("\r{:<40}\r", "");
+        }
     }
 }
 
@@ -261,56 +213,4 @@ fn print_status(said: &str, status: &SyncStatus) {
     if let Some(trouble) = &status.trouble {
         println!("  trouble  {trouble}");
     }
-}
-
-/// Tell the vault's daemon, if one is running, that the settings for
-/// syncing have changed.
-async fn reload_if_running(root: &Path) {
-    if let Ok(client) = Client::connect(root, "cli").await {
-        let _ = client.sync_reload().await;
-    }
-}
-
-/// Have the vault's settings for syncing taken up, and wait until the
-/// vault is in step with its relay, the relay turns out not to be
-/// reachable, or `patience` runs out. The daemon that is running is told;
-/// if none is, one is run here meanwhile.
-async fn take_up(root: &Path, patience: Duration) -> anyhow::Result<SyncStatus> {
-    let (daemon, client) = match Client::connect(root, "cli").await {
-        Ok(client) => {
-            client.sync_reload().await?;
-            (None, client)
-        }
-        Err(IpcError::NotRunning(_)) => {
-            let daemon = Daemon::start(root, Options::default())?;
-            (Some(daemon), Client::connect(root, "cli").await?)
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let began = Instant::now();
-    let shown = std::io::stderr().is_terminal();
-    let mut said = String::new();
-    let status = loop {
-        let status = client.sync_status().await?;
-        let over = status.in_step()
-            || matches!(status.state, SyncState::Unreached | SyncState::Off)
-            || began.elapsed() > patience;
-        if over {
-            break status;
-        }
-        // How far it has got, on one line that is written over.
-        if shown && status.said() != said {
-            said = status.said();
-            eprint!("\r{said:<40}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    if shown && !said.is_empty() {
-        eprint!("\r{:<40}\r", "");
-    }
-    drop(client);
-    if let Some(daemon) = daemon {
-        daemon.shutdown().await;
-    }
-    Ok(status)
 }

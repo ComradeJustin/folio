@@ -232,7 +232,7 @@ async fn main() -> anyhow::Result<()> {
         command => {
             let actor = cli.actor.as_deref().unwrap_or("cli");
             let client = Client::connect(&root, actor).await?;
-            run_client(&client, command).await
+            run_client(&client, &root, command).await
         }
     }
 }
@@ -327,7 +327,7 @@ async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
+async fn run_client(client: &Client, root: &Path, command: Cmd) -> anyhow::Result<()> {
     match command {
         Cmd::Init { .. } | Cmd::Daemon | Cmd::Mcp | Cmd::Guard { .. } | Cmd::Open { .. } => {
             unreachable!("handled by main")
@@ -435,6 +435,10 @@ async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
                     let mut counts = std::collections::BTreeMap::<String, usize>::new();
                     for label in notes.iter().flat_map(|note| &note.labels) {
                         *counts.entry(label.to_lowercase()).or_default() += 1;
+                    }
+                    // (And those the vault keeps that no note has yet.)
+                    for label in folio_core::labels::kept(root) {
+                        counts.entry(label.to_lowercase()).or_default();
                     }
                     for (label, count) in counts {
                         println!("{count:>4}  #{label}");

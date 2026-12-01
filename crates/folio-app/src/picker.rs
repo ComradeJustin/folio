@@ -58,8 +58,10 @@ pub enum PickerKind {
     /// or to put it back.
     Changed,
     /// The code that takes the vault to another machine, a few groups of
-    /// it to a row.
+    /// it to a row; and the way to stop syncing.
     Pairing,
+    /// The ways to sync a vault that is not synced: start, or join.
+    Sync,
     /// What the vault asks to run, in full, to be allowed or left off.
     Trust,
 }
@@ -77,6 +79,8 @@ pub(crate) enum Action {
     },
     /// Put a label on the current note, or take it off.
     ToggleLabel(String),
+    /// Keep a label in the vault that no note has yet.
+    KeepLabel(String),
     Run(Command),
     /// Put text in place of a stretch of the current note, given in
     /// characters.
@@ -200,6 +204,23 @@ pub(crate) enum Action {
     UndoChange {
         path: String,
     },
+    /// Ask where the relay is, to start syncing the vault through it.
+    AskRelay,
+    /// Ask for the pairing code of a vault to join: in the vault that is
+    /// open, or in a folder, which is asked for next.
+    AskCode {
+        folder: bool,
+    },
+    /// Ask what this machine is to be called on the others.
+    AskDevice,
+    /// Put the vault's pairing code where it can be pasted from.
+    CopyCode,
+    /// Ask whether to stop syncing the vault on this machine.
+    StopSync,
+    /// Stop it.
+    ConfirmStopSync,
+    /// Leave it syncing, and go back to where stopping was asked for.
+    KeepSyncing,
     /// Allow what the vault asks to run, or leave it off: what was listed
     /// when this was chosen, by its fingerprint.
     Trust {
@@ -266,7 +287,7 @@ impl Item {
         match &self.action {
             Action::Open { .. } => Icon::Note,
             Action::Create { .. } | Action::NewNote { .. } | Action::NewNoteHere => Icon::New,
-            Action::ToggleLabel(_) => Icon::Tag,
+            Action::ToggleLabel(_) | Action::KeepLabel(_) => Icon::Tag,
             Action::Run(command) => command.icon(),
             Action::Replace { .. } | Action::AcceptWord(_) => Icon::Spell,
             Action::Insert { .. } => Icon::Book,
@@ -304,6 +325,12 @@ impl Item {
             Action::SetAgentValue { .. } => Icon::Model,
             Action::ShowChange { .. } => Icon::Note,
             Action::UndoChange { .. } => Icon::Undo,
+            Action::AskRelay => Icon::Sync,
+            Action::AskCode { .. } => Icon::Link,
+            Action::AskDevice => Icon::Rename,
+            Action::CopyCode => Icon::Key,
+            Action::StopSync | Action::ConfirmStopSync => Icon::Stop,
+            Action::KeepSyncing => Icon::Back,
             Action::Trust { .. } | Action::Read => Icon::Terminal,
         }
     }
@@ -398,6 +425,7 @@ impl Picker {
             PickerKind::AgentValues => "Agent option",
             PickerKind::Changed => "What they changed",
             PickerKind::Pairing => "Pairing code",
+            PickerKind::Sync => "Sync",
             PickerKind::Trust => "This vault asks to run",
         }
     }
@@ -432,7 +460,15 @@ impl Picker {
             | Action::AskVault { .. }
             | Action::BrowseVault
             | Action::AcceptWord(_)
+            | Action::KeepLabel(_)
             | Action::Back => false,
+            // (Nor the rows of a code, which is one thing; nor what is done
+            // about syncing.)
+            Action::AskRelay
+            | Action::AskCode { .. }
+            | Action::AskDevice
+            | Action::CopyCode
+            | Action::StopSync => false,
             // (The way back up out of a folder; a label yet to be made.)
             Action::Browse(_) => item.label != "..",
             Action::ToggleLabel(_) => item.checked.is_some(),
@@ -476,7 +512,7 @@ impl Picker {
             (PickerKind::Labels, _, 0) => "Type a name to make one",
             (PickerKind::Problems, _, 0) => "Nothing was found wrong",
             (PickerKind::Trash, _, 0) => "Nothing has been deleted",
-            (PickerKind::VaultLabels, _, 0) => "No note has a label",
+            (PickerKind::VaultLabels, _, 0) => "Type a name to make one",
             (PickerKind::Changed, _, 0) => "Nobody else has changed anything",
             _ => "No matches",
         }
@@ -576,6 +612,20 @@ impl Picker {
                     {
                         let offer =
                             Item::new(format!("New label: {name}"), "", Action::ToggleLabel(name));
+                        self.items.push(offer);
+                    }
+                }
+                // A label that is not in the vault is offered to be kept
+                // there, for the notes that are to have it.
+                PickerKind::VaultLabels => {
+                    let name = folio_core::labels::name(&label_name(query));
+                    let known = |name: &String| {
+                        let same = |item: &Item| item.label.to_lowercase() == name.to_lowercase();
+                        self.source.iter().any(same)
+                    };
+                    if let Some(name) = name.filter(|name| !known(name)) {
+                        let offer =
+                            Item::new(format!("New label: {name}"), "", Action::KeepLabel(name));
                         self.items.push(offer);
                     }
                 }

@@ -141,6 +141,8 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Terminal => "\u{f120}",
         Icon::Clock => "\u{f017}",
         Icon::Menu => "\u{f0c9}",
+        Icon::Sync => "\u{f021}",
+        Icon::Key => "\u{f084}",
     }
 }
 
@@ -4618,13 +4620,27 @@ impl Ui {
                 push(&said, said_ink, &mut left);
             }
         }
+        let mut said = styled_line(left, &attrs, &spans);
+        // The mark of the mode is in bold: it is small, and its letters
+        // are the other way about from every letter round it (dark on
+        // light in a dark theme), which makes them look slighter than they
+        // are.
+        if !badge.is_empty() {
+            let ink = to_color(theme.status_background);
+            let mut styles = said.attrs_list().clone();
+            styles.add_span(
+                badge.clone(),
+                &attrs.clone().color(ink).weight(Weight::BOLD),
+            );
+            said.set_attrs_list(styles);
+        }
         set_lines(
             &mut self.status_left,
             fonts,
             metrics,
             None,
             Wrap::None,
-            vec![styled_line(left, &attrs, &spans)],
+            vec![said],
         );
         let left_width = self
             .status_left

@@ -14,9 +14,14 @@
 //! same queue: a link to the vault's relay, and on the actor's thread what
 //! decides what goes over it (`sync.rs`).
 //!
+//! Pairing such a vault with its relay and its other machines (starting,
+//! joining, stopping) is in [`pair`], for the command line and for a window
+//! alike.
+//!
 //! [`Vault`]: folio_core::Vault
 
 mod actor;
+pub mod pair;
 mod server;
 mod sync;
 mod watcher;

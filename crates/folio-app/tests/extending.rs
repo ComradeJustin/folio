@@ -235,7 +235,7 @@ fn a_plugin_brings_commands_and_their_programs() {
 #[test]
 fn keys_do_what_the_vault_says() {
     let settings = serde_json::json!({
-        "keys": { "x": "find-note", "T": "trash", "y": "no-such-command" },
+        "keys": { "x": "find-note", "T": "trash", "z": "no-such-command" },
     });
     let dir = vault(&[("note.md", "- [ ] a task\n")], settings);
     let mut ws = open(&dir, "note.md");
@@ -257,7 +257,7 @@ fn keys_do_what_the_vault_says() {
     assert!(shown.contains(&("T", "Note: deleted notes")));
     assert!(!shown.iter().any(|(_, label)| *label == "Tick checkbox"));
     assert!(
-        !shown.iter().any(|(key, _)| *key == "y"),
+        !shown.iter().any(|(key, _)| *key == "z"),
         "what means nothing is left out"
     );
     // What lost its key can still be found by name.

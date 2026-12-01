@@ -615,6 +615,114 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
 }
 
 #[test]
+fn a_vault_keeps_labels_that_no_note_has_yet() {
+    let dir = vault(&[
+        ("index.md", "# Index\n\nSee #work.\n"),
+        ("old.md", "# Old\n"),
+    ]);
+    let mut ws = open(&dir, "index.md");
+    let listed = |ws: &Workspace| -> Vec<(String, String)> {
+        let Overlay::Picker(picker) = ws.overlay() else {
+            panic!("no list is up")
+        };
+        let row = |item: &folio_app::Item| (item.label.to_lowercase(), item.detail.clone());
+        picker.items.iter().map(row).collect()
+    };
+    let row = |label: &str, notes: &str| (label.to_owned(), notes.to_owned());
+    let chosen = |ws: &Workspace| -> String {
+        let Overlay::Picker(picker) = ws.overlay() else {
+            panic!("no list is up")
+        };
+        picker.items[picker.selected].label.clone()
+    };
+    let kept = || fs::read_to_string(dir.path().join(".folio/labels.json")).unwrap();
+
+    // A name that is no label yet is offered to be made one, as it is
+    // among the labels of a note.
+    ws.feed("<Space>#To Read");
+    assert_eq!(listed(&ws), [row("new label: to-read", "")]);
+    // Made, it is in the list with the labels that notes have, and is
+    // the one chosen there. No note has been changed for it.
+    ws.feed("<CR>");
+    assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
+    assert_eq!(
+        listed(&ws),
+        [row("to-read", "no notes"), row("work", "1 note")]
+    );
+    assert_eq!(chosen(&ws), "To-Read");
+    assert_eq!(kept(), "[\n  \"To-Read\"\n]\n");
+    assert_eq!(ws.tab().editor.text(), "# Index\n\nSee #work.\n");
+    // One that is there already, however it is written, is not offered.
+    ws.feed("TO-READ");
+    assert_eq!(listed(&ws), [row("to-read", "no notes")]);
+    ws.feed("<Esc>");
+
+    // It is there to give to a note,
+    ws.feed("<Space>nl");
+    assert_eq!(kind(&ws), Some(PickerKind::Labels));
+    assert!(
+        listed(&ws).contains(&row("to-read", "no notes")),
+        "{:?}",
+        listed(&ws)
+    );
+    ws.feed("to-read<CR><Esc>");
+    assert!(
+        ws.tab().editor.labels().contains(&"To-Read".to_owned()),
+        "{}",
+        ws.tab().editor.text()
+    );
+    // and to be suggested where a label is being typed.
+    ws.feed("Go#To");
+    let view = ws.view();
+    let suggested: Vec<String> = view.completion.map_or(Vec::new(), |completion| {
+        completion.items.iter().map(|s| s.label.clone()).collect()
+    });
+    assert!(
+        suggested.iter().any(|s| s.contains("To-Read")),
+        "{suggested:?}"
+    );
+    ws.feed("<Esc>u");
+
+    // It stays kept when the last note that had it gives it up.
+    ws.feed("<Space>nlto-read<CR><Esc>");
+    assert!(!ws.tab().editor.labels().contains(&"To-Read".to_owned()));
+    ws.feed("<Space>#");
+    assert!(
+        listed(&ws).contains(&row("to-read", "no notes")),
+        "{:?}",
+        listed(&ws)
+    );
+
+    // Called something else, it is kept by its new name;
+    ws.feed("to-read<C-r><C-u>later<CR>");
+    assert_eq!(ws.tab().editor.message(), Some("#To-Read is #later"));
+    assert_eq!(
+        listed(&ws),
+        [row("later", "no notes"), row("work", "1 note")]
+    );
+    assert_eq!(kept(), "[\n  \"later\"\n]\n");
+    // and deleted, it is gone without a question, since no note has it.
+    ws.feed("later<Del>");
+    assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
+    assert_eq!(ws.tab().editor.message(), Some("Deleted #later"));
+    assert_eq!(listed(&ws), [row("work", "1 note")]);
+    assert_eq!(kept(), "[]\n");
+
+    // A label that notes have can be kept too, by making it here; taken
+    // off its notes, which is asked about, it is kept no longer either.
+    fs::write(dir.path().join(".folio/labels.json"), "[\"Work\"]").unwrap();
+    ws.feed("<Esc><Space>#");
+    assert_eq!(listed(&ws), [row("work", "1 note")]);
+    ws.feed("work<Del>");
+    assert_eq!(kind(&ws), Some(PickerKind::Confirm));
+    ws.feed("y");
+    assert_eq!(ws.tab().editor.message(), Some("Took #work off 1 note"));
+    assert_eq!(kept(), "[]\n");
+    assert!(listed(&ws).is_empty(), "{:?}", listed(&ws));
+    ws.shutdown();
+}
+
+#[test]
 fn a_dot_in_a_notes_name_is_part_of_the_name() {
     let dir = vault(NOTES);
     let mut ws = open(&dir, "index.md");

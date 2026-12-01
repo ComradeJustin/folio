@@ -109,6 +109,18 @@ pub enum Command {
     /// A shell in a pane of the window: open it, give it the keys, or put
     /// it out of sight.
     Terminal,
+    /// Start syncing the vault with other machines, through a relay.
+    SyncStart,
+    /// Join a vault from another machine, by its pairing code: in the vault
+    /// that is open, which keeps what it has.
+    SyncJoin,
+    /// The same in a folder that is asked for, which is then gone to.
+    SyncJoinFolder,
+    /// The code that takes the vault to another machine; or, for a vault
+    /// that is not synced, the ways to sync it.
+    SyncCode,
+    /// Stop syncing the vault on this machine. The notes stay.
+    SyncStop,
     Quit,
 }
 
@@ -175,6 +187,8 @@ pub enum Icon {
     Terminal,
     Clock,
     Menu,
+    Sync,
+    Key,
 }
 
 impl Command {
@@ -244,6 +258,11 @@ impl Command {
             Command::Settings => Icon::Gear,
             Command::ToggleFullscreen => Icon::Window,
             Command::Terminal => Icon::Terminal,
+            Command::SyncStart => Icon::Sync,
+            Command::SyncJoin => Icon::Link,
+            Command::SyncJoinFolder => Icon::FolderOpen,
+            Command::SyncCode => Icon::Key,
+            Command::SyncStop => Icon::Stop,
             Command::Quit => Icon::Quit,
         }
     }
@@ -257,6 +276,7 @@ fn group_icon(group: char) -> Icon {
         'r' => Icon::Play,
         't' => Icon::Toggle,
         'w' => Icon::Window,
+        'y' => Icon::Sync,
         _ => Icon::None,
     }
 }
@@ -285,6 +305,8 @@ pub const GROUPS: &[(char, &str)] = &[
     ('r', "Run"),
     ('t', "Toggle"),
     ('w', "Window"),
+    // (`s` is searching: this is the letter of its own that sync has.)
+    ('y', "Sync"),
 ];
 
 /// What a command is called where it is listed in a group: its name
@@ -432,6 +454,12 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Terminal, "wt", "Window: terminal", ""),
     info(Command::Save, "ww", "Window: save", ":w"),
     info(Command::Quit, "wq", "Window: quit", ":qa"),
+    // Other machines.
+    info(Command::SyncStart, "ys", "Sync: start", ""),
+    info(Command::SyncJoin, "yj", "Sync: join", ""),
+    info(Command::SyncJoinFolder, "yf", "Sync: join in a folder", ""),
+    info(Command::SyncCode, "yc", "Sync: pairing code", ""),
+    info(Command::SyncStop, "yx", "Sync: stop", ""),
 ];
 
 impl Command {
