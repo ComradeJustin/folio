@@ -671,10 +671,9 @@ impl Workspace {
             device: None,
             typed: 0,
         };
-        workspace.sync = workspace.session.sync_status();
-        workspace.relay_lost = workspace.sync.state == SyncState::Unreached;
         let waker = workspace.options.waker.clone();
-        workspace.session.watch_sync(move || waker());
+        workspace.sync = workspace.session.watch_sync(move || waker());
+        workspace.relay_lost = workspace.sync.state == SyncState::Unreached;
         let (settings, unread) = Settings::read(workspace.session.root());
         workspace.saved = settings.clone();
         // What is the user's own is as it was last chosen, in whichever

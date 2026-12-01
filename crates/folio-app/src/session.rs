@@ -74,24 +74,29 @@ impl Session {
         asked.unwrap_or_else(|_| SyncStatus::off())
     }
 
-    /// Call `wake` whenever how the vault stands with its relay changes.
-    /// What it has changed to is then there to be taken.
-    pub fn watch_sync(&self, wake: impl Fn() + Send + 'static) {
+    /// Subscribe before reading the initial status so a completed sync cannot be missed.
+    pub fn watch_sync(&self, wake: impl Fn() + Send + 'static) -> SyncStatus {
         let mut events = self.client.events();
+        let initial = self.sync_status();
+        let client = self.client.clone();
         let news = self.sync_news.clone();
         self.runtime.spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             loop {
-                match events.recv().await {
-                    Ok(Event::Sync(status)) => {
-                        *news.lock().unwrap() = Some(status);
-                        wake();
-                    }
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                let status = match events.recv().await {
+                    Ok(Event::Sync(status)) => status,
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => match client.sync_status().await {
+                        Ok(status) => status,
+                        Err(_) => continue,
+                    },
                     Err(RecvError::Closed) => break,
-                }
+                };
+                *news.lock().unwrap() = Some(status);
+                wake();
             }
         });
+        initial
     }
 
     /// How the vault stands with its relay, if that has changed since this
