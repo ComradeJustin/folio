@@ -8,8 +8,8 @@ anyone's changes being lost.
 
 ![A note in folio: rendered Markdown with math, tasks, code and its output, beside the side panel](docs/note.png)
 
-`folio` is a working name. It is built and used on Windows; it has not been
-run on Linux or macOS yet (see [Status](#status)).
+`folio` is a working name. It runs on Windows and on Linux; macOS has not
+been tried yet (see [Status](#status)).
 
 ## Contents
 
@@ -93,15 +93,13 @@ run on Linux or macOS yet (see [Status](#status)).
 
 ## Status
 
-folio is usable day to day on Windows 11, where all of it is built and
-tested (about 470 automated tests, and the window is checked by drawing
-frames to pictures).
+folio is usable day to day, and runs on Windows and on Linux. Its automated
+tests (about 470) and the checks of the window, which draw frames to
+pictures, are run on Windows 11.
 
-- **Not run anywhere else yet.** Nothing in it is written for one platform
-  except the window's own title bar, and the vault, daemon, editor,
-  application layer and command line type-check for Linux; but the window
-  has never been built or run on Linux or macOS.
-- **Not started:** sync between machines, a terminal frontend, and
+- **macOS has not been tried.** Nothing in folio is written for one
+  platform except the window's own title bar on Windows.
+- **In progress:** sync between machines, a terminal frontend, and
   interactive output shown inside the window (it opens in the system's
   browser meanwhile).
 
@@ -134,7 +132,8 @@ target/release/folio --help         # the command line
 ```
 
 (`-j 3` because compiling the dependencies in parallel takes a great deal of
-memory.)
+memory.) On Linux the build also needs `pkg-config` and the OpenSSL
+development package, which fetching Typst packages uses.
 
 ## First steps
 
@@ -1326,10 +1325,8 @@ A terminal frontend would replace only `folio-gui`.
    pictures in notes; line numbers, spell check and correction, suggestions
    in prose, math and code; code checked as it is written; folders, presets
    and pages for notes and settings. Still to come: interactive output
-   inside the window. Today a block's HTML output is saved and opened in
-   the system's browser; showing it in the note needs a web view embedded
-   in the GPU window, which waits on a spike that is still open, on Linux
-   (X11 and Wayland), and will not be done for Windows alone.
+   inside the window, in a web view embedded in the note. Today a block's
+   HTML output is saved and opened in the system's browser.
 7. **Done** - agents: the vault as an MCP server; an agent panel over the
    Agent Client Protocol, with the vault's tools handed to the agent; what
    another writer changed marked and put back, in notes that are open and
