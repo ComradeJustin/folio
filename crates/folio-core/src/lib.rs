@@ -22,6 +22,7 @@ mod path;
 mod search;
 pub mod structure;
 mod vault;
+pub mod version;
 
 pub use error::{Error, Result};
 pub use fsutil::{Hash, atomic_write, from_hex, hash_bytes, to_hex};
@@ -31,7 +32,7 @@ pub use note::{Anchor, ChangeInfo, ImportOutcome, NoteDoc};
 pub use path::{NOTE_EXTENSIONS, NotePath};
 pub use search::{SearchHit, search_files};
 pub use structure::NoteSummary;
-pub use vault::{NoteInfo, SIDECAR_DIR, Trashed, Vault, VaultEvent};
+pub use vault::{NoteInfo, SIDECAR_DIR, Taken, Trashed, Vault, VaultEvent};
 
 /// Actor name recorded on changes that came from the filesystem rather than
 /// from a connected client.

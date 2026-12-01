@@ -135,6 +135,69 @@ pub fn links_in_line(line: &str) -> Vec<Link> {
     out
 }
 
+/// The files a note names that are not notes, as it writes them: what its
+/// Markdown links and pictures lead to (`![](../assets/chart.png)`,
+/// `[the paper](paper.pdf)`), and what is named between double quotes, as
+/// a Typst note names what it shows or reads (`image("chart.png")`) and
+/// as code names what it opens. A name counts if it ends as a file's does
+/// and is not an address; whether there is such a file is for whoever asks
+/// to find out, with [`file_path`].
+pub fn files_in_text(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = links_in_text(text)
+        .into_iter()
+        .filter(|(_, link)| link.kind == LinkKind::Path && names_a_file(&link.target))
+        .map(|(_, link)| link.target)
+        .collect();
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(open) = rest.find('"') {
+            let Some(length) = rest[open + 1..].find('"') else {
+                break;
+            };
+            let quoted = &rest[open + 1..open + 1 + length];
+            if names_a_file(quoted) {
+                out.push(quoted.to_owned());
+            }
+            rest = &rest[open + length + 2..];
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether what is written could be the path of a file that is not a note:
+/// it ends in an extension, is not a note's, and is not an address or
+/// something no path has in it.
+fn names_a_file(written: &str) -> bool {
+    let name = written.rsplit(['/', '\\']).next().unwrap_or("");
+    let extension = name
+        .rsplit_once('.')
+        .map(|(stem, extension)| (stem, extension));
+    let ends_as_one = extension.is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (1..=10).contains(&extension.len())
+            && extension.chars().all(|c| c.is_ascii_alphanumeric())
+    });
+    ends_as_one
+        && written.len() <= 260
+        && strip_note_extension(written).len() == written.len()
+        && !has_scheme(written)
+        && !written.starts_with(['#', '@'])
+        && !written.contains(['<', '>', '|', '*', '?', '"', '\n', '\t'])
+}
+
+/// Where in the vault a file is that a note at `from` names as `written`:
+/// beside the note unless it is written from the top of the vault. Nothing
+/// if that would be outside the vault.
+pub fn file_path(from: &NotePath, written: &str) -> Option<String> {
+    let written = written.replace('\\', "/");
+    match written.strip_prefix('/') {
+        Some(from_root) => join("", from_root),
+        None => join(from.parent(), &written),
+    }
+}
+
 /// The link under a character position in a line, if any.
 pub fn link_at(line: &str, column: usize) -> Option<Link> {
     links_in_line(line)
