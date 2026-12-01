@@ -10324,7 +10324,7 @@ mod tests {
         assert!(rows.len() > 1, "{said:?}");
         let whole: String = rows.iter().map(|row| row.as_str()).collect();
         assert_eq!(squeezed(&whole), squeezed(&long.replace("\\\"", "\"")));
-        ws.shutdown();
+        ws.shutdown().unwrap();
     }
 
     #[test]
@@ -10457,6 +10457,6 @@ mod tests {
         assert_eq!((ui.pane.left, ui.pane.right), (0.0, 1001.0));
         assert_eq!(ui.pane.top_line, 19);
         assert!(ui.pane.lines[0].text.starts_with("line 19 "));
-        ws.shutdown();
+        ws.shutdown().unwrap();
     }
 }

@@ -127,6 +127,36 @@ impl NoteDoc {
         self.text.to_string()
     }
 
+    /// Zero-based source lines with their original line endings.
+    pub(crate) fn read_lines(&self, mut skip: usize, mut limit: usize) -> Result<String> {
+        if skip == 0 && limit == usize::MAX {
+            return Ok(self.text());
+        }
+        let _gate = self.gate.lock().unwrap();
+        let length = self.len_chars();
+        let mut result = String::new();
+        let mut pos = 0;
+        while pos < length && limit > 0 {
+            let end = (pos + 4096).min(length);
+            let chunk = self.text.slice(pos, end).map_err(Error::crdt)?;
+            for part in chunk.split_inclusive('\n') {
+                if skip == 0 {
+                    result.push_str(part);
+                    if part.ends_with('\n') {
+                        limit -= 1;
+                        if limit == 0 {
+                            break;
+                        }
+                    }
+                } else if part.ends_with('\n') {
+                    skip -= 1;
+                }
+            }
+            pos = end;
+        }
+        Ok(result)
+    }
+
     /// Length in Unicode scalar values, the unit used by edit positions.
     pub fn len_chars(&self) -> usize {
         self.text.len_unicode()
@@ -467,6 +497,18 @@ fn diff_into(text: &LoroText, new_text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranged_reads_preserve_unicode_and_line_endings_across_chunks() {
+        let text = format!("{}\r\n{}\n\nlast", "é".repeat(4095), "🍁".repeat(8200));
+        let doc = NoteDoc::with_text(&text, "writer");
+        for skip in 0..6 {
+            for limit in [0, 1, 2, usize::MAX] {
+                let expected: String = text.split_inclusive('\n').skip(skip).take(limit).collect();
+                assert_eq!(doc.read_lines(skip, limit).unwrap(), expected);
+            }
+        }
+    }
 
     fn sync(a: &NoteDoc, b: &NoteDoc) {
         b.import(&a.export_since(&b.version()).unwrap()).unwrap();

@@ -179,7 +179,10 @@ struct App {
 /// terminal is given back as it was found, however this ends.
 pub fn run(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Result<Workspace> {
     terminal::mind_panics();
-    terminal::take()?;
+    if let Err(error) = terminal::take() {
+        workspace.shutdown()?;
+        return Err(error.into());
+    }
     let ran = run_taken(workspace, wakes, options);
     terminal::give_back();
     ran
@@ -234,8 +237,7 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
     terminal::when_told_to_end(app.workspace.session().runtime(), move || {
         let _ = events.send(Event::Quit);
     });
-    // Reading the terminal waits for as long as nothing is typed, so it
-    // is done on a thread of its own.
+    // Crossterm's blocking read must leave the event loop free to draw.
     let events = app.wakes.events.clone();
     std::thread::spawn(move || {
         loop {
@@ -249,16 +251,17 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
         }
     });
 
-    // Scripted keys take the same path as typed ones.
     let mut quit = false;
     for press in parse_keys(&std::mem::take(&mut app.options.keys)) {
         quit |= app.workspace.key(press) == Flow::Quit;
     }
     while !quit {
         app.refresh();
-        app.draw()?;
-        // Whatever has arrived by now is taken in before the next frame:
-        // a paste of a thousand characters is drawn once.
+        if let Err(error) = app.draw() {
+            app.workspace.shutdown()?;
+            return Err(error.into());
+        }
+        // Drain queued events so a paste needs only one redraw.
         let Ok(first) = app.wakes.woken.recv() else {
             break;
         };
@@ -270,9 +273,6 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
     Ok(app.workspace)
 }
 
-/// The workspace can open a terminal in a pane of its window. Here there
-/// is no window, and whoever asks for one is in a terminal already: a
-/// shell that was started for one is ended, and the status line says so.
 pub fn no_terminal_pane(workspace: &mut Workspace) {
     if workspace.close_terminal() {
         let editor = &mut workspace.tab_mut().editor;

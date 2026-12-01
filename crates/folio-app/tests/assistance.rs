@@ -116,14 +116,14 @@ fn misspelled_words_can_be_found_fixed_and_accepted() {
         ws.tab().editor.message(),
         Some("Nothing here is misspelled")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // The vault's own words are there the next time.
     let mut ws = open(&dir, "note.md");
     with_dictionary(&mut ws);
     ws.feed("G]s]s]s");
     assert_ne!(ws.tab().editor.line_col().0, 4, "qwertzia is still a word");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -137,13 +137,13 @@ fn spell_check_can_be_switched_off_and_stays_off() {
     assert_eq!(ws.tab().editor.message(), Some("Spell check is off"));
     ws.feed("<Space>tn");
     assert_eq!(ws.view().numbers, Numbers::Relative);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     let mut ws = open(&dir, "note.md");
     assert!(!ws.settings().spelling && ws.settings().numbers == Numbers::Relative);
     ws.feed("<Space>ts");
     with_dictionary(&mut ws);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn commands_are_suggested_in_math_and_tab_takes_one() {
     assert!(offered(&mut ws).is_empty());
     ws.feed("<Esc><Space>taa");
     assert!(!offered(&mut ws).is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn notes_labels_and_languages_are_suggested() {
         "{}",
         ws.tab().editor.text()
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn the_reference_shows_how_and_puts_it_in() {
     );
     ws.feed("1<Esc>");
     assert!(ws.tab().editor.text().contains("\\frac{1}{}"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn a_picture_dropped_on_a_note_is_linked_from_it() {
             .message()
             .is_some_and(|message| message.starts_with("Only pictures"))
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -347,5 +347,5 @@ fn what_is_suggested_is_for_where_the_cursor_was() {
         "{text}"
     );
     assert!(!text.contains("[[Project plan]]"), "{text}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

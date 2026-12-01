@@ -146,7 +146,7 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
     }
     screen.layout_complete(&mut workspace.view_for_width(screen.picker_columns()));
     let frame = written(&mut screen, dump);
-    workspace.shutdown();
+    workspace.shutdown()?;
     Ok(frame)
 }
 

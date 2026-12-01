@@ -405,7 +405,7 @@ fn math_in_a_line_is_given_room_in_cells_and_its_picture_put_there() {
     let under = &screen.placements()[0];
     assert_eq!(under.cells()[1], 1);
     assert_eq!(under.canvas.pixel(0, 0), theme.panel);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -444,7 +444,7 @@ fn each_way_of_showing_pictures_shows_the_same_note_its_own_way() {
         "{text}"
     );
     assert!(!text.contains('\u{2580}'));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -489,7 +489,7 @@ fn a_picture_under_a_list_or_scrolled_away_is_not_left_on_screen() {
     assert!(screen.placements().is_empty());
     let wrote = painter.frame(&mut screen);
     assert!(wrote.contains("\x1b_Ga=d,q=2,d=a\x1b\\") && !wrote.contains("a=p,"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// How many pixels of a picture, and how many rows of cells, the one

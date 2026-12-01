@@ -288,13 +288,18 @@ impl Vault {
     /// Every note with its title and labels, ordered by path. Like
     /// [`Vault::backlinks`], this reflects what is on disk.
     pub fn overview(&self) -> Vec<NoteSummary> {
-        let mut notes: Vec<(DocId, NotePath)> = self
+        self.filtered_overview("", None)
+    }
+
+    pub fn filtered_overview(&self, folder: &str, label: Option<&str>) -> Vec<NoteSummary> {
+        let mut notes: Vec<_> = self
             .manifest
             .iter()
-            .map(|(id, path)| (id, path.clone()))
+            .filter(|(_, path)| path.is_at_or_under(folder))
+            .filter_map(|(id, path)| self.index.summary(id, path, label))
             .collect();
-        notes.sort_by(|a, b| a.1.cmp(&b.1));
-        self.index.overview(&notes)
+        notes.sort_by(|a, b| a.path.cmp(&b.path));
+        notes
     }
 
     /// True if some note has changes that have not reached disk yet.
@@ -601,6 +606,13 @@ impl Vault {
 
     pub fn text(&mut self, id: DocId) -> Result<String> {
         Ok(self.load(id)?.doc.text())
+    }
+
+    pub fn read_lines(&mut self, path: &NotePath, skip: usize, limit: usize) -> Result<String> {
+        let id = self
+            .resolve(path)
+            .ok_or_else(|| Error::NoSuchNote(path.to_string()))?;
+        self.load(id)?.doc.read_lines(skip, limit)
     }
 
     pub fn version(&mut self, id: DocId) -> Result<Vec<u8>> {
@@ -1067,8 +1079,19 @@ impl Vault {
         if vanished {
             self.reconcile_all()?;
             for id in self.dirty.clone() {
-                if let Ok(Flushed::Done) = self.flush_one(id) {
-                    self.dirty.remove(&id);
+                match self.flush_one(id) {
+                    Ok(Flushed::Done) => {
+                        self.dirty.remove(&id);
+                    }
+                    Ok(Flushed::FileVanished) => {
+                        first_error.get_or_insert_with(|| Error::Io {
+                            context: format!("note {id} disappeared during save"),
+                            source: io::ErrorKind::NotFound.into(),
+                        });
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
                 }
             }
         }

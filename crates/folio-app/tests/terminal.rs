@@ -290,7 +290,7 @@ fn a_shell_runs_in_the_terminal_and_has_every_key_until_it_is_left() {
     // Another can be opened after it.
     ws.feed("<Space>wt");
     wait_for(&mut ws, "ready");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn a_terminal_under_two_panes_gives_the_keys_back_to_the_pane_that_had_them() {
     assert!(ws.in_terminal());
     ws.feed("still here<CR>");
     wait_for(&mut ws, "got still here");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -385,7 +385,7 @@ fn a_shell_and_what_runs_in_it_do_not_outlive_the_window() {
     let (shell, child) = (dir.path().join("shell.txt"), dir.path().join("child.txt"));
     assert!(beating(&shell) && beating(&child));
 
-    ws.shutdown();
+    ws.shutdown().unwrap();
     assert!(stopped(&shell), "the shell went on after the window");
     assert!(stopped(&child), "what ran in the shell went on after it");
 }
@@ -413,7 +413,7 @@ fn a_shell_is_ended_when_its_vault_is_left_for_another() {
         stopped(&shell),
         "the shell went on in a vault that was left"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -442,5 +442,5 @@ fn a_shell_that_cannot_be_started_is_said_on_the_status_line() {
     // The note still has the keys.
     ws.feed("Gohere<Esc>");
     assert!(ws.tab().editor.text().ends_with("here\n"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

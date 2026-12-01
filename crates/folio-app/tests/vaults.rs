@@ -159,7 +159,7 @@ fn another_vault_is_gone_to_and_come_back_to() {
     assert_eq!(known(&registry), ["Work"]);
     assert!(home.join("garden.md").is_file());
     ws.feed("<Esc>");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn a_folder_is_opened_as_a_vault_by_its_path() {
     assert_eq!(ws.tab().path, "plan.md", "where it was left");
 
     // Leaving notes where each vault was, for the next time.
-    ws.shutdown();
+    ws.shutdown().unwrap();
     assert_eq!(known(&registry), ["Work", "Fresh", "Loose notes"]);
     assert_eq!(registry.latest().unwrap().note.as_deref(), Some("plan.md"));
 }
@@ -321,7 +321,7 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     assert_eq!(keys("Find note"), "Space f, Ctrl-P");
     assert_eq!(keys("Window: quit"), "Space w q, :qa");
     ws.feed("<Esc><Space>wq");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn leaving_an_agents_panel_is_coming_back_to_normal_mode() {
     ws.feed("<Esc><Space>ae");
     assert!(ws.agent().is_none());
     assert_eq!(said(&ws), "Ended the session with Nobody");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -447,7 +447,7 @@ fn labels_in_a_notes_header_are_offered_as_they_are_typed() {
     assert_eq!(offered(&mut ws), ["#plan"]);
     ws.feed("<Esc>ggotitle: pr");
     assert!(offered(&mut ws).is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -468,7 +468,7 @@ fn the_folder_to_begin_in_is_not_kept_once_somewhere_else_is_chosen() {
     ws.open_vault(&mine);
     assert!(vaults::same(ws.session().root(), &mine));
     assert_eq!(known(&registry), ["Mine"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // Written in, it is a vault like any other, and is kept.
     let mut ws = open(&starter, note);
@@ -476,7 +476,7 @@ fn the_folder_to_begin_in_is_not_kept_once_somewhere_else_is_chosen() {
     ws.feed("<Esc>Goa thought<Esc>");
     ws.open_vault(&mine);
     assert_eq!(known(&registry), ["Mine", "notes"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -504,5 +504,5 @@ fn a_vault_whose_folder_has_gone_is_not_made_again_by_choosing_it() {
     assert_eq!(kind(&ws), Some(PickerKind::Vaults));
     ws.feed("<Down><Del><Esc>");
     assert_eq!(known(&registry), ["Work"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

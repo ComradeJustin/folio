@@ -212,8 +212,7 @@ pub fn run(
         options,
         failure: None,
     };
-    event_loop.run_app(&mut app)?;
-    // (But not by a window that was only opened to check something.)
+    let event_result = event_loop.run_app(&mut app);
     if let Some(file) = &app.options.state
         && app.options.exit_after.is_none()
     {
@@ -223,7 +222,8 @@ pub fn run(
     if app.options.dump_text {
         print!("{}", app.workspace.tab().editor.text());
     }
-    app.workspace.shutdown();
+    app.workspace.shutdown()?;
+    event_result?;
     app.failure.map_or(Ok(()), Err)
 }
 
@@ -268,22 +268,20 @@ impl App {
     }
 
     fn create_screen(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Screen> {
-        // On Windows the window draws its own bar and buttons, in its own
-        // colours. Elsewhere the system's frame is what has been tried.
         let own_frame = cfg!(windows) && !self.options.system_frame;
         let attributes = Window::default_attributes()
             .with_title(title(&self.workspace))
             .with_inner_size(LogicalSize::new(self.kept.width, self.kept.height))
-            .with_min_inner_size(LogicalSize::new(420.0, 300.0))
             .with_maximized(self.kept.maximized)
             .with_decorations(!own_frame)
             .with_window_icon(Icon::from_rgba(icon::rgba(32), 32, 32).ok())
             .with_active(!self.options.no_focus);
+        #[cfg(not(target_os = "linux"))]
+        let attributes = attributes.with_min_inner_size(LogicalSize::new(420.0, 300.0));
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
             attributes
-                // (A window without the system's frame still has its shadow.)
                 .with_undecorated_shadow(own_frame)
                 .with_taskbar_icon(Icon::from_rgba(icon::rgba(64), 64, 64).ok())
         };
@@ -471,17 +469,18 @@ impl App {
         let typing = typing || self.workspace.in_terminal();
         screen.window.set_ime_allowed(typing);
         screen.window.set_title(&title(&self.workspace));
-        // Over the whole screen, or not, as was last asked for.
-        let whole = self.workspace.fullscreen();
-        if whole != screen.window.fullscreen().is_some() {
+        if let Some(requested) = self.workspace.take_fullscreen_request() {
             screen
                 .window
-                .set_fullscreen(whole.then_some(Fullscreen::Borderless(None)));
+                .set_fullscreen(requested.then_some(Fullscreen::Borderless(None)));
+        } else {
+            self.workspace
+                .set_fullscreen(screen.window.fullscreen().is_some());
         }
         if screen.own_frame {
             screen.ui.set_chrome(Some(Chrome {
                 maximized: screen.window.is_maximized(),
-                fullscreen: whole,
+                fullscreen: self.workspace.fullscreen(),
             }));
         }
         screen.window.request_redraw();
@@ -561,7 +560,7 @@ impl App {
             false => window.set_maximized(!window.is_maximized()),
         };
         match part {
-            Frame::Close => event_loop.exit(),
+            Frame::Close => self.input(event_loop, Workspace::request_quit),
             Frame::Minimize => window.set_minimized(true),
             Frame::Maximize => {
                 larger(&mut self.workspace);
@@ -752,7 +751,7 @@ impl ApplicationHandler<UserEvent> for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.input(event_loop, Workspace::request_quit),
             WindowEvent::DroppedFile(file) => {
                 self.input(event_loop, |workspace| {
                     workspace.drop_file(&file);

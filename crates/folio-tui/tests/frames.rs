@@ -194,7 +194,7 @@ fn a_note_is_shown_as_it_reads_with_its_markup_out_of_sight() {
     let rule = "\u{2500}".repeat(text_width);
     assert_eq!(at(grid, &rule).0, text_left);
     assert!(!text.contains("---"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn the_cursors_line_is_as_written_and_the_cursor_has_the_shape_of_the_mode() {
             shape: Shape::Bar
         })
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn a_long_line_is_broken_at_the_width_there_is() {
     assert_eq!(cursor.y, rows - 1);
     let last = screen.grid().row_text(rows - 1);
     assert_eq!(cursor.x, last.len() - 1);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn lines_are_numbered_down_the_side_or_from_the_cursor_or_not() {
     ws.feed("<Space>tn");
     frame(&mut screen, &mut ws);
     assert_eq!(rows(&screen), ["  one", "  two", "  three", "  four", ""]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn what_is_selected_and_what_a_search_found_have_colours_behind_them() {
         .chain((0..4).map(|along| (second.0 + along, second.1)))
         .collect();
     assert_eq!(matches, wanted);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn the_space_menu_lists_what_each_key_does_above_the_status_line() {
     ws.feed("<Esc>");
     frame(&mut screen, &mut ws);
     assert!(screen.cursor().is_some());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn a_list_has_a_line_to_type_in_and_its_rows_under_it() {
     frame(&mut screen, &mut ws);
     assert!(!screen.grid().text().contains("Find note"));
     assert!(ws.tab().path.starts_with("work/"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -532,7 +532,7 @@ fn what_a_vault_asks_to_run_is_listed_whole_in_a_narrow_terminal() {
     let (_, y) = at(grid, "Trust");
     let (_, allowed_y) = at(grid, "Allowed \u{203a}");
     assert_eq!(allowed_y, y);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -592,7 +592,7 @@ fn the_settings_are_a_list_with_what_each_is_at_its_right_hand_end() {
         !text.contains("Theme") && !text.contains("Line numbers"),
         "{text}"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -674,7 +674,7 @@ fn syncing_is_started_and_stopped_in_lists_and_lines_like_the_others() {
         text.contains("Stopped syncing on this machine. The notes are as they were."),
         "{text}"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -730,7 +730,7 @@ fn the_status_line_says_the_mode_where_the_note_is_and_what_there_is_to_tell() {
         "{status}"
     );
     assert!(status.chars().count() <= 34);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -784,7 +784,7 @@ fn two_panes_are_side_by_side_with_a_line_between_them() {
     let seen =
         (0..20).filter(|row| screen.grid().row_text(*row).matches("In the note.").count() == 2);
     assert_eq!(seen.count(), 1);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -843,7 +843,7 @@ fn no_size_of_screen_is_too_small_to_lay_out() {
     screen.resize(12, 4);
     frame(&mut screen, &mut ws);
     assert!(screen.grid().row_text(3).contains("NORMAL"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -878,7 +878,7 @@ fn characters_two_cells_wide_are_two_cells_wide_in_the_line() {
     assert_eq!(screen.hit(left + 8, 0, &rope), Some(Target::Text(6)));
     // Past the end of the line is its end.
     assert_eq!(screen.hit(left + 40, 0, &rope), Some(Target::Text(13)));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -942,7 +942,7 @@ fn the_side_panel_lists_the_note_and_the_vault_to_be_clicked() {
         grid.cell(3, marked.unwrap()).unwrap().style.bg,
         theme.panel_selected
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -975,7 +975,7 @@ fn what_is_misspelled_is_underlined_and_what_is_suggested_is_listed() {
     assert_eq!(y, cursor.y + 1);
     assert!(x <= cursor.x && x + 4 >= cursor.x - 2);
     assert_eq!(style(screen.grid(), first).bg, theme.panel_selected);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1034,7 +1034,7 @@ fn what_is_written_makes_a_terminal_show_the_frame_and_then_only_what_changed() 
     frame(&mut screen, &mut ws);
     let again = painter.frame(&mut screen);
     assert!(again.len() < 60, "{again:?}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1068,7 +1068,7 @@ fn what_is_wrong_in_code_is_underlined_and_said_on_the_status_line() {
     let status = screen.grid().row_text(11);
     assert!(status.contains("never closed"), "{status}");
     assert_eq!(style(screen.grid(), "This block").fg, theme.warning);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1110,7 +1110,7 @@ fn what_code_printed_is_shown_under_its_block_without_being_a_line_of_the_note()
     let rope = ws.tab().editor.rope().clone();
     let under = rope.line_to_char(5);
     assert_eq!(screen.hit(x, first, &rope), Some(Target::Text(under)));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1133,7 +1133,7 @@ fn a_terminal_in_a_pane_is_not_opened_in_a_terminal() {
     // (With none open there is nothing to say.)
     folio_tui::run::no_terminal_pane(&mut ws);
     assert_eq!(ws.tab().editor.message(), None);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Whether there is a Python to run the stand-in agent with.
@@ -1262,5 +1262,5 @@ fn the_conversation_with_an_agent_is_in_a_panel_beside_the_note() {
         "{text}"
     );
     ws.feed("n");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

@@ -36,7 +36,7 @@ use std::{
 use anyhow::Context;
 use folio_core::Vault;
 use folio_ipc::transport::Endpoint;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
 
 pub use folio_sync::link::LinkOptions;
 
@@ -73,7 +73,7 @@ pub struct Daemon {
     root: PathBuf,
     endpoint: Endpoint,
     commands: mpsc::Sender<Command>,
-    actor: thread::JoinHandle<()>,
+    actor: thread::JoinHandle<folio_core::Result<()>>,
     accept: tokio::task::JoinHandle<()>,
     _watcher: notify::RecommendedWatcher,
 }
@@ -136,14 +136,13 @@ impl Daemon {
     }
 
     /// Stop accepting connections, write everything to disk, release the vault.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(self) -> anyhow::Result<()> {
         self.accept.abort();
-        let (done, flushed) = oneshot::channel();
-        if self.commands.send(Command::Shutdown(done)).is_ok() {
-            let _ = flushed.await;
-        }
-        let _ = tokio::task::spawn_blocking(move || self.actor.join()).await;
-        Endpoint::unpublish(&self.root);
+        let _ = self.commands.send(Command::Shutdown);
+        tokio::task::spawn_blocking(move || self.actor.join())
+            .await?
+            .map_err(|_| anyhow::anyhow!("vault thread panicked"))?
+            .context("could not write pending changes on shutdown")
     }
 }
 

@@ -200,7 +200,7 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     ws.feed("roadmap<CR>");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.tab().path, "projects/roadmap.md");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -219,7 +219,7 @@ fn deleting_the_note_being_shown_leaves_something_to_show() {
     ws.feed("<Space>gwork/plan<Del><Up><CR><Esc>");
     let open: Vec<&str> = ws.tabs().iter().map(|tab| tab.path.as_str()).collect();
     assert_eq!(open, ["inbox.md", "index.md"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn folders_are_made_looked_round_moved_and_deleted() {
         ws.tab().editor.message(),
         Some("A folder cannot be moved into itself")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -372,7 +372,7 @@ fn folders_in_the_side_panel_open_and_close_and_stay_so() {
 
     ws.toggle_folder("work");
     assert_eq!(ws.panel().unwrap().folded, ["work"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     let mut ws = open(&dir, "index.md");
     assert_eq!(ws.settings().folded, ["work"]);
@@ -383,7 +383,7 @@ fn folders_in_the_side_panel_open_and_close_and_stay_so() {
     );
     ws.toggle_folder("work");
     assert!(ws.settings().folded.is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -435,7 +435,7 @@ fn the_side_panel_lists_the_notes_there_are() {
         Some("older.md is no longer there")
     );
     assert!(!dir.path().join("older.md").exists());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -480,12 +480,12 @@ fn a_new_note_starts_from_a_preset_with_its_labels() {
             .text()
             .starts_with("---\ntags: [project]\n---\n# Garden\n\n## Goal\n")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // And it is still the usual one next time.
     let ws = open(&dir, "index.md");
     assert_eq!(ws.settings().preset, "project");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -611,7 +611,7 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
     assert!(listed(&ws).is_empty() || listed(&ws) == [row("work", "2 notes")]);
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -719,7 +719,7 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
     assert_eq!(ws.tab().editor.message(), Some("Took #work off 1 note"));
     assert_eq!(kept(), "[]\n");
     assert!(listed(&ws).is_empty(), "{:?}", listed(&ws));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -755,7 +755,7 @@ fn a_dot_in_a_notes_name_is_part_of_the_name() {
         "not opened to be typed in"
     );
     assert!(!before.is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -790,7 +790,7 @@ fn a_vault_can_change_its_presets_and_add_its_own() {
         "{}",
         ws.tab().editor.text()
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -949,10 +949,16 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
 
     // The whole screen is a switch like the rest, and a key of its own.
     assert!(!ws.fullscreen());
+    ws.set_fullscreen(true);
+    assert!(ws.take_fullscreen_request().is_none());
+    ws.set_fullscreen(false);
     ws.toggle_fullscreen();
+    assert_eq!(ws.take_fullscreen_request(), Some(true));
+    assert!(ws.take_fullscreen_request().is_none());
     assert_eq!(control(&ws, "Full screen"), Control::Switch(true));
     ws.feed("full<CR>");
     assert!(!ws.fullscreen());
+    assert_eq!(ws.take_fullscreen_request(), Some(false));
 
     // What is pasted, or comes whole from an input method, is typed too.
     ws.feed("<C-u>");
@@ -969,14 +975,14 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     // And a click away from it puts it away, as it does any list.
     ws.click(None);
     assert!(matches!(ws.overlay(), Overlay::None));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     let ws = open(&dir, "index.md");
     assert_eq!(
         (ws.settings().font.as_str(), ws.settings().spelling),
         ("Cascadia Mono", false)
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1029,7 +1035,7 @@ fn a_pointer_can_do_what_keys_do() {
     assert!(matches!(ws.overlay(), Overlay::Settings(_)));
     ws.find_by_label("work");
     assert_eq!(rows(&ws), ["work/plan.md"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1062,7 +1068,7 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
     ws.feed("<Space>,<CR>nord<CR><Esc><Space>tn");
     assert_eq!(ws.settings().theme, "nord");
     assert_eq!(ws.settings().numbers, Numbers::Relative);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // The second is then found looking the same; and what is its own, such
     // as what its new notes start from, it keeps.
@@ -1078,7 +1084,7 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
     assert_eq!(ws.settings().numbers, Numbers::Off);
     ws.run_command(Command::ToggleRunOnOpen);
     assert!(ws.settings().run_on_open);
-    ws.shutdown();
+    ws.shutdown().unwrap();
     let ws = open_as_user(&one);
     assert_eq!(ws.settings().numbers, Numbers::Off);
     assert_eq!(ws.settings().theme, "nord");
@@ -1086,7 +1092,7 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
         ws.settings().run_on_open,
         "the user's choice, in every vault"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // Opened by something that keeps nothing of the user's, a vault is as
     // its own file has it.
@@ -1097,7 +1103,7 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
     .unwrap();
     let ws = open(&two, "index.md");
     assert_eq!(ws.settings().theme, "light");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1115,7 +1121,7 @@ fn what_is_selected_stays_selected_when_the_menu_is_asked_for_on_it() {
     assert!(matches!(ws.overlay(), Overlay::Menu(_)));
     assert_eq!(ws.tab().editor.selection(), None);
     assert_eq!(ws.tab().editor.cursor(), 0);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1156,7 +1162,7 @@ fn a_question_is_answered_and_not_searched() {
     ws.feed("<Del>y");
     assert!(!dir.path().join("old.md").exists());
     assert_eq!(kind(&ws), Some(PickerKind::Manage));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1184,7 +1190,7 @@ fn the_inbox_can_be_deleted_while_it_is_the_only_note_open() {
     let open: Vec<&str> = ws.tabs().iter().map(|tab| tab.path.as_str()).collect();
     assert_eq!(open, ["inbox.md", "b.md", "c.md"]);
     assert_eq!(ws.tab().path, "c.md");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1205,7 +1211,7 @@ fn a_word_is_taken_off_a_line_being_typed_whatever_the_space_before_it() {
     assert_eq!(picker.query, "in\u{a0}");
     ws.feed("<C-w>");
     assert_eq!(rows(&ws).len(), 3, "nothing typed: every note");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1252,7 +1258,7 @@ fn a_line_of_the_windows_own_is_typed_in_wherever_its_cursor_is() {
         panic!("the settings are not up")
     };
     assert_eq!(page.query, "theme");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1288,7 +1294,7 @@ fn a_settings_file_with_a_slip_in_it_is_said_and_not_lost() {
     assert_eq!(ws.view().theme.name, "nord");
     let now = fs::read_to_string(&file).unwrap();
     assert!(now.contains(r#""theme": "nord""#) && now.contains(r#""numbers": "relative""#));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Wait for a file of the vault to read as wanted: what is changed in a
@@ -1462,7 +1468,7 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
     // (A Typst note being shown has no labels to set either.)
     ws.feed(":e paper.typ<CR><Space>nl");
     assert!(matches!(ws.overlay(), Overlay::None));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1538,5 +1544,5 @@ A Quick note.
     ws.feed("s<Space>t");
     assert_eq!(on(&ws, "Spell check"), Some(false));
     ws.feed("<Esc>");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

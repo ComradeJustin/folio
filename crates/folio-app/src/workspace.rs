@@ -514,6 +514,7 @@ pub struct Workspace {
     settings_at: Option<What>,
     settings_query: String,
     fullscreen: bool,
+    fullscreen_request: Option<bool>,
     /// The theme whose colours are being shown: the one chosen, or the one
     /// being looked at in the list of them.
     theme_shown: String,
@@ -652,6 +653,7 @@ impl Workspace {
             settings_at: None,
             settings_query: String::new(),
             fullscreen: false,
+            fullscreen_request: None,
             theme_shown: String::new(),
             browsed: channel(),
             export: None,
@@ -3048,7 +3050,7 @@ impl Workspace {
     fn changed_items(&self) -> anyhow::Result<Vec<Item>> {
         // What has been changed has been written down by now: a note
         // whose file is older than this window's time here is as it was.
-        let _ = self.session.flush();
+        self.session.flush()?;
         let root = self.session.root();
         let written = |path: &str| {
             let file = std::fs::metadata(root.join(path)).ok()?;
@@ -3765,10 +3767,6 @@ impl Workspace {
         self.refresh_panel();
     }
 
-    /// Take in how the vault stands with its relay, if that has changed.
-    /// That the relay is out of reach is said once, and once that it is
-    /// reached again; the rest is on the page of settings for whoever
-    /// looks.
     fn pump_sync(&mut self) {
         let Some(status) = self.session.take_sync_news() else {
             return;
@@ -3777,8 +3775,7 @@ impl Workspace {
         match (self.sync.state, self.relay_lost) {
             (SyncState::Unreached, false) => {
                 self.relay_lost = true;
-                // (A vault that was just started or joined says for itself
-                // how that went, when it has been waited for.)
+                // Pairing reports its own connection errors.
                 if self.pairing == 0 {
                     self.message("Sync: relay not reached");
                 }
@@ -3793,15 +3790,10 @@ impl Workspace {
         self.remake_settings();
     }
 
-    /// Take in how what was asked of syncing went, now that the relay has
-    /// been waited for: it is said on the status line, in the words `folio
-    /// sync` has for it. A folder that was joined is a vault to go to.
     fn pump_pairing(&mut self) {
         while let Ok(done) = self.paired.1.try_recv() {
             let here = vaults::same(&done.root, self.session.root());
             if here {
-                // How the vault stands is as fresh as this: what is heard
-                // of it later is not news.
                 self.pairing = self.pairing.saturating_sub(1);
                 self.sync = self.session.sync_status();
                 self.relay_lost = self.sync.state == SyncState::Unreached;
@@ -3809,13 +3801,9 @@ impl Workspace {
             }
             let stopped = here && self.sync.state == SyncState::Off;
             let said = match (done.said, done.open, here) {
-                // The window goes to a folder that was joined, if that
-                // was waited for. Whoever went on typing meanwhile is left
-                // where they are typing: the vault is on the list of
-                // vaults, to be gone to from there.
+                // Keep the current vault open if the user typed during pairing.
                 (Ok(said), true, false) if done.asked == self.typed => {
                     self.switch_vault(&done.root);
-                    // (If it could not be opened, that is what was said.)
                     if !vaults::same(&done.root, self.session.root()) {
                         continue;
                     }
@@ -3824,15 +3812,10 @@ impl Workspace {
                 (Ok(said), true, false) => {
                     if let Some(registry) = &self.registry {
                         registry.remember(&done.root, None);
-                        // (This vault is still the one that is open, and
-                        // the one to start in.)
                         self.remember_vault();
                     }
                     said
                 }
-                // What was asked of a vault that has been left since is
-                // that vault's affair; and one that was stopped again
-                // before its relay answered has no more to say.
                 (_, false, false) => continue,
                 (Ok(_), _, _) if stopped => continue,
                 (Ok(said), _, _) => said,
@@ -3842,52 +3825,58 @@ impl Workspace {
         }
     }
 
-    pub fn shutdown(mut self) {
-        // Where this vault was left is where it is taken up again.
+    pub fn request_quit(&mut self) -> Flow {
+        if self.save_before_close() {
+            Flow::Quit
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn save_before_close(&mut self) -> bool {
+        match self.session.flush_edits() {
+            Ok(()) => true,
+            Err(e) => {
+                self.message(format!(
+                    "Could not save edits: {e:#}. The vault is still open."
+                ));
+                false
+            }
+        }
+    }
+
+    pub fn shutdown(mut self) -> anyhow::Result<()> {
         self.remember_vault();
-        // And what was said with each agent is there to go on from.
         for talk in self.talk.iter_mut().chain(&mut self.away) {
             talk.keep(self.session.root(), true);
         }
         for tab in &self.tabs {
             tab.watcher.abort();
-            // What its code was running does not outlive the window, or go
-            // on in a vault that has been left.
             if let Some(running) = &tab.running {
                 running.handle.stop();
             }
         }
-        // Nor does a shell, or what is running in it.
         drop(self.terminal);
-        self.session.shutdown();
+        self.session.shutdown()
     }
 
-    // ---- the vaults there are -----------------------------------------------
-
-    /// Keep a list of the vaults that are opened, here and from now on:
-    /// this one goes on it. A window keeps the user's own list; nothing
-    /// keeps one unless it is told to.
     pub fn set_registry(&mut self, registry: Option<Registry>) {
         self.registry = registry;
         self.remember_vault();
     }
 
-    /// Note, in the list of vaults, that this one is open and at which note.
     fn remember_vault(&self) {
         if let Some(registry) = &self.registry {
             registry.remember(self.session.root(), Some(&self.tab().path));
         }
     }
 
-    /// Whether another vault has been gone to since this was last asked:
-    /// what a frontend keeps for a vault has then to be made again.
+    /// Frontends use this to discard state tied to the previous vault.
     pub fn take_vault_changed(&mut self) -> bool {
         std::mem::take(&mut self.vault_changed)
     }
 
-    /// Leave this vault for another, as choosing it in the list does. A
-    /// folder that is not yet a vault becomes one: folio's own folder is
-    /// put in it, and what is in it already is left as it is.
+    /// Open an existing vault or initialize one in the supplied directory.
     pub fn open_vault(&mut self, root: &Path) {
         self.pump();
         self.overlay = Overlay::None;
@@ -3897,6 +3886,9 @@ impl Workspace {
     fn switch_vault(&mut self, root: &Path) {
         if vaults::same(root, self.session.root()) {
             return self.message(format!("{} is already open", vaults::name(root)));
+        }
+        if !self.save_before_close() {
+            return;
         }
         let opened = (|| -> anyhow::Result<Workspace> {
             let root = vaults::prepare(root)?;
@@ -3915,30 +3907,28 @@ impl Workspace {
                 return self.message(format!("Could not open {}: {e:#}", root.display()));
             }
         };
-        // This one is left as it is, to be come back to; the other is now
-        // the latest. (But not the folder that was made to begin in, if
-        // nothing was written in it: that was somewhere to stand while
-        // saying where the notes are, and is no vault of anyone's.)
         match (self.at_untouched_starter(), &self.registry) {
             (true, Some(registry)) => registry.forget(self.session.root()),
             _ => self.remember_vault(),
         }
         next.fonts = std::mem::take(&mut self.fonts);
         next.fullscreen = self.fullscreen;
+        next.fullscreen_request = self.fullscreen_request.take();
         next.registry = self.registry.take();
-        // (A folder that is still being joined is heard of wherever the
-        // window has gone meanwhile; and this machine is called the same
-        // from every vault.)
         next.paired = std::mem::replace(&mut self.paired, channel());
         next.device = self.device.take();
-        // (Going to another vault is not waiting for the one being joined.)
+        // Invalidate pending auto-open requests on a manual vault switch.
         next.typed = self.typed.wrapping_add(1);
         next.remember_vault();
         next.vault_changed = true;
         let name = vaults::name(next.session.root());
         let left = std::mem::replace(self, next);
-        left.shutdown();
-        self.message(format!("Vault: {name}"));
+        match left.shutdown() {
+            Ok(()) => self.message(format!("Vault: {name}")),
+            Err(e) => self.message(format!(
+                "Opened {name}, but closing the previous vault failed: {e:#}"
+            )),
+        }
     }
 
     /// Whether this vault is the folder that was made to begin in, the
@@ -4046,7 +4036,7 @@ impl Workspace {
         }
         match request {
             None => Flow::Continue,
-            Some(Request::Quit) => Flow::Quit,
+            Some(Request::Quit) => self.request_quit(),
             // `:q` closes what Vim's closes, a window: the pane with the
             // keys where there are two, and otherwise the tab.
             Some(Request::Close) => match self.split {
@@ -4129,10 +4119,10 @@ impl Workspace {
         self.from_settings = false;
         self.from_page = false;
         match command {
-            Command::Quit => return Flow::Quit,
+            Command::Quit => return self.request_quit(),
             Command::CloseTab => return self.close_tab(),
             Command::Save => {
-                let message = match self.session.flush() {
+                let message = match self.session.flush_edits() {
                     Ok(()) => "Written to disk".to_owned(),
                     Err(e) => format!("Could not write: {e}"),
                 };
@@ -4418,7 +4408,7 @@ impl Workspace {
                 self.settings_query.clear();
                 self.open_settings();
             }
-            Command::ToggleFullscreen => self.fullscreen = !self.fullscreen,
+            Command::ToggleFullscreen => self.toggle_fullscreen(),
             Command::SearchNotes => self.open_picker(PickerKind::Search),
             Command::Outline => self.open_picker(PickerKind::Outline),
             Command::Labels => {
@@ -4596,7 +4586,9 @@ impl Workspace {
     }
 
     fn close_tab(&mut self) -> Flow {
-        let _ = self.session.flush();
+        if !self.save_before_close() {
+            return Flow::Continue;
+        }
         if self.tabs.len() == 1 {
             return Flow::Quit;
         }
@@ -6779,8 +6771,13 @@ impl Workspace {
     /// Put the window over the whole screen, or back as it was, whatever
     /// is up at the time.
     pub fn toggle_fullscreen(&mut self) {
-        self.fullscreen = !self.fullscreen;
-        self.remake_settings();
+        let requested = !self.fullscreen;
+        self.set_fullscreen(requested);
+        self.fullscreen_request = Some(requested);
+    }
+
+    pub fn take_fullscreen_request(&mut self) -> Option<bool> {
+        self.fullscreen_request.take()
     }
 
     /// The page of settings, if it is up, as the settings now are.
@@ -7831,6 +7828,6 @@ mod tests {
         // What both changed is in the file, to be asked about.
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.contains("theirs") && written.contains("\"g\": \"quit\""));
-        ws.shutdown();
+        ws.shutdown().unwrap();
     }
 }

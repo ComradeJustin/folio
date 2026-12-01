@@ -309,8 +309,7 @@ async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
     tracing::info!(endpoint = %daemon.endpoint(), "listening; press Ctrl-C to stop");
     tokio::signal::ctrl_c().await?;
     tracing::info!("shutting down");
-    daemon.shutdown().await;
-    Ok(())
+    daemon.shutdown().await
 }
 
 async fn run_client(client: &Client, root: &Path, command: Cmd) -> anyhow::Result<()> {

@@ -266,7 +266,7 @@ fn a_vault_that_is_not_synced_offers_to_start_or_to_join() {
     ws.feed("<Space>yx");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(message(&ws), "This vault was not synced.");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn syncing_is_in_the_menu_and_in_the_list_of_commands() {
     assert_eq!(Command::SyncJoinFolder.id(), "sync-join-folder");
     ws.run_command(Command::SyncJoin);
     assert_eq!(asked(&ws).0, "Pairing code");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -453,8 +453,8 @@ fn a_vault_is_started_from_the_settings_and_joined_by_the_code_it_shows() {
         read(desk.path(), "plan.md") == "the plan\nand more\n"
     });
 
-    ws.shutdown();
-    other.shutdown();
+    ws.shutdown().unwrap();
+    other.shutdown().unwrap();
     runtime.block_on(relay.shutdown());
 }
 
@@ -591,9 +591,9 @@ fn a_vault_is_joined_in_a_new_folder_from_the_list_of_vaults() {
     assert!(vaults::same(ws.session().root(), &third));
     assert!(ws.take_vault_changed());
 
-    ws.shutdown();
+    ws.shutdown().unwrap();
     runtime.block_on(async {
-        desk_daemon.shutdown().await;
+        desk_daemon.shutdown().await.unwrap();
         relay.shutdown().await;
     });
 }
@@ -681,7 +681,7 @@ fn a_relay_that_is_not_there_is_said_and_only_starting_keeps_its_settings() {
     assert!(vaults::same(ws.session().root(), dir.path()));
     assert!(!ws.take_vault_changed());
     assert!(!Config::file(&third).exists());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -769,7 +769,7 @@ fn stopping_asks_first_and_the_notes_stay() {
         "Stopped syncing on this machine. The notes are as they were."
     );
 
-    ws.shutdown();
+    ws.shutdown().unwrap();
     runtime.block_on(relay.shutdown());
 }
 
@@ -823,7 +823,7 @@ fn the_window_goes_on_working_while_the_relay_does_not_answer() {
     ws.feed("<Esc>");
     let took = began.elapsed();
     assert!(took < Duration::from_secs(5), "the window waited: {took:?}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -943,10 +943,10 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
         text.is_ok_and(|text| text.contains("one"))
     });
 
-    ws.shutdown();
+    ws.shutdown().unwrap();
     runtime.block_on(async {
         drop(desk_client);
-        desk_daemon.shutdown().await;
+        desk_daemon.shutdown().await.unwrap();
         relay.shutdown().await;
     });
 }

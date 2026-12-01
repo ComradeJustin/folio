@@ -376,7 +376,7 @@ fn screenshot(
             &ui.scene(),
             file,
         );
-        workspace.shutdown();
+        workspace.shutdown()?;
         drawn?;
     } else {
         static NO_OVERLAY: Overlay = Overlay::None;

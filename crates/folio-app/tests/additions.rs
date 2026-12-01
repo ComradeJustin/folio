@@ -133,7 +133,7 @@ fn labels_are_put_on_and_taken_off_with_the_picker() {
     // One undo per change.
     ws.feed("u");
     assert_eq!(ws.view().labels.len(), 1);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn labels_written_by_hand_count_too() {
     // Typed a moment ago, already a label.
     ws.feed("Go#fresh<Esc>");
     assert_eq!(ws.view().labels, ["work", "q4", "urgent", "fresh"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn notes_can_be_found_by_their_labels() {
     assert_eq!(found, ["journal.md", "work/plan.md"]);
     ws.feed("<CR>");
     assert_eq!(ws.tab().path, "journal.md");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn headings_can_be_jumped_to() {
 
     ws.feed(":e journal<CR><Space>h");
     assert_eq!(ws.tab().editor.message(), Some("This note has no headings"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn todays_note_is_one_key_away() {
             .join(format!("{today}.md"))
             .exists()
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn new_notes_start_from_the_vaults_templates() {
         ws.tab().editor.text(),
         format!("# kites\n\nCreated {today}.\n")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn a_thought_is_captured_without_leaving_the_note() {
     // An empty capture, or Escape, captures nothing.
     ws.feed("<Space>c<CR><Space>cnever mind<Esc>");
     assert!(ws.tab().editor.text().ends_with("- water the plants\n"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn checkboxes_are_ticked_from_the_menu() {
         0,
         "ticking a box leaves the cursor where it was"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -332,5 +332,5 @@ fn the_side_panel_follows_the_current_note() {
 
     ws.feed("<Space>e");
     assert!(ws.panel().is_none());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

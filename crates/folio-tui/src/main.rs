@@ -223,8 +223,7 @@ fn run() -> anyhow::Result<()> {
         cell,
     };
     let workspace = run::run(workspace, wakes, run)?;
-    workspace.shutdown();
-    Ok(())
+    workspace.shutdown()
 }
 
 /// Truncate the log on open when it exceeds this size.

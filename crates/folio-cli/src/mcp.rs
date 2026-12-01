@@ -33,6 +33,19 @@ pub async fn serve(root: PathBuf, actor: Option<String>) -> anyhow::Result<()> {
         note: None,
         daemon: None,
     };
+    let served = serve_stdio(&mut server).await;
+    let flushed = match &server.client {
+        Some(client) => client.flush().await,
+        None => Ok(()),
+    };
+    if let Some(daemon) = server.daemon {
+        daemon.shutdown().await?;
+    }
+    flushed?;
+    served
+}
+
+async fn serve_stdio(server: &mut Server) -> anyhow::Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
@@ -60,12 +73,6 @@ pub async fn serve(root: PathBuf, actor: Option<String>) -> anyhow::Result<()> {
             out.write_all(text.as_bytes()).await?;
             out.flush().await?;
         }
-    }
-    if let Some(client) = &server.client {
-        let _ = client.flush().await;
-    }
-    if let Some(daemon) = server.daemon.take() {
-        daemon.shutdown().await;
     }
     Ok(())
 }
@@ -185,13 +192,7 @@ impl Server {
                 let folder = optional("folder").unwrap_or("").trim_matches('/');
                 let label = optional("label").map(|label| label.trim_start_matches('#'));
                 let mut listed = Vec::new();
-                for note in client.overview().await? {
-                    let labelled = label.is_none_or(|wanted| {
-                        (note.labels.iter()).any(|label| label.eq_ignore_ascii_case(wanted))
-                    });
-                    if !note.path.is_at_or_under(folder) || !labelled {
-                        continue;
-                    }
+                for note in client.filtered_overview(folder, label).await? {
                     let mut line = note.path.to_string();
                     if let Some(title) = note.title.filter(|title| title != note.path.stem()) {
                         line.push_str(&format!("  \u{2014} {title}"));
@@ -207,8 +208,6 @@ impl Server {
                 })
             }
             "read_note" => {
-                let note = self.open(&client, text("path")?).await?;
-                let written = note.text();
                 let positive = |field: &str, default| match arguments.get(field) {
                     None => Ok(default),
                     Some(v) => v
@@ -219,23 +218,16 @@ impl Server {
                 };
                 let first = positive("start_line", 1)?;
                 let limit = positive("max_lines", usize::MAX)?;
+                let written = client.read_lines(text("path")?, first - 1, limit).await?;
                 if flag("numbered") {
                     Ok(written
                         .lines()
-                        .skip(first - 1)
-                        .take(limit)
                         .enumerate()
                         .map(|(i, line)| format!("{:>5}  {line}", first + i))
                         .collect::<Vec<_>>()
                         .join("\n"))
-                } else if first == 1 && limit == usize::MAX {
-                    Ok(written)
                 } else {
-                    Ok(written
-                        .split_inclusive('\n')
-                        .skip(first - 1)
-                        .take(limit)
-                        .collect())
+                    Ok(written)
                 }
             }
             "search_notes" => {

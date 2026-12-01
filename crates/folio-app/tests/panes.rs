@@ -144,7 +144,7 @@ fn a_split_shows_the_note_twice_with_a_cursor_in_each() {
     // other.
     ws.feed("ggjma<C-w>wG'a");
     assert_eq!(ws.tab().editor.line_col(), (1, 0));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn the_keys_go_from_pane_to_pane_as_in_vim() {
     ws.feed("<Esc>vk<C-w>l");
     assert_eq!(ws.tab().path, "long.md");
     assert_eq!(beside(&mut ws).1, Mode::Normal);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn a_note_that_is_opened_goes_in_the_pane_with_the_keys() {
     ws.feed(":sp long<CR>");
     assert_eq!(shown(&mut ws), two("long.md", "third.md", 0));
     assert_eq!(paths(&ws), ["long.md", "third.md", "other.md"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn a_pane_is_closed_by_each_of_the_keys_that_close_a_window() {
     ws.feed(":vs other<CR><C-w>l:bd<CR>");
     assert_eq!(shown(&mut ws), one("other.md"));
     assert_eq!(paths(&ws), ["other.md"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn quitting_a_window_closes_a_pane_before_it_closes_a_tab() {
     }
     assert_eq!(paths(&ws), ["long.md"]);
     assert_eq!(ws.feed(":q<CR>"), Flow::Quit);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn only_closes_the_other_pane() {
     // With one pane there is nothing to close, and that is said.
     ws.feed("<C-w>o");
     assert_eq!(ws.tab().editor.message(), Some("Already only one window"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -432,7 +432,7 @@ fn a_split_outlives_what_is_done_to_the_notes_in_it() {
     });
     assert_eq!(paths(&ws), ["kept.md"]);
     drop(outside);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -443,7 +443,7 @@ fn quitting_with_a_split_leaves_nothing_running() {
     // (Still typing, in one of two panes of one note beside another's.)
     assert_eq!(ws.tab().editor.mode(), Mode::Insert);
     assert_eq!(ws.feed("<Esc>:vs other<CR>:qa<CR>"), Flow::Quit);
-    ws.shutdown();
+    ws.shutdown().unwrap();
     // What was typed in each pane is in the note; and the vault is free
     // for whoever comes next, who finds no daemon and so runs one.
     assert_eq!(
@@ -452,7 +452,7 @@ fn quitting_with_a_split_leaves_nothing_running() {
     );
     let next = Session::connect(dir.path(), "next").unwrap();
     assert!(next.is_host(), "nothing of the window was left running");
-    next.shutdown();
+    next.shutdown().unwrap();
 }
 
 #[test]
@@ -476,7 +476,7 @@ fn the_plain_keymap_has_panes_from_the_menu() {
     assert_eq!(shown(&mut ws), one("long.md"));
     assert_eq!(paths(&ws), ["long.md"]);
     assert_eq!(ws.feed("<C-w>"), Flow::Quit);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Whether there is a Python to start: what runs code starts one, and a
@@ -571,7 +571,7 @@ fn what_a_block_prints_is_shown_as_it_prints_in_whichever_pane_shows_it() {
     let all = vec!["first\nsecond".to_owned()];
     assert_eq!(printed(&mut ws), (all.clone(), all));
     assert!(!ws.tab().editor.text().contains("```output"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -610,5 +610,5 @@ fn a_typst_note_is_exported_from_the_pane_that_has_the_keys() {
         ws.tab().editor.message(),
         Some("Only a Typst note can be exported")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

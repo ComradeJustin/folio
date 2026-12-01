@@ -265,7 +265,7 @@ fn blocks_of_javascript_share_what_they_define() {
     ws.feed("Go<CR>```js<CR>rate * 10<CR>```<Esc>");
     let text = run(&mut ws, "k<Space>rr");
     assert!(text.ends_with("```output\n30\n```\n"), "{text}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -297,7 +297,7 @@ fn blocks_of_shell_share_what_they_set() {
     ws.feed("Go<CR>```bash<CR>echo $name again<CR>```<Esc>");
     let text = run(&mut ws, "k<Space>rr");
     assert!(text.ends_with("```output\nfolio again\n```\n"), "{text}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -313,7 +313,7 @@ fn what_is_running_is_stopped_when_the_window_goes() {
     if !ws.is_running() {
         return;
     }
-    ws.shutdown();
+    ws.shutdown().unwrap();
     std::thread::sleep(Duration::from_millis(4500));
     assert!(
         !dir.path().join("lab/late.txt").exists(),

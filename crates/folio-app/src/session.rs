@@ -269,11 +269,19 @@ impl Session {
         Ok(self.runtime.block_on(self.client.flush())?)
     }
 
-    pub fn shutdown(self) {
-        let _ = self.runtime.block_on(self.client.flush());
-        if let Some(daemon) = self.daemon {
-            self.runtime.block_on(daemon.shutdown());
+    pub fn flush_edits(&mut self) -> anyhow::Result<()> {
+        if !self.client.is_connected() {
+            self.reconnect();
         }
+        Ok(self.runtime.block_on(self.client.flush_open_notes())?)
+    }
+
+    pub fn shutdown(mut self) -> anyhow::Result<()> {
+        let flushed = self.flush_edits();
+        if let Some(daemon) = self.daemon {
+            self.runtime.block_on(daemon.shutdown())?;
+        }
+        flushed
     }
 }
 

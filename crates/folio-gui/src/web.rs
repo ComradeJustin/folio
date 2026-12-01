@@ -1066,16 +1066,20 @@ impl Host for System {
                 .with_browser_accelerator_keys(false)
                 .with_default_context_menus(false)
         };
-        let before = holders::of(&self.window);
-        let view = match builder.build_as_child(&*self.window) {
-            Ok(view) => view,
-            Err(e) => {
+        #[cfg(target_os = "linux")]
+        let (view, child) = x11_page::Child::build(builder, &self.window, &at)?;
+        #[cfg(not(target_os = "linux"))]
+        let view = {
+            let before = holders::of(&self.window);
+            builder.build_as_child(&*self.window).map_err(|e| {
                 holders::take_away(&self.window, &before);
-                return Err(e.to_string());
-            }
+                e.to_string()
+            })?
         };
         Ok(Page {
             view,
+            #[cfg(target_os = "linux")]
+            child,
             id,
             events: events.clone(),
         })
@@ -1085,16 +1089,24 @@ impl Host for System {
 /// A page in a web view of the system's.
 pub struct Page {
     view: wry::WebView,
+    #[cfg(target_os = "linux")]
+    child: x11_page::Child,
     id: u64,
     events: Events,
 }
 
 impl Surface for Page {
     fn place(&self, at: &Seen) {
+        #[cfg(target_os = "linux")]
+        self.child.place(at);
+        #[cfg(not(target_os = "linux"))]
         let _ = self.view.set_bounds(bounds(at));
     }
 
     fn show(&self, shown: bool) {
+        #[cfg(target_os = "linux")]
+        self.child.show(shown);
+        #[cfg(not(target_os = "linux"))]
         let _ = self.view.set_visible(shown);
     }
 
@@ -1114,11 +1126,88 @@ impl Surface for Page {
     }
 
     fn focus(&self) {
+        #[cfg(target_os = "linux")]
+        self.child.focus();
         let _ = self.view.focus();
     }
 
     fn unfocus(&self) {
+        #[cfg(target_os = "linux")]
+        self.child.unfocus();
+        #[cfg(not(target_os = "linux"))]
         let _ = self.view.focus_parent();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11_page {
+    use gtk::prelude::*;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use wry::WebViewBuilderExtUnix;
+
+    // A GTK-owned child gets a frame clock. A foreign GDK window wrapping
+    // an Xlib child cannot drive WebKit animations or resizes reliably.
+    pub struct Child(gtk::Plug);
+
+    impl Child {
+        pub fn build(
+            builder: wry::WebViewBuilder<'_>,
+            window: &winit::window::Window,
+            at: &super::Seen,
+        ) -> Result<(wry::WebView, Self), String> {
+            let handle = window.window_handle().map_err(|e| e.to_string())?;
+            let RawWindowHandle::Xlib(parent) = handle.as_raw() else {
+                return Err("HTML embedding requires an X11 window".to_owned());
+            };
+            let xid = parent
+                .window
+                .try_into()
+                .map_err(|_| "unsupported X11 window ID")?;
+            let child = Self(gtk::Plug::new(xid));
+            let view = builder.build_gtk(&child.0).map_err(|e| e.to_string())?;
+            child.0.show_all();
+            child.place(at);
+            child.show(true);
+            Ok((view, child))
+        }
+
+        pub fn place(&self, at: &super::Seen) {
+            let scale = f64::from(self.0.scale_factor());
+            let bounds = super::bounds(at);
+            let (x, y) = bounds.position.to_logical::<i32>(scale).into();
+            let (w, h): (i32, i32) = bounds.size.to_logical::<i32>(scale).into();
+            if let Some(window) = self.0.window() {
+                window.move_resize(x, y, w.max(1), h.max(1));
+            }
+        }
+
+        pub fn show(&self, visible: bool) {
+            if let Some(window) = self.0.window() {
+                if visible {
+                    window.show();
+                } else {
+                    window.hide();
+                }
+            }
+        }
+
+        pub fn focus(&self) {
+            if let Some(window) = self.0.window() {
+                window.focus(0);
+            }
+        }
+
+        pub fn unfocus(&self) {
+            if let Some(parent) = self.0.socket_window() {
+                parent.focus(0);
+            }
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            self.0.close();
+        }
     }
 }
 
@@ -1185,7 +1274,7 @@ mod holders {
 }
 
 /// Elsewhere nothing is left behind.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod holders {
     use winit::window::Window;
 

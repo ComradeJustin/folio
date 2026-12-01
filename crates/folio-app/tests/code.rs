@@ -170,7 +170,7 @@ fn what_code_printed_can_be_cleared() {
     );
     ws.feed("<Space>rx");
     assert_eq!(said(&ws), "There is no output to clear");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // Output that is only shown, and not in the note, is cleared the same
     // way: it is shown no longer.
@@ -184,7 +184,7 @@ fn what_code_printed_can_be_cleared() {
     ws.feed("<Space>rc");
     assert!(shown(&mut ws).is_empty());
     assert_eq!(ws.tab().editor.text(), note);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn what_a_block_prints_can_be_shown_without_being_kept() {
     // A block that is deleted takes what it showed with it.
     ws.feed("4Gd3j");
     assert!(shown(&mut ws).is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Code that prints a line, waits until there is a file called `go` beside
@@ -282,7 +282,7 @@ fn what_a_block_prints_is_shown_while_it_runs() {
     assert!(shows(&mut ws, "first\nsecond"));
     assert_eq!(shown(&mut ws).len(), 1);
     assert!(!ws.tab().editor.text().contains("```output"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -322,7 +322,7 @@ fn stopping_a_block_keeps_what_it_had_printed() {
             .is_some_and(|written| written.starts_with("started\n") && !written.contains("never")),
         "{text}"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -353,7 +353,7 @@ fn what_a_plain_command_prints_is_shown_while_it_runs() {
     wait(&mut ws, "the first line is shown", |ws| shows(ws, "first"));
     run(&mut ws, "<Space>rs");
     assert!(shows(&mut ws, "first"), "{:?}", shown(&mut ws));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -402,7 +402,7 @@ fn a_block_that_prints_a_great_deal_does_not_flood_the_window() {
     // over, the dictionary read.)
     let woken = woken.load(std::sync::atomic::Ordering::Relaxed) - before;
     assert!(woken <= took / 50 + 12, "woken {woken} times in {took} ms");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -427,13 +427,13 @@ fn keeping_output_is_a_setting_that_a_block_can_go_against() {
     let outputs = shown(&mut ws);
     assert_eq!(outputs.len(), 1);
     assert_eq!((outputs[0].after, outputs[0].text.as_str()), (2, "one"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // The setting is still off the next time; what was only shown is gone.
     let mut ws = open(&dir, "lab/book.md");
     assert!(!ws.settings().keep_output);
     assert!(shown(&mut ws).is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -472,7 +472,7 @@ fn pictures_that_are_only_shown_stay_out_of_the_notes() {
     assert!(text.contains("```python save\n"), "{text}");
     assert!(text.contains("\n![output](../assets/run-"), "{text}");
     assert_eq!(dir.path().join("assets").read_dir().unwrap().count(), 1);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -488,7 +488,7 @@ fn code_that_is_only_shown_can_run_when_its_note_opens() {
     assert!(!ws.is_running() && !ws.settings().run_on_open);
     ws.run_command(Command::ToggleRunOnOpen);
     assert!(ws.settings().run_on_open);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // Asked, the block that is only shown has something to show, having
     // run after the Python it builds on; and what is written in the note
@@ -504,7 +504,7 @@ fn code_that_is_only_shown_can_run_when_its_note_opens() {
     // A note with nothing that is only shown is left alone.
     ws.feed(":e plain<CR>");
     assert!(!ws.is_running());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -588,7 +588,7 @@ fn mistakes_in_code_are_found_as_it_is_written() {
             .message()
             .is_some_and(|message| message == "Code checking is off")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -609,7 +609,7 @@ fn a_block_left_open_is_found_without_any_python() {
     // A note with no code in it has nothing to find, and nothing is asked.
     ws.feed(":e plain<CR>Some words.<Esc>");
     assert!(problems(&mut ws).is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -662,7 +662,7 @@ fn names_are_suggested_while_typing_code() {
             .map(|completion| completion.items[0].hint.clone());
         assert_eq!(hint.as_deref(), Some("variable"));
     }
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -684,7 +684,7 @@ fn typst_functions_are_suggested_in_typst() {
     // otherwise start a label.
     ws.feed("<Esc>:e note<CR>4Gi#tab");
     assert_eq!(offered(&mut ws), ["#table"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -739,12 +739,12 @@ fn slips_in_spelling_are_put_right_as_they_are_typed() {
     assert_eq!(last(&ws), "the ");
     ws.feed("u");
     assert_eq!(last(&ws), "```");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // It stays on.
     let ws = open(&dir, "note.md");
     assert!(ws.settings().autocorrect);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -787,5 +787,5 @@ fn a_misspelled_word_can_be_kept_from_the_list_of_spellings() {
     assert!(picker.items.iter().any(|item| item.label == "first"));
     ws.feed("<Esc>]s]s");
     assert_eq!(ws.tab().editor.line_col(), (0, 2), "only frist is left");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
