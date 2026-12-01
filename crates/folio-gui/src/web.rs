@@ -989,14 +989,18 @@ impl<H: Host> Views<H> {
 pub struct System {
     window: Arc<winit::window::Window>,
     /// Where the web view keeps what it keeps (WebView2 wants a folder).
-    context: wry::WebContext,
+    data: Option<PathBuf>,
+    /// Made with the first view and not before: on Linux it is WebKitGTK's,
+    /// which cannot be made until GTK is started.
+    context: Option<wry::WebContext>,
 }
 
 impl System {
     pub fn new(window: Arc<winit::window::Window>, data: Option<PathBuf>) -> Self {
         System {
             window,
-            context: wry::WebContext::new(data),
+            data,
+            context: None,
         }
     }
 }
@@ -1048,7 +1052,11 @@ impl Host for System {
         let file = file.to_path_buf();
         let [red, green, blue] = look.background;
         let (said, links, loaded) = (events.clone(), events.clone(), events.clone());
-        let builder = wry::WebViewBuilder::new_with_web_context(&mut self.context)
+        let data = &self.data;
+        let context = self
+            .context
+            .get_or_insert_with(|| wry::WebContext::new(data.clone()));
+        let builder = wry::WebViewBuilder::new_with_web_context(context)
             .with_bounds(bounds(&at))
             // (It does not take the keys by being made.)
             .with_focused(false)
