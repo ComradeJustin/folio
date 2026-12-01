@@ -1917,6 +1917,11 @@ cargo test --workspace -j 3
 cargo clippy --workspace --all-targets -j 3
 ```
 
+The same is run on GitHub for every change to `main` and every pull
+request, on Linux and on Windows, with `cargo fmt --check`
+(`.github/workflows/ci.yml`). macOS is checked only when it is asked for,
+from the Actions page.
+
 To check rendering without opening a window, draw one frame to a PNG, after
 typing some keys if you like:
 
