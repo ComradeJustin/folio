@@ -1038,6 +1038,16 @@ fn an_agent_that_is_out_of_sight_has_the_vault_and_is_not_missed_when_it_asks() 
     ws.shutdown();
 }
 
+/// What another writer's copy of a note says, once it has taken in what has
+/// arrived for it. A writer that edits its own copy is handed what the
+/// others changed, to take in when it chooses: nothing does that for it.
+fn their_text(theirs: &folio_ipc::Note) -> String {
+    for update in theirs.take_remote_updates() {
+        theirs.doc().import(&update).unwrap();
+    }
+    theirs.doc().text()
+}
+
 #[test]
 fn a_note_can_be_made_what_it_was() {
     let dir = vault(&[("note.md", "one\n")]);
@@ -1047,7 +1057,7 @@ fn a_note_can_be_made_what_it_was() {
     let other = Session::connect(dir.path(), "ana").unwrap();
     let (theirs, _) = other.open("note.md", String::new).unwrap();
     wait(&mut ws, "they have what was typed", |_| {
-        theirs.doc().text() == "one\ntwo\n"
+        their_text(&theirs) == "one\ntwo\n"
     });
     other.runtime().block_on(theirs.append("three\n")).unwrap();
     wait(&mut ws, "their line arrives", |ws| {
@@ -1055,6 +1065,9 @@ fn a_note_can_be_made_what_it_was() {
     });
     ws.feed("Gofour<Esc>");
     assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\nfour\n");
+    wait(&mut ws, "they have the fourth line", |_| {
+        their_text(&theirs) == "one\ntwo\nthree\nfour\n"
+    });
 
     // Space n h lists what the note has been: a row for each stretch of
     // one writer's work, the latest first, with how much it changed.
@@ -1076,7 +1089,7 @@ fn a_note_can_be_made_what_it_was() {
     assert_eq!(message(&ws), "Restored");
     // which the others see, like any change; and which u undoes.
     wait(&mut ws, "they see it", |_| {
-        theirs.doc().text() == "one\ntwo\nthree\n"
+        their_text(&theirs) == "one\ntwo\nthree\n"
     });
     ws.feed("u");
     assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\nfour\n");
