@@ -227,7 +227,10 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
 
     // The system says when the program is to end by another way than its
     // own keys: the terminal is given back first.
-    watch_for_the_end(&app.workspace, app.wakes.events.clone());
+    let events = app.wakes.events.clone();
+    terminal::when_told_to_end(app.workspace.session().runtime(), move || {
+        let _ = events.send(Event::Quit);
+    });
     // Reading the terminal waits for as long as nothing is typed, so it
     // is done on a thread of its own.
     let events = app.wakes.events.clone();
@@ -272,58 +275,6 @@ pub fn no_terminal_pane(workspace: &mut Workspace) {
         let editor = &mut workspace.tab_mut().editor;
         editor.set_message("This is a terminal already");
     }
-}
-
-/// Have the system's ways of ending a program end this one by its own
-/// way out: a terminal that is closed, a system that is shutting down.
-fn watch_for_the_end(workspace: &Workspace, events: Sender<Event>) {
-    let runtime = workspace.session().runtime();
-    #[cfg(unix)]
-    runtime.spawn(async move {
-        use tokio::signal::unix::{SignalKind, signal};
-        let kinds = [
-            SignalKind::terminate(),
-            SignalKind::hangup(),
-            SignalKind::interrupt(),
-            SignalKind::quit(),
-        ];
-        let (told, mut any) = tokio::sync::mpsc::channel::<()>(1);
-        for kind in kinds {
-            let (Ok(mut said), told) = (signal(kind), told.clone()) else {
-                continue;
-            };
-            tokio::spawn(async move {
-                said.recv().await;
-                let _ = told.send(()).await;
-            });
-        }
-        drop(told);
-        if any.recv().await.is_some() {
-            let _ = events.send(Event::Quit);
-        }
-    });
-    #[cfg(windows)]
-    runtime.spawn(async move {
-        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
-        let (Ok(mut broken), Ok(mut closed), Ok(mut logged_off), Ok(mut shut_down)) =
-            (ctrl_break(), ctrl_close(), ctrl_logoff(), ctrl_shutdown())
-        else {
-            return;
-        };
-        tokio::select! {
-            _ = broken.recv() => {}
-            _ = closed.recv() => {}
-            _ = logged_off.recv() => {}
-            _ = shut_down.recv() => {}
-        }
-        let _ = events.send(Event::Quit);
-    });
-    #[cfg(not(any(unix, windows)))]
-    runtime.spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = events.send(Event::Quit);
-        }
-    });
 }
 
 impl App {

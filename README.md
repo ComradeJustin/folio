@@ -1391,6 +1391,11 @@ The terminal frontend replaces only `folio-gui`.
   folio is started again (kitty fits them to their cells meanwhile).
   Inside tmux or screen the terminal's answers do not come through, and
   pictures are half blocks unless `--graphics` says otherwise.
+- On Windows the console stands between folio and the terminal, and
+  answers for it. It does not say how large a cell is, so 10 by 20 is
+  assumed unless `--cell` says; and it says that sixels are drawn only
+  where it draws them itself. In a terminal that draws them and is not
+  said to, `--graphics sixel` has them drawn.
 - A character two cells wide is taken to be as wide as Unicode says, which
   not every terminal agrees with for every character. A table counts its
   columns the window's way, which for some pictures that are characters is

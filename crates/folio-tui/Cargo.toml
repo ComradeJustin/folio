@@ -29,6 +29,8 @@ tracing-subscriber.workspace = true
 unicode-width = "0.2"
 
 [dev-dependencies]
+# The program is run in a pseudo-terminal, and what it writes is read by a
+# terminal emulator, to see that it shows what was laid out.
 portable-pty.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

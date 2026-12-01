@@ -100,11 +100,17 @@ impl Run {
         self.answered = self.written.len().saturating_sub(2);
     }
 
+    /// What the screen shows: its rows, a line each.
+    fn screen(&self) -> String {
+        let rows: Vec<String> = self.shown.screen().rows(0, 90).collect();
+        rows.join("\n")
+    }
+
     /// Go on reading until the screen shows something.
     fn until(&mut self, what: &str, shows: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let screen = self.shown.screen().contents();
+            let screen = self.screen();
             if shows(&screen) {
                 return screen;
             }
@@ -198,8 +204,23 @@ fn it_starts_draws_takes_keys_and_gives_the_terminal_back() {
         !screen.hide_cursor() && screen.cursor_position() == (0, at as u16)
     });
 
-    // Keys are typed into the note: a line opened under the first, text
-    // on it, and back to Normal mode.
+    // A click puts the cursor where it is: on a word of the third line,
+    // which is then shown as it is written. (The terminal says where the
+    // pointer is counting from one.)
+    let row = screen
+        .lines()
+        .position(|line| line.contains("Some bold text."));
+    let row = row.expect("the line on screen");
+    let column = screen.lines().nth(row).unwrap().find("bold").unwrap();
+    let (x, y) = (column + 1, row + 1);
+    run.type_keys(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
+    let screen = run.until("the click has landed", |screen| {
+        screen.contains("Some **bold** text.")
+    });
+    assert!(screen.lines().last().unwrap().contains("3:8"), "{screen}");
+
+    // Keys are typed into the note: a line opened under that one, text on
+    // it, and back to Normal mode.
     run.type_keys("otyped here");
     run.until("the mode is said", |screen| screen.contains("INSERT"));
     run.type_keys("\x1b");
@@ -228,7 +249,7 @@ fn it_starts_draws_takes_keys_and_gives_the_terminal_back() {
     let wrote = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
     assert_eq!(
         wrote,
-        "# In a terminal\ntyped here\n\nSome **bold** text.\n\n- [ ] a task\n\n$$\nx^2\n$$\n"
+        "# In a terminal\n\nSome **bold** text.\ntyped here\n\n- [ ] a task\n\n$$\nx^2\n$$\n"
     );
     run.type_keys(":q\r");
     assert!(run.ended(), "it ended badly");
@@ -249,7 +270,7 @@ fn it_starts_draws_takes_keys_and_gives_the_terminal_back() {
     assert!(!screen.bracketed_paste());
     let took = count(&run.written, b"\x1b[?1049h");
     assert_eq!((took, count(&run.written, b"\x1b[?1049l")), (1, 1));
-    assert!(!screen.contents().contains("NORMAL"));
+    assert!(!run.screen().contains("NORMAL"));
 }
 
 #[test]

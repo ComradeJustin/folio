@@ -325,6 +325,60 @@ pub fn give_back() {
     let _ = disable_raw_mode();
 }
 
+/// Have the system's ways of ending a program end this one by its own
+/// way out, so that the terminal is given back first: a terminal that is
+/// closed, a system that is shutting down, a signal to end. `tell` is
+/// called when one of them comes.
+pub fn when_told_to_end(runtime: &tokio::runtime::Runtime, tell: impl Fn() + Send + 'static) {
+    #[cfg(unix)]
+    runtime.spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let kinds = [
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+            SignalKind::interrupt(),
+            SignalKind::quit(),
+        ];
+        // Whichever of them comes first.
+        let (told, mut any) = tokio::sync::mpsc::channel::<()>(1);
+        for kind in kinds {
+            let (Ok(mut said), told) = (signal(kind), told.clone()) else {
+                continue;
+            };
+            tokio::spawn(async move {
+                said.recv().await;
+                let _ = told.send(()).await;
+            });
+        }
+        drop(told);
+        if any.recv().await.is_some() {
+            tell();
+        }
+    });
+    #[cfg(windows)]
+    runtime.spawn(async move {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        let (Ok(mut broken), Ok(mut closed), Ok(mut logged_off), Ok(mut shut_down)) =
+            (ctrl_break(), ctrl_close(), ctrl_logoff(), ctrl_shutdown())
+        else {
+            return;
+        };
+        tokio::select! {
+            _ = broken.recv() => {}
+            _ = closed.recv() => {}
+            _ = logged_off.recv() => {}
+            _ = shut_down.recv() => {}
+        }
+        tell();
+    });
+    #[cfg(not(any(unix, windows)))]
+    runtime.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tell();
+        }
+    });
+}
+
 /// Have a panic give the terminal back before it says what went wrong, so
 /// that what it says can be read, and the terminal used afterwards. A
 /// panic on another thread than this one is not the end of the program:

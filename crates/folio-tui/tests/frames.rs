@@ -11,7 +11,9 @@ use folio_app::{Options, Overlay, Session, Workspace};
 use folio_core::Vault;
 use folio_editor::Keymap;
 use folio_tui::{
+    colour::Depth,
     grid::{Cell, Grid, Underline},
+    paint::Painter,
     palette::Theme,
     pictures::Graphics,
     screen::{Cursor, Screen, Shape, Target},
@@ -823,6 +825,141 @@ fn what_is_misspelled_is_underlined_and_what_is_suggested_is_listed() {
     assert_eq!(y, cursor.y + 1);
     assert!(x <= cursor.x && x + 4 >= cursor.x - 2);
     assert_eq!(style(screen.grid(), first).bg, theme.panel_selected);
+    ws.shutdown();
+}
+
+#[test]
+fn what_is_written_makes_a_terminal_show_the_frame_and_then_only_what_changed() {
+    let text = format!("{RENDERED}\n\u{4e2d}\u{6587}\u{5b57} and \u{1f389} wide ones.\n");
+    let (dir, mut ws) = workspace(&[("note.md", &text), ("other.md", "# Other\n")]);
+    let mut screen = screen(&dir, 72, 20);
+    let mut painter = Painter::new(Depth::True);
+    // A terminal of the test's own reads what is written, as one would.
+    let size = |count: u16| std::num::NonZeroU16::new(count).unwrap();
+    let mut terminal = vt100::Parser::new(size(20), size(72), 0);
+    let mut written = Vec::new();
+    let keys = [
+        "",
+        "jj",
+        "A typed at the end<Esc>",
+        "8jo\u{4e2d}\u{6587} more<Esc>",
+        "<Space>",
+        "<Esc>",
+        "<Space>fo",
+        "<Esc>",
+        "ggVjj",
+        "<Esc>:vs other<CR>",
+        "<C-w>o",
+        "Gzz",
+        "ggdd",
+        "u",
+    ];
+    for keys in keys {
+        ws.feed(keys);
+        frame(&mut screen, &mut ws);
+        let wrote = painter.frame(&mut screen);
+        terminal.process(wrote.as_bytes());
+        written.push(wrote.len());
+        // Every row of the terminal is the row of the frame.
+        let shown: Vec<String> = terminal.screen().rows(0, 72).collect();
+        for (row, shown) in shown.iter().enumerate() {
+            let wanted = screen.grid().row_text(row);
+            assert_eq!(shown.trim_end(), wanted, "row {row} after {keys:?}");
+        }
+        // And its cursor is where the frame has it, or out of sight.
+        match screen.cursor() {
+            Some(cursor) => {
+                let at = (cursor.y as u16, cursor.x as u16);
+                assert_eq!(terminal.screen().cursor_position(), at, "after {keys:?}");
+                assert!(!terminal.screen().hide_cursor());
+            }
+            None => assert!(terminal.screen().hide_cursor(), "after {keys:?}"),
+        }
+    }
+    // The first frame is written whole; going down two lines writes the
+    // two lines that are now shown another way, and little else.
+    assert!(written[0] > 2000, "{written:?}");
+    assert!(written[1] < written[0] / 2, "{written:?}");
+    // The same frame again is only the cursor put where it is.
+    frame(&mut screen, &mut ws);
+    let again = painter.frame(&mut screen);
+    assert!(again.len() < 60, "{again:?}");
+    ws.shutdown();
+}
+
+#[test]
+fn what_is_wrong_in_code_is_underlined_and_said_on_the_status_line() {
+    // A block of code that is never closed: found by reading, with
+    // nothing run.
+    let (dir, mut ws) = workspace(&[("note.md", "# Lab\n\nText.\n\n```python\nx = 1\n")]);
+    let mut screen = screen(&dir, 70, 12);
+    settle(&mut ws, "the note's code is looked over", |ws| {
+        !ws.view().problems.is_empty() && !ws.is_checking()
+    });
+    frame(&mut screen, &mut ws);
+    let theme = Theme::dark();
+    let (line, doubtful) = {
+        let view = ws.view();
+        (view.problems[0].line, view.problems[0].warning)
+    };
+    assert_eq!((line, doubtful), (4, false));
+    // The line that opens it is marked, in the colour of what will not
+    // run; nothing else is.
+    let opened = style(screen.grid(), "python");
+    assert_eq!(
+        (opened.underline, opened.under),
+        (Underline::Line, Some(theme.error))
+    );
+    assert_eq!(style(screen.grid(), "Text.").underline, Underline::None);
+    assert_eq!(style(screen.grid(), "x = 1").underline, Underline::None);
+    // With the cursor on it, the status line says what is wrong.
+    ws.feed("4j");
+    frame(&mut screen, &mut ws);
+    let status = screen.grid().row_text(11);
+    assert!(status.contains("never closed"), "{status}");
+    assert_eq!(style(screen.grid(), "This block").fg, theme.warning);
+    ws.shutdown();
+}
+
+#[test]
+fn what_code_printed_is_shown_under_its_block_without_being_a_line_of_the_note() {
+    if python().is_none() {
+        return;
+    }
+    let note = "# Lab\n\n```python nosave\nprint(6 * 7)\nprint('more')\n```\n\nAfter.\n";
+    let (dir, mut ws) = workspace(&[("note.md", note)]);
+    let mut screen = screen(&dir, 70, 16);
+    ws.feed("4G<Space>rr");
+    settle(&mut ws, "the code finishes", |ws| !ws.is_running());
+    assert_eq!(
+        ws.tab().editor.text(),
+        note,
+        "nothing is written in the note"
+    );
+    ws.feed("G");
+    frame(&mut screen, &mut ws);
+    let grid = screen.grid();
+    let theme = Theme::dark();
+    // The rows of it are under the line that closes the block, each
+    // marked off down its side, and none of them numbered.
+    let (_, code) = at(grid, "print(6 * 7)");
+    let (x, first) = at(grid, "42");
+    let second = first + 1;
+    assert_eq!(first, code + 3);
+    assert_eq!(grid.row_text(first).trim(), "\u{258e}42");
+    assert_eq!(grid.row_text(second).trim(), "\u{258e}more");
+    assert_eq!(style(grid, "42").fg, theme.quote);
+    // The lines of the note go on under it, numbered as they are.
+    assert_eq!(at(grid, "After.").1, second + 2);
+    assert!(
+        grid.row_text(second + 2)
+            .trim_start()
+            .starts_with("8 After.")
+    );
+    // A click on it is a click on the line it is under.
+    let rope = ws.tab().editor.rope().clone();
+    let under = rope.line_to_char(5);
+    assert_eq!(screen.hit(x, first, &rope), Some(Target::Text(under)));
     ws.shutdown();
 }
 
