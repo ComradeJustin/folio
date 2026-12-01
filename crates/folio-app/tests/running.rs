@@ -31,6 +31,7 @@ fn workspace(note: &str) -> (TempDir, Workspace) {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust: folio_app::Trust::Asked(None),
     };
     let workspace = Workspace::open(session, "lab/book.md", options).unwrap();
     (dir, workspace)

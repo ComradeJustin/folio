@@ -359,6 +359,26 @@ impl Settings {
         settings
     }
 
+    /// These settings with what is the user's own as `mine` has it. The
+    /// vault's file is read again whenever a setting is changed, and may
+    /// have been changed meanwhile by something else: what it then says of
+    /// what is the user's own (whether code runs by itself, which shell a
+    /// terminal runs) is no more the vault's to say than when it was opened.
+    pub fn with_own_of(self, mine: &Settings) -> Settings {
+        use serde_json::Value;
+        let (Ok(Value::Object(mut listed)), Ok(Value::Object(mine))) =
+            (serde_json::to_value(&self), serde_json::to_value(mine))
+        else {
+            return self;
+        };
+        for name in OWN {
+            if let Some(value) = mine.get(*name) {
+                listed.insert((*name).to_owned(), value.clone());
+            }
+        }
+        serde_json::from_value(Value::Object(listed)).unwrap_or(self)
+    }
+
     /// Keep what is the user's own of these settings: those of them that
     /// have changed since `since`, and any that were not kept before. The
     /// rest of the file is left as it is, since another window, on another

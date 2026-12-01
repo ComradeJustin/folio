@@ -32,6 +32,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust: folio_app::Trust::Asked(None),
     };
     Workspace::open(session, note, options).unwrap()
 }

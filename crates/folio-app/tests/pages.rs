@@ -5,7 +5,7 @@
 use std::{fs, sync::Arc};
 
 use folio_app::{
-    Command, Flow, Numbers, Options, Overlay, PickerKind, Session, Workspace, page::Control,
+    Command, Flow, Numbers, Options, Overlay, PickerKind, Session, Trust, Workspace, page::Control,
 };
 use folio_core::Vault;
 use folio_editor::{Keymap, Mode};
@@ -23,6 +23,16 @@ fn vault(notes: &[(&str, &str)]) -> TempDir {
 }
 
 fn open(dir: &TempDir, note: &str) -> Workspace {
+    open_with(dir, note, Trust::Asked(None))
+}
+
+/// The same, with what the vault asks to run allowed: a test of what a
+/// vault's own programs do says so, as no window does unasked.
+fn open_allowed(dir: &TempDir, note: &str) -> Workspace {
+    open_with(dir, note, Trust::Given)
+}
+
+fn open_with(dir: &TempDir, note: &str, trust: Trust) -> Workspace {
     let session = Session::connect(dir.path(), "test").unwrap();
     let options = Options {
         actor: "test".into(),
@@ -30,6 +40,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust,
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -814,7 +825,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
         titles,
         ["Appearance", "Window", "Writing", "Code", "Agent", "Vault"]
     );
-    assert_eq!(listed(&ws).len(), 22);
+    assert_eq!(listed(&ws).len(), 23);
 
     // What is typed narrows them down, as it does notes and commands: a
     // setting is found by its name,
@@ -879,7 +890,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(page(&ws).is_empty());
     ws.feed("<CR><Left><Down>");
     ws.feed("<C-w>");
-    assert_eq!(listed(&ws).len(), 22);
+    assert_eq!(listed(&ws).len(), 23);
 
     // Text size goes down and up with Left and Right, or by its ends.
     ws.feed("size");
@@ -954,7 +965,7 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.feed("<Space>,");
     assert_eq!((chosen(&ws), page(&ws).query.as_str()), ("Theme", ""));
-    assert_eq!(listed(&ws).len(), 22);
+    assert_eq!(listed(&ws).len(), 23);
     // And a click away from it puts it away, as it does any list.
     ws.click(None);
     assert!(matches!(ws.overlay(), Overlay::None));
@@ -1033,6 +1044,7 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
             waker: Arc::new(|| {}),
             clipboard: None,
             own: Some(own.path().to_path_buf()),
+            trust: folio_app::Trust::Asked(None),
         };
         Workspace::open(session, "index.md", options).unwrap()
     };
@@ -1252,7 +1264,7 @@ fn a_settings_file_with_a_slip_in_it_is_said_and_not_lost() {
         r#"{"numbers": "relativ", "spelling": true, "keys": {"z": "find-note"}}"#,
     )
     .unwrap();
-    let mut ws = open(&dir, "index.md");
+    let mut ws = open_allowed(&dir, "index.md");
     let said = ws.tab().editor.message().unwrap_or_default().to_owned();
     assert!(
         said.contains("numbers") && said.contains("settings.unreadable.json"),

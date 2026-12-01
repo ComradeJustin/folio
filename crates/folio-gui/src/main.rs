@@ -33,7 +33,8 @@ use std::{
 use anyhow::Context;
 use clap::Parser;
 use folio_app::{
-    Command, Options, Overlay, Session, View, Workspace, locate,
+    Command, Options, Overlay, Session, Trust, View, Workspace, locate,
+    trust::Record,
     vaults::{self, Registry},
 };
 use folio_core::NoteDoc;
@@ -148,6 +149,7 @@ fn run() -> anyhow::Result<()> {
         waker: app::waker(&event_loop.create_proxy()),
         clipboard: Some(Arc::new(app::system_clipboard)),
         own: vaults::config_dir(),
+        trust: Trust::Asked(Record::user()),
     };
     let fonts = load_fonts();
     let session = Session::connect(&place.vault, &args.actor)?;
@@ -276,18 +278,21 @@ fn screenshot(args: &Args, keymap: Keymap, file: &Path) -> anyhow::Result<()> {
         let mut ui = view::Ui::new(&mut fonts, renderer, width, height, args.scale);
         ui.set_preedit(&args.preedit);
         ui.set_chrome(chrome);
+        // (A frame drawn once keeps a list of vaults, and what was answered
+        // when a vault asked to run something, only where it has been told
+        // where to keep them, and never touches the user's own.)
+        let told = std::env::var_os("FOLIO_CONFIG_DIR").is_some();
         let options = Options {
             actor: args.actor.clone(),
             keymap,
             waker: Arc::new(|| {}),
             clipboard: None,
             own: None,
+            trust: Trust::Asked(told.then(Record::user).flatten()),
         };
         let mut workspace = Workspace::open(Session::connect(&root, &args.actor)?, &path, options)?;
         workspace.set_fonts(font_names(&fonts));
-        // (A frame drawn once keeps a list of vaults only where it has been
-        // told where to keep one, and never touches the user's own.)
-        if std::env::var_os("FOLIO_CONFIG_DIR").is_some() {
+        if told {
             workspace.set_registry(Registry::user());
         }
         // (A terminal that the keys open is the size its pane will be, as

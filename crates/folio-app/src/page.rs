@@ -32,6 +32,7 @@ pub enum What {
     Agent,
     Vault,
     Sync,
+    Trust,
 }
 
 /// What a row is changed with.

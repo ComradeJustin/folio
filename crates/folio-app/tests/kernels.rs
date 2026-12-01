@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use folio_app::{Options, Output, Session, Workspace, kernel};
+use folio_app::{Options, Output, Session, Trust, Workspace, kernel};
 use folio_core::Vault;
 use folio_editor::Keymap;
 use tempfile::TempDir;
@@ -50,6 +50,16 @@ fn vault(notes: &[(&str, &str)]) -> TempDir {
 }
 
 fn open(dir: &TempDir, note: &str) -> Workspace {
+    open_with(dir, note, Trust::Asked(None))
+}
+
+/// The same, with what the vault asks to run allowed: a test of what a
+/// vault's own programs do says so, as no window does unasked.
+fn open_allowed(dir: &TempDir, note: &str) -> Workspace {
+    open_with(dir, note, Trust::Given)
+}
+
+fn open_with(dir: &TempDir, note: &str, trust: Trust) -> Workspace {
     let session = Session::connect(dir.path(), "test").unwrap();
     let options = Options {
         actor: "test".into(),
@@ -57,6 +67,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust,
     };
     Workspace::open(session, note, options).unwrap()
 }
@@ -539,7 +550,7 @@ fn with_kernels_off_or_a_command_named_code_runs_as_it_did() {
     let note = "```python\nimport sys\nprint('ipykernel' in sys.modules)\n```\n";
     let in_kernel = |settings: &str| {
         let dir = vault(&[(".folio/settings.json", settings), ("lab/book.md", note)]);
-        let mut ws = open(&dir, "lab/book.md");
+        let mut ws = open_allowed(&dir, "lab/book.md");
         let text = run(&mut ws, "<Space>rr");
         ws.shutdown();
         output_under(&text, 0)

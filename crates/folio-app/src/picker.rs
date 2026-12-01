@@ -62,6 +62,8 @@ pub enum PickerKind {
     Pairing,
     /// The ways to sync a vault that is not synced: start, or join.
     Sync,
+    /// What the vault asks to run, in full, to be allowed or left off.
+    Trust,
 }
 
 /// What choosing an item does.
@@ -219,6 +221,14 @@ pub(crate) enum Action {
     ConfirmStopSync,
     /// Leave it syncing, and go back to where stopping was asked for.
     KeepSyncing,
+    /// Allow what the vault asks to run, or leave it off: what was listed
+    /// when this was chosen, by its fingerprint.
+    Trust {
+        allow: bool,
+        asked: String,
+    },
+    /// Nothing: a row that is there to be read, and the list stays up.
+    Read,
 }
 
 /// When a row is listed.
@@ -321,6 +331,7 @@ impl Item {
             Action::CopyCode => Icon::Key,
             Action::StopSync | Action::ConfirmStopSync => Icon::Stop,
             Action::KeepSyncing => Icon::Back,
+            Action::Trust { .. } | Action::Read => Icon::Terminal,
         }
     }
 
@@ -415,6 +426,7 @@ impl Picker {
             PickerKind::Changed => "What they changed",
             PickerKind::Pairing => "Pairing code",
             PickerKind::Sync => "Sync",
+            PickerKind::Trust => "This vault asks to run",
         }
     }
 
@@ -435,6 +447,12 @@ impl Picker {
             return None;
         }
         let thing = |item: &&Item| match &item.action {
+            // (What a vault asks to run is set out over as many rows as it
+            // takes: the row that says what kind of thing it is is the
+            // thing. Not all of them may be in sight, and the number says
+            // how many there are to read.)
+            Action::Trust { .. } => false,
+            Action::Read => !item.detail.is_empty(),
             Action::Create { .. }
             | Action::NewNoteHere
             | Action::NewFolder

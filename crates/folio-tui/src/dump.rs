@@ -17,7 +17,9 @@ use std::{
 
 use anyhow::Context;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
-use folio_app::{Options, Overlay, Session, View, Workspace, locate, vaults::Registry};
+use folio_app::{
+    Options, Overlay, Session, Trust, View, Workspace, locate, trust::Record, vaults::Registry,
+};
 use folio_core::NoteDoc;
 use folio_editor::{Editor, Keymap};
 use folio_typst::Renderer;
@@ -89,17 +91,20 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
     let renderer = Renderer::new(Some(&root), || {});
     let mut screen = Screen::new(renderer, dump.cols, dump.rows, dump.graphics, dump.cell);
     screen.set_depth(dump.depth);
+    // (A frame drawn once keeps a list of vaults, and what was answered
+    // when a vault asked to run something, only where it has been told
+    // where to keep them, and never touches the user's own.)
+    let told = std::env::var_os("FOLIO_CONFIG_DIR").is_some();
     let options = Options {
         actor: dump.actor.clone(),
         keymap: dump.keymap,
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
+        trust: Trust::Asked(told.then(Record::user).flatten()),
     };
     let mut workspace = Workspace::open(Session::connect(&root, &dump.actor)?, &path, options)?;
-    // (A frame drawn once keeps a list of vaults only where it has been
-    // told where to keep one, and never touches the user's own.)
-    if std::env::var_os("FOLIO_CONFIG_DIR").is_some() {
+    if told {
         workspace.set_registry(Registry::user());
     }
     workspace.feed(&dump.keys);
