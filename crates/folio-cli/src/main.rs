@@ -1,18 +1,4 @@
-//! `folio`: open the window, run a vault's daemon, and talk to it from the
-//! command line.
-//!
-//! By itself `folio` is the window: it starts `folio-gui`, which opens the
-//! vault that was open last. With a command it is a client of the vault.
-//! `folio tui` is the same program in the terminal it is typed in: it runs
-//! `folio-tui`, by the rules the window goes by.
-//!
-//! Every editing command is an ordinary client: it holds a replica, applies
-//! its change, and lets the daemon merge it with whatever else is going on.
-//! That makes the CLI a convenient way for scripts and agents to edit notes
-//! without stepping on an open editor.
-//!
-//! `folio mcp` serves the same vault to agents that speak the Model Context
-//! Protocol.
+//! Frontend launcher, vault commands, and MCP server.
 
 mod mcp;
 mod sync;
@@ -39,32 +25,26 @@ struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     vault: Option<PathBuf>,
 
-    /// Name recorded in note history for edits made by this command. If it
-    /// is not given, edits are recorded as made by `cli`; or, for `mcp`, by
-    /// whatever the agent that connects calls itself.
+    /// Author for note history. Defaults to `cli` or the MCP client's name.
     #[arg(long = "as", global = true, value_name = "NAME")]
     actor: Option<String>,
 
-    /// More logging (daemon only).
+    /// More logging for the daemon or relay.
     #[arg(short, long, global = true)]
     verbose: bool,
 
-    /// What to do. With nothing said, the window is opened.
     #[command(subcommand)]
     command: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Open the window: at a note, on a folder as a vault, or (with neither)
-    /// where it was left. `folio` by itself does the same.
+    /// Open a note or vault in the window. This is the default.
     Open { path: Option<PathBuf> },
-    /// folio in this terminal instead of a window: at a note, on a folder
-    /// as a vault, or (with neither) where it was left.
+    /// Open a note or vault in the terminal.
     Tui {
         path: Option<PathBuf>,
-        /// How pictures are shown: kitty, sixel, blocks or none. The
-        /// terminal is asked which it can do if this does not say.
+        /// Override terminal image detection (kitty, sixel, blocks, none).
         #[arg(long, value_name = "HOW")]
         graphics: Option<String>,
     },
@@ -75,18 +55,10 @@ enum Cmd {
     },
     /// Run the vault's daemon in the foreground until Ctrl-C.
     Daemon,
-    /// Stand by until whoever started this goes (its standard input
-    /// closes), then end a program and everything that program started. A
-    /// window keeps one of these for an agent, so that the agent's programs
-    /// do not outlive a window that was killed.
+    /// Terminate the agent's process tree when the parent closes stdin.
     #[command(hide = true)]
-    Guard {
-        /// The program to end, by its number.
-        pid: u32,
-    },
-    /// Serve the vault to an agent over the Model Context Protocol, on
-    /// standard input and output. Runs the vault's daemon itself if nobody
-    /// else is.
+    Guard { pid: u32 },
+    /// Serve MCP over stdio, starting the vault daemon if needed.
     Mcp,
     /// List notes.
     Ls,
@@ -154,9 +126,6 @@ enum Cmd {
     },
 }
 
-/// Wait for standard input to close, which it does when whoever holds the
-/// other end goes, however they go; then end the program numbered `pid`
-/// and what it started.
 fn guard(pid: u32) {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -188,12 +157,18 @@ fn guard(pid: u32) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    // By itself, or asked to open something, this is the window.
     let command = match cli.command {
-        None => return open_window(None, cli.vault.as_deref()),
-        Some(Cmd::Open { path }) => return open_window(path.as_deref(), cli.vault.as_deref()),
+        None => return open_window(None, cli.vault.as_deref(), cli.actor.as_deref()),
+        Some(Cmd::Open { path }) => {
+            return open_window(path.as_deref(), cli.vault.as_deref(), cli.actor.as_deref());
+        }
         Some(Cmd::Tui { path, graphics }) => {
-            return open_terminal(path.as_deref(), cli.vault.as_deref(), graphics.as_deref());
+            return open_terminal(
+                path.as_deref(),
+                cli.vault.as_deref(),
+                graphics.as_deref(),
+                cli.actor.as_deref(),
+            );
         }
         Some(command) => command,
     };
@@ -239,7 +214,11 @@ async fn main() -> anyhow::Result<()> {
 
 /// Start the window and leave it running by itself: the `folio-gui` that is
 /// beside this program, or failing that whichever is found by that name.
-fn open_window(path: Option<&Path>, vault: Option<&Path>) -> anyhow::Result<()> {
+fn open_window(
+    path: Option<&Path>,
+    vault: Option<&Path>,
+    actor: Option<&str>,
+) -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
 
     let name = format!("folio-gui{}", std::env::consts::EXE_SUFFIX);
@@ -248,11 +227,14 @@ fn open_window(path: Option<&Path>, vault: Option<&Path>) -> anyhow::Result<()> 
         .and_then(|this| Some(this.parent()?.join(&name)))
         .filter(|program| program.is_file());
     let mut window = Command::new(beside.unwrap_or_else(|| PathBuf::from(&name)));
+    if let Some(actor) = actor {
+        window.arg("--as").arg(actor);
+    }
     if let Some(vault) = vault {
         window.arg("--vault").arg(vault);
     }
     if let Some(path) = path {
-        window.arg(path);
+        window.arg("--").arg(path);
     }
     window
         .stdin(Stdio::null())
@@ -270,6 +252,7 @@ fn open_terminal(
     path: Option<&Path>,
     vault: Option<&Path>,
     graphics: Option<&str>,
+    actor: Option<&str>,
 ) -> anyhow::Result<()> {
     let name = format!("folio-tui{}", std::env::consts::EXE_SUFFIX);
     let beside = std::env::current_exe()
@@ -277,6 +260,9 @@ fn open_terminal(
         .and_then(|this| Some(this.parent()?.join(&name)))
         .filter(|program| program.is_file());
     let mut terminal = std::process::Command::new(beside.unwrap_or_else(|| PathBuf::from(&name)));
+    if let Some(actor) = actor {
+        terminal.arg("--as").arg(actor);
+    }
     if let Some(vault) = vault {
         terminal.arg("--vault").arg(vault);
     }
@@ -284,7 +270,7 @@ fn open_terminal(
         terminal.arg("--graphics").arg(graphics);
     }
     if let Some(path) = path {
-        terminal.arg(path);
+        terminal.arg("--").arg(path);
     }
     let ended = terminal
         .status()
@@ -323,8 +309,7 @@ async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
     tracing::info!(endpoint = %daemon.endpoint(), "listening; press Ctrl-C to stop");
     tokio::signal::ctrl_c().await?;
     tracing::info!("shutting down");
-    daemon.shutdown().await;
-    Ok(())
+    daemon.shutdown().await
 }
 
 async fn run_client(client: &Client, root: &Path, command: Cmd) -> anyhow::Result<()> {
@@ -361,11 +346,9 @@ async fn run_client(client: &Client, root: &Path, command: Cmd) -> anyhow::Resul
         }
         Cmd::Replace { note, from, to } => {
             let note = client.open(&note).await?;
-            let before = note.text();
-            if !before.contains(&from) {
+            if note.replace_matches(&from, &to, true).await? == 0 {
                 bail!("{from:?} does not occur in {}", note.path());
             }
-            note.set_text(&before.replace(&from, &to)).await?;
             client.flush().await?;
         }
         Cmd::Write { note } => {

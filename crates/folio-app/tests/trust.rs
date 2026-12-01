@@ -217,11 +217,11 @@ fn a_vault_that_asks_for_nothing_is_not_asked_about() {
     let written = fs::read_to_string(root.join(".folio/settings.json")).unwrap();
     assert!(written.contains("\"agents\"") && written.contains("\"commands\""));
     assert_eq!(ws.standing(), Standing::Nothing);
-    ws.shutdown();
+    ws.shutdown().unwrap();
     let ws = open(root, own, "note.md");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.standing(), Standing::Nothing);
-    ws.shutdown();
+    ws.shutdown().unwrap();
     assert!(
         !own.join("trust.json").exists(),
         "and nothing is kept of it"
@@ -265,7 +265,7 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
     quiet(&mut ws);
     assert!(!ran.exists(), "it did not run");
     assert_eq!(in_settings(&mut ws), "Off");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // Nothing was answered, so it is asked again the next time. Left off,
     // it is not: that is remembered.
@@ -277,7 +277,7 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
         (ws.standing(), said(&ws).as_str()),
         (Standing::Refused, "Left off")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
     let mut ws = open(root, own, "note.md");
     assert!(asked(&ws).is_none(), "asked once");
     assert_eq!(ws.standing(), Standing::Refused);
@@ -303,7 +303,7 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
     assert!(in_commands(&mut ws).iter().any(|label| label == "Mark"));
     ws.feed("<Space>M");
     has_run(&mut ws, &ran);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // The answer is kept with what is the user's own, for this vault; and
     // nothing in the vault says anything of it.
@@ -325,7 +325,7 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
     assert_eq!(ws.standing(), Standing::Allowed);
     ws.feed("<Space>M");
     has_run(&mut ws, &ran);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // The vault comes to ask for something else (whoever it is shared with
     // has added a command). None of what it asks is used, the command that
@@ -348,7 +348,7 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
     // the vault goes back to asking for that, and is not asked about.
     ws.feed(LEAVE_OFF);
     assert_eq!(ws.standing(), Standing::Refused);
-    ws.shutdown();
+    ws.shutdown().unwrap();
     fs::write(&file, settings.to_string()).unwrap();
     let mut ws = open(root, own, "note.md");
     assert!(asked(&ws).is_none());
@@ -357,11 +357,11 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
     ws.feed(LEAVE_OFF);
     assert_eq!(ws.standing(), Standing::Refused);
     assert!(!on_menu(&mut ws).iter().any(|label| label == "Mark"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
     let ws = open(root, own, "note.md");
     assert!(asked(&ws).is_none());
     assert_eq!(ws.standing(), Standing::Refused);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -432,7 +432,7 @@ fn a_plugin_is_not_run_until_it_is_allowed_and_one_that_arrives_is_asked_about()
     has_run(&mut ws, &second);
     ws.feed("<Space>M");
     has_run(&mut ws, &first);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -455,7 +455,7 @@ fn keys_are_as_folio_has_them_until_the_vault_is_allowed() {
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Notes));
     assert_eq!(ws.tab().editor.text(), "- [x] a task\n");
     ws.feed("<Esc>");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -485,7 +485,7 @@ fn code_is_run_with_what_folio_runs_it_with_until_the_vault_is_allowed() {
     wait(&mut ws, "the block has run", |ws| {
         ran.exists() && !ws.is_running()
     });
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -517,7 +517,7 @@ fn code_is_looked_over_by_folios_own_python_until_the_vault_is_allowed() {
     // Taken back, folio's own looks it over again.
     ws.feed(LEAVE_OFF);
     wait(&mut ws, "and again", |ws| !ws.view().problems.is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -566,7 +566,7 @@ print(colorsys.nowhere, nowhere_defined)
         .filter(|file| file.extension().is_some_and(|kind| kind == "ran"))
         .collect();
     assert!(ran.is_empty(), "run by a note being shown: {ran:?}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -626,7 +626,7 @@ fn a_vaults_agent_is_not_started_until_it_is_allowed() {
     });
     assert_eq!(ws.settings().agent, "Claude Code");
     assert_eq!(ws.settings().agents, Spec::known());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -684,7 +684,7 @@ fn changing_a_setting_leaves_what_the_vault_asks_as_the_vault_has_it() {
     assert_eq!(written("spelling"), json!(true));
     as_asked("refused");
     none_holds(&ws);
-    ws.shutdown();
+    ws.shutdown().unwrap();
     let mut ws = open(root, own, "note.md");
     assert_eq!(ws.standing(), Standing::Refused);
     none_holds(&ws);
@@ -702,11 +702,11 @@ fn changing_a_setting_leaves_what_the_vault_asks_as_the_vault_has_it() {
     assert_eq!(ws.settings().agent, "Mine");
     assert_eq!(fs::read_to_string(own.join("trust.json")).unwrap(), kept);
     as_asked("allowed");
-    ws.shutdown();
+    ws.shutdown().unwrap();
     let ws = open(root, own, "note.md");
     assert!(asked(&ws).is_none());
     assert_eq!(ws.standing(), Standing::Allowed);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -758,7 +758,7 @@ fn what_a_vault_comes_to_ask_while_it_is_open_is_asked_about_and_not_used() {
     ws.feed("<Space>f");
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Notes));
     ws.feed("<Esc>");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn nothing_in_a_vault_says_that_the_vault_is_allowed() {
     ws.feed("<Down><CR>");
     assert_eq!(ws.standing(), Standing::Allowed);
     let fingerprint = ws.vault_asks().fingerprint();
-    ws.shutdown();
+    ws.shutdown().unwrap();
     let record = fs::read_to_string(own.join("trust.json")).unwrap();
     assert!(record.contains(&fingerprint));
 
@@ -796,14 +796,14 @@ fn nothing_in_a_vault_says_that_the_vault_is_allowed() {
     );
     assert_eq!(ws.standing(), Standing::Unanswered);
     assert!(asked(&ws).is_some() && ws.settings().keys.is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
     assert!(!fresh.path().join("trust.json").exists());
     // And where the first was allowed, this one was not: it is another
     // folder.
     let ws = open(copy.path(), own, "note.md");
     assert_eq!(ws.standing(), Standing::Unanswered);
     assert!(asked(&ws).is_some() && ws.settings().keys.is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // However the first one's path is written, it is the one vault, which
     // was allowed; and what is answered there is answered for it.
@@ -821,7 +821,7 @@ fn nothing_in_a_vault_says_that_the_vault_is_allowed() {
         assert_eq!(ws.standing(), Standing::Refused);
         ws.feed(ALLOW);
         assert_eq!(ws.standing(), Standing::Allowed);
-        ws.shutdown();
+        ws.shutdown().unwrap();
     }
     let kept: Value =
         serde_json::from_str(&fs::read_to_string(own.join("trust.json")).unwrap()).unwrap();
@@ -842,6 +842,7 @@ fn what_a_vault_asks_is_all_there_to_be_read_and_what_is_typed_allows_nothing() 
     let dir = vault(&[("note.md", "# Note\n")], &settings);
     let config = TempDir::new().unwrap();
     let mut ws = open(dir.path(), config.path(), "note.md");
+    ws.view_for_width(44);
     let list = asked(&ws).expect("asked about");
     // (How many things are asked is said, however many rows they take.)
     assert_eq!(list.count(), Some(2));
@@ -862,7 +863,7 @@ fn what_a_vault_asks_is_all_there_to_be_read_and_what_is_typed_allows_nothing() 
     assert!(command.len() >= 4, "{command:?}");
     for row in command {
         assert!(
-            row.starts_with("  ") && row.chars().count() <= 60,
+            row.starts_with("  ") && row.chars().count() <= 44,
             "{row:?}"
         );
     }
@@ -908,7 +909,7 @@ fn what_a_vault_asks_is_all_there_to_be_read_and_what_is_typed_allows_nothing() 
     ws.feed("<Esc>");
     assert_eq!(ws.standing(), Standing::Unanswered);
     assert!(!config.path().join("trust.json").exists());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -937,12 +938,12 @@ fn with_nowhere_to_keep_it_an_answer_holds_while_the_vault_is_open() {
     assert_eq!(ws.standing(), Standing::Refused);
     ws.feed(ALLOW);
     assert_eq!(ws.standing(), Standing::Allowed);
-    ws.shutdown();
+    ws.shutdown().unwrap();
     // It was kept nowhere: the next time, it is asked.
     let ws = open();
     assert_eq!(ws.standing(), Standing::Unanswered);
     assert!(asked(&ws).is_some());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -998,5 +999,5 @@ fn what_is_linked_where_a_page_of_output_goes_is_opened_only_if_it_is_a_page() {
     let pages: Vec<String> = pages.map(|(page, _)| page).collect();
     assert_eq!(pages, ["assets/run-1.html"]);
     assert!(!dir.path().join("ran.txt").exists());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

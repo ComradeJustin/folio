@@ -18,7 +18,7 @@ use tokio::{
 use tokio_util::bytes::Bytes;
 
 use crate::{
-    IpcError, Result, codec,
+    ErrorKind, IpcError, Result, codec,
     proto::{
         Event, NoteRef, PROTOCOL_VERSION, Request, RequestFrame, Response, ServerFrame, SyncStatus,
         WireError,
@@ -251,8 +251,7 @@ impl Client {
     }
 
     async fn open_ref(&self, note: NoteRef) -> Result<Note> {
-        // A fresh replica has seen nothing; if this note is already open the
-        // daemon just sends everything again, which is harmless.
+        // Open requests the full history. A retained Note uses sync() for incremental updates.
         let Response::Opened { doc, .. } = self
             .request(Request::Open {
                 note,
@@ -338,10 +337,54 @@ impl Client {
         self.expect_done(Request::Flush).await
     }
 
+    pub async fn flush_open_notes(&self) -> Result<()> {
+        let open: Vec<_> = self
+            .inner
+            .open
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|state| !state.removed.load(Ordering::SeqCst))
+            .map(|state| state.id)
+            .collect();
+        for id in open {
+            self.resync(id).await?;
+        }
+        self.flush().await
+    }
+
     /// Every note with its title and labels, ordered by path.
     pub async fn overview(&self) -> Result<Vec<NoteSummary>> {
-        match self.request(Request::Overview).await? {
+        self.filtered_overview("", None).await
+    }
+
+    pub async fn filtered_overview(
+        &self,
+        folder: &str,
+        label: Option<&str>,
+    ) -> Result<Vec<NoteSummary>> {
+        match self
+            .request(Request::Overview {
+                folder: folder.to_owned(),
+                label: label.map(str::to_owned),
+            })
+            .await?
+        {
             Response::Overview(notes) => Ok(notes),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn read_lines(&self, path: &str, skip: usize, limit: usize) -> Result<String> {
+        match self
+            .request(Request::ReadLines {
+                path: path.to_owned(),
+                skip,
+                limit,
+            })
+            .await?
+        {
+            Response::Text(text) => Ok(text),
             _ => Err(IpcError::UnexpectedResponse),
         }
     }
@@ -444,7 +487,16 @@ impl Client {
         // The reader task has already imported what we lacked.
         if state.doc.is_ahead_of(&theirs)? {
             let update = ByteBuf::from(state.doc.export_since(&theirs)?);
-            self.request(Request::Push { doc: id, update }).await?;
+            match self.request(Request::Push { doc: id, update }).await? {
+                Response::Pushed { pending: false } => {}
+                Response::Pushed { pending: true } => {
+                    return Err(IpcError::Remote(WireError::new(
+                        ErrorKind::Internal,
+                        "the daemon is still missing edits",
+                    )));
+                }
+                _ => return Err(IpcError::UnexpectedResponse),
+            }
         }
         Ok(())
     }
@@ -654,10 +706,26 @@ impl Note {
         self.push(update).await
     }
 
+    pub async fn append_line(&self, text: &str) -> Result<()> {
+        let update = self.state.doc.append_line(self.client.actor(), text)?;
+        self.push(update).await
+    }
+
     /// Replace `len` characters at `pos` with `text`, as one change.
     pub async fn splice(&self, pos: usize, len: usize, text: &str) -> Result<()> {
         let update = (self.state.doc).splice(self.client.actor(), pos, len, text)?;
         self.push(update).await
+    }
+
+    /// Count exact matches and replace them in a single CRDT update. An ambiguous
+    /// match leaves the replica alone unless `all` is set.
+    pub async fn replace_matches(&self, old: &str, new: &str, all: bool) -> Result<usize> {
+        let (count, update) = self
+            .state
+            .doc
+            .replace_matches(self.client.actor(), old, new, all)?;
+        self.push(update).await?;
+        Ok(count)
     }
 
     /// Replace the whole text by applying the smallest diff from the current

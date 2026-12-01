@@ -44,9 +44,7 @@ if ($Remove) {
 
 Set-Location $PSScriptRoot
 if (-not $NoBuild) {
-    # (Three jobs at a time: the compiler is a large one, and more at once
-    # has run this machine out of memory.)
-    cargo build --release -j 3 -p folio-gui -p folio-tui -p folio-cli
+    cargo build --release -p folio-gui -p folio-tui -p folio-cli
     if ($LASTEXITCODE -ne 0) { throw 'the build failed' }
 }
 

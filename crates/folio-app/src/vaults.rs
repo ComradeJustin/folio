@@ -1,15 +1,4 @@
-//! The vaults there are.
-//!
-//! A vault is a folder of notes, and a person may have several: one for
-//! work, one of their own, one shared with someone. Which folders have been
-//! opened as a vault on this machine is kept in a small file with the
-//! user's other settings for programs, most lately opened first, each with
-//! the note that was being shown when it was left. That is what lets folio
-//! be started without being told where to look, and go from one vault to
-//! another.
-//!
-//! The list is only a list: forgetting a vault takes it off the list and
-//! leaves the folder as it is.
+//! Vault selection and the user's recently opened folders and notes.
 
 use std::path::{Path, PathBuf};
 
@@ -83,10 +72,9 @@ impl Registry {
 
     /// The vaults that have been opened, most lately first.
     pub fn list(&self) -> Vec<Known> {
-        let saved: Option<Saved> = std::fs::read_to_string(&self.file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
-        saved.unwrap_or_default().vaults
+        crate::config::read::<Saved>(&self.file)
+            .unwrap_or_default()
+            .vaults
     }
 
     /// The one most lately opened that is still there.
@@ -110,36 +98,27 @@ impl Registry {
             return;
         };
         let wanted = key(&root);
-        let mut vaults = self.list();
-        let before = vaults.iter().position(|known| key(&known.path) == wanted);
-        let before = before.map(|at| vaults.remove(at));
-        let note = note
-            .map(str::to_owned)
-            .or(before.and_then(|known| known.note));
-        vaults.insert(0, Known { path: root, note });
-        self.write(vaults);
+        self.update(|vaults| {
+            let before = vaults.iter().position(|known| key(&known.path) == wanted);
+            let before = before.map(|at| vaults.remove(at));
+            let note = note
+                .map(str::to_owned)
+                .or(before.and_then(|known| known.note));
+            vaults.insert(0, Known { path: root, note });
+        });
     }
 
     /// Take a vault off the list. The folder is left as it is.
     pub fn forget(&self, root: &Path) {
         let wanted = key(root);
-        let mut vaults = self.list();
-        vaults.retain(|known| key(&known.path) != wanted);
-        self.write(vaults);
+        self.update(|vaults| vaults.retain(|known| key(&known.path) != wanted));
     }
 
-    fn write(&self, vaults: Vec<Known>) {
-        let written = serde_json::to_string_pretty(&Saved { vaults }).map(|text| {
-            if let Some(folder) = self.file.parent() {
-                let _ = std::fs::create_dir_all(folder);
-            }
-            std::fs::write(&self.file, text + "\n")
-        });
-        if !matches!(written, Ok(Ok(()))) {
-            tracing::debug!(
-                "could not keep the list of vaults in {}",
-                self.file.display()
-            );
+    fn update(&self, edit: impl FnOnce(&mut Vec<Known>)) {
+        let written =
+            crate::config::update(&self.file, |saved: &mut Saved| edit(&mut saved.vaults));
+        if let Err(error) = written {
+            tracing::warn!(path = %self.file.display(), %error, "could not save vault registry");
         }
     }
 }
@@ -151,8 +130,8 @@ impl Registry {
 /// `FOLIO_CONFIG_DIR` says otherwise.
 pub fn config_dir() -> Option<PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    Some(match set("FOLIO_CONFIG_DIR") {
-        Some(folder) => PathBuf::from(folder),
+    Some(match config_override() {
+        Some(folder) => folder,
         None if cfg!(windows) => PathBuf::from(set("APPDATA")?).join("folio"),
         None if cfg!(target_os = "macos") => home()?
             .join("Library")
@@ -163,6 +142,12 @@ pub fn config_dir() -> Option<PathBuf> {
             None => home()?.join(".config").join("folio"),
         },
     })
+}
+
+pub fn config_override() -> Option<PathBuf> {
+    std::env::var_os("FOLIO_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
 /// A path as it is compared with another: in full, and on Windows without
@@ -477,6 +462,28 @@ mod tests {
         // A file that cannot be read is an empty list.
         std::fs::write(dir.path().join("settings/vaults.json"), "not json").unwrap();
         assert!(registry.list().is_empty());
+        registry.remember(&home, None);
+        assert_eq!(std::fs::read_to_string(&registry.file).unwrap(), "not json");
+    }
+
+    #[test]
+    fn concurrent_registrations_keep_every_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = 8;
+        let start = std::sync::Barrier::new(entries);
+        let file = dir.path().join("vaults.json");
+        std::thread::scope(|threads| {
+            for n in 0..entries {
+                let registry = Registry::at(&file);
+                let vault = dir.path().join(n.to_string());
+                let start = &start;
+                threads.spawn(move || {
+                    start.wait();
+                    registry.remember(&vault, None);
+                });
+            }
+        });
+        assert_eq!(Registry::at(file).list().len(), entries);
     }
 
     #[test]

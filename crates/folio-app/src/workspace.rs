@@ -44,14 +44,10 @@ use crate::{
     vaults::{self, Registry},
 };
 
-/// Most search results a picker asks for.
 const SEARCH_LIMIT: u32 = 200;
 
-/// Where quick captures go.
 pub(crate) const INBOX: &str = "inbox.md";
 
-/// How old the side panel's view of the vault may get before it is fetched
-/// again.
 const PANEL_REFRESH: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -62,24 +58,15 @@ pub struct Options {
     /// Called from other threads when something has arrived (an edit from
     /// another writer, search results) and [`Workspace::pump`] should run.
     pub waker: Arc<dyn Fn() + Send + Sync>,
-    /// Makes the clipboard each editor uses, if the frontend has one.
     pub clipboard: Option<ClipboardFactory>,
-    /// The folder the user's own settings are kept in (the one the list of
-    /// vaults is in), so that how the window looks is the same in every
-    /// vault. With none, every setting is the vault's.
+    /// User configuration directory for preferences shared across vaults.
     pub own: Option<PathBuf>,
-    /// How it is settled whether what the vault asks to run is allowed: the
-    /// user is asked, and what they answer is kept in a file of their own
-    /// (see [`crate::trust`]).
     pub trust: Trust,
 }
 
-/// Makes a clipboard handle for a note; `None` if the system has none to
-/// offer. It is told the vault and the note's path in it, so that a picture
-/// on the clipboard can be saved there and pasted as a link to it.
+/// A note-scoped clipboard can save pasted images relative to the note.
 pub type ClipboardFactory = Arc<dyn Fn(&Path, &str) -> Option<Box<dyn Clipboard>>>;
 
-/// Whether to keep running after an input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
     Continue,
@@ -89,12 +76,9 @@ pub enum Flow {
 /// Something shown over the editor that takes the keys while it is up.
 pub enum Overlay {
     None,
-    /// The Space menu.
     Menu(Menu),
     Picker(Picker),
-    /// A single line to type into.
     Input(InputBox),
-    /// The page of settings, in place of the note.
     Settings(SettingsPage),
 }
 
@@ -112,12 +96,9 @@ impl InputBox {
         field::caret(&self.text, self.back)
     }
 
-    /// What there is to say under the line: only what could not be
-    /// guessed. (That Enter is yes and Esc is no is true of every line.)
     pub fn hint(&self) -> &'static str {
         match self.purpose {
             Purpose::Vault { .. } | Purpose::JoinFolder { .. } => "Tab completes",
-            // (How an address is written.)
             Purpose::Relay => "host:port",
             _ => "",
         }
@@ -126,135 +107,84 @@ impl InputBox {
 
 enum Purpose {
     Capture,
-    /// Name a new note, which starts from this preset.
-    NewNote {
-        preset: String,
-    },
-    /// Say where a note moves to.
-    Rename {
-        path: String,
-    },
-    /// Name a new folder.
+    NewNote { preset: String },
+    Rename { path: String },
     NewFolder,
-    /// Say where a folder moves to.
-    RenameFolder {
-        path: String,
-    },
-    /// Say which folder to open as a vault: one that is there, or a new
-    /// one to be made.
-    Vault {
-        new: bool,
-    },
-    /// Say what a label is to be called, in every note that has it.
-    RenameLabel {
-        label: String,
-    },
-    /// Say where the relay is, to start syncing the vault through it.
+    RenameFolder { path: String },
+    Vault { new: bool },
+    RenameLabel { label: String },
     Relay,
-    /// Give the pairing code of a vault to join: in the vault that is open,
-    /// or in a folder, which is asked for next.
-    Code {
-        folder: bool,
-    },
-    /// Say which folder to join a vault in. The code that was given is kept
-    /// here meanwhile, and nowhere else.
-    JoinFolder {
-        code: String,
-    },
-    /// Say what this machine is to be called on the others.
+    Code { folder: bool },
+    JoinFolder { code: String },
     Device,
 }
 
-/// What a vault that was started or joined is waited for to do, off to one
-/// side: to be sent to its relay, or fetched from it.
 enum Wait {
     Started(folio_sync::Config),
     Joined {
-        /// Whether the vault is one to go to when it has been fetched: a
-        /// folder that was joined, not the vault that was open.
+        /// Open the newly joined vault when pairing finishes.
         open: bool,
     },
 }
 
-/// How something asked of syncing went, once the relay was waited for.
 struct Paired {
-    /// The vault it was asked of.
     root: PathBuf,
-    /// How it went, as it is said; or why it could not be done.
     said: Result<String, String>,
-    /// Whether it is a folder that was joined: a vault to go to, if it was.
+    /// Open the joined folder on success.
     open: bool,
     /// How many keys had been typed in the window when it was asked for.
     asked: u64,
 }
 
-/// One open note.
 pub struct Tab {
     pub path: String,
     pub editor: Editor,
-    /// First line on screen. Kept here so each tab remembers its place; the
-    /// frontend reads and writes it.
+    /// First visible line, retained per tab.
     pub scroll_top: usize,
     note: Note,
     watcher: JoinHandle<()>,
     told_removed: bool,
-    /// The note's Python, which the blocks run in it share: and whatever
-    /// else stays running between its blocks, its Jupyter kernels too.
+    /// Execution sessions shared by code blocks in this note.
     python: run::Session,
-    /// The code that is running, if any is.
     running: Option<Running>,
-    /// Labels and headings read from the text, and the revision of the text
-    /// they were read from.
+    /// Labels and headings cached at `derived_at`.
     labels: Vec<String>,
     outline: Vec<Heading>,
     typst_math: bool,
     derived_at: Option<u64>,
-    /// What was found wrong with the note's code when it was last looked
-    /// over, the names found in it, and which text was last sent to be
-    /// looked over.
+    /// Diagnostics and names from the asynchronous code checker.
     problems: Vec<Problem>,
     names: Names,
     asked: Option<u64>,
-    /// Which text the last answer to that was about.
+    /// Revision that produced the current diagnostics.
     checked: Option<u64>,
-    /// What blocks of code printed that is shown under them and is not in
-    /// the note, and a number that changes whenever any of it does.
+    /// Transient block output and its revision.
     shown: Vec<Shown>,
     shown_version: u64,
-    /// The same as where it goes in the text as it now is, and the text and
-    /// showing that was worked out for.
+    /// Outputs positioned for a specific text and output revision.
     outputs: Vec<Output>,
     outputs_at: Option<(u64, u64)>,
     /// What other writers have lately changed here, the latest last.
     others: Vec<Foreign>,
-    /// Where the other pane is in this note, when both panes show it. The
-    /// editor's cursor and `scroll_top` are then those of the pane that has
-    /// the keys.
+    /// Inactive pane state when both panes share this tab.
     second: Option<Second>,
 }
 
-/// A second view of a note that both panes show: a cursor in the same text
-/// and a place of its own, for the pane that has not got the keys. There is
-/// one editor, as there is one buffer in Vim however many windows show it:
-/// what is typed is in both at once, and undo, marks and registers are the
-/// note's and not a pane's.
+/// Cursor and scroll position for the inactive view of a shared editor.
 struct Second {
     aside: Aside,
     scroll_top: usize,
 }
 
-/// The window split in two: two panes side by side, each showing one of the
-/// tabs. One of them has the keys, and shows the tab that is `active`.
+/// Two tabs shown side by side. The active tab receives input.
 struct Split {
-    /// The note the pane without the keys shows. It may be the note the
-    /// other one shows: that tab then has a second view of it.
+    /// Tab shown in the inactive pane. May equal the active tab.
     other: DocId,
-    /// Whether the pane with the keys is the right-hand one.
+    /// True when the right pane has focus.
     right: bool,
 }
 
-/// Something another writer changed in a note that is open here: kept for
-/// a while, so that it can be shown and, if it is not wanted, put back.
+/// Remote edit retained for highlighting and undo.
 struct Foreign {
     who: String,
     at: Instant,
@@ -262,12 +192,10 @@ struct Foreign {
     /// (nothing, if it runs to the end of the note).
     start: Anchor,
     end: Option<Anchor>,
-    /// What was there before, and what they put there.
     was: String,
     is: String,
 }
 
-/// How long what another writer changed stays marked.
 const MARKED_FOR: Duration = Duration::from_secs(300);
 
 /// What a block of code printed, kept here and not in the note.
@@ -282,18 +210,14 @@ struct Shown {
     page: Option<String>,
 }
 
-/// The line an anchor is on now: for what is shown, the line its block
-/// opens on. (What is shown is found by that line, and not by the very
-/// place: the line that opens a block may be written again, to say whether
-/// its output is kept, and a place that was at its start is then not.)
+/// Resolve the block by line because rewriting its opening fence can move the anchor within it.
 fn line_of(editor: &Editor, anchor: &Anchor) -> Option<usize> {
     let rope = editor.rope();
     let at = editor.resolve(anchor)?;
     Some(rope.char_to_line(at.min(rope.len_chars())))
 }
 
-/// What a block of code printed, to show under the block: it is not part of
-/// the note.
+/// Transient code output positioned beneath a source line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     /// The line of the note it goes under: the one that closes the block.
@@ -302,19 +226,35 @@ pub struct Output {
     /// The pictures the block made, each as a link to it from the note
     /// would be written.
     pub pictures: Vec<String>,
-    /// The page of what the block showed that can only be shown as HTML,
-    /// for a frontend that shows such a page in the note itself: its path
-    /// in the vault, and which run made it (a page made again is to be
-    /// shown afresh, though it be the same page). Nothing where pages are
-    /// not shown so: the text above is then all there is of it.
+    /// Vault-relative HTML path and run ID. A new run can reuse a path.
     pub page: Option<(String, u64)>,
+}
+
+impl Output {
+    pub const PREVIEW_ROWS: usize = 16;
+
+    pub fn preview_lines(&self) -> Vec<String> {
+        let mut lines = self.text.lines();
+        let mut rows: Vec<_> = lines
+            .by_ref()
+            .take(Self::PREVIEW_ROWS - 1)
+            .map(str::to_owned)
+            .collect();
+        if let Some(last) = lines.next() {
+            let remaining = lines.count();
+            rows.push(match remaining {
+                0 => last.to_owned(),
+                _ => format!("… {} more lines", remaining + 1),
+            });
+        }
+        rows
+    }
 }
 
 /// A slip in spelling that was put right as it was typed, for as long as it
 /// can be taken back with Backspace.
 struct Corrected {
     doc: DocId,
-    /// Where the word starts.
     start: usize,
     typed: String,
     meant: String,
@@ -322,7 +262,6 @@ struct Corrected {
     cursor: usize,
 }
 
-/// What could be typed next, offered while typing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
     pub items: Vec<Suggestion>,
@@ -333,8 +272,6 @@ pub struct Completion {
     pub start: usize,
 }
 
-/// What the vault has that can be suggested: its notes, each with a line
-/// about it, and its labels.
 #[derive(Default)]
 struct Known {
     notes: Vec<(String, String)>,
@@ -342,14 +279,12 @@ struct Known {
     read: Option<Instant>,
 }
 
-/// A code block being run.
 struct Running {
     /// Which run this is, to tell its result from an earlier one's.
     id: u64,
     /// Where the block's opening line is, wherever that moves to meanwhile.
     anchor: Anchor,
     language: String,
-    /// For stopping it.
     handle: run::Handle,
     /// The blocks to run after it, when a whole note is being run.
     queue: VecDeque<Anchor>,
@@ -364,7 +299,6 @@ struct Running {
     silent: bool,
 }
 
-/// A run that has finished: the note it was in, which run, and how it went.
 type RunResult = (DocId, u64, run::Outcome);
 
 /// What the side panel shows about the vault around the current note. The
@@ -385,57 +319,39 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// Whether the vault has been asked and has yet to answer.
     pub fn is_loading(&self) -> bool {
         self.fetching
     }
 }
 
-/// A place to come back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Location {
     doc: DocId,
     pos: usize,
 }
 
-/// What a frontend draws: the pieces of the workspace, borrowed apart so
-/// that the active editor can be laid out while the rest is read.
+/// Borrows the visible editors and their surrounding UI for one frame.
 pub struct View<'a> {
-    /// A short name for each tab.
     pub tabs: Vec<String>,
     pub active: usize,
-    /// The active note's path.
     pub path: &'a str,
     pub editor: &'a mut Editor,
     pub scroll_top: &'a mut usize,
-    /// The active note's labels and headings.
     pub labels: &'a [String],
     pub outline: &'a [Heading],
     pub overlay: &'a Overlay,
-    /// The side panel, if it is showing.
     pub panel: Option<&'a Panel>,
-    /// Whether Markdown is shown rendered, with its markup hidden, or as
-    /// source.
     pub rendered: bool,
     /// Whether math in this note is written as Typst (its front matter says
     /// `math: typst`) rather than as LaTeX.
     pub typst_math: bool,
-    /// Whether a Typst note is shown with its typeset pages beside it.
     pub preview: bool,
-    /// Whether lines are numbered down the side, and how.
     pub numbers: Numbers,
-    /// The language of the code that is running in this note, if any is.
     pub running: Option<&'a str>,
-    /// What to check spelling with, when that is on and the dictionary has
-    /// been read.
     pub spelling: Option<&'a Speller>,
-    /// What could be typed next, when there is something to suggest.
     pub completion: Option<&'a Completion>,
-    /// The conversation with an agent, when there is one to show.
     pub agent: Option<&'a Talk>,
-    /// The terminal, when there is one and it is in sight.
     pub terminal: Option<&'a Terminal>,
-    /// The colours of the window.
     pub theme: &'a Colours,
     /// The lines that other writers have lately changed: the first and last
     /// line of each stretch.
@@ -450,15 +366,12 @@ pub struct View<'a> {
     /// a number that changes when any of it does.
     pub outputs: &'a [Output],
     pub outputs_version: u64,
-    /// Whether the keys are a page of output's, shown in the note, rather
-    /// than the note's.
     pub in_output: bool,
     /// The typeface to show the note in (nothing for the one that comes
     /// with the program), and the size of its text.
     pub font: &'a str,
     pub font_size: f32,
     pub connected: bool,
-    /// Whether the view glides to where it is going, rather than jumping.
     pub smooth: bool,
     /// The pane beside this one, where the window is split in two. All of
     /// the above is of the pane that has the keys.
@@ -467,9 +380,7 @@ pub struct View<'a> {
 
 /// The pane that has not got the keys, as a frontend draws it.
 pub struct OtherPane<'a> {
-    /// Whether it is to the left of the pane that has them.
     pub left: bool,
-    /// Which tab it shows.
     pub tab: usize,
     pub path: &'a str,
     pub note: Beside<'a>,
@@ -506,7 +417,6 @@ pub struct Workspace {
     options: Options,
     tabs: Vec<Tab>,
     active: usize,
-    /// The second pane, where the window is split in two.
     split: Option<Split>,
     overlay: Overlay,
     panel: Option<Panel>,
@@ -531,6 +441,7 @@ pub struct Workspace {
     /// put to them when nothing else is up.
     asked_about: Option<String>,
     trust_due: bool,
+    picker_columns: usize,
     /// Whether the agent the settings name here stands in for one of the
     /// vault's that is not in force: the vault's file keeps its own.
     stands_in: bool,
@@ -552,9 +463,7 @@ pub struct Workspace {
     /// something else is being typed.
     dismissed: Option<(usize, usize)>,
     known: Known,
-    /// The typefaces the frontend can show notes in.
     fonts: Vec<String>,
-    /// What looks notes' code over, once there has been any to look over.
     checker: Option<Checker>,
     /// The last slip in spelling put right, while Backspace still takes
     /// that back.
@@ -592,11 +501,8 @@ pub struct Workspace {
     /// how many rows and columns the frontend last said one has room for.
     terminal: Option<Terminal>,
     terminal_size: (u16, u16),
-    /// The colours of the window, as the vault's settings choose them.
     colours: Colours,
-    /// The vault's own commands that have finished, and what they printed.
     customs: (Sender<Finished>, Receiver<Finished>),
-    /// The list of the vaults there are, if this window keeps one.
     registry: Option<Registry>,
     /// Whether another vault has been gone to since the frontend last asked.
     vault_changed: bool,
@@ -607,12 +513,11 @@ pub struct Workspace {
     /// been typed there to find one by.
     settings_at: Option<What>,
     settings_query: String,
-    /// Whether the window is over the whole screen.
     fullscreen: bool,
+    fullscreen_request: Option<bool>,
     /// The theme whose colours are being shown: the one chosen, or the one
     /// being looked at in the list of them.
     theme_shown: String,
-    /// Folders chosen in the system's dialog, on their way back from it.
     browsed: (Sender<PathBuf>, Receiver<PathBuf>),
     /// The PDF that has been asked for of a Typst note, until the frontend
     /// takes it to make it; how those that were taken came out, on their
@@ -652,12 +557,8 @@ pub struct Workspace {
     typed: u64,
 }
 
-/// A PDF to be made of a Typst note. It is asked for here and made by the
-/// frontend, which is what typesets: the frontend takes it
-/// ([`Workspace::take_export`]), has the file written off to one side, and
-/// says how that went ([`Export::done`]).
+/// A Typst PDF export requested from the frontend renderer.
 pub struct Export {
-    /// The note, by its path in the vault, and its text as it is now.
     pub path: String,
     pub text: String,
     /// The file to write: beside the note, by the note's name.
@@ -678,7 +579,6 @@ impl Export {
     }
 }
 
-/// A PDF that was asked for, as it is said, and how making it went.
 type Exported = (String, Result<(), String>);
 
 /// Shows a page, given the file it is in. Whether it could.
@@ -697,7 +597,6 @@ struct Finished {
 }
 
 impl Workspace {
-    /// Start a session on a vault with one note open.
     pub fn open(session: Session, first_note: &str, options: Options) -> anyhow::Result<Workspace> {
         let mut workspace = Workspace {
             session,
@@ -715,6 +614,7 @@ impl Workspace {
             unkept: None,
             asked_about: None,
             trust_due: false,
+            picker_columns: usize::MAX,
             stands_in: false,
             back: Vec::new(),
             forward: Vec::new(),
@@ -753,6 +653,7 @@ impl Workspace {
             settings_at: None,
             settings_query: String::new(),
             fullscreen: false,
+            fullscreen_request: None,
             theme_shown: String::new(),
             browsed: channel(),
             export: None,
@@ -770,13 +671,9 @@ impl Workspace {
             device: None,
             typed: 0,
         };
-        // How the vault stands with its relay now, and word of it when
-        // that changes.
-        workspace.sync = workspace.session.sync_status();
-        workspace.relay_lost = workspace.sync.state == SyncState::Unreached;
         let waker = workspace.options.waker.clone();
-        workspace.session.watch_sync(move || waker());
-        // What was switched on and off the last time this vault was open.
+        workspace.sync = workspace.session.watch_sync(move || waker());
+        workspace.relay_lost = workspace.sync.state == SyncState::Unreached;
         let (settings, unread) = Settings::read(workspace.session.root());
         workspace.saved = settings.clone();
         // What is the user's own is as it was last chosen, in whichever
@@ -820,16 +717,13 @@ impl Workspace {
         }
         workspace.tabs.push(tab);
         workspace.opened(0);
-        // What could not be read of the settings is as usual, and said.
         if let Some(unread) = unread {
             workspace.message(unread);
         }
-        // What the vault asks to run, and has had no answer to, is asked.
         workspace.raise_trust();
         Ok(workspace)
     }
 
-    /// A side panel with nothing in it yet.
     fn fresh_panel(&self) -> Panel {
         Panel {
             folded: self.settings.folded.clone(),
@@ -873,14 +767,27 @@ impl Workspace {
         self.panel.as_ref()
     }
 
-    /// Everything a frontend needs to draw a frame.
+    /// Supply the available picker label width in character cells.
+    pub fn view_for_width(&mut self, picker_columns: usize) -> View<'_> {
+        let width = picker_columns.max(4);
+        if self.picker_columns != width {
+            self.picker_columns = width;
+            if matches!(&self.overlay, Overlay::Picker(p) if p.kind == PickerKind::Trust) {
+                let items = self.trust_items();
+                if let Overlay::Picker(picker) = &mut self.overlay {
+                    picker.replace_source(items);
+                }
+            }
+        }
+        self.view()
+    }
+
     pub fn view(&mut self) -> View<'_> {
         // (Something the vault asks to run that was found while a list or
         // the settings were up is asked about once they are put away.)
         self.raise_trust();
         self.mend_split();
         let beside = self.other_tab();
-        // What is read from a note's text is read for each note in view.
         for index in [Some(self.active), beside].into_iter().flatten() {
             self.refresh_derived(index);
             self.ask_check(index);
@@ -1460,7 +1367,6 @@ impl Workspace {
             Item::new("Keep it", "", Action::Back),
         ];
         let mut confirm = Picker::new(PickerKind::Confirm, ask);
-        // The harmless answer is the one a stray Enter gives.
         confirm.selected = 1;
         self.overlay = Overlay::Picker(confirm);
     }
@@ -2665,16 +2571,8 @@ impl Workspace {
         self.open_picker(PickerKind::Trust);
     }
 
-    /// What the vault asks to run, as rows of a list: the two answers, the
-    /// one that changes nothing first; and under them each thing asked,
-    /// with what it runs under it on as many rows as it takes, so that a
-    /// long command is all there to be read. The answers are listed while
-    /// nothing has been typed: what is typed finds something in what is
-    /// asked, and does not choose an answer.
     fn trust_items(&self) -> Vec<Item> {
-        /// How many columns a row is given: what fits in the box of a list
-        /// in a terminal eighty columns wide.
-        const ACROSS: usize = 60;
+        let width = self.picker_columns;
         let asked = self.vault_asks.fingerprint();
         let answer = |allow: bool, standing: Standing| {
             let action = Action::Trust {
@@ -2690,15 +2588,31 @@ impl Workspace {
             answer(false, Standing::Refused),
             answer(true, Standing::Allowed),
         ];
-        // (A row that is only read has no picture, and is marked neither
-        // on nor off.)
         let read =
             |label: String, detail: String| Item::new(label, detail, Action::Read).checked(false);
         for asked in self.vault_asks.listed() {
-            let mut name = trust::folded(&asked.name, ACROSS).into_iter();
-            items.push(read(name.next().unwrap_or_default(), asked.kind));
-            items.extend(name.map(|more| read(more, String::new())));
-            let runs = trust::folded(&asked.runs, ACROSS - 2).into_iter();
+            let mut name = trust::folded(&asked.name, width).into_iter();
+            let first = name.next().unwrap_or_default();
+            let fits = name.len() == 0
+                && first
+                    .chars()
+                    .chain(asked.kind.chars())
+                    .map(crate::markdown::columns_of)
+                    .sum::<usize>()
+                    + 3
+                    <= width;
+            if fits {
+                items.push(Item::new(first, asked.kind, Action::TrustHeading).checked(false));
+            } else {
+                items.push(Item::new(first, "", Action::TrustHeading).checked(false));
+                items.extend(name.map(|more| read(more, String::new())));
+                items.extend(
+                    trust::folded(&asked.kind, width)
+                        .into_iter()
+                        .map(|line| read(line, String::new())),
+                );
+            }
+            let runs = trust::folded(&asked.runs, width - 2).into_iter();
             items.extend(runs.map(|row| read(format!("  {row}"), String::new())));
         }
         items
@@ -3135,7 +3049,7 @@ impl Workspace {
     fn changed_items(&self) -> anyhow::Result<Vec<Item>> {
         // What has been changed has been written down by now: a note
         // whose file is older than this window's time here is as it was.
-        let _ = self.session.flush();
+        self.session.flush()?;
         let root = self.session.root();
         let written = |path: &str| {
             let file = std::fs::metadata(root.join(path)).ok()?;
@@ -3429,15 +3343,13 @@ impl Workspace {
             let answer = match &ask {
                 Asked::Read {
                     path, line, limit, ..
-                } => self.read_for_agent(path).map(|text| {
-                    let from = line.unwrap_or(1).saturating_sub(1);
-                    let lines = text.split_inclusive('\n').skip(from);
-                    let wanted: String = lines.take(limit.unwrap_or(usize::MAX)).collect();
-                    serde_json::json!({ "content": wanted })
-                }),
-                // (Under the name it has in the settings, as what it writes
-                // with the vault's tools is: each agent has one name in a
-                // note's history, and no two agents the same.)
+                } => self
+                    .read_for_agent(
+                        path,
+                        line.unwrap_or(1).saturating_sub(1),
+                        limit.unwrap_or(usize::MAX),
+                    )
+                    .map(|content| serde_json::json!({ "content": content })),
                 Asked::Write { path, content, .. } => self
                     .write_for_agent(&slug(&talk.spec), path, content)
                     .map(|()| serde_json::json!({})),
@@ -3455,18 +3367,35 @@ impl Workspace {
         talk
     }
 
-    /// The text of a file of the vault, for an agent that asks: what is in
-    /// the window if the note is open here, and otherwise what is on disk.
-    fn read_for_agent(&mut self, path: &str) -> anyhow::Result<String> {
-        let root = self.session.root().to_path_buf();
-        let inside = vault_path(&root, Path::new(path)).ok_or_else(|| {
-            anyhow::anyhow!("{path} is not in the vault, and folio reads only what is")
-        })?;
+    fn read_for_agent(&self, path: &str, first: usize, limit: usize) -> anyhow::Result<String> {
+        use std::io::{BufRead, BufReader};
+        let root = self.session.root();
+        let inside = vault_path(root, Path::new(path))
+            .ok_or_else(|| anyhow::anyhow!("{path} is outside the vault"))?;
         if let Some(tab) = self.tabs.iter().find(|tab| tab.path == inside) {
-            return Ok(tab.editor.text());
+            let rope = tab.editor.rope();
+            let start = rope.line_to_char(first.min(rope.len_lines()));
+            let end = rope.line_to_char(first.saturating_add(limit).min(rope.len_lines()));
+            return Ok(rope.slice(start..end).to_string());
         }
-        let _ = self.session.flush();
-        Ok(std::fs::read_to_string(root.join(&inside))?)
+        self.session.flush()?;
+        let file = root.join(&inside);
+        if first == 0 && limit == usize::MAX {
+            return Ok(std::fs::read_to_string(file)?);
+        }
+        let mut reader = BufReader::new(std::fs::File::open(file)?);
+        for _ in 0..first {
+            if reader.skip_until(b'\n')? == 0 {
+                return Ok(String::new());
+            }
+        }
+        let mut content = String::new();
+        for _ in 0..limit {
+            if reader.read_line(&mut content)? == 0 {
+                break;
+            }
+        }
+        Ok(content)
     }
 
     /// Write a file of the vault for an agent. A note is written through
@@ -3512,18 +3441,7 @@ impl Workspace {
         &self.settings
     }
 
-    /// Keep the settings for the next session. Failing to is not worth
-    /// interrupting anyone for: the setting still holds for this one.
-    ///
-    /// What has been changed in the file meanwhile, by hand or by another
-    /// window on the vault, is kept: only what was changed here is written
-    /// over it.
-    ///
-    /// What the vault asks to run is written as the file had it, where that
-    /// is not in force here: not to have allowed it is not to have taken it
-    /// out of the vault. The file is read again in the writing, and what it
-    /// then asks is looked at as it is when the vault is opened: something
-    /// else changed there is allowed only by being asked about.
+    /// Merge local changes with the current settings file. Preserve pending vault commands until their fingerprint is approved.
     fn save_settings(&mut self) {
         let mut ours = self.settings.clone();
         if !self.standing.in_force() {
@@ -3848,10 +3766,6 @@ impl Workspace {
         self.refresh_panel();
     }
 
-    /// Take in how the vault stands with its relay, if that has changed.
-    /// That the relay is out of reach is said once, and once that it is
-    /// reached again; the rest is on the page of settings for whoever
-    /// looks.
     fn pump_sync(&mut self) {
         let Some(status) = self.session.take_sync_news() else {
             return;
@@ -3860,8 +3774,7 @@ impl Workspace {
         match (self.sync.state, self.relay_lost) {
             (SyncState::Unreached, false) => {
                 self.relay_lost = true;
-                // (A vault that was just started or joined says for itself
-                // how that went, when it has been waited for.)
+                // Pairing reports its own connection errors.
                 if self.pairing == 0 {
                     self.message("Sync: relay not reached");
                 }
@@ -3876,15 +3789,10 @@ impl Workspace {
         self.remake_settings();
     }
 
-    /// Take in how what was asked of syncing went, now that the relay has
-    /// been waited for: it is said on the status line, in the words `folio
-    /// sync` has for it. A folder that was joined is a vault to go to.
     fn pump_pairing(&mut self) {
         while let Ok(done) = self.paired.1.try_recv() {
             let here = vaults::same(&done.root, self.session.root());
             if here {
-                // How the vault stands is as fresh as this: what is heard
-                // of it later is not news.
                 self.pairing = self.pairing.saturating_sub(1);
                 self.sync = self.session.sync_status();
                 self.relay_lost = self.sync.state == SyncState::Unreached;
@@ -3892,13 +3800,9 @@ impl Workspace {
             }
             let stopped = here && self.sync.state == SyncState::Off;
             let said = match (done.said, done.open, here) {
-                // The window goes to a folder that was joined, if that
-                // was waited for. Whoever went on typing meanwhile is left
-                // where they are typing: the vault is on the list of
-                // vaults, to be gone to from there.
+                // Keep the current vault open if the user typed during pairing.
                 (Ok(said), true, false) if done.asked == self.typed => {
                     self.switch_vault(&done.root);
-                    // (If it could not be opened, that is what was said.)
                     if !vaults::same(&done.root, self.session.root()) {
                         continue;
                     }
@@ -3907,15 +3811,10 @@ impl Workspace {
                 (Ok(said), true, false) => {
                     if let Some(registry) = &self.registry {
                         registry.remember(&done.root, None);
-                        // (This vault is still the one that is open, and
-                        // the one to start in.)
                         self.remember_vault();
                     }
                     said
                 }
-                // What was asked of a vault that has been left since is
-                // that vault's affair; and one that was stopped again
-                // before its relay answered has no more to say.
                 (_, false, false) => continue,
                 (Ok(_), _, _) if stopped => continue,
                 (Ok(said), _, _) => said,
@@ -3925,52 +3824,58 @@ impl Workspace {
         }
     }
 
-    pub fn shutdown(mut self) {
-        // Where this vault was left is where it is taken up again.
+    pub fn request_quit(&mut self) -> Flow {
+        if self.save_before_close() {
+            Flow::Quit
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn save_before_close(&mut self) -> bool {
+        match self.session.flush_edits() {
+            Ok(()) => true,
+            Err(e) => {
+                self.message(format!(
+                    "Could not save edits: {e:#}. The vault is still open."
+                ));
+                false
+            }
+        }
+    }
+
+    pub fn shutdown(mut self) -> anyhow::Result<()> {
         self.remember_vault();
-        // And what was said with each agent is there to go on from.
         for talk in self.talk.iter_mut().chain(&mut self.away) {
             talk.keep(self.session.root(), true);
         }
         for tab in &self.tabs {
             tab.watcher.abort();
-            // What its code was running does not outlive the window, or go
-            // on in a vault that has been left.
             if let Some(running) = &tab.running {
                 running.handle.stop();
             }
         }
-        // Nor does a shell, or what is running in it.
         drop(self.terminal);
-        self.session.shutdown();
+        self.session.shutdown()
     }
 
-    // ---- the vaults there are -----------------------------------------------
-
-    /// Keep a list of the vaults that are opened, here and from now on:
-    /// this one goes on it. A window keeps the user's own list; nothing
-    /// keeps one unless it is told to.
     pub fn set_registry(&mut self, registry: Option<Registry>) {
         self.registry = registry;
         self.remember_vault();
     }
 
-    /// Note, in the list of vaults, that this one is open and at which note.
     fn remember_vault(&self) {
         if let Some(registry) = &self.registry {
             registry.remember(self.session.root(), Some(&self.tab().path));
         }
     }
 
-    /// Whether another vault has been gone to since this was last asked:
-    /// what a frontend keeps for a vault has then to be made again.
+    /// Frontends use this to discard state tied to the previous vault.
     pub fn take_vault_changed(&mut self) -> bool {
         std::mem::take(&mut self.vault_changed)
     }
 
-    /// Leave this vault for another, as choosing it in the list does. A
-    /// folder that is not yet a vault becomes one: folio's own folder is
-    /// put in it, and what is in it already is left as it is.
+    /// Open an existing vault or initialize one in the supplied directory.
     pub fn open_vault(&mut self, root: &Path) {
         self.pump();
         self.overlay = Overlay::None;
@@ -3980,6 +3885,9 @@ impl Workspace {
     fn switch_vault(&mut self, root: &Path) {
         if vaults::same(root, self.session.root()) {
             return self.message(format!("{} is already open", vaults::name(root)));
+        }
+        if !self.save_before_close() {
+            return;
         }
         let opened = (|| -> anyhow::Result<Workspace> {
             let root = vaults::prepare(root)?;
@@ -3998,30 +3906,28 @@ impl Workspace {
                 return self.message(format!("Could not open {}: {e:#}", root.display()));
             }
         };
-        // This one is left as it is, to be come back to; the other is now
-        // the latest. (But not the folder that was made to begin in, if
-        // nothing was written in it: that was somewhere to stand while
-        // saying where the notes are, and is no vault of anyone's.)
         match (self.at_untouched_starter(), &self.registry) {
             (true, Some(registry)) => registry.forget(self.session.root()),
             _ => self.remember_vault(),
         }
         next.fonts = std::mem::take(&mut self.fonts);
         next.fullscreen = self.fullscreen;
+        next.fullscreen_request = self.fullscreen_request.take();
         next.registry = self.registry.take();
-        // (A folder that is still being joined is heard of wherever the
-        // window has gone meanwhile; and this machine is called the same
-        // from every vault.)
         next.paired = std::mem::replace(&mut self.paired, channel());
         next.device = self.device.take();
-        // (Going to another vault is not waiting for the one being joined.)
+        // Invalidate pending auto-open requests on a manual vault switch.
         next.typed = self.typed.wrapping_add(1);
         next.remember_vault();
         next.vault_changed = true;
         let name = vaults::name(next.session.root());
         let left = std::mem::replace(self, next);
-        left.shutdown();
-        self.message(format!("Vault: {name}"));
+        match left.shutdown() {
+            Ok(()) => self.message(format!("Vault: {name}")),
+            Err(e) => self.message(format!(
+                "Opened {name}, but closing the previous vault failed: {e:#}"
+            )),
+        }
     }
 
     /// Whether this vault is the folder that was made to begin in, the
@@ -4129,7 +4035,7 @@ impl Workspace {
         }
         match request {
             None => Flow::Continue,
-            Some(Request::Quit) => Flow::Quit,
+            Some(Request::Quit) => self.request_quit(),
             // `:q` closes what Vim's closes, a window: the pane with the
             // keys where there are two, and otherwise the tab.
             Some(Request::Close) => match self.split {
@@ -4212,10 +4118,10 @@ impl Workspace {
         self.from_settings = false;
         self.from_page = false;
         match command {
-            Command::Quit => return Flow::Quit,
+            Command::Quit => return self.request_quit(),
             Command::CloseTab => return self.close_tab(),
             Command::Save => {
-                let message = match self.session.flush() {
+                let message = match self.session.flush_edits() {
                     Ok(()) => "Written to disk".to_owned(),
                     Err(e) => format!("Could not write: {e}"),
                 };
@@ -4501,7 +4407,7 @@ impl Workspace {
                 self.settings_query.clear();
                 self.open_settings();
             }
-            Command::ToggleFullscreen => self.fullscreen = !self.fullscreen,
+            Command::ToggleFullscreen => self.toggle_fullscreen(),
             Command::SearchNotes => self.open_picker(PickerKind::Search),
             Command::Outline => self.open_picker(PickerKind::Outline),
             Command::Labels => {
@@ -4679,7 +4585,9 @@ impl Workspace {
     }
 
     fn close_tab(&mut self) -> Flow {
-        let _ = self.session.flush();
+        if !self.save_before_close() {
+            return Flow::Continue;
+        }
         if self.tabs.len() == 1 {
             return Flow::Quit;
         }
@@ -4990,15 +4898,12 @@ impl Workspace {
                     Ok(opened) => opened,
                     Err(e) => return self.message(format!("Could not capture: {e:#}")),
                 };
-                let doc = note.doc();
-                let text = doc.text();
-                let gap = if text.is_empty() || text.ends_with('\n') {
-                    ""
-                } else {
-                    "\n"
-                };
-                if let Ok(update) = doc.append(&self.options.actor, &format!("{gap}{line}\n")) {
-                    note.push_update(update);
+                match note.doc().append_line(&self.options.actor, &line) {
+                    Ok(update) => note.push_update(update),
+                    Err(e) => {
+                        self.session.close(note);
+                        return self.message(format!("Could not capture: {e}"));
+                    }
                 }
                 self.session.close(note);
             }
@@ -5785,7 +5690,6 @@ impl Workspace {
                     Item::new("Keep it", "", Action::Back),
                 ];
                 let mut confirm = Picker::new(PickerKind::Confirm, ask);
-                // The harmless answer is the one a stray Enter gives.
                 confirm.selected = 1;
                 self.overlay = Overlay::Picker(confirm);
             }
@@ -5978,7 +5882,7 @@ impl Workspace {
                 }
             }
             // (A row of what it asks is there to be read.)
-            Action::Read => self.overlay = Overlay::Picker(picker),
+            Action::Read | Action::TrustHeading => self.overlay = Overlay::Picker(picker),
             Action::ShowChange { path } => self.show_change(&path),
             Action::UndoChange { path } => {
                 // The list stays up, for the next of them, with the row
@@ -6866,8 +6770,13 @@ impl Workspace {
     /// Put the window over the whole screen, or back as it was, whatever
     /// is up at the time.
     pub fn toggle_fullscreen(&mut self) {
-        self.fullscreen = !self.fullscreen;
-        self.remake_settings();
+        let requested = !self.fullscreen;
+        self.set_fullscreen(requested);
+        self.fullscreen_request = Some(requested);
+    }
+
+    pub fn take_fullscreen_request(&mut self) -> Option<bool> {
+        self.fullscreen_request.take()
     }
 
     /// The page of settings, if it is up, as the settings now are.
@@ -7295,7 +7204,6 @@ impl Workspace {
             Item::new("Keep syncing", "", Action::KeepSyncing),
         ];
         let mut confirm = Picker::new(PickerKind::Confirm, ask);
-        // The harmless answer is the one a stray Enter gives.
         confirm.selected = 1;
         self.overlay = Overlay::Picker(confirm);
     }
@@ -7528,7 +7436,6 @@ impl Workspace {
                 match self.session.open(INBOX, self.template_for(INBOX, None)) {
                     Ok((note, created)) => {
                         let mut tab = self.new_tab(note);
-                        // (A new note is for writing in.)
                         if created {
                             tab.editor.start_typing_at_end();
                         }
@@ -7720,7 +7627,16 @@ fn vault_path(root: &Path, file: &Path) -> Option<String> {
             _ => return None,
         }
     }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    // New files may have missing parents. Resolve the nearest existing ancestor,
+    // including the file itself, before allowing an agent to use this path.
+    let existing = file.ancestors().find(|p| {
+        !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })?;
+    let inside = existing
+        .canonicalize()
+        .ok()?
+        .starts_with(root.canonicalize().ok()?);
+    (inside && !parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// A file's address, as agents are told of files.
@@ -7844,6 +7760,21 @@ mod tests {
     use super::*;
     use crate::trust::Record;
 
+    #[cfg(unix)]
+    #[test]
+    fn agent_file_paths_resolve_inside_the_vault() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let link = root.path().join("linked");
+        std::os::unix::fs::symlink(other.path(), &link).unwrap();
+        assert!(vault_path(root.path(), &link.join("new.txt")).is_none());
+        let file = root.path().join("new/note.md");
+        assert_eq!(
+            vault_path(root.path(), &file).as_deref(),
+            Some("new/note.md")
+        );
+    }
+
     #[test]
     fn an_allowance_follows_what_is_changed_here_and_nothing_else() {
         let (dir, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -7896,6 +7827,6 @@ mod tests {
         // What both changed is in the file, to be asked about.
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.contains("theirs") && written.contains("\"g\": \"quit\""));
-        ws.shutdown();
+        ws.shutdown().unwrap();
     }
 }

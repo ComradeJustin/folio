@@ -127,7 +127,7 @@ fn the_cursor_is_put_where_something_on_a_page_was_written() {
         (ws.tab().path.as_str(), ws.tab().editor.cursor()),
         ("index.md", 0)
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn whether_packages_are_fetched_is_a_switch_of_the_users_own() {
     assert_eq!(said(&ws), "Typst packages are fetched");
     ws.run_command(Command::ToggleFetchPackages);
     assert_eq!(said(&ws), "Typst packages are not fetched");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // It is the user's, and not a vault's: switched off in one vault, it
     // is off in the next, whatever that vault's own file says.
@@ -191,5 +191,5 @@ fn whether_packages_are_fetched_is_a_switch_of_the_users_own() {
     .unwrap();
     let ws = open_as_user(&two);
     assert!(!ws.settings().fetch_packages);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

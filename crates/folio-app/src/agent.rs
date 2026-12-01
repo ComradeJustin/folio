@@ -1,17 +1,4 @@
-//! Talking to an agent: the client side of the Agent Client Protocol.
-//!
-//! An agent (Claude Code, Gemini, anything that speaks the protocol) is a
-//! program started here, spoken to in JSON-RPC, a message to a line, over
-//! its standard input and output. It is told the vault it is working in and
-//! given the vault's own tools (`folio mcp`), so that what it writes goes
-//! through the vault's daemon like anyone else's writing: it shows in the
-//! window as it happens, merges with what is being typed, and is in each
-//! note's history under the agent's name.
-//!
-//! What the agent says, does and asks comes back as [`Event`]s, read on a
-//! thread of its own. Nothing here draws anything or knows what a note is:
-//! the workspace keeps the conversation, answers what the agent asks of the
-//! vault, and puts to the user what is theirs to decide.
+//! ACP client over newline-delimited JSON-RPC on stdio. The workspace handles incoming [`Event`]s. Agents receive the vault tools through MCP.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -28,11 +15,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The version of the protocol spoken here.
 const PROTOCOL: u64 = 1;
 
-/// An agent that can be started: what to call it, and the command that
-/// starts it speaking the protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spec {
     pub name: String,
@@ -42,7 +26,6 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// The agents folio knows how to start without being told.
     pub fn known() -> Vec<Spec> {
         let spec = |name: &str, command: &str, args: &[&str]| Spec {
             name: name.to_owned(),
@@ -55,15 +38,11 @@ impl Spec {
         ]
     }
 
-    /// Bring up to date a command that settings saved a while ago may still
-    /// have: the program that lets Claude Code speak the protocol has had
-    /// other names, and under those it is no longer kept up, and in time
-    /// stops working. Returns whether anything was changed.
+    /// Migrate retired Claude adapter package names in saved settings.
     pub fn renew(&mut self) -> bool {
         let mut changed = false;
         for arg in &mut self.args {
             for old in RETIRED_ADAPTERS {
-                // With or without a version asked for (`name@1.2`).
                 let rest = arg.strip_prefix(old);
                 if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('@')) {
                     *arg = CLAUDE_ADAPTER.to_owned();
@@ -83,7 +62,6 @@ const RETIRED_ADAPTERS: &[&str] = &[
     "@zed-industries/claude-agent-acp",
 ];
 
-/// One of the answers an agent offers when it asks leave to do something.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub id: String,
@@ -102,13 +80,11 @@ pub struct Setting {
     /// What kind of thing it is, where the agent says: `model`, `mode`,
     /// `thought_level`.
     pub category: String,
-    /// The value it has.
     pub current: String,
     pub values: Vec<Offer>,
     how: How,
 }
 
-/// A value that a [`Setting`] can have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub value: String,
@@ -127,7 +103,6 @@ enum How {
 }
 
 impl Setting {
-    /// What its value is called.
     pub fn value_name(&self) -> &str {
         let found = self.values.iter().find(|offer| offer.value == self.current);
         found.map_or(self.current.as_str(), |offer| offer.name.as_str())
@@ -161,7 +136,6 @@ fn settings(result: &Value) -> Vec<Setting> {
                 )
             }
             false => {
-                // The values, which may come in groups.
                 let mut values = Vec::new();
                 for entry in option["options"].as_array().into_iter().flatten() {
                     match entry["options"].as_array() {

@@ -1,21 +1,5 @@
-//! What a vault asks to run, and whether it may.
-//!
-//! A vault is a folder, and a folder may have come from someone else: it
-//! was cloned, or downloaded, or is shared. Its settings can name programs
-//! for folio to run: commands of its own, written in the settings or brought
-//! by a plugin; keys of the Space menu, which can put one of those under a
-//! key that is known for something else; agents; and what each language of
-//! code is run with. Opening a folder is not saying that its programs may be
-//! run.
-//!
-//! So what a vault asks for is not used until whoever is at this machine has
-//! allowed it. It is listed for them in full ([`Asks::listed`]), and what
-//! they answer is kept with what is their own ([`Record`]), beside the list
-//! of vaults and never in the vault: nothing a vault holds can say that the
-//! vault is to be trusted. The answer is to what was asked, and not to the
-//! folder: it is kept with the [fingerprint](Asks::fingerprint) of what was
-//! listed, and a vault that asks for anything else has none of it used until
-//! that has been allowed too.
+//! Vault commands, key bindings, runners and agents require local approval.
+//! Approvals live outside the vault and apply to a fingerprint of its declarations.
 
 use std::{
     collections::BTreeMap,
@@ -28,27 +12,20 @@ use sha2::{Digest, Sha256};
 
 use crate::{agent::Spec, commands, extend::Custom, markdown, settings::Settings, vaults};
 
-/// What a vault asks folio to run: where its settings and plugins differ,
-/// in what names a program, from folio as it comes.
+/// Executable settings and key bindings supplied by the vault.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Asks {
-    /// The commands written in its settings.
     pub commands: Vec<Custom>,
     /// The commands its plugins bring, each with its plugin's folder.
     pub plugins: Vec<Custom>,
     /// The agents it names that folio does not come with.
     pub agents: Vec<Spec>,
-    /// What it runs code with, by language.
     pub run: BTreeMap<String, String>,
-    /// The keys of the Space menu it gives to something else.
     pub keys: BTreeMap<String, String>,
 }
 
-/// One thing a vault asks for, as it is put to whoever is to allow it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
-    /// What it is called: a command or an agent by its name, a language, a
-    /// key as it is said.
     pub name: String,
     /// What kind of thing it is, and the key it asks for if it asks for one.
     pub kind: String,
@@ -57,10 +34,8 @@ pub struct Asked {
 }
 
 impl Asks {
-    /// What settings ask, with the commands that plugins bring.
     pub fn of(settings: &Settings, plugins: Vec<Custom>) -> Asks {
         let known = Spec::known();
-        // (A command with no name or nothing to run is not one.)
         let runs = |own: &&Custom| !own.name.is_empty() && !own.run.is_empty();
         Asks {
             commands: settings.commands.iter().filter(runs).cloned().collect(),
@@ -74,7 +49,6 @@ impl Asks {
         }
     }
 
-    /// Whether nothing is asked: the vault is then as any folder of notes.
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty()
             && self.plugins.is_empty()
@@ -83,15 +57,9 @@ impl Asks {
             && self.keys.is_empty()
     }
 
-    /// What tells these asks from any others: the SHA-256 of all of them,
-    /// each written on a line of its own as a list of its parts, the lines
-    /// in order. The order things are written in, in a file or among the
-    /// plugins, changes nothing; anything else does. (A plugin is told by
-    /// the name of its folder, not where the vault is: a vault's path can
-    /// be spelled more than one way.)
+    /// Hash sorted declarations so order is irrelevant. Plugin identity uses its directory name.
     pub fn fingerprint(&self) -> String {
         let line = |parts: Vec<&str>| serde_json::Value::from(parts).to_string();
-        // (What a command says of itself, whichever kind it is.)
         let said = |own: &'_ Custom| -> [String; 5] {
             let said = [&own.name, &own.key, &own.run, &own.input, &own.output];
             said.map(String::clone)
@@ -131,9 +99,7 @@ impl Asks {
         hash.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// Everything asked, to be read before it is allowed: what runs a
-    /// program first, then the keys. What is said here is as the vault
-    /// wrote it, made [`legible`]; none of it is cut short.
+    /// Format all declarations for display, escaping control characters with [`legible`].
     pub fn listed(&self) -> Vec<Asked> {
         let keyed = |kind: String, key: &str| match key {
             "" => kind,
@@ -156,7 +122,6 @@ impl Asks {
             });
         }
         for spec in &self.agents {
-            // (A word with a space in it is shown as one word.)
             let word = |word: &String| match word.is_empty() || word.contains(char::is_whitespace) {
                 true => format!("\"{word}\""),
                 false => word.clone(),
@@ -188,8 +153,6 @@ impl Asks {
     }
 }
 
-/// What a plugin's command is told from another plugin's by: the name of
-/// the folder it came in.
 fn plugin_name(own: &Custom) -> String {
     let name = own.folder.as_deref().and_then(Path::file_name);
     name.map_or(String::new(), |name| name.to_string_lossy().into_owned())
@@ -263,7 +226,6 @@ pub fn folded(text: &str, width: usize) -> Vec<String> {
     let (mut row, mut used) = (String::new(), 0);
     let mut rest = text.trim_start();
     while !rest.is_empty() {
-        // The spaces before a word, and the word.
         let gap = rest.len() - rest.trim_start().len();
         let word = rest[gap..].find(char::is_whitespace);
         let end = word.map_or(rest.len(), |word| gap + word);
@@ -298,15 +260,11 @@ pub fn folded(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// How it stands with what a vault asks to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Standing {
-    /// It asks for nothing.
     #[default]
     Nothing,
-    /// What it asks now has been allowed.
     Allowed,
-    /// What it asks now has been refused.
     Refused,
     /// What it asks now has not been answered: it is not what was allowed,
     /// if anything was, nor what was refused.
@@ -314,13 +272,10 @@ pub enum Standing {
 }
 
 impl Standing {
-    /// Whether what the vault asks is used. It is not, until it has been
-    /// allowed.
     pub fn in_force(self) -> bool {
         matches!(self, Standing::Nothing | Standing::Allowed)
     }
 
-    /// How it stands, in a word.
     pub fn said(self) -> &'static str {
         match self {
             Standing::Nothing => "Nothing asked",
@@ -341,7 +296,6 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// How it stands with asks of this fingerprint.
     pub fn standing(&self, fingerprint: &str) -> Standing {
         if self.allowed.as_deref() == Some(fingerprint) {
             Standing::Allowed
@@ -372,7 +326,6 @@ impl Answer {
     }
 }
 
-/// What is kept of one vault.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Kept {
     path: PathBuf,
@@ -386,9 +339,7 @@ struct Saved {
     vaults: Vec<Kept>,
 }
 
-/// What has been answered, vault by vault, and where that is kept: a file
-/// of the user's own, in the folder their own settings and their list of
-/// vaults are in. A vault is known by its folder, as it is in that list.
+/// User-local approval records keyed by vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     file: PathBuf,
@@ -401,7 +352,6 @@ impl Record {
         Some(Record::in_folder(&vaults::config_dir()?))
     }
 
-    /// The record kept in a folder.
     pub fn in_folder(folder: &Path) -> Record {
         Record {
             file: folder.join("trust.json"),
@@ -411,10 +361,9 @@ impl Record {
     /// What is kept. A file that cannot be read says nothing, and so
     /// allows nothing.
     fn read(&self) -> Vec<Kept> {
-        let saved: Option<Saved> = std::fs::read_to_string(&self.file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
-        saved.unwrap_or_default().vaults
+        crate::config::read::<Saved>(&self.file)
+            .unwrap_or_default()
+            .vaults
     }
 
     /// What has been answered for a vault: nothing, for one never asked
@@ -424,29 +373,25 @@ impl Record {
         found.map_or_else(Answer::default, |kept| kept.answer)
     }
 
-    /// Keep an answer for a vault, to asks of this fingerprint.
     pub fn take(&self, root: &Path, allow: bool, fingerprint: &str) -> io::Result<()> {
         let root = std::path::absolute(root)?;
-        let mut all = self.read();
-        let at = all.iter().position(|kept| vaults::same(&kept.path, &root));
-        let at = at.unwrap_or_else(|| {
-            all.push(Kept {
-                path: root.clone(),
-                answer: Answer::default(),
+        crate::config::update(&self.file, |saved: &mut Saved| {
+            let at = saved
+                .vaults
+                .iter()
+                .position(|kept| vaults::same(&kept.path, &root));
+            let at = at.unwrap_or_else(|| {
+                saved.vaults.push(Kept {
+                    path: root,
+                    answer: Answer::default(),
+                });
+                saved.vaults.len() - 1
             });
-            all.len() - 1
-        });
-        all[at].answer.take(allow, fingerprint);
-        let saved = Saved { vaults: all };
-        let text = serde_json::to_string_pretty(&saved).map_err(io::Error::other)?;
-        if let Some(folder) = self.file.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        std::fs::write(&self.file, text + "\n")
+            saved.vaults[at].answer.take(allow, fingerprint);
+        })
     }
 }
 
-/// How it is settled whether what a vault asks to run is allowed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trust {
     /// The user is asked, and what they answer is kept in a record of their
@@ -681,5 +626,7 @@ mod tests {
         // A file that cannot be read allows nothing.
         std::fs::write(dir.path().join("config/trust.json"), "not json").unwrap();
         assert_eq!(record.answer(&work), Answer::default());
+        assert!(record.take(&work, true, "aa").is_err());
+        assert_eq!(std::fs::read_to_string(&record.file).unwrap(), "not json");
     }
 }

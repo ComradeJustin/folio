@@ -91,10 +91,8 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
     let renderer = Renderer::new(Some(&root), || {});
     let mut screen = Screen::new(renderer, dump.cols, dump.rows, dump.graphics, dump.cell);
     screen.set_depth(dump.depth);
-    // (A frame drawn once keeps a list of vaults, and what was answered
-    // when a vault asked to run something, only where it has been told
-    // where to keep them, and never touches the user's own.)
-    let told = std::env::var_os("FOLIO_CONFIG_DIR").is_some();
+    // Use persistent trust records and a vault registry only with an explicit config directory.
+    let told = folio_app::vaults::config_override().is_some();
     let options = Options {
         actor: dump.actor.clone(),
         keymap: dump.keymap,
@@ -115,8 +113,7 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
     if let Some(export) = workspace.take_export() {
         screen.export(export);
     }
-    // Let a search that the keys started, what the side panel asked the
-    // vault for, or code that was set running, come back.
+    // Wait for asynchronous results before capturing the frame.
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         workspace.pump();
@@ -147,9 +144,9 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
     if let Some(scroll) = workspace.take_scroll() {
         screen.scroll(scroll);
     }
-    screen.layout_complete(&mut workspace.view());
+    screen.layout_complete(&mut workspace.view_for_width(screen.picker_columns()));
     let frame = written(&mut screen, dump);
-    workspace.shutdown();
+    workspace.shutdown()?;
     Ok(frame)
 }
 

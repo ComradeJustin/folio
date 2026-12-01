@@ -259,7 +259,7 @@ async fn take_up(
     };
     drop(client);
     if let Some(daemon) = daemon {
-        daemon.shutdown().await;
+        daemon.shutdown().await?;
     }
     Ok(status)
 }

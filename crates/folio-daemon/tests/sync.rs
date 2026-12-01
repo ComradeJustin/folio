@@ -139,7 +139,7 @@ impl Machine {
 
     async fn stop(&mut self) {
         self.client = None;
-        self.daemon.take().unwrap().shutdown().await;
+        self.daemon.take().unwrap().shutdown().await.unwrap();
     }
 
     fn client(&self) -> &Client {

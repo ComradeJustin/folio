@@ -42,7 +42,7 @@ pub(crate) enum Command {
         commands: std::sync::mpsc::Sender<Command>,
         reply: oneshot::Sender<Result<Response, WireError>>,
     },
-    Shutdown(oneshot::Sender<()>),
+    Shutdown,
 }
 
 /// Who an event is for.
@@ -74,7 +74,7 @@ pub(crate) fn run(
     options: Options,
     mut sync: Option<Syncing>,
     runtime: tokio::runtime::Handle,
-) {
+) -> folio_core::Result<()> {
     if let Some(sync) = &mut sync {
         sync.begin(&mut vault);
     }
@@ -158,11 +158,7 @@ pub(crate) fn run(
                 let first = *fs_first.get_or_insert(now);
                 fs_due = Some((now + options.fs_quiet).min(first + options.fs_max_delay));
             }
-            Some(Command::Shutdown(done)) => {
-                final_flush(&mut vault, sync.as_mut());
-                let _ = done.send(());
-                return;
-            }
+            Some(Command::Shutdown) => break,
             None => {
                 if fs_due.is_some_and(|due| due <= now) {
                     let paths: Vec<PathBuf> = fs_pending.drain().collect();
@@ -212,18 +208,14 @@ pub(crate) fn run(
         }
     }
 
-    final_flush(&mut vault, sync.as_mut());
-}
-
-fn final_flush(vault: &mut Vault, sync: Option<&mut Syncing>) {
-    if let Err(e) = vault.flush() {
-        tracing::error!(error = %e, "could not write pending changes on shutdown");
-    }
-    if let Some(sync) = sync
-        && !vault.has_unflushed()
+    let flushed = vault.flush();
+    if flushed.is_ok()
+        && let Some(sync) = &mut sync
     {
         sync.save();
     }
+    folio_ipc::transport::Endpoint::unpublish(vault.root());
+    flushed
 }
 
 /// How the vault stands with its relay: not synced, if nothing is keeping
@@ -317,10 +309,17 @@ fn handle(
             vault.flush()?;
             Ok(Response::Backlinks(vault.backlinks(doc)?))
         }
-        Request::Overview => {
+        Request::Overview { folder, label } => {
             vault.flush()?;
-            Ok(Response::Overview(vault.overview()))
+            Ok(Response::Overview(
+                vault.filtered_overview(&folder, label.as_deref()),
+            ))
         }
+        Request::ReadLines { path, skip, limit } => Ok(Response::Text(vault.read_lines(
+            &NotePath::parse(&path)?,
+            skip,
+            limit,
+        )?)),
         Request::Search { .. } => Err(WireError::new(
             ErrorKind::Internal,
             "search is answered before requests reach this point",

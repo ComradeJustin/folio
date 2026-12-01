@@ -1,8 +1,4 @@
-//! Turning the workspace into a frame of cells: which lines are on screen
-//! and how each is shown (rendered Markdown, or source on the line being
-//! edited), where the cursor, selection and search matches fall, the row
-//! of tabs, the status line and the side panel, and the menu or list on
-//! top. It is what `folio-gui` lays out in pixels, laid out in cells.
+//! Editor frame layout in terminal cells.
 
 use std::{sync::Arc, time::Duration};
 
@@ -23,20 +19,11 @@ mod pane;
 
 use pane::{Pane, Shared, Showing};
 
-/// Longest line before wrapping, in characters. Prose reads badly wider.
+/// Maximum wrapped line width in cells.
 const MAX_COLUMNS: usize = 88;
 
-/// The least room there is for a pane, where there are two: on a screen
-/// with less than twice this for its note, only the pane with the keys is
-/// shown.
+/// Hide the inactive pane below this width in cells.
 const NARROWEST_PANE: usize = 24;
-
-/// Most rows of what code printed that are shown under a block when the
-/// output is not kept in the note.
-const SHOWN_ROWS: usize = 16;
-
-/// Most rows a picker lists at once.
-const PICKER_ROWS: usize = 12;
 
 /// The size math is typeset at, in points. Only its ratio to the pixels it
 /// is drawn with matters.
@@ -75,51 +62,34 @@ impl Rect {
     }
 }
 
-/// What a click landed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A position in the note's text.
     Text(usize),
     /// The checkbox of the task on the line that holds this position.
     Checkbox(usize),
-    /// The pane that has not got the keys, where there are two: a click
-    /// there gives it them.
     OtherPane,
     /// A heading in the side panel, by its line.
     Heading(usize),
-    /// A note in the side panel.
     Note(String),
-    /// A folder in the side panel, to open out or close up.
     Folder(String),
-    /// The panel of the conversation with an agent: a click there gives it
-    /// the keys.
     Agent,
-    /// One of the answers an agent offers, by its place among them.
     AgentChoice(usize),
-    /// A label in the side panel.
     Label(String),
-    /// A button that does what a command does.
     Command(Command),
-    /// The button that opens the menu of quick actions.
     Menu,
-    /// A tab, by its place.
     Tab(usize),
-    /// A row of the list that is up.
     Row(usize),
     /// A button on a row of the list: the row, and which of its buttons.
     RowButton(usize, usize),
-    /// An entry of the menu of quick actions.
     MenuEntry(usize),
     /// Somewhere on a list or menu that does nothing in itself; a click
     /// there is not a click away from it.
     Inside,
-    /// A row of the list of settings.
     Setting(usize),
     /// A part of what changes a row of that list: the row, and which part.
     SettingPart(usize, usize),
 }
 
-/// What the terminal's cursor looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// On a character: Normal mode, and a selection.
@@ -130,7 +100,6 @@ pub enum Shape {
     Underline,
 }
 
-/// Where the terminal's cursor is, and its shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
     pub x: usize,
@@ -145,15 +114,12 @@ pub struct Screen {
     colours: Colours,
     cols: usize,
     rows: usize,
-    /// How pictures are shown, and how many pixels a cell is for them:
-    /// what the terminal says, or (with half blocks) one across and two
-    /// down.
+    /// Graphics protocol and cell dimensions in pixels.
     graphics: Graphics,
     cell: (usize, usize),
     /// How many colours the terminal shows: what is behind a picture is
     /// made the colour the terminal will show beside it.
     depth: Depth,
-    /// Typesets math and Typst, off to one side.
     renderer: Renderer,
     grid: Grid,
     cursor: Option<Cursor>,
@@ -164,15 +130,9 @@ pub struct Screen {
     /// Where pictures are not to show through: under a list, a menu, or
     /// what is being suggested.
     covers: Vec<Rect>,
-    /// The note as the pane with the keys shows it: the only pane, unless
-    /// the screen is split in two. While a frame is being laid out it is
-    /// the pane being laid out, whichever that is.
+    /// Pane currently being laid out. The active pane is restored after layout.
     pane: Pane,
-    /// The pane that has not got the keys, where the screen is split in
-    /// two and has room for both.
     other: Option<Pane>,
-    /// Whether the pane with the keys was the right-hand one when a frame
-    /// was last laid out, if there were two.
     keys_right: Option<bool>,
     /// A change of view asked for by a command, applied at the next
     /// layout; and how many rows a command or the wheel has asked the view
@@ -180,31 +140,25 @@ pub struct Screen {
     pending_scroll: Option<Scroll>,
     pending_rows: isize,
     numbers: Numbers,
-    /// The language of the code running in the note, if any is.
     running: Option<String>,
     /// How many words the note has, for the note and revision counted.
     counted: Option<(String, u64, usize)>,
-    // Where things are, as of the last layout.
     tab_rows: usize,
     side_width: usize,
     agent_left: usize,
     agent_width: usize,
     body_top: usize,
     body_rows: usize,
-    /// How far down the side panel is scrolled, and how far back the
-    /// conversation with an agent.
     side_scroll: usize,
     agent_scroll: usize,
     /// Which conversation was last laid out: another is shown from its
     /// end.
     agent_shown: Option<u64>,
-    /// The first row shown of a list that is up, and of the settings.
     list_first: usize,
     page_first: usize,
     /// What can be clicked outside the note's text. Later ones are on top.
     targets: Vec<(Rect, Target)>,
-    /// What can be clicked on the menu or list that is up, and the frame
-    /// of it: a click inside the frame is not a click away.
+    /// Overlay hit targets and bounds for dismissing it with an outside click.
     overlay_targets: Vec<(Rect, Target)>,
     overlay_frame: Option<Rect>,
 }
@@ -261,12 +215,10 @@ impl Screen {
         screen
     }
 
-    /// The terminal is another size.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         (self.cols, self.rows) = (cols.max(1), rows.max(1));
     }
 
-    /// Say how pictures are shown, and how many pixels a cell is.
     pub fn set_graphics(&mut self, graphics: Graphics, cell: (usize, usize)) {
         let cell = match graphics {
             // Half a cell is a pixel.
@@ -283,7 +235,6 @@ impl Screen {
         self.graphics
     }
 
-    /// Say how many colours the terminal shows.
     pub fn set_depth(&mut self, depth: Depth) {
         if self.depth != depth {
             self.canvases.clear();
@@ -316,13 +267,11 @@ impl Screen {
         self.canvases.take_dropped()
     }
 
-    /// Whether the colours are dark on light.
     pub fn is_light(&self) -> bool {
         let Rgb(red, green, blue) = self.theme.background;
         (red as u32 * 299 + green as u32 * 587 + blue as u32 * 114) / 1000 > 140
     }
 
-    /// Ask for the view to move at the next layout.
     pub fn scroll(&mut self, scroll: Scroll) {
         match scroll {
             // By so many rows, as the wheel does it; and as with the
@@ -333,9 +282,7 @@ impl Screen {
         }
     }
 
-    /// Another vault is to be shown: what was kept for the last one is let
-    /// go, and pictures are made by a renderer that looks for files in
-    /// this one.
+    /// Reset vault-relative caches and the renderer when switching vaults.
     pub fn new_vault(&mut self, renderer: Renderer) {
         self.renderer = renderer;
         self.pane = Pane::default();
@@ -351,8 +298,7 @@ impl Screen {
         self.renderer.set_fetching(on);
     }
 
-    /// Have the PDF of a Typst note made, off to one side: the workspace
-    /// that asked for it is told when the file is written, or why not.
+    /// Notify the workspace when the PDF export finishes.
     pub fn export(&self, export: folio_app::Export) {
         let (path, text, file) = (
             export.path.clone(),
@@ -545,9 +491,7 @@ impl Screen {
         };
         self.agent_left = self.cols - self.agent_width;
 
-        // Two panes share the note's room, where it is wide enough for
-        // two. Where it is not, the pane with the keys has all of it, and
-        // the other is out of sight until the keys go to it.
+        // Keep the hidden split open when only the active pane fits.
         let beside = free - self.agent_width;
         let two = view.other.is_some() && beside > 2 * NARROWEST_PANE;
 
@@ -562,8 +506,7 @@ impl Screen {
             covered: !matches!(view.overlay, Overlay::None),
             elsewhere: view.agent.is_some_and(|talk| talk.focused),
         };
-        // Where text is being typed in the note, for whichever pane shows
-        // that place: a word is not marked as misspelled while it is typed.
+        // Skip spelling marks on the word being edited.
         let typing = (view.editor.mode() == Mode::Insert).then(|| view.editor.line_col());
 
         // The note's room: what the side panel and the conversation leave.
@@ -587,8 +530,6 @@ impl Screen {
                     true => (right, left),
                     false => (left, right),
                 };
-                // The pane without the keys has its turn first: for as
-                // long as it takes, it is the pane being laid out.
                 let mut pane = self.other.take().unwrap_or_default();
                 (pane.left, pane.right) = theirs;
                 std::mem::swap(&mut self.pane, &mut pane);
@@ -623,9 +564,7 @@ impl Screen {
                 (self.pane.left, self.pane.right) = mine;
             }
             None => {
-                // One pane. If the other has just been closed, what was
-                // kept of the one that is left is kept still: whichever
-                // of them was at this place in this note.
+                // Preserve the surviving pane's scroll state.
                 if let Some(other) = self.other.take() {
                     let here = |pane: &Pane| {
                         pane.lift_of == view.path && pane.top_line == *view.scroll_top
@@ -733,8 +672,7 @@ impl Screen {
         if x < self.side_width || y < self.body_top || y >= self.body_top + self.body_rows {
             return None;
         }
-        // The pane that has not got the keys: a click there gives it them,
-        // and what is under the pointer is found when it has them.
+        // Re-run hit testing after focus changes.
         if self.over_other(x) {
             return Some(Target::OtherPane);
         }
@@ -917,8 +855,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// How many lines a note has, as a reader would count them: the empty line
-/// after a final line break is not one.
+/// Exclude the empty line after a trailing newline.
 fn written_lines(rope: &Rope) -> usize {
     let (lines, chars) = (rope.len_lines(), rope.len_chars());
     let ends_broken = chars > 0 && rope.char(chars - 1) == '\n';

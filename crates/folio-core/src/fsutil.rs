@@ -1,7 +1,7 @@
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::Duration,
 };
@@ -14,42 +14,68 @@ pub fn hash_bytes(bytes: &[u8]) -> Hash {
     *blake3::hash(bytes).as_bytes()
 }
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Replace `dest` with `bytes` so that readers see either the old content or
-/// the new content, never a half-written file.
-///
-/// The temporary file lives in `tmp_dir` (inside the sidecar) so that it never
-/// shows up among the user's notes. If the rename cannot be done (another
-/// program holds the file open on Windows, or `dest` is on another filesystem)
-/// this falls back to writing in place.
+/// Atomically replace a file. A destination on a different filesystem
+/// needs a staging file in its own directory.
 pub fn atomic_write(tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = parent_dir(dest);
+    fs::create_dir_all(parent)?;
     fs::create_dir_all(tmp_dir)?;
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = tmp_dir.join(format!("{}-{n}.tmp", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    match replace_from(tmp_dir, dest, bytes, false) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            replace_from(parent, dest, bytes, false)
+        }
+        result => result,
+    }
+}
 
-    let mut last_err = None;
-    for attempt in 0..4 {
-        match fs::rename(&tmp, dest) {
+fn parent_dir(dest: &Path) -> &Path {
+    dest.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Stage beside the destination when a separate staging directory is unnecessary.
+pub fn atomic_write_sibling(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent_dir(dest);
+    fs::create_dir_all(parent)?;
+    replace_from(parent, dest, bytes, false)
+}
+
+/// Sync the staged file before replacement and restrict it to its owner on Unix.
+pub fn atomic_write_private(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent_dir(dest);
+    fs::create_dir_all(parent)?;
+    replace_from(parent, dest, bytes, true)
+}
+
+fn replace_from(dir: &Path, dest: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    if !private {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dest)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o666);
+        builder.permissions(fs::Permissions::from_mode(mode));
+    }
+    let mut tmp = builder.prefix(".folio-write-").tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    if private {
+        tmp.as_file().sync_all()?;
+    }
+    let mut staged = tmp.into_temp_path();
+    let mut attempt = 0;
+    loop {
+        match staged.persist(dest) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 3 => {
+            Err(e) if e.error.kind() == io::ErrorKind::PermissionDenied && attempt < 3 => {
+                staged = e.path;
                 thread::sleep(Duration::from_millis(10 << attempt));
-                last_err = Some(e);
+                attempt += 1;
             }
-            Err(e) => {
-                last_err = Some(e);
-                break;
-            }
+            Err(e) => return Err(e.error),
         }
     }
-
-    let in_place = fs::write(dest, bytes);
-    let _ = fs::remove_file(&tmp);
-    in_place.map_err(|e| last_err.unwrap_or(e))
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {

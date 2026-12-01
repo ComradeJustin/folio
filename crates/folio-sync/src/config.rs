@@ -1,13 +1,4 @@
-//! What a device keeps to sync a vault by: `.folio/sync.json`.
-//!
-//! The relay's address, the vault's key, and what this device is called.
-//! The file is the key, so it is the user's alone to read where the system
-//! has a way to say so, and nothing here ever sends it anywhere or prints
-//! it. A vault without the file is not synced.
-//!
-//! Where this device has got to in the relay's log, and the rest of what it
-//! keeps count of, is beside it in `.folio/sync/` and is written as it
-//! changes; this file is written once.
+//! Local sync credentials live in `.folio/sync.json`. Relay progress is stored separately in `.folio/sync/`.
 
 use std::{
     fs, io,
@@ -86,7 +77,7 @@ impl Config {
             device: self.device.clone(),
         };
         let text = serde_json::to_string_pretty(&written).expect("three strings");
-        write_private(&Self::file(root), text.as_bytes())
+        folio_core::atomic_write_private(&Self::file(root), text.as_bytes())
     }
 
     /// Forget the relay and the key on this device, and where it had got
@@ -110,35 +101,6 @@ impl Config {
     pub fn code(&self) -> String {
         code::encode(&self.key, &self.relay)
     }
-}
-
-/// Write a file that only the user may read.
-///
-/// On Unix the file is made with that said of it, and is told so again in
-/// case it was there already with more allowed. On Windows a file in the
-/// user's own folders is already the user's alone by what it inherits, and
-/// there is no more portable way to say so than to leave it at that.
-fn write_private(file: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut out = options.open(file)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        out.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    out.write_all(bytes)?;
-    out.sync_all()
 }
 
 /// What this machine is called, to name a device by when nothing else is
@@ -240,6 +202,8 @@ mod tests {
         let dir = vault();
         // Even if it was there before, with more allowed.
         fs::write(Config::file(dir.path()), b"{}").unwrap();
+        let previous = dir.path().join("previous");
+        fs::hard_link(Config::file(dir.path()), &previous).unwrap();
         let open = fs::Permissions::from_mode(0o644);
         fs::set_permissions(Config::file(dir.path()), open).unwrap();
 
@@ -254,6 +218,7 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read(previous).unwrap(), b"{}");
     }
 
     #[test]

@@ -162,6 +162,13 @@ fn an_agent_reads_and_writes_the_vault() {
     );
     let plan = agent.does("read_note", json!({ "path": "work/Plan.md" }));
     assert!(plan.ends_with("- [ ] write the report\n- [ ] send it\n"));
+    assert_eq!(
+        agent.does(
+            "read_note",
+            json!({"path": "index.md", "start_line": 3, "max_lines": 1, "numbered": true})
+        ),
+        "    3  See [[Plan]] for what is next."
+    );
     let numbered = agent.does("read_note", json!({ "path": "index.md", "numbered": true }));
     assert!(numbered.starts_with("    1  # Index\n"), "{numbered}");
     assert_eq!(
@@ -236,6 +243,20 @@ fn an_agent_reads_and_writes_the_vault() {
         "Restored work/Report.md."
     );
     assert!(dir.path().join("work/Report.md").exists());
+
+    // A tool session can keep reading while another writer deletes and reuses the path.
+    let mut writer = Agent::connect(dir.path(), "writer");
+    let scratch = "scratch.md";
+    writer.does("create_note", json!({ "path": scratch, "text": "old" }));
+    assert_eq!(agent.does("read_note", json!({ "path": scratch })), "old");
+    writer.does("delete_note", json!({ "path": scratch }));
+    writer.does("create_note", json!({ "path": scratch, "text": "α猫 α猫" }));
+    agent.does(
+        "edit_note",
+        json!({ "path": scratch, "old_text": "猫", "new_text": "犬", "replace_all": true }),
+    );
+    assert_eq!(read(&dir, scratch), "α犬 α犬");
+    writer.leave();
 
     // It is all in the history, under the agent's name.
     let history = agent.does("note_history", json!({ "path": "archive/Roadmap.md" }));

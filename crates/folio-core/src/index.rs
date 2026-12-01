@@ -102,23 +102,21 @@ impl LinkIndex {
         found
     }
 
-    /// Every note with its title and labels, in the order given.
-    pub fn overview(&self, notes: &[(DocId, NotePath)]) -> Vec<NoteSummary> {
-        notes
-            .iter()
-            .map(|(id, path)| {
-                let entry = self.entries.get(id);
-                NoteSummary {
-                    id: *id,
-                    path: path.clone(),
-                    title: entry.and_then(|entry| entry.title.clone()),
-                    // In a Typst note a `#word` is code, not a label.
-                    labels: entry
-                        .filter(|_| !path.as_str().ends_with(".typ"))
-                        .map_or_else(Vec::new, |entry| entry.labels.clone()),
-                }
-            })
-            .collect()
+    pub fn summary(&self, id: DocId, path: &NotePath, label: Option<&str>) -> Option<NoteSummary> {
+        let entry = self.entries.get(&id);
+        // In a Typst note a `#word` is code.
+        let labels = entry
+            .filter(|_| !path.as_str().ends_with(".typ"))
+            .map_or(&[][..], |entry| entry.labels.as_slice());
+        if label.is_some_and(|wanted| !labels.iter().any(|s| s.eq_ignore_ascii_case(wanted))) {
+            return None;
+        }
+        Some(NoteSummary {
+            id,
+            path: path.clone(),
+            title: entry.and_then(|entry| entry.title.clone()),
+            labels: labels.to_vec(),
+        })
     }
 
     /// True if `text` (by its hash) is what is indexed for this note.

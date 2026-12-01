@@ -197,7 +197,7 @@ fn a_vault_has_commands_of_its_own() {
     assert_eq!(said(&mut ws), "Broken failed: no good");
     ws.feed("<Space>pmissing<CR>");
     assert!(said(&mut ws).contains("no-such-program-at-all was not found"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn a_plugin_brings_commands_and_their_programs() {
     ws.feed("<Space>V");
     assert_eq!(said(&mut ws), "Reverse words: done");
     assert_eq!(ws.tab().editor.text(), "here words some\n");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn keys_do_what_the_vault_says() {
     assert_eq!(ws.tab().editor.text(), "- [x] a task\n");
     ws.feed("<Space>T");
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Trash));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -328,10 +328,10 @@ fn the_colours_of_the_window_are_chosen_in_the_settings() {
         view.theme.set.get("background").map(String::as_str),
         Some("#fbf7ee")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // And it is the same the next time.
     let mut ws = open(&dir, "note.md");
     assert_eq!(ws.view().theme.name, "paper");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

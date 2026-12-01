@@ -6,8 +6,6 @@
 //! from clients go into the CRDT and are projected out, and edits made to the
 //! file by anything else are diffed back in as CRDT operations.
 //!
-//! Deleting the sidecar loses history and nothing else.
-//!
 //! This crate does no networking and no async. [`Vault`] expects exactly one
 //! owner per vault directory and enforces that with a lock file.
 
@@ -26,7 +24,9 @@ mod vault;
 pub mod version;
 
 pub use error::{Error, Result};
-pub use fsutil::{Hash, atomic_write, from_hex, hash_bytes, to_hex};
+pub use fsutil::{
+    Hash, atomic_write, atomic_write_private, atomic_write_sibling, from_hex, hash_bytes, to_hex,
+};
 pub use id::DocId;
 pub use links::Backlink;
 pub use note::{Anchor, ChangeInfo, ImportOutcome, NoteDoc};

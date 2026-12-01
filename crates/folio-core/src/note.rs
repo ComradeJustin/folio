@@ -127,6 +127,36 @@ impl NoteDoc {
         self.text.to_string()
     }
 
+    /// Zero-based source lines with their original line endings.
+    pub(crate) fn read_lines(&self, mut skip: usize, mut limit: usize) -> Result<String> {
+        if skip == 0 && limit == usize::MAX {
+            return Ok(self.text());
+        }
+        let _gate = self.gate.lock().unwrap();
+        let length = self.len_chars();
+        let mut result = String::new();
+        let mut pos = 0;
+        while pos < length && limit > 0 {
+            let end = (pos + 4096).min(length);
+            let chunk = self.text.slice(pos, end).map_err(Error::crdt)?;
+            for part in chunk.split_inclusive('\n') {
+                if skip == 0 {
+                    result.push_str(part);
+                    if part.ends_with('\n') {
+                        limit -= 1;
+                        if limit == 0 {
+                            break;
+                        }
+                    }
+                } else if part.ends_with('\n') {
+                    skip -= 1;
+                }
+            }
+            pos = end;
+        }
+        Ok(result)
+    }
+
     /// Length in Unicode scalar values, the unit used by edit positions.
     pub fn len_chars(&self) -> usize {
         self.text.len_unicode()
@@ -206,9 +236,53 @@ impl NoteDoc {
         self.edit(actor, |t| t.insert(t.len_unicode(), s))
     }
 
+    pub fn append_line(&self, actor: &str, line: &str) -> Result<Vec<u8>> {
+        self.edit(actor, |text| {
+            let end = text.len_unicode();
+            let lead = if end > 0 && text.char_at(end - 1)? != '\n' {
+                "\n"
+            } else {
+                ""
+            };
+            let trail = if line.ends_with('\n') { "" } else { "\n" };
+            text.insert(end, &format!("{lead}{line}{trail}"))
+        })
+    }
+
     /// Replace `len` characters at `pos` with `s`, as one change.
     pub fn splice(&self, actor: &str, pos: usize, len: usize, s: &str) -> Result<Vec<u8>> {
         self.edit(actor, |t| t.splice(pos, len, s).map(|_| ()))
+    }
+
+    /// Return the match count and one update. A single replacement requires a unique match.
+    pub fn replace_matches(
+        &self,
+        actor: &str,
+        old: &str,
+        new: &str,
+        all: bool,
+    ) -> Result<(usize, Vec<u8>)> {
+        let mut count = 0;
+        let update = self.edit(actor, |text| {
+            let written = text.to_string();
+            let mut positions = Vec::new();
+            let mut previous = 0;
+            let mut column = 0;
+            for (at, _) in written.match_indices(old) {
+                column += written[previous..at].chars().count();
+                positions.push(column);
+                previous = at;
+            }
+            count = positions.len();
+            if old != new && (all || count == 1) {
+                let length = old.chars().count();
+                for at in positions.into_iter().rev() {
+                    text.splice(at, length, new)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok((count, update))
     }
 
     /// A stable handle on the character position `pos`.
@@ -424,9 +498,44 @@ fn diff_into(text: &LoroText, new_text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ranged_reads_preserve_unicode_and_line_endings_across_chunks() {
+        let text = format!("{}\r\n{}\n\nlast", "é".repeat(4095), "🍁".repeat(8200));
+        let doc = NoteDoc::with_text(&text, "writer");
+        for skip in 0..6 {
+            for limit in [0, 1, 2, usize::MAX] {
+                let expected: String = text.split_inclusive('\n').skip(skip).take(limit).collect();
+                assert_eq!(doc.read_lines(skip, limit).unwrap(), expected);
+            }
+        }
+    }
+
     fn sync(a: &NoteDoc, b: &NoteDoc) {
         b.import(&a.export_since(&b.version()).unwrap()).unwrap();
         a.import(&b.export_since(&a.version()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn exact_replacements_share_one_update_and_ambiguous_edits_change_nothing() {
+        let note = NoteDoc::with_text("éX 猫X", "writer");
+        let peer = NoteDoc::new();
+        sync(&note, &peer);
+        assert_eq!(
+            note.replace_matches("agent", "X", "Q", false).unwrap(),
+            (2, vec![])
+        );
+        let (count, update) = note.replace_matches("agent", "X", "Q", true).unwrap();
+        assert_eq!(count, 2);
+        peer.import(&update).unwrap();
+        assert_eq!(peer.text(), "éQ 猫Q");
+        let changes = peer.history().unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|c| c.actor.as_deref() == Some("agent"))
+                .count(),
+            1
+        );
     }
 
     #[test]

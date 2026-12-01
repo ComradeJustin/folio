@@ -192,7 +192,6 @@ pub enum Icon {
 }
 
 impl Command {
-    /// What the command is a picture of.
     pub fn icon(self) -> Icon {
         match self {
             Command::FindNote => Icon::Note,
@@ -268,7 +267,6 @@ impl Command {
     }
 }
 
-/// What a group of the Space menu is a picture of.
 fn group_icon(group: char) -> Icon {
     match group {
         'a' => Icon::Agent,
@@ -293,7 +291,6 @@ pub struct CommandInfo {
     pub menu_key: &'static str,
 }
 
-/// The menu key of a command that is not on the Space menu.
 pub const NO_KEY: &str = "";
 
 /// The groups of the Space menu: the key that opens each, and what it is
@@ -305,7 +302,6 @@ pub const GROUPS: &[(char, &str)] = &[
     ('r', "Run"),
     ('t', "Toggle"),
     ('w', "Window"),
-    // (`s` is searching: this is the letter of its own that sync has.)
     ('y', "Sync"),
 ];
 

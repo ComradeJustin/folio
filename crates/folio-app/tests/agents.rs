@@ -75,7 +75,7 @@ fn a_window_takes_the_vault_over_when_whoever_was_running_it_goes() {
 
     // They go. What is typed meanwhile is kept, and once the window has the
     // vault to itself it is written down like anything else.
-    host.block_on(daemon.shutdown());
+    host.block_on(daemon.shutdown()).unwrap();
     wait(&mut ws, "the window notices", |ws| {
         !ws.view().connected || ws.session().is_connected()
     });
@@ -92,7 +92,7 @@ fn a_window_takes_the_vault_over_when_whoever_was_running_it_goes() {
     // And the vault can still be looked round: this window runs it now.
     ws.feed("<Space>g");
     assert!(matches!(ws.overlay(), folio_app::Overlay::Picker(_)));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Whether there is a Python to run the stand-in agent with.
@@ -291,7 +291,7 @@ fn an_agent_is_talked_to_in_the_window() {
     assert!(ws.view().agent.is_some());
     ws.run_command(Command::StopAgent);
     assert!(ws.agent().is_none());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -315,7 +315,7 @@ fn an_agent_that_is_not_there_says_so() {
         matches!(&last, Some(Entry::Note(note)) if note.contains("No agent")),
         "{last:?}"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -375,8 +375,8 @@ fn what_another_writer_changes_is_shown_and_can_be_put_back() {
         Some("Nothing of anyone else's to undo")
     );
     other.close(theirs);
-    other.shutdown();
-    ws.shutdown();
+    other.shutdown().unwrap();
+    ws.shutdown().unwrap();
 }
 
 /// Whether a program is still running, by its number.
@@ -427,7 +427,7 @@ fn ending_an_agent_ends_what_it_started() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// The rows of the list that is up: what each is, what is said of it, and
@@ -517,7 +517,7 @@ fn an_agents_model_is_chosen_and_stays_chosen() {
     ws.feed("<Space>aawhich<CR>");
     wait(&mut ws, "it says which", |ws| !said(ws).is_empty());
     assert_eq!(said(&ws), "model big, effort high");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // Started another day, what was chosen is chosen again, before
     // anything is said to it.
@@ -529,7 +529,7 @@ fn an_agents_model_is_chosen_and_stays_chosen() {
         Some("agent: model big, effort high")
     );
     assert_eq!(chosen(&ws, "model").as_deref(), Some("Big"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// What has been said in the conversation: who said each thing, and what.
@@ -568,7 +568,7 @@ fn a_conversation_is_kept_and_the_agent_takes_its_session_up_again() {
         before,
         ["you: first", "agent: You said: first (about note.md)"]
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
     // It is with the vault, a file to a conversation.
     assert!(dir.path().join(".folio/talks/stand-in.json").is_file());
 
@@ -601,7 +601,7 @@ fn a_conversation_is_kept_and_the_agent_takes_its_session_up_again() {
         spoken(&ws).last().map(String::as_str),
         Some("agent: I was told: first; remember")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -615,7 +615,7 @@ fn an_agent_that_cannot_take_a_session_up_again_starts_one_under_the_old_convers
     let mut ws = open(&dir, "note.md");
     ws.feed("<Space>aafirst<CR>");
     wait(&mut ws, "it answers", answered);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // The conversation is shown as it was, and a line of folio's own marks
     // where what the agent remembers begins: above what is said next.
@@ -645,7 +645,7 @@ fn an_agent_that_cannot_take_a_session_up_again_starts_one_under_the_old_convers
         });
         assert_eq!(marks(&ws), 2, "{:?}", spoken(&ws));
     }
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -680,7 +680,7 @@ fn a_session_the_agent_no_longer_has_is_a_new_one_under_the_old_conversation() {
             "agent: I was told nothing",
         ]
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
     // The session it was given instead is the one asked for the next time.
     let mut ws = open(&dir, "note.md");
     ws.feed("<Space>aaremember<CR>");
@@ -689,7 +689,7 @@ fn a_session_the_agent_no_longer_has_is_a_new_one_under_the_old_conversation() {
         spoken(&ws)[5..],
         ["you: remember", "agent: I was told: remember"]
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -728,7 +728,7 @@ fn a_new_conversation_puts_the_old_one_away() {
         spoken(&ws).last().map(String::as_str),
         Some("agent: I was told: second")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
     // And that is the conversation there is the next time.
     let mut ws = open(&dir, "note.md");
     ws.feed("<Space>aa");
@@ -738,7 +738,7 @@ fn a_new_conversation_puts_the_old_one_away() {
     fs::remove_file(talks.join("stand-in.json")).unwrap();
     ws.run_command(Command::NewConversation);
     assert!(ws.agent().is_some_and(|talk| talk.entries.is_empty()));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -756,7 +756,7 @@ fn a_kept_conversation_that_cannot_be_read_is_passed_over() {
         fs::read_to_string(talks.join("stand-in.unreadable.json")).unwrap(),
         "{ this is not a conversation"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // One with something in it that cannot be read keeps the rest.
     let kept = serde_json::json!({
@@ -769,7 +769,7 @@ fn a_kept_conversation_that_cannot_be_read_is_passed_over() {
     ws.feed("<Space>aa");
     assert_eq!(spoken(&ws)[..2], ["you: hello", "agent: Hello."]);
     assert_eq!(ws.agent().unwrap().agent, "Somebody");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -797,7 +797,7 @@ fn models_said_the_older_way_are_chosen_the_same() {
     ws.feed("<Esc><Space>ao");
     assert_eq!(rows(&ws).len(), 1);
     ws.feed("<Esc>");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Have a vault know two agents, both the stand-in: `One`, which is the
@@ -942,7 +942,7 @@ fn another_agent_is_another_conversation_and_both_go_on() {
     // With none left, there is no panel.
     ws.feed("<Esc><Space>ae");
     assert!(ws.agent().is_none() && ws.agents().count() == 0);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 
     // Each conversation was kept, in a file of its own.
     for kept in ["one.json", "other.json"] {
@@ -1035,17 +1035,7 @@ fn an_agent_that_is_out_of_sight_has_the_vault_and_is_not_missed_when_it_asks() 
     assert_eq!(talk.spec, "One");
     assert!(talk.asking.is_some() && !talk.hidden);
     assert!(ws.view().problem.is_none());
-    ws.shutdown();
-}
-
-/// What another writer's copy of a note says, once it has taken in what has
-/// arrived for it. A writer that edits its own copy is handed what the
-/// others changed, to take in when it chooses: nothing does that for it.
-fn their_text(theirs: &folio_ipc::Note) -> String {
-    for update in theirs.take_remote_updates() {
-        theirs.doc().import(&update).unwrap();
-    }
-    theirs.doc().text()
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1054,19 +1044,24 @@ fn a_note_can_be_made_what_it_was() {
     let mut ws = open(&dir, "note.md");
     ws.feed("Gotwo<Esc>");
     // Someone else adds to it, and then it is written in here again.
-    let other = Session::connect(dir.path(), "ana").unwrap();
-    let (theirs, _) = other.open("note.md", String::new).unwrap();
-    wait(&mut ws, "they have what was typed", |_| {
-        their_text(&theirs) == "one\ntwo\n"
+    let theirs = ws.session().runtime().block_on(async {
+        let client = folio_ipc::Client::connect(dir.path(), "ana").await.unwrap();
+        client.open("note.md").await.unwrap()
     });
-    other.runtime().block_on(theirs.append("three\n")).unwrap();
+    wait(&mut ws, "they have what was typed", |_| {
+        theirs.doc().text() == "one\ntwo\n"
+    });
+    ws.session()
+        .runtime()
+        .block_on(theirs.append("three\n"))
+        .unwrap();
     wait(&mut ws, "their line arrives", |ws| {
         ws.tab().editor.text().ends_with("three\n")
     });
     ws.feed("Gofour<Esc>");
     assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\nfour\n");
-    wait(&mut ws, "they have the fourth line", |_| {
-        their_text(&theirs) == "one\ntwo\nthree\nfour\n"
+    wait(&mut ws, "the peer receives the fourth line", |_| {
+        theirs.text() == "one\ntwo\nthree\nfour\n"
     });
 
     // Space n h lists what the note has been: a row for each stretch of
@@ -1089,16 +1084,15 @@ fn a_note_can_be_made_what_it_was() {
     assert_eq!(message(&ws), "Restored");
     // which the others see, like any change; and which u undoes.
     wait(&mut ws, "they see it", |_| {
-        their_text(&theirs) == "one\ntwo\nthree\n"
+        theirs.doc().text() == "one\ntwo\nthree\n"
     });
     ws.feed("u");
     assert_eq!(ws.tab().editor.text(), "one\ntwo\nthree\nfour\n");
     // The version that is the note as it is changes nothing.
     ws.feed("<Space>nh<CR>");
     assert_eq!(message(&ws), "The note is as it was then");
-    other.close(theirs);
-    other.shutdown();
-    ws.shutdown();
+    ws.session().runtime().block_on(theirs.close()).unwrap();
+    ws.shutdown().unwrap();
 }
 
 /// Let the clock go on to another second. What others have changed is told
@@ -1163,7 +1157,7 @@ fn what_others_changed_in_notes_that_are_not_open_is_listed_and_put_back() {
         .block_on(b.splice(at, "alpha".chars().count(), "ALPHA"))
         .unwrap();
     bot.close(b);
-    bot.shutdown();
+    bot.shutdown().unwrap();
     // What is written here is one's own, and is not listed.
     ws.open_path("mine.md", None);
     ws.feed("Gomore<Esc>");
@@ -1263,7 +1257,7 @@ fn what_others_changed_in_notes_that_are_not_open_is_listed_and_put_back() {
     ws.feed("u");
     assert_eq!(tab(&ws), "# Mine\nmore\ntheirs\n");
     ana.close(mine);
-    ana.shutdown();
+    ana.shutdown().unwrap();
 
     // Another program that writes a note's file is someone else too.
     fs::write(dir.path().join("a.md"), "# A\n\nfirst\nsecond\nby hand\n").unwrap();
@@ -1271,7 +1265,7 @@ fn what_others_changed_in_notes_that_are_not_open_is_listed_and_put_back() {
         ws.run_command(Command::TheirChanges);
         changed(ws).contains(&("a.md".to_owned(), "fs  just now".to_owned()))
     });
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -1316,5 +1310,5 @@ fn what_an_agent_changed_in_other_notes_is_listed_under_its_name() {
     });
     assert_eq!(ws.tabs().len(), 1, "it was not opened");
     assert!(matches!(ws.overlay(), folio_app::Overlay::Picker(_)));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

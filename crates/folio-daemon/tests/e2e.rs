@@ -54,6 +54,25 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn shutdown_returns_the_final_write_error() {
+    let dir = vault_dir();
+    write(&dir, "note.md", "original");
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "writer").await;
+    let note = client.open("note.md").await.unwrap();
+    let tmp = dir.path().join(".folio/tmp");
+    fs::rename(&tmp, dir.path().join(".folio/tmp-before-test")).unwrap();
+    fs::write(tmp, "cannot stage files here").unwrap();
+    note.append(" edit").await.unwrap();
+    assert!(daemon.shutdown().await.is_err());
+    assert!(
+        folio_ipc::transport::Endpoint::read(dir.path())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_clients_and_an_outside_editor_all_keep_their_edits() {
     let dir = vault_dir();
     write(&dir, "notes/a.md", "line one\nline two\n");
@@ -92,7 +111,7 @@ async fn two_clients_and_an_outside_editor_all_keep_their_edits() {
     actors.dedup();
     assert_eq!(actors, ["alice", "bob", "fs"]);
 
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -146,7 +165,7 @@ async fn many_clients_typing_at_once_lose_nothing() {
         }
     }
 
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
     assert_eq!(
         read(&dir, "log.md"),
         text,
@@ -189,7 +208,7 @@ async fn renames_and_deletes_reach_clients_that_have_the_note_open() {
     .await;
     assert!(bob.list().await.unwrap().is_empty());
 
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -208,7 +227,7 @@ async fn a_new_file_dropped_into_the_vault_becomes_a_note() {
     let note = client.open("inbox/idea.md").await.unwrap();
     assert_eq!(note.text(), "an idea\n");
 
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -221,7 +240,7 @@ async fn restarting_the_daemon_keeps_identity_and_history() {
     let note = client.open("a.md").await.unwrap();
     note.append("second\n").await.unwrap();
     drop((note, client));
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 
     let daemon = Daemon::start(dir.path(), options()).unwrap();
     let client = connect(dir.path(), "bob").await;
@@ -229,7 +248,7 @@ async fn restarting_the_daemon_keeps_identity_and_history() {
     assert_eq!(note.id(), id);
     assert_eq!(note.text(), "first\nsecond\n");
     assert_eq!(note.history().unwrap().len(), 2);
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -259,7 +278,7 @@ async fn errors_come_back_with_a_kind() {
         ErrorKind::NotFound
     );
 
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -275,7 +294,7 @@ async fn one_daemon_per_vault_and_no_daemon_is_reported_clearly() {
         Daemon::start(dir.path(), options()).is_err(),
         "a second daemon must be refused"
     );
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 
     assert!(matches!(
         Client::connect(dir.path(), "late").await,
@@ -324,7 +343,7 @@ async fn an_editor_can_own_its_replica_and_apply_remote_edits_when_it_chooses() 
     })
     .await;
 
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -371,5 +390,5 @@ async fn backlinks_and_search_see_what_clients_just_typed() {
         "uppercase makes it exact"
     );
 
-    daemon.shutdown().await;
+    daemon.shutdown().await.unwrap();
 }

@@ -76,6 +76,41 @@ const NOTES: &[(&str, &str)] = &[
 ];
 
 #[test]
+fn close_keeps_edits_available_when_a_save_fails() {
+    let (dir, mut ws) = workspace(NOTES);
+    let tmp = dir.path().join(".folio/tmp");
+    let kept = dir.path().join(".folio/tmp-before-test");
+    ws.feed(":e work/plan.md<CR>");
+    fs::rename(&tmp, &kept).unwrap();
+    fs::write(&tmp, "cannot stage files here").unwrap();
+    ws.feed("GoLatest edit<Esc>");
+    assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md", "work/plan.md"]);
+    assert!(
+        ws.tab()
+            .editor
+            .message()
+            .unwrap()
+            .contains("Could not save edits")
+    );
+    assert_eq!(ws.request_quit(), Flow::Continue);
+    let other = tempfile::tempdir().unwrap();
+    ws.open_vault(other.path());
+    assert_eq!(ws.session().root(), dir.path());
+    fs::remove_file(&tmp).unwrap();
+    fs::rename(&kept, &tmp).unwrap();
+    assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md"]);
+    assert!(
+        fs::read_to_string(dir.path().join("work/plan.md"))
+            .unwrap()
+            .contains("Latest edit")
+    );
+    assert_eq!(ws.request_quit(), Flow::Quit);
+    ws.shutdown().unwrap();
+}
+
+#[test]
 fn notes_open_in_tabs() {
     let (_dir, mut ws) = workspace(NOTES);
     assert_eq!((paths(&ws), ws.active()), (vec!["index.md"], 0));
@@ -108,7 +143,7 @@ fn notes_open_in_tabs() {
     assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
     assert_eq!(paths(&ws), ["index.md"]);
     assert_eq!(ws.feed(":q<CR>"), Flow::Quit);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -134,7 +169,7 @@ fn each_tab_keeps_its_own_editor() {
             .unwrap()
             .starts_with("second\n")
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -174,7 +209,7 @@ fn space_opens_a_menu_of_quick_actions() {
     assert!(picker_labels(&ws).len() > 8);
     ws.feed("close<CR>");
     assert_eq!(paths(&ws), ["index.md"]);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -210,7 +245,7 @@ fn the_note_picker_filters_opens_and_creates() {
         "---\ntags: []\n---\n# new thought\n\nhello"
     );
     assert_eq!(ws.tab().editor.mode(), Mode::Normal);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -242,7 +277,7 @@ fn links_can_be_followed_and_retraced() {
 
     ws.feed("gd");
     assert_eq!(ws.tab().editor.message(), Some("No link under the cursor"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -256,7 +291,7 @@ fn jumps_within_a_note_can_be_retraced_too() {
     assert_eq!(ws.tab().editor.line_col().0, 2);
     ws.feed("gg<C-o><C-o><C-o>");
     assert_eq!(ws.tab().editor.message(), Some("Nowhere to go back to"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -275,7 +310,7 @@ fn backlinks_list_the_notes_that_link_here() {
     assert_eq!(picker_labels(&ws), ["index.md:3", "journal.md:2"]);
     ws.feed("<Esc>:e journal<CR><Space>b");
     assert_eq!(ws.tab().editor.message(), Some("No other note links here"));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -315,7 +350,7 @@ fn search_lists_matching_lines_and_opens_them() {
         |ws| matches!(ws.overlay(), Overlay::Picker(p) if !p.loading),
     );
     assert!(picker_labels(&ws).is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -333,5 +368,5 @@ fn edits_from_outside_reach_every_open_tab() {
         ws.tabs()[0].editor.text().ends_with("added outside\n")
     });
     assert_eq!(ws.active(), 1, "taking it in does not switch tabs");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }

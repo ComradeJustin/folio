@@ -1,25 +1,6 @@
-//! Pages of output in the note: what a block of code showed as HTML, shown
-//! under the block by the system's own web view (WebView2, WKWebView,
-//! WebKitGTK), which is a child of the window.
-//!
-//! The window is drawn by the GPU, and a web view is a window of its own
-//! over that: nothing of folio's can be drawn on top of one. So a page is
-//! put out of sight while a menu or a list is up, is made no larger than
-//! the part of its room that is in its pane, and is moved with the note as
-//! the note moves. Where each one goes is worked out here from what the
-//! layout says ([`Frame`]), by functions that need no window ([`seen`],
-//! [`plan`]); [`Views`] then makes, moves, hides and drops the views.
-//!
-//! A page is what the user's own code made, and is treated as a page from
-//! anywhere all the same. It is served under a scheme of its own, by a
-//! handler that has that one file and nothing else to give, so that it is
-//! no `file:` page with the run of the disk. It can say three things to
-//! the window and no more ([`Message`]): how tall it is, that the keys are
-//! to go back to the note, and that the wheel was turned over it where it
-//! has nowhere to scroll. A link followed in it goes to the system's
-//! browser. It may run scripts and use the network, as plots do to fetch
-//! what draws them; it may not download, open windows, or be asked for the
-//! camera; and it has no developer tools.
+//! Embedded HTML output uses native child webviews clipped to the editor pane.
+//! Menus and other overlays temporarily hide the child windows.
+//! Each custom protocol handler serves one output file. Pages can run scripts and access the network.
 
 use std::{
     borrow::Cow,
@@ -33,19 +14,15 @@ use folio_app::Opener;
 /// A rectangle in the window, in its pixels: left, top, right, bottom.
 pub type Rect = [f32; 4];
 
-/// The scheme pages are served under.
 const SCHEME: &str = "folio";
 
-/// How much of its pane's height a page may have: one that is taller
-/// scrolls inside its room.
+/// Maximum embedded page height as a fraction of pane height.
 const TALLEST: f32 = 0.6;
 
-/// The least of a page worth showing, in pixels: less of its room than
-/// this in view, and it is not shown.
+/// Minimum visible height in pixels.
 const LEAST: f32 = 4.0;
 
-/// Most views there are at once: those in view, and some that are not and
-/// are kept as they were left, for when they are come back to.
+/// Maximum live webviews, including cached offscreen views.
 pub const MOST: usize = 6;
 
 /// How far a page says the wheel has turned for one notch of it, and the
@@ -57,13 +34,10 @@ const MOST_WHEEL: f32 = 1200.0;
 /// page cannot open them in a stream.
 const BETWEEN_LINKS: Duration = Duration::from_secs(1);
 
-/// Where a page of output belongs in the window, as a layout found it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Place {
-    /// The note it is in, and the page: its path in the vault.
     pub note: String,
     pub page: String,
-    /// Which run made the page.
     pub run: u64,
     /// Which pane it is in (the left one or the only one, or the right
     /// one), and whether that pane has the keys.
@@ -73,14 +47,11 @@ pub struct Place {
     pub room: Rect,
     /// The part of the window its pane's text may be drawn in.
     pub clip: Rect,
-    /// Whether the page is taller than its room, and so scrolls in it.
     pub scrolls: bool,
 }
 
-/// What a layout has to say about pages of output.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Frame {
-    /// The rooms laid out, in view or partly so.
     pub places: Vec<Place>,
     /// The notes the panes show, and every page there is in them, laid out
     /// or not: each with its note.
@@ -105,7 +76,6 @@ pub struct Seen {
     pub height: u32,
     /// How much of the top of the room is out of view above this.
     pub cut: f32,
-    /// Whether this is all of the room.
     pub whole: bool,
 }
 
@@ -119,7 +89,6 @@ pub fn room_height(said: Option<f32>, scale: f32, pane: f32, line: f32) -> f32 {
     wanted.clamp(line, tallest)
 }
 
-/// Whether a page that says it is so tall is taller than its room.
 pub fn scrolls(said: Option<f32>, scale: f32, room: f32) -> bool {
     said.is_some_and(|said| (said * scale).ceil() > room + 0.5)
 }
@@ -147,15 +116,12 @@ pub fn seen(place: &Place) -> Option<Seen> {
     })
 }
 
-/// Whether a view would be under something that floats over the note.
 fn under(at: &Seen, float: &Rect) -> bool {
     let (left, top) = (at.x as f32, at.y as f32);
     let (right, bottom) = (left + at.width as f32, top + at.height as f32);
     left < float[2] && float[0] < right && top < float[3] && float[1] < bottom
 }
 
-/// A view there is: which it is, what it shows and where it last was, and
-/// when it was last in view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Held {
     pub id: u64,
@@ -166,12 +132,9 @@ pub struct Held {
     pub used: u64,
 }
 
-/// Something to do to the views, for a frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    /// Let a view go: its page is gone, or there are too many.
     Drop(u64),
-    /// Put a view out of sight, and keep it.
     Hide(u64),
     /// Show a view at the place of this number among the frame's; `again`
     /// if its page has been made again since, and is to be loaded afresh.
@@ -182,7 +145,10 @@ pub enum Step {
         again: bool,
     },
     /// Make a view for the place of this number.
-    Make { place: usize, at: Seen },
+    Make {
+        place: usize,
+        at: Seen,
+    },
 }
 
 /// What to do to the views there are so that each page in view has one.
@@ -1100,16 +1066,20 @@ impl Host for System {
                 .with_browser_accelerator_keys(false)
                 .with_default_context_menus(false)
         };
-        let before = holders::of(&self.window);
-        let view = match builder.build_as_child(&*self.window) {
-            Ok(view) => view,
-            Err(e) => {
+        #[cfg(target_os = "linux")]
+        let (view, child) = x11_page::Child::build(builder, &self.window, &at)?;
+        #[cfg(not(target_os = "linux"))]
+        let view = {
+            let before = holders::of(&self.window);
+            builder.build_as_child(&*self.window).map_err(|e| {
                 holders::take_away(&self.window, &before);
-                return Err(e.to_string());
-            }
+                e.to_string()
+            })?
         };
         Ok(Page {
             view,
+            #[cfg(target_os = "linux")]
+            child,
             id,
             events: events.clone(),
         })
@@ -1119,16 +1089,24 @@ impl Host for System {
 /// A page in a web view of the system's.
 pub struct Page {
     view: wry::WebView,
+    #[cfg(target_os = "linux")]
+    child: x11_page::Child,
     id: u64,
     events: Events,
 }
 
 impl Surface for Page {
     fn place(&self, at: &Seen) {
+        #[cfg(target_os = "linux")]
+        self.child.place(at);
+        #[cfg(not(target_os = "linux"))]
         let _ = self.view.set_bounds(bounds(at));
     }
 
     fn show(&self, shown: bool) {
+        #[cfg(target_os = "linux")]
+        self.child.show(shown);
+        #[cfg(not(target_os = "linux"))]
         let _ = self.view.set_visible(shown);
     }
 
@@ -1148,11 +1126,88 @@ impl Surface for Page {
     }
 
     fn focus(&self) {
+        #[cfg(target_os = "linux")]
+        self.child.focus();
         let _ = self.view.focus();
     }
 
     fn unfocus(&self) {
+        #[cfg(target_os = "linux")]
+        self.child.unfocus();
+        #[cfg(not(target_os = "linux"))]
         let _ = self.view.focus_parent();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11_page {
+    use gtk::prelude::*;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use wry::WebViewBuilderExtUnix;
+
+    // A GTK-owned child gets a frame clock. A foreign GDK window wrapping
+    // an Xlib child cannot drive WebKit animations or resizes reliably.
+    pub struct Child(gtk::Plug);
+
+    impl Child {
+        pub fn build(
+            builder: wry::WebViewBuilder<'_>,
+            window: &winit::window::Window,
+            at: &super::Seen,
+        ) -> Result<(wry::WebView, Self), String> {
+            let handle = window.window_handle().map_err(|e| e.to_string())?;
+            let RawWindowHandle::Xlib(parent) = handle.as_raw() else {
+                return Err("HTML embedding requires an X11 window".to_owned());
+            };
+            let xid = parent
+                .window
+                .try_into()
+                .map_err(|_| "unsupported X11 window ID")?;
+            let child = Self(gtk::Plug::new(xid));
+            let view = builder.build_gtk(&child.0).map_err(|e| e.to_string())?;
+            child.0.show_all();
+            child.place(at);
+            child.show(true);
+            Ok((view, child))
+        }
+
+        pub fn place(&self, at: &super::Seen) {
+            let scale = f64::from(self.0.scale_factor());
+            let bounds = super::bounds(at);
+            let (x, y) = bounds.position.to_logical::<i32>(scale).into();
+            let (w, h): (i32, i32) = bounds.size.to_logical::<i32>(scale).into();
+            if let Some(window) = self.0.window() {
+                window.move_resize(x, y, w.max(1), h.max(1));
+            }
+        }
+
+        pub fn show(&self, visible: bool) {
+            if let Some(window) = self.0.window() {
+                if visible {
+                    window.show();
+                } else {
+                    window.hide();
+                }
+            }
+        }
+
+        pub fn focus(&self) {
+            if let Some(window) = self.0.window() {
+                window.focus(0);
+            }
+        }
+
+        pub fn unfocus(&self) {
+            if let Some(parent) = self.0.socket_window() {
+                parent.focus(0);
+            }
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            self.0.close();
+        }
     }
 }
 
@@ -1219,7 +1274,7 @@ mod holders {
 }
 
 /// Elsewhere nothing is left behind.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod holders {
     use winit::window::Window;
 

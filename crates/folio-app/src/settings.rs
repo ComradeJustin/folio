@@ -1,14 +1,4 @@
-//! What the user has switched on and off, kept between sessions.
-//!
-//! Settings belong to a vault and live in its sidecar, as `settings.json`.
-//! The file is small and plain enough to edit by hand; anything missing or
-//! unreadable in it falls back to the default.
-//!
-//! Some of them are not the vault's but the user's own ([`OWN`]): how the
-//! window looks, and what it does as one types. Those are one person's
-//! taste whichever notes are open, so they are kept as well in a file of
-//! the user's, beside the list of vaults, and what is there is what holds
-//! in every vault.
+//! Vault settings live in `.folio/settings.json`. Personal preferences in [`OWN`] take precedence across vaults.
 
 use std::{
     collections::BTreeMap,
@@ -19,12 +9,10 @@ use std::{
 use folio_core::SIDECAR_DIR;
 use serde::{Deserialize, Serialize};
 
-/// Whether lines are numbered down the side, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Numbers {
     Off,
-    /// Each line's own number.
     #[default]
     On,
     /// The cursor's line by its number, the others by how far they are from
@@ -33,7 +21,6 @@ pub enum Numbers {
 }
 
 impl Numbers {
-    /// The setting after this one, going round.
     pub fn next(self) -> Self {
         match self {
             Numbers::Off => Numbers::On,
@@ -54,14 +41,10 @@ impl Numbers {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Markdown shown rendered rather than as source.
     pub rendered: bool,
-    /// A Typst note shown with its pages beside it.
     pub preview: bool,
-    /// The side panel showing.
     pub panel: bool,
     pub numbers: Numbers,
-    /// Misspelled words marked.
     pub spelling: bool,
     /// Suggestions offered while typing: commands in math, names of notes
     /// in links, labels.
@@ -71,12 +54,8 @@ pub struct Settings {
     pub font: String,
     /// The size of text, before the display's own scaling.
     pub font_size: u32,
-    /// The preset that new notes start from.
     pub preset: String,
-    /// Slips in spelling put right as they are typed, where it is clear
-    /// what was meant.
     pub autocorrect: bool,
-    /// Code looked over for mistakes as it is written.
     pub checking: bool,
     /// What code prints written into the note under it. When this is off it
     /// is only shown, and the note holds nothing that was not typed into it.
@@ -84,37 +63,25 @@ pub struct Settings {
     /// Code whose output is only shown run again when its note is opened,
     /// so that there is something to show.
     pub run_on_open: bool,
-    /// The view glides to where it is going, rather than jumping there.
     pub smooth_scroll: bool,
     /// A Typst package that a note imports, and that is not on the machine,
     /// fetched from Typst's registry of them.
     pub fetch_packages: bool,
-    /// Code run in a Jupyter kernel for its language, where the machine has
-    /// one. When this is off, code is run as it was before there were any.
+    /// Use an installed Jupyter kernel for matching code blocks.
     pub kernels: bool,
-    /// What code shows as HTML shown in the note itself, as a page, where
-    /// the window can show one. When this is off it is a page to open in
-    /// the browser, with its text in the note, as it was before.
+    /// Show HTML in a webview when the frontend supports embedding.
     pub embed_output: bool,
-    /// The folders shown closed in the side panel.
     pub folded: Vec<String>,
     /// The colours of the window: `dark`, `light`, or the name of a theme
     /// of the vault's own, kept in `.folio/themes`.
     pub theme: String,
-    /// Commands of the vault's own: programs to run on the note, each with
-    /// what it is called and what is done with what it prints.
     pub commands: Vec<crate::extend::Custom>,
     /// Which key of the Space menu does what, where that is not as it
     /// comes: `"x": "toggle-checkbox"`, `"W": "Count words"`.
     pub keys: BTreeMap<String, String>,
-    /// The agent that is talked to, by its name among `agents`.
     pub agent: String,
-    /// The agents there are to talk to: what each is called, and the
-    /// command that starts it speaking the Agent Client Protocol.
     pub agents: Vec<crate::agent::Spec>,
-    /// What was last chosen for each agent, by its name: its model, and
-    /// whatever else it lets be chosen, each by the name the agent has for
-    /// it. Chosen again when the agent is next started.
+    /// Last selected options keyed by agent name and option ID.
     pub agent_choices: BTreeMap<String, BTreeMap<String, String>>,
     /// Commands to run code blocks with, by language, in place of the
     /// built-in ones: `"python": "python3.12"`. The code is passed as a file
@@ -163,45 +130,57 @@ impl Settings {
         root.join(SIDECAR_DIR).join("settings.json")
     }
 
-    /// Where a settings file is kept that could not be read in full: as it
-    /// was written, beside the one that is then written over it.
     fn kept(root: &Path) -> PathBuf {
         root.join(SIDECAR_DIR).join(UNREADABLE)
     }
 
-    /// The vault's settings, or the defaults where it has none.
     pub fn load(root: &Path) -> Self {
         Self::read(root).0
     }
 
-    /// The vault's settings, and what there is to say if its file could
-    /// not all be read. A setting that cannot be read is as usual, and the
-    /// rest are as the file has them: one slip in a file written by hand
-    /// does not undo the whole of it. The file is then copied beside
-    /// itself, as it was, since the next change of a setting writes over
-    /// it.
+    /// Load valid fields and preserve malformed input beside the settings file.
     pub fn read(root: &Path) -> (Self, Option<String>) {
-        let Ok(text) = std::fs::read_to_string(Self::file(root)) else {
-            return (Settings::default(), None);
+        let (settings, warning, migrate) = match Self::read_current(root) {
+            Ok(result) => result,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!("could not read settings: {e}")),
+                );
+            }
         };
+        if !migrate {
+            return (settings, warning);
+        }
+        // Another process may have edited the file since we saw the old agent name.
+        let migrated = (|| -> io::Result<_> {
+            let _lock = crate::config::lock(&Self::file(root))?;
+            let (latest, warning, migrate) = Self::read_current(root)?;
+            if migrate {
+                latest.write(root)?;
+            }
+            Ok((latest, warning))
+        })();
+        migrated.unwrap_or_else(|e| (settings, Some(format!("could not migrate settings: {e}"))))
+    }
+
+    fn read_current(root: &Path) -> io::Result<(Self, Option<String>, bool)> {
+        let text = std::fs::read_to_string(Self::file(root))?;
         let (mut settings, unread) = Self::parse(&text);
         let said = unread.map(|unread| {
-            let kept = std::fs::write(Self::kept(root), &text).is_ok();
+            let kept = folio_core::atomic_write_sibling(&Self::kept(root), text.as_bytes()).is_ok();
             match kept {
                 true => format!("{unread}; the file is kept as {UNREADABLE}"),
                 false => unread,
             }
         });
-        // An agent's command saved under a name that has since been retired
-        // is brought up to date, in the file too.
         let mut renewed = false;
         for spec in &mut settings.agents {
             renewed |= spec.renew();
         }
-        if renewed && said.is_none() {
-            let _ = settings.save(root);
-        }
-        (settings, said)
+        let migrate = renewed && said.is_none();
+        Ok((settings, said, migrate))
     }
 
     /// Settings as a file says them, a setting at a time; and what could
@@ -227,7 +206,6 @@ impl Settings {
         };
         let mut unread: Vec<String> = Vec::new();
         for (name, value) in written {
-            // (What is not a setting is passed over.)
             if !read.contains_key(&name) {
                 continue;
             }
@@ -238,7 +216,6 @@ impl Settings {
             }
         }
         let mut settings = whole(&read).unwrap_or_default();
-        // (Text is a size that can be read.)
         settings.font_size = settings.font_size.clamp(FONT_SIZES.0, FONT_SIZES.1);
         let said = (!unread.is_empty())
             .then(|| format!("settings.json: could not read {}", unread.join(", ")));
@@ -246,8 +223,13 @@ impl Settings {
     }
 
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        let _lock = crate::config::lock(&Self::file(root))?;
+        self.write(root)
+    }
+
+    fn write(&self, root: &Path) -> io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        std::fs::write(Self::file(root), text + "\n")
+        folio_core::atomic_write_sibling(&Self::file(root), (text + "\n").as_bytes())
     }
 
     /// Write these settings, keeping what has been changed in the file
@@ -260,11 +242,9 @@ impl Settings {
             Ok(Value::Object(listed)) => listed,
             _ => serde_json::Map::new(),
         };
-        let there = Self::file(root).is_file();
-        let in_file = Self::read(root).0;
-        let now = match there && in_file != *since {
-            false => self.clone(),
-            true => {
+        let _lock = crate::config::lock(&Self::file(root))?;
+        let now = match Self::read_current(root) {
+            Ok((in_file, _, _)) if in_file != *since => {
                 let (ours, was, mut theirs) = (listed(self), listed(since), listed(&in_file));
                 for (name, value) in ours {
                     if was.get(&name) != Some(&value) {
@@ -273,20 +253,16 @@ impl Settings {
                 }
                 serde_json::from_value(Value::Object(theirs)).unwrap_or_else(|_| self.clone())
             }
+            Ok(_) => self.clone(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.clone(),
+            Err(e) => return Err(e),
         };
-        now.save(root)?;
+        now.write(root)?;
         Ok(now)
     }
 }
 
-/// The settings that are the user's own, and not a vault's: how the window
-/// looks, and what it does as one types. (What new notes start from, what
-/// code is run with and whether what it prints is kept, a vault's commands,
-/// keys and agents are the vault's: they are about its notes.)
-///
-/// Whether code runs by itself when a note is opened is among them, and is
-/// more than that: it is never taken from a vault at all (see
-/// [`Settings::with_own`]).
+/// Settings shared across the user's vaults. See [`Settings::with_own`] for executable settings.
 pub const OWN: &[&str] = &[
     "run_on_open",
     "theme",
@@ -301,16 +277,10 @@ pub const OWN: &[&str] = &[
     "autocorrect",
     "checking",
     "smooth_scroll",
-    // (Which shell there is to run is about the machine, not the notes.)
     "shell",
     "fetch_packages",
-    // (Which kernels there are is a thing about the machine.)
     "kernels",
-    // (And so is whether it has a web view for the window to show pages in.)
     "embed_output",
-    // (What an agent is started with: its model, and how freely it acts.
-    // A vault that set that would be choosing, for whoever opened it, how
-    // much their own agent asks before it does a thing.)
     "agent_choices",
 ];
 
@@ -326,17 +296,7 @@ impl Settings {
         Self::own_file(folder).is_file()
     }
 
-    /// These settings as the user has them: with what is the user's own as
-    /// it was last chosen, in whichever vault that was. Something there
-    /// that cannot be read is passed over, as it is in a vault's file.
-    ///
-    /// Whether code runs by itself when a note is opened is not a vault's
-    /// to say. A vault may have come from someone else, and would be saying
-    /// for the user that its code is to be run: so that is as the user last
-    /// chose it, and off until they have chosen. Nor does a vault say which
-    /// program a terminal runs: that is the user's shell, or the usual one.
-    /// Nor what an agent is started with: its model, and the mode it works
-    /// in, which for some agents is how much it asks before it acts.
+    /// Only personal settings may enable autorun, select a shell, or set an agent's permission mode.
     pub fn with_own(mut self, folder: &Path) -> Settings {
         use serde_json::Value;
         self.run_on_open = false;
@@ -397,24 +357,18 @@ impl Settings {
             _ => serde_json::Map::new(),
         };
         let file = Self::own_file(folder);
-        let read = std::fs::read_to_string(&file).ok();
-        let mut kept = match read.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
-            Some(Value::Object(kept)) => kept,
-            _ => serde_json::Map::new(),
-        };
         let (ours, was) = (listed(self), since.map(listed));
-        for name in OWN {
-            let Some(value) = ours.get(*name) else {
-                continue;
-            };
-            let changed = was.as_ref().is_none_or(|was| was.get(*name) != Some(value));
-            if changed || !kept.contains_key(*name) {
-                kept.insert((*name).to_owned(), value.clone());
+        crate::config::update(&file, |kept: &mut serde_json::Map<String, Value>| {
+            for name in OWN {
+                let Some(value) = ours.get(*name) else {
+                    continue;
+                };
+                let changed = was.as_ref().is_none_or(|was| was.get(*name) != Some(value));
+                if changed || !kept.contains_key(*name) {
+                    kept.insert((*name).to_owned(), value.clone());
+                }
             }
-        }
-        std::fs::create_dir_all(folder)?;
-        let text = serde_json::to_string_pretty(&Value::Object(kept)).map_err(io::Error::other)?;
-        std::fs::write(file, text + "\n")
+        })
     }
 }
 

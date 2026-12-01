@@ -31,6 +31,8 @@ pub enum UserEvent {
     /// Something arrived for the workspace: an edit from another writer, or
     /// search results.
     Wake,
+    #[cfg(target_os = "linux")]
+    FileDrop,
     Quit,
 }
 
@@ -86,7 +88,7 @@ impl Kept {
         let width: f64 = parts.next()?.parse().ok()?;
         let height: f64 = parts.next()?.parse().ok()?;
         let maximized = parts.next() == Some("maximized");
-        let fits = (320.0..=16384.0).contains(&width) && (240.0..=16384.0).contains(&height);
+        let fits = (1.0..=16384.0).contains(&width) && (1.0..=16384.0).contains(&height);
         fits.then_some(Kept {
             width,
             height,
@@ -126,6 +128,8 @@ struct Screen {
     /// The pages of output shown in the note: web views, each a child of
     /// the window.
     pages: web::Views<web::System>,
+    #[cfg(target_os = "linux")]
+    file_drops: Option<guth_wayland_dnd::FileDnd>,
     // Declared last so that it is dropped after the surface that draws to
     // it, and after the views that are its children.
     window: Arc<Window>,
@@ -212,8 +216,7 @@ pub fn run(
         options,
         failure: None,
     };
-    event_loop.run_app(&mut app)?;
-    // (But not by a window that was only opened to check something.)
+    let event_result = event_loop.run_app(&mut app);
     if let Some(file) = &app.options.state
         && app.options.exit_after.is_none()
     {
@@ -223,7 +226,8 @@ pub fn run(
     if app.options.dump_text {
         print!("{}", app.workspace.tab().editor.text());
     }
-    app.workspace.shutdown();
+    app.workspace.shutdown()?;
+    event_result?;
     app.failure.map_or(Ok(()), Err)
 }
 
@@ -268,22 +272,29 @@ impl App {
     }
 
     fn create_screen(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<Screen> {
-        // On Windows the window draws its own bar and buttons, in its own
-        // colours. Elsewhere the system's frame is what has been tried.
         let own_frame = cfg!(windows) && !self.options.system_frame;
         let attributes = Window::default_attributes()
             .with_title(title(&self.workspace))
             .with_inner_size(LogicalSize::new(self.kept.width, self.kept.height))
-            .with_min_inner_size(LogicalSize::new(420.0, 300.0))
             .with_maximized(self.kept.maximized)
             .with_decorations(!own_frame)
             .with_window_icon(Icon::from_rgba(icon::rgba(32), 32, 32).ok())
             .with_active(!self.options.no_focus);
+        #[cfg(not(target_os = "linux"))]
+        let attributes = attributes.with_min_inner_size(LogicalSize::new(420.0, 300.0));
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesExtWayland};
+            if event_loop.is_wayland() {
+                attributes.with_name(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_NAME"))
+            } else {
+                attributes
+            }
+        };
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
             attributes
-                // (A window without the system's frame still has its shadow.)
                 .with_undecorated_shadow(own_frame)
                 .with_taskbar_icon(Icon::from_rgba(icon::rgba(64), 64, 64).ok())
         };
@@ -359,6 +370,17 @@ impl App {
         // it shows them.
         let host = web::System::new(window.clone(), self.options.web_data.clone());
         let pages = web::Views::new(host, waker(&self.proxy));
+        #[cfg(target_os = "linux")]
+        let file_drops = {
+            let proxy = self.proxy.clone();
+            let drops = guth_wayland_dnd::FileDnd::attach(window.as_ref(), move || {
+                let _ = proxy.send_event(UserEvent::FileDrop);
+            });
+            if let Some(drops) = &drops {
+                drops.set_incoming_drop_policy(false, guth_wayland_dnd::DropAction::Copy);
+            }
+            drops
+        };
         self.workspace.set_embedding(self.embedding);
         Ok(Screen {
             ui,
@@ -370,6 +392,8 @@ impl App {
             cursor: CursorIcon::Default,
             formats: (format, plain),
             pages,
+            #[cfg(target_os = "linux")]
+            file_drops,
             window,
         })
     }
@@ -388,6 +412,19 @@ impl App {
             self.enter_vault();
         }
         self.refresh();
+    }
+
+    fn drop_files(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        files: impl IntoIterator<Item = PathBuf>,
+    ) {
+        self.input(event_loop, |workspace| {
+            for path in files {
+                workspace.drop_file(&path);
+            }
+            Flow::Continue
+        });
     }
 
     /// Another vault is being shown: what the window kept for the last one
@@ -464,8 +501,6 @@ impl App {
         // Typst packages are fetched, or not, as the settings now say.
         let fetched = self.workspace.settings().fetch_packages;
         screen.ui.set_fetching(fetched);
-        // A PDF that was asked for is made by what typesets, off to one
-        // side; the workspace is told when it is written.
         if let Some(export) = self.workspace.take_export() {
             screen.ui.export(export);
         }
@@ -473,17 +508,18 @@ impl App {
         let typing = typing || self.workspace.in_terminal();
         screen.window.set_ime_allowed(typing);
         screen.window.set_title(&title(&self.workspace));
-        // Over the whole screen, or not, as was last asked for.
-        let whole = self.workspace.fullscreen();
-        if whole != screen.window.fullscreen().is_some() {
+        if let Some(requested) = self.workspace.take_fullscreen_request() {
             screen
                 .window
-                .set_fullscreen(whole.then_some(Fullscreen::Borderless(None)));
+                .set_fullscreen(requested.then_some(Fullscreen::Borderless(None)));
+        } else {
+            self.workspace
+                .set_fullscreen(screen.window.fullscreen().is_some());
         }
         if screen.own_frame {
             screen.ui.set_chrome(Some(Chrome {
                 maximized: screen.window.is_maximized(),
-                fullscreen: whole,
+                fullscreen: self.workspace.fullscreen(),
             }));
         }
         screen.window.request_redraw();
@@ -530,10 +566,7 @@ impl App {
         }
     }
 
-    /// What is under the pointer, for a press of a button. A press in the
-    /// pane that has not got the keys gives it them first: what is under
-    /// the pointer is then found in that pane as it is in any that has
-    /// them, and the press is a press on it.
+    /// Focus the clicked pane before hit-testing its contents.
     fn pressed_on(&mut self) -> Option<Target> {
         let under = |app: &App| {
             let rope = app.workspace.tab().editor.rope();
@@ -566,7 +599,7 @@ impl App {
             false => window.set_maximized(!window.is_maximized()),
         };
         match part {
-            Frame::Close => event_loop.exit(),
+            Frame::Close => self.input(event_loop, Workspace::request_quit),
             Frame::Minimize => window.set_minimized(true),
             Frame::Maximize => {
                 larger(&mut self.workspace);
@@ -607,7 +640,10 @@ impl App {
 
         // What is to be drawn is worked out first, since the theme says
         // which format it is drawn in.
-        ui.layout(&mut self.fonts, &mut self.workspace.view());
+        ui.layout(
+            &mut self.fonts,
+            &mut self.workspace.view_for_width(ui.picker_columns()),
+        );
         // Each page of output is put where room was made for it, or out
         // of sight: a web view is not drawn here, but is a window of its
         // own over what is.
@@ -718,6 +754,26 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Quit => event_loop.exit(),
+            #[cfg(target_os = "linux")]
+            UserEvent::FileDrop => {
+                use guth_wayland_dnd::DndEvent;
+                if let Some(drops) = self.screen.as_ref().and_then(|s| s.file_drops.as_ref()) {
+                    for event in drops.poll() {
+                        match event {
+                            DndEvent::Dropped { paths, .. } => self.drop_files(event_loop, paths),
+                            DndEvent::DropFailed { reason }
+                            | DndEvent::WorkerUnavailable { reason } => {
+                                self.workspace
+                                    .tab_mut()
+                                    .editor
+                                    .set_message(format!("File drop failed: {reason}"));
+                                self.refresh();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             UserEvent::Wake => {
                 self.workspace.pump();
                 // (What arrived may have been a folder to open as a vault.)
@@ -754,13 +810,8 @@ impl ApplicationHandler<UserEvent> for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::DroppedFile(file) => {
-                self.input(event_loop, |workspace| {
-                    workspace.drop_file(&file);
-                    Flow::Continue
-                });
-            }
+            WindowEvent::CloseRequested => self.input(event_loop, Workspace::request_quit),
+            WindowEvent::DroppedFile(file) => self.drop_files(event_loop, [file]),
             WindowEvent::Resized(size) => {
                 // (A window put away has no size, and nothing to draw.)
                 if size.width == 0 || size.height == 0 {

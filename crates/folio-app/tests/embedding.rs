@@ -106,7 +106,7 @@ fn kept_output_that_is_opened_again_still_has_its_page() {
     fs::remove_file(dir.path().join(PAGE)).unwrap();
     ws.feed("Go<Esc>");
     assert_eq!(shown(&mut ws), []);
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn what_is_only_shown_has_its_page_with_it() {
             .page
             .is_some_and(|(page, _)| page.starts_with("assets/run-"))
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn space_r_i_gives_the_keys_to_a_page_and_ctrl_backslash_ctrl_n_gives_them_back(
     assert_eq!(ws.in_output(), Some(PAGE));
     ws.set_embedding(false);
     assert!(!ws.view().in_output && ws.in_output().is_none());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn with_the_setting_off_or_a_frontend_that_shows_no_pages_nothing_changes() {
         // as it was linked.
         ws.feed("<Space>rk");
         let only_shown = shown(&mut ws);
-        ws.shutdown();
+        ws.shutdown().unwrap();
         drop(dir);
         (outputs, keys, why, typed, only_shown)
     };

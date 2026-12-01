@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 /// Bumped on incompatible changes.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Largest accepted frame. A note's full history travels in one frame.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -87,8 +87,15 @@ pub enum Request {
     },
     /// Write all pending changes to disk now instead of after the usual delay.
     Flush,
-    /// Every note with its title and labels.
-    Overview,
+    Overview {
+        folder: String,
+        label: Option<String>,
+    },
+    ReadLines {
+        path: String,
+        skip: usize,
+        limit: usize,
+    },
     /// The notes that link to this one.
     Backlinks {
         doc: DocId,
@@ -143,6 +150,7 @@ pub enum Response {
     Backlinks(Vec<Backlink>),
     Hits(Vec<SearchHit>),
     Overview(Vec<NoteSummary>),
+    Text(String),
     Sync(SyncStatus),
 }
 

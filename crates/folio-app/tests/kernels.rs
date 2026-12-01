@@ -149,7 +149,7 @@ fn blocks_run_in_a_kernel_share_what_they_define() {
     ws.feed("ggjjcctotal = 1<Esc>");
     let text = run(&mut ws, "<Space>ra");
     assert_eq!(output_under(&text, 5), "3", "{text}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Code that prints a line, waits until there is a file called `go` beside
@@ -175,7 +175,7 @@ fn what_a_kernel_prints_is_shown_before_the_block_ends() {
         "{text}"
     );
     assert!(shown(&mut ws).is_empty());
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Code that makes a picture two dots square, out of nothing but what
@@ -238,7 +238,7 @@ fn a_picture_a_kernel_shows_is_saved_and_linked() {
         picture.starts_with("../.folio/run/run-") && picture.ends_with(".png"),
         "{picture}"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -274,7 +274,7 @@ fn what_goes_wrong_in_a_kernel_is_shown_as_its_traceback() {
         text.ends_with("```\n```output\nstill here\n```\n"),
         "{text}"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -318,7 +318,7 @@ fn a_block_in_a_kernel_is_interrupted_and_the_kernel_lives_on() {
         text.ends_with("```\n```output\nstill here\n```\n"),
         "{text}"
     );
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -372,7 +372,7 @@ fn a_block_that_does_not_leave_off_has_its_kernel_ended() {
             stopped.elapsed()
         );
     }
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn restarting_forgets_what_was_defined() {
     let stopped = Instant::now();
     run(&mut ws, "<Space>rt");
     assert!(stopped.elapsed() < Duration::from_secs(30));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// Code that leaves something going in the kernel after the block has
@@ -478,7 +478,7 @@ fn a_kernel_ends_when_its_note_is_closed_or_the_window_goes() {
     assert!(beats(&book));
 
     // And when the window goes (or the vault is left), so do the rest.
-    ws.shutdown();
+    ws.shutdown().unwrap();
     assert!(!beats(&book), "the kernel outlived the window");
 }
 
@@ -496,7 +496,7 @@ fn a_block_running_in_a_kernel_is_stopped_when_the_window_goes() {
     wait(&mut ws, "the first line is shown", |ws| {
         shows(ws, "started")
     });
-    ws.shutdown();
+    ws.shutdown().unwrap();
     std::thread::sleep(Duration::from_millis(5000));
     assert!(
         !dir.path().join("lab/late.txt").exists(),
@@ -524,7 +524,7 @@ fn a_block_stopped_before_its_kernel_has_started_does_not_run() {
     // The next time, it runs.
     let text = run(&mut ws, "<Space>rr");
     assert_eq!(output_under(&text, 0), "ran");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 /// The Python there is to start by its name, if there is one.
@@ -552,7 +552,7 @@ fn with_kernels_off_or_a_command_named_code_runs_as_it_did() {
         let dir = vault(&[(".folio/settings.json", settings), ("lab/book.md", note)]);
         let mut ws = open_allowed(&dir, "lab/book.md");
         let text = run(&mut ws, "<Space>rr");
-        ws.shutdown();
+        ws.shutdown().unwrap();
         output_under(&text, 0)
     };
     assert_eq!(in_kernel("{}"), "True", "in a kernel, as it comes");
@@ -659,7 +659,7 @@ fn html_a_kernel_shows_is_saved_as_a_page_to_open() {
     ws.feed("<Space>rk");
     let text = ws.tab().editor.text();
     assert!(text.contains("\n[output](../assets/run-"), "{text}");
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
 
 #[test]
@@ -711,5 +711,5 @@ fn a_page_a_kernel_made_is_given_to_a_frontend_that_shows_pages() {
     // And the keys can be given to it.
     ws.feed("<Space>ri");
     assert_eq!(ws.in_output(), Some(page.as_str()));
-    ws.shutdown();
+    ws.shutdown().unwrap();
 }
