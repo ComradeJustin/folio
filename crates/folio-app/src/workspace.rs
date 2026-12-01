@@ -929,6 +929,20 @@ impl Workspace {
                 });
                 tab.outputs = outputs;
             }
+            // A page that is only shown, where pages are not shown in the
+            // note, is named as it would have been linked had it been
+            // kept: nothing else says that it is there to be opened.
+            if !(self.embeds && self.settings.embed_output) {
+                for (output, shown) in tab.outputs.iter_mut().zip(&tab.shown) {
+                    let Some(page) = &shown.page else { continue };
+                    let page = attach::relative(&tab.path, page);
+                    let link = run::output_with_page("", &[], Some(&page));
+                    if !output.text.is_empty() && !output.text.ends_with('\n') {
+                        output.text.push('\n');
+                    }
+                    output.text.push_str(&link);
+                }
+            }
             // Where the frontend shows pages in the note, what is shown
             // has its page with it; and a page that is linked under a
             // block's output in the note is shown under that output, of

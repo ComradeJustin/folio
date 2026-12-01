@@ -127,10 +127,12 @@ fn what_is_only_shown_has_its_page_with_it() {
         page: Some((PAGE.to_owned(), 0)),
     };
     assert_eq!(shown(&mut ws), std::slice::from_ref(&only_shown));
-    // A frontend that stops showing pages has the text, as before there
-    // were any; and one that shows them again has the page again.
+    // A frontend that stops showing pages has the text, and the page
+    // named under it as it was linked, since nothing else would say it is
+    // there; and one that shows them again has the page again.
     ws.set_embedding(false);
     let plain = Output {
+        text: "a table\n[output](../assets/run-1.html)".to_owned(),
         page: None,
         ..only_shown.clone()
     };
@@ -263,7 +265,8 @@ fn with_the_setting_off_or_a_frontend_that_shows_no_pages_nothing_changes() {
         assert_eq!(said(&ws), "Opened in the browser");
         assert_eq!(browser.len(), 1);
         assert!(browser[0].ends_with(Path::new(PAGE)), "{browser:?}");
-        // Only shown, it is its text under the block, and no more.
+        // Only shown, it is its text under the block, and the page named
+        // as it was linked.
         ws.feed("<Space>rk");
         let only_shown = shown(&mut ws);
         ws.shutdown();
@@ -272,7 +275,7 @@ fn with_the_setting_off_or_a_frontend_that_shows_no_pages_nothing_changes() {
     };
     let text_only = [Output {
         after: 4,
-        text: "a table".to_owned(),
+        text: "a table\n[output](../assets/run-1.html)".to_owned(),
         pictures: Vec::new(),
         page: None,
     }];

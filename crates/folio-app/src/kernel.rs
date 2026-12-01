@@ -1151,10 +1151,19 @@ fn traceback(content: &Value) -> String {
     format!("{}: {}", word("ename"), word("evalue"))
 }
 
+/// Whether the text a kernel sends beside something richer says only what
+/// kind of thing that is, as `<IPython.core.display.HTML object>` does: the
+/// one line a value is written as when nothing has said how to write it.
+fn only_names(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains('\n') && text.starts_with('<') && text.ends_with('>')
+}
+
 /// What a block has shown so far, as its kernel says it. What it printed
 /// goes on to be shown as it comes; a picture is saved where a run's
 /// pictures are looked for; and what can only be shown as HTML is kept for
-/// a page, with the text the kernel sends with it shown in its place.
+/// a page, with the text the kernel sends with it (a table's rows, say)
+/// shown in the note as well, unless it only names what the page is.
 struct Showing<'a> {
     printed: &'a Printed,
     out: &'a Path,
@@ -1219,10 +1228,14 @@ impl Showing<'_> {
                 return;
             }
         }
-        self.pages.extend(text_of(&data["text/html"]));
-        if let Some(text) = text_of(&data["text/plain"]) {
+        let page = text_of(&data["text/html"]);
+        // (Beside a page, text that only names the kind of thing shown
+        // says nothing the page does not: a table's text is kept.)
+        let text = text_of(&data["text/plain"]);
+        if let Some(text) = text.filter(|text| page.is_none() || !only_names(text)) {
             self.block(&text);
         }
+        self.pages.extend(page);
     }
 
     /// The code has said to clear what it has shown, to show something in
@@ -1560,6 +1573,14 @@ mod tests {
         showing.display(&json!({ "text/html": "<table></table>", "text/plain": "a table" }));
         showing.display(&json!({ "text/html": "<b>bold</b>" }));
         assert_eq!(printed.text(), "no end\n42\nafter\na table");
+        // Text that only names what the page is, is not: the page is it.
+        let named = "<IPython.core.display.HTML object>";
+        showing.display(&json!({ "text/html": "<i>named</i>", "text/plain": named }));
+        assert_eq!(printed.text(), "no end\n42\nafter\na table");
+        assert_eq!(showing.pages.len(), 3);
+        // By itself it is all there is to show.
+        showing.display(&json!({ "text/plain": "<a thing at 0x1>" }));
+        assert!(printed.text().ends_with("a table\n<a thing at 0x1>"));
         // What went wrong is the traceback, or what there is to say.
         let wrong = json!({ "ename": "ZeroDivisionError", "evalue": "division by zero",
             "traceback": ["\u{1b}[31mTraceback\u{1b}[0m", "ZeroDivisionError: division by zero"] });
@@ -1567,7 +1588,7 @@ mod tests {
         assert!(
             printed
                 .text()
-                .ends_with("a table\nTraceback\nZeroDivisionError: division by zero")
+                .ends_with("0x1>\nTraceback\nZeroDivisionError: division by zero")
         );
         assert_eq!(
             traceback(&json!({ "ename": "E", "evalue": "why" })),

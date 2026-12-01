@@ -460,9 +460,11 @@ in a notebook:
   is saved in the vault and linked under the output, like any other.
 - What goes wrong is shown as its traceback.
 - What can only be shown as HTML, a table or a plot that can be turned, is
-  saved as a page beside the pictures and linked under the output, with
-  the text the kernel sends with it; and the page is shown in the note,
-  under that.
+  saved as a page beside the pictures and linked under the output, and
+  the page is shown in the note, under that. The text a kernel sends with
+  it is written too where it says something, as a table's rows do, and
+  left out where it only names what was shown
+  (`<IPython.core.display.HTML object>`).
 
 **A page of output is in the note, and alive.** It is shown by the system's
 own web view, in a room under its block as wide as a block of code and as
@@ -1163,9 +1165,8 @@ A terminal frontend would replace only `folio-gui`.
 - A page of output is the HTML a kernel showed, and nothing else: what in
   such a page needs a notebook around it (widgets that talk to the kernel,
   some plots) does not work in it, in the note or in the browser. What the
-  block printed stays above the page as text, with the line or two the
-  kernel sends to stand for the HTML. Mathematics a kernel sends as LaTeX
-  is shown as its text.
+  block printed stays above the page as text. Mathematics a kernel sends
+  as LaTeX is shown as its text.
 - A page in the note is a window of the system's over folio's own drawing.
   So it is out of sight, with its room left empty, while a menu, a list,
   the settings or suggestions are over it; its corners are square; it is

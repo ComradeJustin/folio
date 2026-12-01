@@ -573,14 +573,11 @@ fn html_a_kernel_shows_is_saved_as_a_page_to_open() {
         true
     }));
 
-    // The text the kernel sends with the HTML is what is shown; the HTML
-    // is a page in the vault, linked under the output.
+    // What it printed is what is written; the HTML is a page in the
+    // vault, linked under the output; and the line the kernel sends to
+    // stand for the HTML, which only names it, is not there.
     let text = run(&mut ws, "4G<Space>rr");
-    let printed = output_under(&text, 2);
-    assert!(
-        printed.starts_with("a table:\n<IPython.core.display.HTML object>"),
-        "{printed}"
-    );
+    assert_eq!(output_under(&text, 2), "a table:", "{text}");
     let link = text.lines().find(|line| line.starts_with("[output]("));
     let link = link.unwrap_or_else(|| panic!("no page linked in:\n{text}"));
     assert!(
@@ -627,6 +624,18 @@ fn html_a_kernel_shows_is_saved_as_a_page_to_open() {
     ws.feed("3G<Space>rk");
     let text = run(&mut ws, "<Space>rr");
     assert!(!text.contains("[output]("), "{text}");
+    // (Where pages are not shown in the note, it is named under what the
+    // block printed as it would have been linked: nothing else says it is
+    // there.)
+    let [output] = shown(&mut ws).try_into().expect("one output");
+    assert!(
+        output
+            .text
+            .starts_with("a table:\n[output](../.folio/run/run-")
+            && output.text.ends_with(".html)"),
+        "{}",
+        output.text
+    );
     ws.feed("<Space>ro");
     let shown_page = opened.lock().unwrap()[1].clone();
     let inside = shown_page.strip_prefix(dir.path().canonicalize().unwrap());
@@ -676,12 +685,12 @@ fn a_page_a_kernel_made_is_given_to_a_frontend_that_shows_pages() {
     assert_eq!(again, page);
     assert!(second > first, "{second} after {first}");
 
-    // Only shown: what it printed is under the block, and its page with
-    // that, out of the way of the notes.
+    // Only shown: its page is under the block, out of the way of the
+    // notes, and nothing is said in words of a page that is there to see.
     ws.feed("<Space>rk");
     run(&mut ws, "<Space>rr");
     let outputs = shown(&mut ws);
-    assert_eq!(outputs[0].text, "<IPython.core.display.HTML object>");
+    assert_eq!(outputs[0].text, "");
     let (after, page, third) = page_of(&mut ws);
     assert_eq!(after, 3, "under the block");
     assert!(
