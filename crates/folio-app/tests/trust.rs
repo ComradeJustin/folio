@@ -92,6 +92,18 @@ fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> 
     }
 }
 
+/// Wait for a command of the vault's that was set going to have left its
+/// mark, and to have finished: its program has then let go of the file.
+fn has_run(ws: &mut Workspace, mark: &Path) {
+    let running = |ws: &Workspace| {
+        let said = ws.tab().editor.message();
+        said.is_some_and(|said| said.starts_with("Running"))
+    };
+    wait(ws, "the command has run", |ws| {
+        mark.exists() && !running(ws)
+    });
+}
+
 /// Give anything that was set going the time to have left its mark.
 fn quiet(ws: &mut Workspace) {
     let until = Instant::now() + Duration::from_millis(400);
@@ -290,7 +302,7 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
     assert!(on_menu(&mut ws).iter().any(|label| label == "Mark"));
     assert!(in_commands(&mut ws).iter().any(|label| label == "Mark"));
     ws.feed("<Space>M");
-    wait(&mut ws, "the command has run", |_| ran.exists());
+    has_run(&mut ws, &ran);
     ws.shutdown();
 
     // The answer is kept with what is the user's own, for this vault; and
@@ -312,7 +324,7 @@ fn a_vaults_commands_are_not_run_until_they_are_allowed() {
     assert!(asked(&ws).is_none());
     assert_eq!(ws.standing(), Standing::Allowed);
     ws.feed("<Space>M");
-    wait(&mut ws, "the command has run", |_| ran.exists());
+    has_run(&mut ws, &ran);
     ws.shutdown();
 
     // The vault comes to ask for something else (whoever it is shared with
@@ -388,7 +400,7 @@ fn a_plugin_is_not_run_until_it_is_allowed_and_one_that_arrives_is_asked_about()
     // Allowed, it runs.
     ws.feed(ALLOW);
     ws.feed("<Space>M");
-    wait(&mut ws, "the plugin's command has run", |_| first.exists());
+    has_run(&mut ws, &first);
 
     // Another plugin is put in the vault while it is open. The menu is
     // asked for, and what the vault now asks is listed in its place.
@@ -417,11 +429,9 @@ fn a_plugin_is_not_run_until_it_is_allowed_and_one_that_arrives_is_asked_about()
     assert!(!first.exists() && !second.exists());
     ws.feed(ALLOW);
     ws.feed("<Space>N");
-    wait(&mut ws, "the new plugin's command has run", |_| {
-        second.exists()
-    });
+    has_run(&mut ws, &second);
     ws.feed("<Space>M");
-    wait(&mut ws, "and the first one's", |_| first.exists());
+    has_run(&mut ws, &first);
     ws.shutdown();
 }
 
