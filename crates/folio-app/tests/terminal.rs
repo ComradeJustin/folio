@@ -38,7 +38,10 @@ if len(sys.argv) > 1:
 print("ready", flush=True)
 while True:
     try:
-        word = input().strip()
+        # (Without what was typed that is no letter: where a terminal hands
+        # a line over as it was typed, Esc is in it, and said back it would
+        # be taken by the screen for the start of something to do.)
+        word = "".join(ch for ch in input() if ch.isprintable()).strip()
     except EOFError:
         break
     if word == "quit":

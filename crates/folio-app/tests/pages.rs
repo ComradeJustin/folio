@@ -1502,7 +1502,10 @@ A Quick note.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         ws.pump();
-        if matches!(ws.overlay(), Overlay::Picker(picker) if picker.items.len() == 2) {
+        // (Found for all of what was typed: what was found for the first
+        // letters of it stays listed until that is.)
+        let found = |picker: &folio_app::Picker| picker.items.len() == 2 && !picker.loading;
+        if matches!(ws.overlay(), Overlay::Picker(picker) if found(picker)) {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "nothing was found");
