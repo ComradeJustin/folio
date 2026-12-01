@@ -86,7 +86,7 @@ impl Kept {
         let width: f64 = parts.next()?.parse().ok()?;
         let height: f64 = parts.next()?.parse().ok()?;
         let maximized = parts.next() == Some("maximized");
-        let fits = (320.0..=16384.0).contains(&width) && (240.0..=16384.0).contains(&height);
+        let fits = (1.0..=16384.0).contains(&width) && (1.0..=16384.0).contains(&height);
         fits.then_some(Kept {
             width,
             height,
