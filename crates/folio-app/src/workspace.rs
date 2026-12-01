@@ -940,7 +940,7 @@ impl Workspace {
                     root.join(&page).is_file().then_some((page, run))
                 };
                 for (output, shown) in tab.outputs.iter_mut().zip(&tab.shown) {
-                    output.page = shown.page.clone().and_then(&made);
+                    output.page = shown.page.clone().and_then(made);
                 }
                 let text = tab.editor.text();
                 if text.contains(&format!("[{}](", run::OUTPUT)) {
@@ -951,7 +951,7 @@ impl Workspace {
                         };
                         let page = run::written_page(&lines, &block)
                             .and_then(|written| attach::resolve(&tab.path, &written))
-                            .and_then(&made);
+                            .and_then(made);
                         if page.is_some() {
                             tab.outputs.push(Output {
                                 after: last,
@@ -1016,7 +1016,7 @@ impl Workspace {
 
     /// Give the keys to what the block the cursor is in showed as HTML,
     /// where that is shown in the note as a page.
-    fn into_output(&mut self) {
+    fn enter_output(&mut self) {
         self.refresh_derived(self.active);
         let tab = &self.tabs[self.active];
         let text = tab.editor.text();
@@ -3790,7 +3790,7 @@ impl Workspace {
             }
             Command::RestartKernel => self.restart_kernel(),
             Command::OpenOutput => self.open_output(),
-            Command::IntoOutput => self.into_output(),
+            Command::IntoOutput => self.enter_output(),
             Command::ToggleBlockOutput => self.toggle_block_output(),
             Command::ClearOutput => self.clear_output(false),
             Command::ClearAllOutput => self.clear_output(true),

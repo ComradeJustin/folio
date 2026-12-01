@@ -8610,8 +8610,8 @@ mod tests {
         }
         ui.layout(&mut fonts, &mut split);
         let tall = |pane: usize| {
-            let places = ui.pages().places.iter();
-            let place = places.filter(|place| place.pane == pane).next().unwrap();
+            let mut places = ui.pages().places.iter();
+            let place = places.find(|place| place.pane == pane).unwrap();
             place.room[3] - place.room[1]
         };
         assert_eq!((tall(0), tall(1)), (4.0 * ui.line_px(), 200.0));

@@ -44,7 +44,9 @@ run on Linux or macOS yet (see [Status](#status)).
   machine has one for the language, so that later blocks see what earlier
   ones defined; otherwise by Python or the language's usual command. What a
   block prints appears under it as it is printed, with the pictures it
-  makes. Code is checked for mistakes as it is typed.
+  makes; and what it shows as HTML (a table to sort, a plot to turn) is
+  there under it too, alive, in a web view. Code is checked for mistakes
+  as it is typed.
 - **Help with the writing itself:** spell check, slips put right as you type
   if you ask for that, suggestions for links, labels, LaTeX commands and
   names in code, and pictures pasted or dropped into a note.
@@ -113,6 +115,19 @@ says what does not work the way you might expect.
 You need a recent stable [Rust](https://rustup.rs) (the 2024 edition). To run
 Python blocks you need Python on your PATH; to talk to an agent you need the
 agent's own program (Claude Code, say).
+
+What code shows as HTML is shown in the note by the system's own web view,
+so the window is built against that:
+
+- **Windows:** nothing to install. It is WebView2, which comes with
+  Windows 11 (on Windows 10, with Edge, or as Microsoft's "Evergreen
+  WebView2 Runtime").
+- **macOS:** nothing to install. It is the WebKit that comes with the
+  system.
+- **Linux:** WebKitGTK 4.1 and GTK 3, with the files to build against
+  them: `libwebkit2gtk-4.1-dev` on Debian and Ubuntu, `gtk3-devel
+  webkit2gtk4.1-devel` on Fedora, `webkit2gtk-4.1` on Arch. The page is in
+  the note under X11; see [Known limits](#known-limits) for Wayland.
 
 On Windows, from a clone of this repository:
 
@@ -244,7 +259,8 @@ the menu rather than said beside everything it could be pressed on.
 | Keep output, or not | `Space r k`: whether what this block prints is written into the note or only shown |
 | Clear output | `Space r c` takes away what the block the cursor is in printed, and `Space r x` what every block of the note printed. The code stays, and `u` puts back what was written in the note |
 | Start code afresh | `Space r t` ends what the note's code runs in (its Jupyter kernel, or the session kept for it): what its blocks had defined is forgotten, and the next block that is run starts again |
-| Output in the browser | `Space r o` opens what the block the cursor is in showed that can only be shown as HTML (a table, a plot that can be turned), in the system's browser |
+| Into the output | `Space r i` gives the keys to the page under the block the cursor is in: what it showed as HTML (a table, a plot that can be turned). Ctrl-\ then Ctrl-N gives them back to the note, and so does a click on the note. A click in the page, and the wheel over it, are the page's at any time |
+| Output in the browser | `Space r o` opens that page in the system's browser |
 | Problems in code | `Space r p` lists them; `]d` `[d` go to the next and the one before |
 | Line numbers | `Space t n` goes round: on, relative to the cursor, off |
 | Spell check | `Space t s` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
@@ -445,9 +461,44 @@ in a notebook:
   is saved in the vault and linked under the output, like any other.
 - What goes wrong is shown as its traceback.
 - What can only be shown as HTML, a table or a plot that can be turned, is
-  shown as the text the kernel sends with it. The HTML is saved as a page
-  beside the pictures and linked under the output, and `Space r o` opens it
-  in the browser.
+  saved as a page beside the pictures and linked under the output, with
+  the text the kernel sends with it; and the page is shown in the note,
+  under that.
+
+**A page of output is in the note, and alive.** It is shown by the system's
+own web view, in a room under its block as wide as a block of code and as
+tall as the page is, up to six tenths of the pane; a page taller than that
+scrolls in its room. It moves with the note. A click in it is the page's,
+whoever has the keys: a column is sorted, a plot is turned, a button is
+pressed. The wheel over it scrolls the page if the page has further to go,
+and the note if not.
+
+The keys are the note's until the page is asked: `Space r i`, with the
+cursor in the block or in its output, gives them to the page, and the
+status line says `OUTPUT` while it has them. Ctrl-\ and then Ctrl-N gives
+them back, as it does from the terminal (a page may want Esc for itself),
+and so does a click on the note. A link followed in a page opens in the
+system's browser, and `Space r o` opens the whole page there.
+
+The page is there again when the note is next opened, from the link that
+was kept under the output; running the block again loads it afresh, and
+clearing the output takes it away. A note in both panes has it in both.
+While a menu or a list is up the page is out of sight, and its room is
+left empty: a web view is a window of its own, which nothing of folio's
+can be drawn over.
+
+A page is what your own code made, and is treated as a page from anywhere
+all the same. It is served to the web view by folio, under an address of
+its own that has that one file and nothing else behind it, so it is not a
+`file:` page with the run of the disk. It can tell the window three things
+and no more: how tall it is, that the keys are to go back, and that the
+wheel was turned over it. It may run scripts and use the network, as plots
+do to fetch what draws them; it downloads nothing, opens no windows, is
+not given the camera or the microphone, and has no developer tools.
+
+"Output in the note" in the settings switches all of this off: a page is
+then a link in the note and a page in the browser, as it is anyway on a
+machine where no web view can be made (the status line says so once).
 
 Each open note has a kernel to itself, started by the first block that is
 run in it and ended when its tab is closed, the vault is left or the window
@@ -521,7 +572,7 @@ vault's: the theme, the typeface and its size, line numbers, the rendered
 view, the Typst preview, the side panel, spell check and correction,
 suggestions, the checking of code, and whether the view glides. So is
 whether Jupyter kernels are used, which is about the machine and what is
-installed on it. So is
+installed on it, and whether pages of output are shown in the note. So is
 whether code runs by itself when its note is opened, which a vault is never
 let say for you: a vault that came from someone else does not get its code
 run by being opened. Those are
@@ -890,7 +941,8 @@ whole screen; the side panel and the Typst preview; spell check, spelling
 corrected while typing, and suggestions; whether Typst packages are
 fetched; the preset new notes start from;
 the checking of code, whether what code prints is kept in the note,
-whether code runs when a note opens, and whether Jupyter kernels are used;
+whether code runs when a note opens, whether Jupyter kernels are used, and
+whether what code shows as HTML is shown in the note;
 the agent; and the vault, since these are the vault's settings.
 
 **The window has a frame of its own** (on Windows). The bar across its top
@@ -1109,10 +1161,33 @@ A terminal frontend would replace only `folio-gui`.
 - Where there is no Jupyter kernel for them, Python, JavaScript (Node) and
   the shell (bash) keep what one block defines for the next, and every
   other language starts afresh with each block.
-- Output in the window is text and still pictures: nothing interactive.
-  What a kernel shows as HTML is a page to open in the browser, and what in
-  such a page needs a notebook around it (widgets, some plots) does not
-  work there. Mathematics a kernel sends as LaTeX is shown as its text.
+- A page of output is the HTML a kernel showed, and nothing else: what in
+  such a page needs a notebook around it (widgets that talk to the kernel,
+  some plots) does not work in it, in the note or in the browser. What the
+  block printed stays above the page as text, with the line or two the
+  kernel sends to stand for the HTML. Mathematics a kernel sends as LaTeX
+  is shown as its text.
+- A page in the note is a window of the system's over folio's own drawing.
+  So it is out of sight, with its room left empty, while a menu, a list,
+  the settings or suggestions are over it; its corners are square; it is
+  not in a picture drawn with `--screenshot`; and its text is not found by
+  `/`, nor selected or copied with the note's keys. At most six pages are
+  kept alive at once: one scrolled a long way off, in a note with many, is
+  loaded again when it is come back to, as it first was.
+- The keys are a page's only when it is asked (`Space r i`). A click in a
+  page works, but a field in it that is clicked is not typed in until the
+  page has the keys; and while it has them no key of folio's does anything
+  but Ctrl-\ Ctrl-N.
+- A page may use the network, and loads what it asks for: a plot that
+  fetches its library from the web shows nothing without a connection.
+- On Linux a page is in the note under X11 only. A window under Wayland
+  has nowhere to put a web view that is not its own toolkit's, so there
+  output is as it is with the setting off: text in the note, and the page
+  in the browser. Started with `WAYLAND_DISPLAY=` empty, the window runs
+  under XWayland and has its pages. The pages in the note have been run on
+  Windows only: for Linux the code is checked against GTK's and WebKit's
+  types and not yet run, and on macOS it is the same code as on Windows,
+  not yet built.
 - A kernel is told to leave off in the way it says it is to be. A kernel
   for Python on Windows does not hear that while it is waiting in the
   system (one long `time.sleep`, something read from the network): such a

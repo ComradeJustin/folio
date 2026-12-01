@@ -668,14 +668,23 @@ struct View<S> {
     /// What its page was last told of how it stands: nothing, for a page
     /// that has been loaded since.
     told: Option<(bool, bool, f32)>,
-    /// Whether it fits its room, and how much of its top is out of view.
+    /// How tall its room is, whether it fits it, and how much of its top
+    /// is out of view: in the page's own pixels.
+    room: f32,
     fits: bool,
     cut: f32,
     /// Whether it is to be asked how tall it is: what it says is taken
     /// only while all of it is in view, so it is asked again when it is.
     ask: bool,
     tall: Option<f32>,
+    /// How many times running it has been found somewhere that is not its
+    /// page, and put back.
+    strayed: u8,
 }
+
+/// How many times running a view is put back on its page: one that will
+/// not stay there is left where it is, and not loaded for ever.
+const MOST_STRAYS: u8 = 3;
 
 /// The views there are, each of a page of output.
 pub struct Views<H: Host> {
@@ -732,8 +741,8 @@ impl<H: Host> Views<H> {
         self.views.is_empty()
     }
 
-    /// Let every view go: another vault is being shown, or the window is
-    /// closing.
+    /// Let every view go: another vault is being shown, or pages are to
+    /// look another way than these were made to.
     pub fn clear(&mut self) {
         if let Some(view) = self.keys.take().and_then(|id| self.view(id)) {
             view.surface.unfocus();
@@ -802,10 +811,12 @@ impl<H: Host> Views<H> {
                     view.ask |= at.whole && !view.at.is_some_and(|was| was.whole);
                     view.at = Some(at);
                     (view.held.pane, view.held.used, view.keys) = (place.pane, used, place.keys);
-                    (view.fits, view.cut) = (!place.scrolls, at.cut / frame.scale.max(0.1));
+                    let scale = frame.scale.max(0.1);
+                    view.room = (place.room[3] - place.room[1]) / scale;
+                    (view.fits, view.cut) = (!place.scrolls, at.cut / scale);
                 }
                 Step::Make { place, at } => {
-                    let place = &frame.places[place];
+                    let (place, scale) = (&frame.places[place], frame.scale.max(0.1));
                     let id = self.next;
                     let making = Making {
                         id,
@@ -831,10 +842,12 @@ impl<H: Host> Views<H> {
                                 at: Some(at),
                                 keys: place.keys,
                                 told: None,
+                                room: (place.room[3] - place.room[1]) / scale,
                                 fits: !place.scrolls,
-                                cut: at.cut / frame.scale.max(0.1),
+                                cut: at.cut / scale,
                                 ask: false,
                                 tall: None,
+                                strayed: 0,
                             });
                         }
                         // No view can be made here: there are none, from
@@ -912,12 +925,13 @@ impl<H: Host> Views<H> {
                 continue;
             };
             match event {
-                // (Taken only while all of the page is in view: one that
-                // is as tall as its view is, would otherwise grow shorter
-                // with every part of it that went out of sight.)
+                // (With part of the page out of view, it is listened to
+                // only if it is taller than its room: one that is as tall
+                // as its view is, would otherwise grow shorter with every
+                // part of it that went out of sight.)
                 Event::Said(Message::Height(tall)) => {
                     let whole = view.at.is_some_and(|at| at.whole);
-                    if whole && view.tall != Some(tall) {
+                    if (whole || tall > view.room + 0.5) && view.tall != Some(tall) {
                         view.tall = Some(tall);
                         effects.push(Effect::Height {
                             page: view.held.page.clone(),
@@ -949,7 +963,10 @@ impl<H: Host> Views<H> {
                 // somewhere that is not its page is put back on it.
                 Event::Loaded(url) => {
                     view.told = None;
-                    if !own(&url) {
+                    if own(&url) {
+                        view.strayed = 0;
+                    } else if view.strayed < MOST_STRAYS {
+                        view.strayed += 1;
                         view.surface.load(view.held.run);
                     }
                 }
@@ -1973,10 +1990,13 @@ mod tests {
         assert_eq!(tried.happen(1, said.clone()).0, [tall(206.0)]);
         assert!(tried.happen(1, said).0.is_empty());
         // With part of it out of view it is not listened to: a page that
-        // is as tall as its view would grow shorter and shorter.
+        // is as tall as its view would grow shorter and shorter. (Unless
+        // it is taller than its room, which is no such page.)
         tried.arrange(&room(-60.0), None);
         let said = Event::Said(Message::Height(80.0));
         assert!(tried.happen(1, said).0.is_empty());
+        let said = Event::Said(Message::Height(300.0));
+        assert_eq!(tried.happen(1, said).0, [tall(300.0)]);
         // And it is asked again when all of it is back.
         assert_eq!(
             tried.arrange(&room(200.0), None),
@@ -2017,10 +2037,10 @@ mod tests {
         tried.arrange(&frame(vec![place("a.html", 0, 200.0, 180.0)]), None);
         // (No browser is brought up by a test: what would have been shown
         // in one is noted.)
-        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+        let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
         let noted = opened.clone();
         tried.views.set_opener(Arc::new(move |url: &Path| {
-            noted.borrow_mut().push(url.to_path_buf());
+            noted.lock().unwrap().push(url.to_path_buf());
             true
         }));
         let start = Instant::now();
@@ -2046,7 +2066,7 @@ mod tests {
             follow("https://example.com/3", 11_500),
             [Effect::Opened(true)]
         );
-        let urls: Vec<String> = (opened.borrow().iter())
+        let urls: Vec<String> = (opened.lock().unwrap().iter())
             .map(|url| url.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
@@ -2061,8 +2081,13 @@ mod tests {
         // put back on its page; on its page, it is left there.
         tried.log.take();
         let strayed = Event::Loaded("https://example.com/".to_owned());
-        assert_eq!(tried.happen(1, strayed).1, ["1 loads run 1"]);
+        assert_eq!(tried.happen(1, strayed.clone()).1, ["1 loads run 1"]);
         assert!(tried.happen(1, Event::Loaded(address(1))).1.is_empty());
+        // (One that will not stay on its page is not loaded for ever.)
+        for _ in 0..3 {
+            assert_eq!(tried.happen(1, strayed.clone()).1, ["1 loads run 1"]);
+        }
+        assert!(tried.happen(1, strayed).1.is_empty());
     }
 
     #[test]

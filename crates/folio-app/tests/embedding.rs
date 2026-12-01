@@ -126,7 +126,7 @@ fn what_is_only_shown_has_its_page_with_it() {
         pictures: Vec::new(),
         page: Some((PAGE.to_owned(), 0)),
     };
-    assert_eq!(shown(&mut ws), [only_shown.clone()]);
+    assert_eq!(shown(&mut ws), std::slice::from_ref(&only_shown));
     // A frontend that stops showing pages has the text, as before there
     // were any; and one that shows them again has the page again.
     ws.set_embedding(false);
