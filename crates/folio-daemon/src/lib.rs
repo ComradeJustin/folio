@@ -10,10 +10,15 @@
 //! - the **watcher** (`watcher.rs`): turns filesystem notifications into
 //!   "look at these paths again" commands.
 //!
+//! A vault that is synced with other machines has a fourth, which feeds the
+//! same queue: a link to the vault's relay, and on the actor's thread what
+//! decides what goes over it (`sync.rs`).
+//!
 //! [`Vault`]: folio_core::Vault
 
 mod actor;
 mod server;
+mod sync;
 mod watcher;
 
 use std::{
@@ -28,7 +33,10 @@ use folio_core::Vault;
 use folio_ipc::transport::Endpoint;
 use tokio::sync::{broadcast, oneshot};
 
-use crate::actor::Command;
+pub use folio_sync::link::LinkOptions;
+
+pub use crate::sync::kept_status;
+use crate::{actor::Command, sync::Syncing};
 
 /// Timing knobs. The defaults suit interactive use; tests shorten them.
 #[derive(Debug, Clone)]
@@ -40,6 +48,8 @@ pub struct Options {
     pub fs_quiet: Duration,
     /// Upper bound on that wait when changes keep arriving.
     pub fs_max_delay: Duration,
+    /// How the link to the vault's relay waits, if the vault is synced.
+    pub link: LinkOptions,
 }
 
 impl Default for Options {
@@ -48,6 +58,7 @@ impl Default for Options {
             flush_delay: Duration::from_millis(250),
             fs_quiet: Duration::from_millis(100),
             fs_max_delay: Duration::from_secs(1),
+            link: LinkOptions::default(),
         }
     }
 }
@@ -89,10 +100,15 @@ impl Daemon {
             .publish(&root)
             .context("could not record the daemon's endpoint")?;
 
+        // A vault that has settings to sync by is kept in step with its
+        // relay from here on.
+        let runtime = tokio::runtime::Handle::current();
+        let sync = Syncing::start(&root, &options.link, commands.clone(), &runtime);
+
         let (events, _) = broadcast::channel(1024);
         let actor = thread::Builder::new().name("folio-vault".into()).spawn({
             let events = events.clone();
-            move || actor::run(vault, inbox, events, options)
+            move || actor::run(vault, inbox, events, options, sync, runtime)
         })?;
         let accept = tokio::spawn(server::accept_loop(listener, commands.clone(), events));
 
@@ -124,4 +140,11 @@ impl Daemon {
         let _ = tokio::task::spawn_blocking(move || self.actor.join()).await;
         Endpoint::unpublish(&self.root);
     }
+}
+
+/// The code that takes a vault to another device, if the vault is synced:
+/// its key and where its relay is. Whoever has it has the vault.
+pub fn pairing_code(root: &Path) -> Option<String> {
+    let config = folio_sync::Config::load(root).ok().flatten()?;
+    Some(config.code())
 }

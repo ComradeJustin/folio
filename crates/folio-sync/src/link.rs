@@ -69,6 +69,10 @@ pub enum Outbound {
     Since { conn: u64, after: u64 },
     /// The last batch of the log has been dealt with: hand on the next.
     Next { conn: u64 },
+    /// Drop this connection and make another, after the wait there is for
+    /// one that failed: something the log said could not be taken in, and
+    /// is to be asked for again.
+    Again { conn: u64 },
     /// Seal this and add it to the log. `tag` comes back when it is there.
     Append { conn: u64, tag: u64, body: Body },
     /// Say what the file at a path of the vault is now. Needs no relay.
@@ -394,6 +398,9 @@ async fn session(
                 match ask {
                     Outbound::Look { path, known } => look(device, deliver, path, known),
                     Outbound::Next { conn: of } if of == conn => ready = true,
+                    Outbound::Again { conn: of } if of == conn => {
+                        return lost(false, "starting again from where the log was taken in".to_owned());
+                    }
                     Outbound::Since { conn: of, after } if of == conn => {
                         say!(ToRelay::Since { after });
                     }

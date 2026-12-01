@@ -14,6 +14,7 @@ fn options() -> Options {
         flush_delay: Duration::from_secs(30),
         fs_quiet: Duration::from_millis(30),
         fs_max_delay: Duration::from_millis(200),
+        ..Options::default()
     }
 }
 

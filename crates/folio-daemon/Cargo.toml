@@ -8,9 +8,13 @@ license.workspace = true
 [dependencies]
 folio-core.workspace = true
 folio-ipc.workspace = true
+folio-sync.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 notify.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

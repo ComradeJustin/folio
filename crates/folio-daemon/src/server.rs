@@ -66,6 +66,15 @@ async fn serve(
                         open.remove(&doc);
                         Ok(Response::Done)
                     }
+                    (Request::SyncReload, _) => {
+                        let (reply, response) = oneshot::channel();
+                        let command = Command::SyncReload { commands: commands.clone(), reply };
+                        if commands.send(command).is_err() {
+                            break;
+                        }
+                        let Ok(result) = response.await else { break };
+                        result
+                    }
                     (request, Some(actor)) => {
                         let (reply, response) = oneshot::channel();
                         let command = Command::Request { conn, actor: actor.clone(), request, reply };

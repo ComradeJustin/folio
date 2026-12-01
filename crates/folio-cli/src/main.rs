@@ -13,6 +13,7 @@
 //! Protocol.
 
 mod mcp;
+mod sync;
 
 use std::{
     io::{IsTerminal, Read},
@@ -132,6 +133,14 @@ enum Cmd {
     /// List every label with how many notes carry it, or the notes that
     /// carry one label.
     Labels { label: Option<String> },
+    /// Run a relay: what the machines of a vault reach each other through.
+    /// It keeps what they send it and can read none of it.
+    Relay(sync::RelayArgs),
+    /// Keep this vault in step with its other machines, through a relay.
+    Sync {
+        #[command(subcommand)]
+        command: sync::SyncCmd,
+    },
 }
 
 /// Wait for standard input to close, which it does when whoever holds the
@@ -191,9 +200,19 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // The relay is no vault's, and joining may make the vault it is for.
+    let command = match command {
+        Cmd::Relay(relay) => return sync::relay(relay, cli.verbose).await,
+        Cmd::Sync { command } => {
+            return sync::run(command, cli.vault.as_deref(), cli.actor.as_deref()).await;
+        }
+        command => command,
+    };
+
     let root = vault_root(cli.vault.as_deref())?;
     match command {
         Cmd::Init { .. } | Cmd::Guard { .. } | Cmd::Open { .. } => unreachable!("handled above"),
+        Cmd::Relay(_) | Cmd::Sync { .. } => unreachable!("handled above"),
         Cmd::Daemon => run_daemon(&root, cli.verbose).await,
         Cmd::Mcp => mcp::serve(root, cli.actor).await,
         command => {
@@ -270,6 +289,7 @@ async fn run_client(client: &Client, command: Cmd) -> anyhow::Result<()> {
         Cmd::Init { .. } | Cmd::Daemon | Cmd::Mcp | Cmd::Guard { .. } | Cmd::Open { .. } => {
             unreachable!("handled by main")
         }
+        Cmd::Relay(_) | Cmd::Sync { .. } => unreachable!("handled by main"),
         Cmd::Ls => {
             for note in client.list().await? {
                 println!("{}", note.path);
