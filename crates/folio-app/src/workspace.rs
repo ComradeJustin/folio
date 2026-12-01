@@ -257,6 +257,12 @@ pub struct Output {
     /// The pictures the block made, each as a link to it from the note
     /// would be written.
     pub pictures: Vec<String>,
+    /// The page of what the block showed that can only be shown as HTML,
+    /// for a frontend that shows such a page in the note itself: its path
+    /// in the vault, and which run made it (a page made again is to be
+    /// shown afresh, though it be the same page). Nothing where pages are
+    /// not shown so: the text above is then all there is of it.
+    pub page: Option<(String, u64)>,
 }
 
 /// A slip in spelling that was put right as it was typed, for as long as it
@@ -399,6 +405,9 @@ pub struct View<'a> {
     /// a number that changes when any of it does.
     pub outputs: &'a [Output],
     pub outputs_version: u64,
+    /// Whether the keys are a page of output's, shown in the note, rather
+    /// than the note's.
+    pub in_output: bool,
     /// The typeface to show the note in (nothing for the one that comes
     /// with the program), and the size of its text.
     pub font: &'a str,
@@ -553,6 +562,14 @@ pub struct Workspace {
     /// What shows a page of output: the system's browser, unless something
     /// else has been put in its place.
     opener: Opener,
+    /// Whether the frontend shows a page of output in the note itself, as
+    /// it has said; which run made each page, by the page's path in the
+    /// vault; and the page that has the keys, if one has, with the note it
+    /// is in and whether Ctrl-\ was the last key it was given.
+    embeds: bool,
+    page_runs: std::collections::HashMap<String, u64>,
+    in_output: Option<(DocId, String)>,
+    output_held: bool,
 }
 
 /// A PDF to be made of a Typst note. It is asked for here and made by the
@@ -656,6 +673,10 @@ impl Workspace {
             exported: channel(),
             exporting: 0,
             opener: Arc::new(|page| run::open_page(page).is_ok()),
+            embeds: false,
+            page_runs: std::collections::HashMap::new(),
+            in_output: None,
+            output_held: false,
         };
         // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
@@ -758,6 +779,7 @@ impl Workspace {
             self.refresh_derived(index);
             self.ask_check(index);
         }
+        self.mend_output();
         self.speller();
         self.show_theme();
         self.asks = self.who_asks();
@@ -850,6 +872,7 @@ impl Workspace {
             problem,
             outputs: &tab.outputs,
             outputs_version: tab.shown_version,
+            in_output: self.in_output.is_some(),
             font: &self.settings.font,
             font_size: self.settings.font_size as f32,
             connected,
@@ -899,13 +922,127 @@ impl Workspace {
                             pictures: (shown.pictures.iter())
                                 .map(|picture| attach::relative(path, picture))
                                 .collect(),
+                            page: None,
                         });
                     }
                     block.is_some()
                 });
                 tab.outputs = outputs;
             }
+            // Where the frontend shows pages in the note, what is shown
+            // has its page with it; and a page that is linked under a
+            // block's output in the note is shown under that output, of
+            // which the rest is the note's own text.
+            if self.embeds && self.settings.embed_output {
+                let (root, runs) = (self.session.root(), &self.page_runs);
+                let made = |page: String| {
+                    let run = runs.get(&page).copied().unwrap_or(0);
+                    root.join(&page).is_file().then_some((page, run))
+                };
+                for (output, shown) in tab.outputs.iter_mut().zip(&tab.shown) {
+                    output.page = shown.page.clone().and_then(made);
+                }
+                let text = tab.editor.text();
+                if text.contains(&format!("[{}](", run::OUTPUT)) {
+                    let lines: Vec<&str> = text.lines().collect();
+                    for block in run::blocks(&lines) {
+                        let Some((_, last)) = block.output else {
+                            continue;
+                        };
+                        let page = run::written_page(&lines, &block)
+                            .and_then(|written| attach::resolve(&tab.path, &written))
+                            .and_then(made);
+                        if page.is_some() {
+                            tab.outputs.push(Output {
+                                after: last,
+                                text: String::new(),
+                                pictures: Vec::new(),
+                                page,
+                            });
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// The keys are a page's only while its block still has it to show, in
+    /// the note that has the keys: once it is cleared, or another note is
+    /// gone to, they are the note's again.
+    fn mend_output(&mut self) {
+        let Some((doc, page)) = &self.in_output else {
+            return;
+        };
+        let tab = &self.tabs[self.active];
+        let shows = |output: &Output| output.page.as_ref().is_some_and(|(of, _)| of == page);
+        if tab.note.id() != *doc || !tab.outputs.iter().any(shows) {
+            self.leave_output();
+        }
+    }
+
+    /// Say whether the frontend shows a page of output in the note itself
+    /// (a window with a web view in it does): [`Output::page`] is given
+    /// only where it does, and only there can a page have the keys. A
+    /// frontend that finds it cannot after all says so the same way.
+    pub fn set_embedding(&mut self, embeds: bool) {
+        if std::mem::replace(&mut self.embeds, embeds) != embeds {
+            self.pages_changed();
+        }
+    }
+
+    /// Whether pages are shown in the note has changed: what each note has
+    /// to show is worked out again, and no page that is gone has the keys.
+    fn pages_changed(&mut self) {
+        for tab in &mut self.tabs {
+            tab.outputs_at = None;
+            tab.shown_version += 1;
+        }
+        if !(self.embeds && self.settings.embed_output) {
+            self.leave_output();
+        }
+    }
+
+    /// The page of output that has the keys, if one has: its path in the
+    /// vault. The frontend gives the page the keys, and takes them back.
+    pub fn in_output(&self) -> Option<&str> {
+        self.in_output.as_ref().map(|(_, page)| page.as_str())
+    }
+
+    /// Give the keys back to the note from a page of output: as Ctrl-\ and
+    /// then Ctrl-N does, and a click on the note.
+    pub fn leave_output(&mut self) {
+        (self.in_output, self.output_held) = (None, false);
+    }
+
+    /// Give the keys to what the block the cursor is in showed as HTML,
+    /// where that is shown in the note as a page.
+    fn enter_output(&mut self) {
+        self.refresh_derived(self.active);
+        let tab = &self.tabs[self.active];
+        let text = tab.editor.text();
+        let lines: Vec<&str> = text.lines().collect();
+        let Some(block) = run::block_at(&lines, tab.editor.line_col().0) else {
+            return self.message("There is no code block here");
+        };
+        if !(self.embeds && self.settings.embed_output) {
+            return self.message("Output is not shown in the note here");
+        }
+        // Its page is under the block, or under what is written of its
+        // output in the note.
+        let under = [Some(block.close), block.output.map(|(_, last)| last)];
+        let outputs = tab.outputs.iter();
+        let page = outputs
+            .filter(|output| under.contains(&Some(output.after)))
+            .find_map(|output| output.page.as_ref());
+        let Some((page, _)) = page else {
+            return self.message("This block has no page");
+        };
+        let taken = (tab.note.id(), page.clone());
+        // The note is left as it is when an agent or a terminal is given
+        // the keys; and neither of those has them now.
+        self.leave_typing();
+        self.focus_agent(false);
+        (self.in_output, self.output_held) = (Some(taken), false);
     }
 
     /// Have a note that is being shown looked over for mistakes in its
@@ -996,6 +1133,18 @@ impl Workspace {
             && let Some(terminal) = self.terminal.as_mut()
         {
             terminal.key(press);
+            return Flow::Continue;
+        }
+        // So has a page of output that has them, which the frontend gives
+        // them to: one that comes here is not the note's. But Ctrl-\ and
+        // then Ctrl-N gives the keys back to the note, as from a terminal.
+        if matches!(self.overlay, Overlay::None) && self.in_output.is_some() {
+            let control = |c: char| press.ctrl && !press.alt && press.key == Key::Char(c);
+            if std::mem::take(&mut self.output_held) && control('n') {
+                self.leave_output();
+            } else {
+                self.output_held = control('\\');
+            }
             return Flow::Continue;
         }
         let flow = match self.overlay {
@@ -1098,6 +1247,7 @@ impl Workspace {
             // The keys are for the note again.
             self.focus_agent(false);
             self.focus_terminal(false);
+            self.leave_output();
             // (And what was being suggested was for somewhere else.)
             self.refresh_completion();
         }
@@ -1507,6 +1657,13 @@ impl Workspace {
                     .inspect_err(|e| tracing::warn!("could not save a page a run made: {e}"))
                     .ok()
             });
+            // Which run made it: a frontend that shows pages in the note
+            // shows one afresh that has been made again, the same or not.
+            // (Counted from one: a page from before this window is of none.)
+            if let Some(page) = &page {
+                self.page_runs.insert(page.clone(), id + 1);
+                tab.shown_version += 1;
+            }
             // What is written under the block, from the end of the line
             // before it to the end of its last line; or, with nothing
             // written there, the end of the block.
@@ -3633,6 +3790,7 @@ impl Workspace {
             }
             Command::RestartKernel => self.restart_kernel(),
             Command::OpenOutput => self.open_output(),
+            Command::IntoOutput => self.enter_output(),
             Command::ToggleBlockOutput => self.toggle_block_output(),
             Command::ClearOutput => self.clear_output(false),
             Command::ClearAllOutput => self.clear_output(true),
@@ -5875,6 +6033,12 @@ impl Workspace {
                         "Code runs in a kernel for its language, where there is one",
                         settings.kernels,
                     ),
+                    switch(
+                        What::EmbedOutput,
+                        "Output in the note",
+                        "What code shows as HTML; otherwise a page in the browser",
+                        settings.embed_output,
+                    ),
                 ],
             },
             Section {
@@ -6165,6 +6329,17 @@ impl Workspace {
                 if on != self.settings.kernels {
                     self.settings.kernels = on;
                     self.save_settings();
+                }
+            }
+            (What::EmbedOutput, change) => {
+                let on = match change {
+                    Change::Step(by) => by > 0,
+                    Change::Press | Change::Pick(_) => !self.settings.embed_output,
+                };
+                if on != self.settings.embed_output {
+                    self.settings.embed_output = on;
+                    self.save_settings();
+                    self.pages_changed();
                 }
             }
             // A switch goes over when it is pressed. Left puts it off and

@@ -92,6 +92,10 @@ pub struct Settings {
     /// Code run in a Jupyter kernel for its language, where the machine has
     /// one. When this is off, code is run as it was before there were any.
     pub kernels: bool,
+    /// What code shows as HTML shown in the note itself, as a page, where
+    /// the window can show one. When this is off it is a page to open in
+    /// the browser, with its text in the note, as it was before.
+    pub embed_output: bool,
     /// The folders shown closed in the side panel.
     pub folded: Vec<String>,
     /// The colours of the window: `dark`, `light`, or the name of a theme
@@ -140,6 +144,7 @@ impl Default for Settings {
             smooth_scroll: true,
             fetch_packages: true,
             kernels: true,
+            embed_output: true,
             folded: Vec::new(),
             theme: "dark".to_owned(),
             commands: Vec::new(),
@@ -301,6 +306,8 @@ pub const OWN: &[&str] = &[
     "fetch_packages",
     // (Which kernels there are is a thing about the machine.)
     "kernels",
+    // (And so is whether it has a web view for the window to show pages in.)
+    "embed_output",
 ];
 
 impl Settings {
@@ -502,6 +509,23 @@ mod tests {
         };
         off.save_own(folder.path(), None).unwrap();
         assert!(!Settings::default().with_own(folder.path()).kernels);
+    }
+
+    #[test]
+    fn whether_pages_of_output_are_shown_in_the_note_is_the_users_to_say() {
+        // They are, until it is said that they are not.
+        assert!(Settings::default().embed_output);
+        assert!(Settings::parse(r#"{"kernels": false}"#).0.embed_output);
+        assert!(!Settings::parse(r#"{"embed_output": false}"#).0.embed_output);
+        // It is about the window and the machine, so it holds in every
+        // vault, whatever a vault's own file says.
+        let folder = tempfile::tempdir().unwrap();
+        let off = Settings {
+            embed_output: false,
+            ..Settings::default()
+        };
+        off.save_own(folder.path(), None).unwrap();
+        assert!(!Settings::default().with_own(folder.path()).embed_output);
     }
 
     #[test]

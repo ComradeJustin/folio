@@ -56,6 +56,9 @@ uuid = { version = "1", features = ["v7", "serde"] }
 vt100 = "0.18"
 wgpu = "30"
 winit = "0.30"
+# The system's own web view (WebView2, WKWebView, WebKitGTK): what code
+# shows as HTML is shown in the note by one, a child of the window.
+wry = "0.58"
 # ZeroMQ written in Rust: Jupyter kernels are spoken to over it, and nothing
 # in C has to be built or installed for that on any system.
 zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport"] }

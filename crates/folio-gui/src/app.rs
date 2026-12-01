@@ -15,7 +15,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowId},
 };
@@ -24,6 +24,7 @@ use crate::{
     gfx::{Gpu, Painter},
     icon,
     view::{Chrome, Frame, Target, Ui},
+    web,
 };
 
 pub enum UserEvent {
@@ -50,7 +51,15 @@ pub struct Options {
     /// Where the size of the window is kept from one time to the next, if
     /// it is kept anywhere.
     pub state: Option<PathBuf>,
+    /// The folder the system's web view keeps what it keeps in, where
+    /// there is one to give it: pages of output are shown by it.
+    pub web_data: Option<PathBuf>,
 }
+
+/// How often the window's loop comes round by itself while GTK's has to be
+/// turned beside it (see [`web::turn`]): nothing else would turn it while
+/// the window is left alone, and a page would stand still.
+const TURN: Duration = Duration::from_millis(8);
 
 /// The size the window was left at: in pixels as programs count them,
 /// before the display's scaling, and whether it was as large as could be.
@@ -114,7 +123,11 @@ struct Screen {
     /// The formats the window can be drawn in: its usual one, and its plain
     /// one if it has one, which a light theme is drawn in.
     formats: (wgpu::TextureFormat, Option<wgpu::TextureFormat>),
-    // Declared last so that it is dropped after the surface that draws to it.
+    /// The pages of output shown in the note: web views, each a child of
+    /// the window.
+    pages: web::Views<web::System>,
+    // Declared last so that it is dropped after the surface that draws to
+    // it, and after the views that are its children.
     window: Arc<Window>,
 }
 
@@ -144,6 +157,13 @@ struct App {
     bar_clicked: Option<Instant>,
     /// The size the window is when it is not as large as it can be.
     kept: Kept,
+    /// Whether pages of output are still shown in the note: not once it
+    /// has been found that no web view can be made here.
+    embedding: bool,
+    /// The system has given the window the keys while a page of output
+    /// has them here: they go on to the page, once whatever came with
+    /// them (a click on the note, which takes them from it) is seen to.
+    refocus: bool,
     proxy: EventLoopProxy<UserEvent>,
     options: Options,
     failure: Option<anyhow::Error>,
@@ -186,6 +206,8 @@ pub fn run(
         hovered: None,
         bar_clicked: None,
         kept,
+        embedding: true,
+        refocus: false,
         proxy: event_loop.create_proxy(),
         options,
         failure: None,
@@ -332,6 +354,12 @@ impl App {
                 fullscreen: false,
             }));
         }
+        // Pages of output are shown by web views made when one comes into
+        // view; the workspace gives the pages only to a window that says
+        // it shows them.
+        let host = web::System::new(window.clone(), self.options.web_data.clone());
+        let pages = web::Views::new(host, waker(&self.proxy));
+        self.workspace.set_embedding(self.embedding);
         Ok(Screen {
             ui,
             painter,
@@ -341,6 +369,7 @@ impl App {
             own_frame,
             cursor: CursorIcon::Default,
             formats: (format, plain),
+            pages,
             window,
         })
     }
@@ -368,8 +397,52 @@ impl App {
         let renderer = Renderer::new(Some(self.workspace.session().root()), move || wake());
         if let Some(screen) = &mut self.screen {
             screen.ui.new_vault(renderer);
+            screen.pages.clear();
         }
         (self.pressed, self.clicked, self.hovered) = (None, None, None);
+    }
+
+    /// Take in what has happened in the pages of output: one has said how
+    /// tall it is, or given the keys back, or had the wheel turned over it
+    /// where it has nowhere to scroll, or had a link followed in it.
+    fn page_events(&mut self) {
+        let Some(screen) = &mut self.screen else {
+            return;
+        };
+        for effect in screen.pages.pump(Instant::now()) {
+            match effect {
+                web::Effect::Height { page, pane, tall } => {
+                    screen.ui.set_page_height(&page, pane, tall);
+                }
+                web::Effect::Leave => self.workspace.leave_output(),
+                // (The note moves in the pane the page is in, and the keys
+                // stay where they are.)
+                web::Effect::Wheel { keys, lines } => {
+                    let view = &mut self.workspace.view();
+                    match keys {
+                        true => screen.ui.scroll_by(&mut self.fonts, view, lines),
+                        false => screen.ui.scroll_other(&mut self.fonts, view, lines),
+                    }
+                }
+                web::Effect::Opened(opened) => {
+                    let editor = &mut self.workspace.tab_mut().editor;
+                    editor.set_message(match opened {
+                        true => "Opened in the browser",
+                        false => "Could not open the browser",
+                    });
+                }
+            }
+        }
+    }
+
+    /// A press of a button anywhere in the window takes the keys back
+    /// from a page of output that has them: the system has given them to
+    /// the window already.
+    fn leave_page(&mut self) {
+        if self.workspace.in_output().is_some() {
+            self.workspace.leave_output();
+            self.refresh();
+        }
     }
 
     fn refresh(&mut self) {
@@ -528,12 +601,33 @@ impl App {
             gpu,
             window,
             formats,
+            pages,
             ..
         } = screen;
 
         // What is to be drawn is worked out first, since the theme says
         // which format it is drawn in.
         ui.layout(&mut self.fonts, &mut self.workspace.view());
+        // Each page of output is put where room was made for it, or out
+        // of sight: a web view is not drawn here, but is a window of its
+        // own over what is.
+        if self.embedding {
+            let tabs = self.workspace.tabs().iter();
+            let open: Vec<String> = tabs.map(|tab| tab.path.clone()).collect();
+            let (root, keys) = (self.workspace.session().root(), self.workspace.in_output());
+            pages.arrange(ui.pages(), &open, root, &ui.page_look(), keys);
+            // Where no web view can be made, output is as it was before
+            // there were any: its text in the note, and its page in the
+            // browser. That is said once.
+            if let Some(why) = pages.refused() {
+                tracing::warn!("no web view for pages of output: {why}");
+                self.embedding = false;
+                self.workspace.set_embedding(false);
+                let editor = &mut self.workspace.tab_mut().editor;
+                editor.set_message("No web view here: output opens in the browser");
+                window.request_redraw();
+            }
+        }
         // A terminal is as many rows and columns as there is room for: told
         // when that changes, and then drawn again at the size it now is.
         if let Some((rows, columns)) = ui.terminal_grid()
@@ -630,9 +724,27 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.workspace.take_vault_changed() {
                     self.enter_vault();
                 }
+                self.page_events();
                 self.refresh();
             }
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if std::mem::take(&mut self.refocus)
+            && self.workspace.in_output().is_some()
+            && let Some(screen) = &mut self.screen
+        {
+            screen.pages.refocus();
+        }
+        // Where the web view is GTK's, GTK's loop is turned each time
+        // this one is; and this one comes round by itself while there is
+        // a page for it to be turned for.
+        let turning = web::turn() && (self.screen.as_ref()).is_some_and(|s| !s.pages.is_empty());
+        event_loop.set_control_flow(match turning {
+            true => ControlFlow::wait_duration(TURN),
+            false => ControlFlow::Wait,
+        });
     }
 
     fn window_event(
@@ -700,6 +812,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.modifiers = ModifiersState::empty();
                 self.pressed = None;
             }
+            // (Come back to, while a page of output has the keys: see
+            // `about_to_wait`.)
+            WindowEvent::Focused(true) => self.refocus = true,
             // F11 puts the window over the whole screen, and back.
             WindowEvent::KeyboardInput {
                 event:
@@ -895,6 +1010,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let _ = screen.window.drag_resize_window(edge);
                     return;
                 }
+                self.leave_page();
                 let overlay_open = !matches!(self.workspace.overlay(), Overlay::None);
                 let hit = self.pressed_on();
                 // The window's own buttons, and the bar it is moved by.
@@ -981,6 +1097,7 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Right,
                 ..
             } => {
+                self.leave_page();
                 let hit = self.pressed_on();
                 self.pressed = None;
                 self.input(event_loop, |workspace| {
