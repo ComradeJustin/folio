@@ -240,9 +240,22 @@ fn the_command_line() {
         e.feed(":bd!<CR>:tabc!<CR>"),
         vec![Request::CloseTabAnyway; 2]
     );
-    assert_eq!(e.feed(":wq!<CR>:x!<CR>"), vec![Request::Close; 2]);
-    assert_eq!(e.feed(":wqa!<CR>:xa!<CR>"), vec![Request::Quit; 2]);
-    assert_eq!(e.feed(":w<CR>"), [Request::Save]);
+    assert_eq!(
+        e.feed(":wq!<CR>:x!<CR>:exit<CR>"),
+        [
+            Request::WriteClose,
+            Request::UpdateClose,
+            Request::UpdateClose
+        ]
+    );
+    assert_eq!(e.feed(":wqa!<CR>:xa!<CR>"), vec![Request::WriteQuit; 2]);
+    assert_eq!(e.feed(":w<CR>:w!<CR>"), vec![Request::Save; 2]);
+    assert_eq!(
+        e.feed(":wa<CR>:up<CR>:update<CR>"),
+        [Request::SaveAll, Request::Update, Request::Update]
+    );
+    assert_eq!(e.feed(":e<CR>"), [Request::FindNote]);
+    assert_eq!(e.feed(":e!<CR>:edit!<CR>"), vec![Request::Revert; 2]);
     assert_eq!(
         e.feed(":e ideas/next.md<CR>"),
         [Request::Open("ideas/next.md".into())]
@@ -520,4 +533,36 @@ fn a_word_is_taken_off_a_prompt_whatever_the_space_before_it() {
     assert_eq!(e.prompt(), Some(('/', "")));
     e.feed("<Esc>:s/a\u{a0}b<C-w>");
     assert_eq!(e.prompt(), Some((':', "s/a\u{a0}")));
+}
+
+#[test]
+fn a_note_is_changed_until_it_is_written_or_undone_to_what_was_written() {
+    let mut e = editor("one\ntwo\n");
+    assert!(!e.is_modified());
+    e.feed("jyyggw");
+    assert!(!e.is_modified(), "moving and yanking change nothing");
+    e.feed("x");
+    assert!(e.is_modified());
+    e.feed("u");
+    assert!(!e.is_modified(), "undone to what it was");
+    e.feed("<C-r>");
+    assert!(e.is_modified());
+    e.mark_written();
+    assert!(!e.is_modified());
+    e.feed("u");
+    assert!(e.is_modified(), "undone to before what was written");
+    e.feed("<C-r>");
+    assert!(!e.is_modified());
+
+    e.feed("ifoo");
+    assert!(e.is_modified(), "while it is being typed");
+    e.feed("<Esc>");
+    e.mark_written();
+    assert!(!e.is_modified());
+    e.feed("udd");
+    assert!(e.is_modified());
+    e.feed("u");
+    assert!(e.is_modified());
+    e.feed("<C-r>");
+    assert!(e.is_modified());
 }

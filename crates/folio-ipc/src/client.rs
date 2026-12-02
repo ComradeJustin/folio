@@ -67,11 +67,17 @@ struct NoteState {
     /// Bumped whenever the text may have changed, locally or remotely.
     changed: watch::Sender<u64>,
     removed: AtomicBool,
+    holding: AtomicBool,
+    draft: AtomicBool,
 }
 
 impl NoteState {
     fn bump(&self) {
         self.changed.send_modify(|n| *n += 1);
+    }
+
+    fn keeps_edits(&self) -> bool {
+        self.holding.load(Ordering::SeqCst) || self.draft.load(Ordering::SeqCst)
     }
 
     /// Take in an update from the daemon. Returns false if the replica turned
@@ -248,6 +254,32 @@ impl Client {
 
     pub async fn open_id(&self, id: DocId) -> Result<Note> {
         self.open_ref(NoteRef::Id(id)).await
+    }
+
+    pub fn draft(&self, path: &str, text: &str) -> Note {
+        let state = Arc::new(NoteState {
+            id: DocId::generate(),
+            path: Mutex::new(path.to_owned()),
+            doc: Arc::new(NoteDoc::with_text(text, &self.inner.actor)),
+            held: Mutex::new(None),
+            changed: watch::channel(0).0,
+            removed: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
+            draft: AtomicBool::new(true),
+        });
+        Note {
+            client: self.clone(),
+            state,
+        }
+    }
+
+    pub async fn reopen(&self, id: DocId) -> Result<Note> {
+        let was = self.inner.open.lock().unwrap().remove(&id);
+        let opened = self.open_ref(NoteRef::Id(id)).await;
+        if let (Err(_), Some(was)) = (&opened, was) {
+            self.inner.open.lock().unwrap().entry(id).or_insert(was);
+        }
+        opened
     }
 
     async fn open_ref(&self, note: NoteRef) -> Result<Note> {
@@ -469,6 +501,10 @@ impl Client {
     /// other. Used after dropped events and after a push the daemon could not
     /// apply yet.
     async fn resync(&self, id: DocId) -> Result<()> {
+        self.exchange(id, false).await
+    }
+
+    async fn exchange(&self, id: DocId, write: bool) -> Result<()> {
         let Some(state) = self.inner.open.lock().unwrap().get(&id).cloned() else {
             return Ok(());
         };
@@ -485,7 +521,8 @@ impl Client {
             return Err(IpcError::UnexpectedResponse);
         };
         // The reader task has already imported what we lacked.
-        if state.doc.is_ahead_of(&theirs)? {
+        let sends = write || !state.holding.load(Ordering::SeqCst);
+        if sends && state.doc.is_ahead_of(&theirs)? {
             let update = ByteBuf::from(state.doc.export_since(&theirs)?);
             match self.request(Request::Push { doc: id, update }).await? {
                 Response::Pushed { pending: false } => {}
@@ -519,6 +556,8 @@ impl Inner {
                     held: Mutex::new(None),
                     changed: watch::channel(0).0,
                     removed: AtomicBool::new(false),
+                    holding: AtomicBool::new(false),
+                    draft: AtomicBool::new(false),
                 })
             })
             .clone();
@@ -741,8 +780,42 @@ impl Note {
         self.client.resync(self.state.id).await
     }
 
+    pub fn hold_edits(&self, hold: bool) {
+        self.state.holding.store(hold, Ordering::SeqCst);
+    }
+
+    pub fn is_draft(&self) -> bool {
+        self.state.draft.load(Ordering::SeqCst)
+    }
+
+    pub fn move_draft(&self, to: &str) {
+        if self.is_draft() {
+            *self.state.path.lock().unwrap() = to.to_owned();
+            self.state.bump();
+        }
+    }
+
+    pub async fn write(&self) -> Result<()> {
+        let id = self.state.id;
+        if self.is_draft() {
+            let request = Request::Adopt {
+                doc: id,
+                path: self.path(),
+                update: ByteBuf::from(self.state.doc.export_since(&[])?),
+            };
+            self.client.expect_done(request).await?;
+            let open = &self.client.inner.open;
+            open.lock().unwrap().insert(id, self.state.clone());
+            self.state.draft.store(false, Ordering::SeqCst);
+        }
+        self.client.exchange(id, true).await
+    }
+
     /// Stop receiving updates for this note.
     pub async fn close(self) -> Result<()> {
+        if self.is_draft() {
+            return Ok(());
+        }
         self.client
             .inner
             .open
@@ -785,7 +858,7 @@ impl Note {
     /// once and may be called from any thread. If the connection is down the
     /// edit stays in the replica and goes out with the next sync.
     pub fn push_update(&self, update: Vec<u8>) {
-        if update.is_empty() {
+        if update.is_empty() || self.state.keeps_edits() {
             return;
         }
         let id = self.state.id;
@@ -819,6 +892,9 @@ impl Note {
             return Ok(());
         }
         self.state.bump();
+        if self.state.keeps_edits() {
+            return Ok(());
+        }
         let request = Request::Push {
             doc: self.state.id,
             update: ByteBuf::from(update),

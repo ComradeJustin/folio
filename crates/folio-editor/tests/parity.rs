@@ -1304,7 +1304,7 @@ fn keys_that_ask_the_host_for_something() {
         ]
     );
     assert_eq!(e.feed("<C-e>"), [Request::Scroll(Scroll::Lines(1))]);
-    assert_eq!(e.feed("ZZ"), [Request::Close]);
+    assert_eq!(e.feed("ZZ"), [Request::UpdateClose]);
     assert_eq!(e.feed("ZQ"), [Request::CloseAnyway]);
     assert_eq!(e.feed("gd"), [Request::FollowLink]);
 

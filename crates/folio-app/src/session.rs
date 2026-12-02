@@ -168,9 +168,22 @@ impl Session {
         path: &str,
         initial: impl FnOnce() -> String,
     ) -> anyhow::Result<(Note, bool)> {
+        self.open_with(path, initial, false)
+    }
+
+    pub fn open_with(
+        &self,
+        path: &str,
+        initial: impl FnOnce() -> String,
+        draft: bool,
+    ) -> anyhow::Result<(Note, bool)> {
         self.runtime.block_on(async {
             let (note, created) = match self.client.open(path).await {
                 Ok(note) => (note, false),
+                Err(IpcError::Remote(e)) if e.kind == ErrorKind::NotFound && draft => {
+                    NotePath::parse(path)?;
+                    (self.client.draft(path, &initial()), true)
+                }
                 Err(IpcError::Remote(e)) if e.kind == ErrorKind::NotFound => {
                     self.client.create(path, &initial()).await?;
                     (self.client.open(path).await?, true)
@@ -179,6 +192,30 @@ impl Session {
             };
             note.hold_remote_updates();
             Ok((note, created))
+        })
+    }
+
+    pub fn draft(&self, path: &str, text: &str) -> Note {
+        let note = self.client.draft(path, text);
+        note.hold_remote_updates();
+        note
+    }
+
+    pub fn reopen(&self, id: DocId) -> anyhow::Result<Note> {
+        self.runtime.block_on(async {
+            let note = self.client.reopen(id).await?;
+            note.hold_remote_updates();
+            Ok(note)
+        })
+    }
+
+    pub fn write(&mut self, note: &Note) -> anyhow::Result<()> {
+        if !self.client.is_connected() {
+            self.reconnect();
+        }
+        self.runtime.block_on(async {
+            note.write().await?;
+            Ok(self.client.flush().await?)
         })
     }
 

@@ -735,6 +735,40 @@ fn the_status_line_says_the_mode_where_the_note_is_and_what_there_is_to_tell() {
 }
 
 #[test]
+fn a_note_that_has_not_been_written_is_marked_on_its_tab_and_the_status_line() {
+    let dir = vault(&[("work/plan.md", "one two\nthree\n"), ("other.md", "x\n")]);
+    let settings = dir.path().join(".folio/settings.json");
+    fs::write(settings, r#"{"autosave": false}"#).unwrap();
+    let mut ws = open(&dir, "work/plan.md");
+    let mut screen = screen(&dir, 80, 10);
+    ws.feed(":e other.md<CR>:tabp<CR>");
+    frame(&mut screen, &mut ws);
+    assert!(
+        !screen.grid().text().contains('+'),
+        "{}",
+        screen.grid().text()
+    );
+
+    ws.feed("x");
+    frame(&mut screen, &mut ws);
+    let status = screen.grid().row_text(9);
+    assert!(
+        status.starts_with("  NORMAL   work/plan.md [+]"),
+        "{status}"
+    );
+    assert!(screen.grid().text().contains("+ plan"));
+
+    ws.feed(":w<CR>");
+    frame(&mut screen, &mut ws);
+    let shown = screen.grid().text();
+    assert!(
+        !shown.contains("+ plan") && !shown.contains("[+]"),
+        "{shown}"
+    );
+    ws.shutdown().unwrap();
+}
+
+#[test]
 fn two_panes_are_side_by_side_with_a_line_between_them() {
     let (dir, mut ws) = workspace(&[
         ("note.md", "# Note\n\nIn the note.\n"),

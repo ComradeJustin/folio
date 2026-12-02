@@ -144,6 +144,7 @@ pub struct Tab {
     note: Note,
     watcher: JoinHandle<()>,
     told_removed: bool,
+    unwritten: bool,
     /// Execution sessions shared by code blocks in this note.
     python: run::Session,
     running: Option<Running>,
@@ -372,6 +373,7 @@ pub struct View<'a> {
     pub font: &'a str,
     pub font_size: f32,
     pub connected: bool,
+    pub unsaved: bool,
     pub smooth: bool,
     /// The pane beside this one, where the window is split in two. All of
     /// the above is of the pane that has the keys.
@@ -557,6 +559,7 @@ pub struct Workspace {
     typed: u64,
     /// Set when a close was refused over unsaved edits: `typed` then, and whether a key asked.
     close_refused: Option<(u64, bool)>,
+    holds: bool,
 }
 
 /// A Typst PDF export requested from the frontend renderer.
@@ -673,6 +676,7 @@ impl Workspace {
             device: None,
             typed: 0,
             close_refused: None,
+            holds: false,
         };
         let waker = workspace.options.waker.clone();
         workspace.sync = workspace.session.watch_sync(move || waker());
@@ -694,6 +698,7 @@ impl Workspace {
             None => settings,
         };
         workspace.saved_own = settings.clone();
+        workspace.holds = !settings.autosave;
         workspace.settings = settings;
         // What the vault asks to run is used only if it has been allowed:
         // which is settled before anything is run, or looked over.
@@ -713,7 +718,7 @@ impl Workspace {
             let _ = std::fs::remove_dir_all(shown);
         }
         let template = workspace.template_for(first_note, None);
-        let (note, created) = workspace.session.open(first_note, template)?;
+        let (note, created) = workspace.open_or_draft(first_note, template)?;
         let mut tab = workspace.new_tab(note);
         if created {
             tab.editor.start_typing_at_end();
@@ -800,8 +805,14 @@ impl Workspace {
         self.show_theme();
         self.asks = self.who_asks();
         let paths: Vec<&str> = self.tabs.iter().map(|tab| tab.path.as_str()).collect();
-        let tabs = tab_labels(&paths);
+        let mut tabs = tab_labels(&paths);
+        for (index, label) in tabs.iter_mut().enumerate() {
+            if self.is_unsaved(index) {
+                label.insert_str(0, "+ ");
+            }
+        }
         let active = self.active;
+        let unsaved = self.is_unsaved(active);
         let connected = self.session.is_connected();
         let checking = self.settings.checking;
         let left = self.split.as_ref().is_some_and(|split| split.right);
@@ -892,6 +903,7 @@ impl Workspace {
             font: &self.settings.font,
             font_size: self.settings.font_size as f32,
             connected,
+            unsaved,
             smooth: self.settings.smooth_scroll,
             other,
         }
@@ -2667,6 +2679,7 @@ impl Workspace {
             (Command::ToggleSuggestions, settings.suggestions),
             (Command::ToggleChecking, settings.checking),
             (Command::ToggleAutocorrect, settings.autocorrect),
+            (Command::ToggleAutosave, settings.autosave),
             (Command::ToggleKeepOutput, settings.keep_output),
             (Command::ToggleRunOnOpen, settings.run_on_open),
             (Command::ToggleSmoothScroll, settings.smooth_scroll),
@@ -3417,12 +3430,14 @@ impl Workspace {
             }
             return Ok(std::fs::write(file, content)?);
         }
+        let holds = self.holds;
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == inside) {
             // Open here: the change is made on a copy of the note and taken
             // in as another writer's, so that the cursor keeps its place.
             let copy = folio_core::NoteDoc::from_bytes(&tab.note.doc().snapshot()?)?;
             let update = copy.set_text(agent, content)?;
             take_in(tab, std::slice::from_ref(&update));
+            tab.unwritten |= !update.is_empty() && (holds || tab.note.is_draft());
             tab.note.push_update(update);
             if tab.editor.take_needs_sync() {
                 tab.note.request_sync();
@@ -3848,25 +3863,36 @@ impl Workspace {
     }
 
     pub fn request_quit(&mut self) -> Flow {
-        match self.may_close(false) {
+        match self.may_close(false, None) {
             true => Flow::Quit,
             false => Flow::Continue,
         }
     }
 
     fn quit(&mut self) -> Flow {
-        match self.may_close(true) {
+        match self.may_close(true, None) {
             true => Flow::Quit,
             false => Flow::Continue,
         }
     }
 
     /// Refuses to close while edits cannot be saved, unless asked again straight away.
-    fn may_close(&mut self, by_key: bool) -> bool {
-        let Err(e) = self.session.flush_edits() else {
+    fn may_close(&mut self, by_key: bool, only: Option<usize>) -> bool {
+        let count = self.tabs.len();
+        let unsaved = match only {
+            Some(index) => Some(index).filter(|index| self.is_unsaved(*index)),
+            None => (0..count)
+                .map(|step| (self.active + step) % count)
+                .find(|index| self.is_unsaved(*index)),
+        };
+        let failed = match unsaved {
+            Some(_) => None,
+            None => self.session.flush_edits().err(),
+        };
+        if unsaved.is_none() && failed.is_none() {
             self.close_refused = None;
             return true;
-        };
+        }
         let again = |(at, key): (u64, bool)| {
             key == by_key && self.typed.wrapping_sub(at) == u64::from(by_key)
         };
@@ -3875,12 +3901,135 @@ impl Workspace {
             return true;
         }
         self.close_refused = Some((self.typed, by_key));
-        let way = match (by_key, self.options.keymap) {
-            (true, Keymap::Modal) => " (add ! to override)",
-            _ => ". Close again to leave anyway.",
+        let modal = by_key && self.options.keymap == Keymap::Modal;
+        let way = match modal {
+            true => " (add ! to override)",
+            false => ". Close again to leave anyway.",
         };
-        self.message(format!("Could not save edits: {e:#}{way}"));
+        let said = match (unsaved, failed) {
+            (Some(index), _) if modal && index != self.active => {
+                self.show(index);
+                let path = &self.tabs[index].path;
+                format!("E162: No write since last change for buffer \"{path}\"")
+            }
+            (Some(_), _) if modal => format!("E37: No write since last change{way}"),
+            (Some(index), _) => {
+                self.show(index);
+                format!("No write since last change{way}")
+            }
+            (None, Some(e)) => format!("Could not save edits: {e:#}{way}"),
+            (None, None) => unreachable!("something keeps the window open"),
+        };
+        self.message(said);
         false
+    }
+
+    fn is_unsaved(&self, index: usize) -> bool {
+        let tab = &self.tabs[index];
+        (self.holds || tab.note.is_draft()) && (tab.editor.is_modified() || tab.unwritten)
+    }
+
+    fn write_tab(&mut self, index: usize) -> anyhow::Result<()> {
+        let tab = &mut self.tabs[index];
+        self.session.write(&tab.note)?;
+        tab.editor.mark_written();
+        tab.unwritten = false;
+        Ok(())
+    }
+
+    fn written_said(&self, index: usize, new: bool) -> String {
+        let tab = &self.tabs[index];
+        let text = tab.editor.text();
+        let new = if new { " [New]" } else { "" };
+        let (lines, bytes) = (text.lines().count(), text.len());
+        format!("\"{}\"{new} {lines}L, {bytes}B written", tab.path)
+    }
+
+    fn save(&mut self) {
+        let index = self.active;
+        let new = self.tabs[index].note.is_draft();
+        let written = match self.holds || new {
+            true => self.write_tab(index),
+            false => self.session.flush_edits(),
+        };
+        let message = match written {
+            Ok(()) if self.holds || new => self.written_said(index, new),
+            Ok(()) => "Written to disk".to_owned(),
+            Err(e) => format!("Could not write: {e}"),
+        };
+        self.message(message);
+    }
+
+    fn write_changed(&mut self) -> bool {
+        let mut said = None;
+        for index in 0..self.tabs.len() {
+            if !self.is_unsaved(index) {
+                continue;
+            }
+            let new = self.tabs[index].note.is_draft();
+            if let Err(e) = self.write_tab(index) {
+                self.show(index);
+                self.message(format!("Could not write: {e}"));
+                return false;
+            }
+            said = Some(self.written_said(index, new));
+        }
+        if let Some(said) = said {
+            self.message(said);
+        }
+        true
+    }
+
+    fn revert(&mut self, index: usize) {
+        if !self.is_unsaved(index) {
+            return;
+        }
+        let tab = &self.tabs[index];
+        let (line, column) = tab.editor.line_col();
+        let fresh = match tab.note.is_draft() {
+            true => Ok(self
+                .session
+                .draft(&tab.path, &(self.template_for(&tab.path, None))())),
+            false => self.session.reopen(tab.note.id()),
+        };
+        let note = match fresh {
+            Ok(note) => note,
+            Err(e) => return self.message(format!("{e:#}")),
+        };
+        let mut fresh = self.new_tab(note);
+        fresh.editor.jump_to(line, column);
+        fresh.editor.take_jump();
+        // Dropped, not closed: closing would end this window's hearing of the note.
+        let was = std::mem::replace(&mut self.tabs[index], fresh);
+        was.watcher.abort();
+        if let Some(running) = &was.running {
+            running.handle.stop();
+        }
+        self.tabs[index].scroll_top = was.scroll_top;
+    }
+
+    fn apply_autosave(&mut self) -> Option<String> {
+        let holds = !self.settings.autosave;
+        if holds == self.holds {
+            return None;
+        }
+        let mut failed = None;
+        if !holds {
+            for index in 0..self.tabs.len() {
+                if let Err(e) = self.write_tab(index) {
+                    let path = &self.tabs[index].path;
+                    failed.get_or_insert(format!("Could not write {path}: {e}"));
+                }
+            }
+        }
+        self.holds = holds;
+        for tab in &mut self.tabs {
+            tab.note.hold_edits(holds);
+            if holds && !tab.note.is_draft() {
+                tab.editor.mark_written();
+            }
+        }
+        failed
     }
 
     pub fn shutdown(mut self) -> anyhow::Result<()> {
@@ -3924,6 +4073,10 @@ impl Workspace {
     fn switch_vault(&mut self, root: &Path) {
         if vaults::same(root, self.session.root()) {
             return self.message(format!("{} is already open", vaults::name(root)));
+        }
+        if let Some(index) = (0..self.tabs.len()).find(|index| self.is_unsaved(*index)) {
+            self.show(index);
+            return self.message("No write since last change. The vault is still open.");
         }
         if let Err(e) = self.session.flush_edits() {
             return self.message(format!(
@@ -4114,6 +4267,41 @@ impl Workspace {
                 Flow::Continue
             }
             Some(Request::Save) => self.run(Command::Save),
+            Some(Request::SaveAll) => {
+                match self.holds {
+                    true => drop(self.write_changed()),
+                    false => self.save(),
+                }
+                Flow::Continue
+            }
+            Some(Request::Update) => {
+                if !self.holds || self.is_unsaved(self.active) {
+                    self.save();
+                }
+                Flow::Continue
+            }
+            Some(how @ (Request::WriteClose | Request::UpdateClose)) => {
+                let active = self.active;
+                let writes = match how {
+                    Request::WriteClose => self.holds || self.tabs[active].note.is_draft(),
+                    _ => self.is_unsaved(active),
+                };
+                match writes.then(|| self.write_tab(active)) {
+                    Some(Err(e)) => {
+                        self.message(format!("Could not write: {e}"));
+                        Flow::Continue
+                    }
+                    _ => self.after_editor(Some(Request::Close)),
+                }
+            }
+            Some(Request::WriteQuit) => match self.write_changed() {
+                true => self.quit(),
+                false => Flow::Continue,
+            },
+            Some(Request::Revert) => {
+                self.revert(self.active);
+                Flow::Continue
+            }
             Some(Request::Open(path)) => {
                 self.remember_here();
                 self.open_note(&path, None);
@@ -4167,13 +4355,7 @@ impl Workspace {
         match command {
             Command::Quit => return self.quit(),
             Command::CloseTab => return self.close_tab(false),
-            Command::Save => {
-                let message = match self.session.flush_edits() {
-                    Ok(()) => "Written to disk".to_owned(),
-                    Err(e) => format!("Could not write: {e}"),
-                };
-                self.message(message);
-            }
+            Command::Save => self.save(),
             Command::NextTab => self.show((self.active + 1) % self.tabs.len()),
             Command::PrevTab => self.show((self.active + self.tabs.len() - 1) % self.tabs.len()),
             Command::SplitPane => self.split_pane(None),
@@ -4344,6 +4526,16 @@ impl Workspace {
                     "Autocorrect off"
                 });
             }
+            Command::ToggleAutosave => {
+                self.settings.autosave = !self.settings.autosave;
+                self.save_settings();
+                let failed = self.apply_autosave();
+                self.message(match (failed, self.settings.autosave) {
+                    (Some(failed), _) => failed,
+                    (None, true) => "Autosave on".to_owned(),
+                    (None, false) => "Autosave off".to_owned(),
+                });
+            }
             Command::ToggleKeepOutput => {
                 self.settings.keep_output = !self.settings.keep_output;
                 self.save_settings();
@@ -4477,7 +4669,16 @@ impl Workspace {
 
     // ---- tabs ----------------------------------------------------------
 
+    fn open_or_draft(
+        &self,
+        path: &str,
+        initial: impl FnOnce() -> String,
+    ) -> anyhow::Result<(Note, bool)> {
+        self.session.open_with(path, initial, self.holds)
+    }
+
     fn new_tab(&self, note: Note) -> Tab {
+        note.hold_edits(self.holds);
         let mut editor = Editor::new(note.doc(), &self.options.actor, self.options.keymap);
         let root = self.session.root();
         let made = self
@@ -4504,6 +4705,7 @@ impl Workspace {
             note,
             watcher,
             told_removed: false,
+            unwritten: false,
             python: run::Session::default(),
             running: None,
             labels: Vec::new(),
@@ -4569,14 +4771,18 @@ impl Workspace {
         };
         match self.tabs.iter().position(|tab| tab.path == path) {
             Some(index) => self.show(index),
-            None => match self.session.open(&path, self.template_for(&path, preset)) {
+            None => match self.open_or_draft(&path, self.template_for(&path, preset)) {
                 Ok((note, created)) => {
+                    let draft = note.is_draft();
                     let mut tab = self.new_tab(note);
                     if created {
                         // A new note is for writing in: start below what the
                         // template put there.
                         tab.editor.start_typing_at_end();
-                        tab.editor.set_message(format!("Created {path}"));
+                        tab.editor.set_message(match draft {
+                            true => format!("\"{path}\" [New]"),
+                            false => format!("Created {path}"),
+                        });
                     }
                     self.add_tab(tab);
                 }
@@ -4635,7 +4841,7 @@ impl Workspace {
     fn close_tab(&mut self, anyway: bool) -> Flow {
         if anyway {
             let _ = self.session.flush_edits();
-        } else if !self.may_close(true) {
+        } else if !self.may_close(true, Some(self.active)) {
             return Flow::Continue;
         }
         if self.tabs.len() == 1 {
@@ -6559,6 +6765,12 @@ impl Workspace {
                         settings.suggestions,
                     ),
                     switch(
+                        What::Autosave,
+                        "Autosave",
+                        "Notes are written as they are typed; otherwise by :w",
+                        settings.autosave,
+                    ),
+                    switch(
                         What::FetchPackages,
                         "Fetch Typst packages",
                         "From packages.typst.org, when a note imports one",
@@ -6960,6 +7172,7 @@ impl Workspace {
                     What::Preview => (settings.preview, Command::TogglePreview),
                     What::Spelling => (settings.spelling, Command::ToggleSpelling),
                     What::Autocorrect => (settings.autocorrect, Command::ToggleAutocorrect),
+                    What::Autosave => (settings.autosave, Command::ToggleAutosave),
                     What::Suggestions => (settings.suggestions, Command::ToggleSuggestions),
                     What::FetchPackages => (settings.fetch_packages, Command::ToggleFetchPackages),
                     What::Checking => (settings.checking, Command::ToggleChecking),
@@ -7414,6 +7627,17 @@ impl Workspace {
         if to == from {
             return;
         }
+        if let Some(tab) = (self.tabs.iter()).find(|tab| tab.path == from && tab.note.is_draft()) {
+            let said = match NotePath::parse(&to) {
+                Ok(_) => {
+                    tab.note.move_draft(&to);
+                    format!("Moved {from} to {to}")
+                }
+                Err(e) => format!("Could not move {from}: {e}"),
+            };
+            self.pump();
+            return self.message(said);
+        }
         let moved = self
             .note_id(from)
             .and_then(|id| self.session.rename(id, &to));
@@ -7509,18 +7733,21 @@ impl Workspace {
 
     /// Delete a note, and stop showing it.
     fn delete_note(&mut self, path: &str) {
-        let deleted = self.note_id(path).and_then(|id| self.session.delete(id));
-        if let Err(e) = deleted {
-            return self.message(format!("Could not delete {path}: {e:#}"));
+        let draft = (self.tabs.iter()).any(|tab| tab.path == path && tab.note.is_draft());
+        if !draft {
+            let deleted = self.note_id(path).and_then(|id| self.session.delete(id));
+            if let Err(e) = deleted {
+                return self.message(format!("Could not delete {path}: {e:#}"));
+            }
+            self.panel_changed(path, None);
         }
-        self.panel_changed(path, None);
         // A tab cannot go on showing a note that is gone; and there is
         // always a tab, so the last one turns to the inbox. The vault is
         // asked for that, not the tabs: the tab there is may be the inbox
         // itself, and then it is a new inbox that is wanted.
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
             if self.tabs.len() == 1 {
-                match self.session.open(INBOX, self.template_for(INBOX, None)) {
+                match self.open_or_draft(INBOX, self.template_for(INBOX, None)) {
                     Ok((note, created)) => {
                         let mut tab = self.new_tab(note);
                         if created {
@@ -7538,7 +7765,10 @@ impl Workspace {
             self.drop_tab(index);
             self.completion = None;
         }
-        self.message(format!("Deleted {path} (kept in deleted notes)"));
+        self.message(match draft {
+            true => format!("Deleted {path}"),
+            false => format!("Deleted {path} (kept in deleted notes)"),
+        });
     }
 
     /// Which note is at a path.

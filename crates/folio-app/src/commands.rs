@@ -44,6 +44,7 @@ pub enum Command {
     Problems,
     ToggleChecking,
     ToggleAutocorrect,
+    ToggleAutosave,
     /// Whether what code prints is written into the note, for every block
     /// that does not say for itself.
     ToggleKeepOutput,
@@ -225,6 +226,7 @@ impl Command {
             Command::Problems => Icon::Problem,
             Command::ToggleChecking => Icon::Code,
             Command::ToggleAutocorrect => Icon::Magic,
+            Command::ToggleAutosave => Icon::Save,
             Command::ToggleKeepOutput | Command::ToggleBlockOutput => Icon::Keep,
             Command::ToggleRunOnOpen => Icon::Open,
             Command::ToggleSmoothScroll => Icon::Scroll,
@@ -425,6 +427,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::ToggleSuggestions, "ta", "Toggle: suggestions", ""),
     info(Command::ToggleChecking, "tc", "Toggle: code checking", ""),
     info(Command::ToggleAutocorrect, "to", "Toggle: autocorrect", ""),
+    info(Command::ToggleAutosave, "tw", "Toggle: autosave", ""),
     info(Command::ToggleKeepOutput, "tk", "Toggle: keep output", ""),
     info(Command::ToggleRunOnOpen, "tr", "Toggle: run on open", ""),
     info(

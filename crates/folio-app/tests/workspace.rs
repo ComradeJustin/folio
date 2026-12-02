@@ -18,8 +18,23 @@ fn workspace(notes: &[(&str, &str)]) -> (TempDir, Workspace) {
 }
 
 fn workspace_with(notes: &[(&str, &str)], keymap: Keymap) -> (TempDir, Workspace) {
+    workspace_set(notes, keymap, "{}")
+}
+
+const NO_AUTOSAVE: &str = r#"{"autosave": false}"#;
+
+fn unsaving(notes: &[(&str, &str)]) -> (TempDir, Workspace) {
+    workspace_set(notes, Keymap::Modal, NO_AUTOSAVE)
+}
+
+fn on_disk(dir: &TempDir, path: &str) -> String {
+    fs::read_to_string(dir.path().join(path)).unwrap()
+}
+
+fn workspace_set(notes: &[(&str, &str)], keymap: Keymap, settings: &str) -> (TempDir, Workspace) {
     let dir = TempDir::new().unwrap();
     Vault::init(dir.path()).unwrap();
+    fs::write(dir.path().join(".folio/settings.json"), settings).unwrap();
     for (path, text) in notes {
         let file = dir.path().join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -431,5 +446,220 @@ fn edits_from_outside_reach_every_open_tab() {
         ws.tabs()[0].editor.text().ends_with("added outside\n")
     });
     assert_eq!(ws.active(), 1, "taking it in does not switch tabs");
+    ws.shutdown().unwrap();
+}
+
+#[test]
+fn with_autosave_off_a_note_is_written_when_asked() {
+    let (dir, mut ws) = unsaving(NOTES);
+    assert!(!ws.view().unsaved);
+    ws.feed("GoLatest edit<Esc>");
+    ws.session().flush().unwrap();
+    assert!(!on_disk(&dir, "index.md").contains("Latest edit"));
+    assert!(ws.view().unsaved);
+    assert_eq!(ws.view().tabs, ["+ index"]);
+
+    assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
+    assert_eq!(
+        said(&ws),
+        "E37: No write since last change (add ! to override)"
+    );
+    ws.feed("u");
+    assert!(!ws.view().unsaved);
+    ws.feed("<C-r>");
+    assert!(ws.view().unsaved);
+
+    assert_eq!(ws.feed(":w<CR>"), Flow::Continue);
+    assert!(on_disk(&dir, "index.md").contains("Latest edit"));
+    let bytes = on_disk(&dir, "index.md").len();
+    assert_eq!(said(&ws), format!("\"index.md\" 4L, {bytes}B written"));
+    assert!(!ws.view().unsaved);
+    assert_eq!(ws.view().tabs, ["index"]);
+    assert_eq!(ws.feed(":q<CR>"), Flow::Quit);
+    ws.shutdown().unwrap();
+}
+
+#[test]
+fn with_autosave_off_what_was_not_written_is_left_behind() {
+    let (dir, mut ws) = unsaving(NOTES);
+    ws.feed(":e work/plan.md<CR>GoNever written<Esc>");
+    assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md", "work/plan.md"]);
+    let other = tempfile::tempdir().unwrap();
+    ws.open_vault(other.path());
+    assert_eq!(ws.session().root(), dir.path());
+    assert_eq!(
+        said(&ws),
+        "No write since last change. The vault is still open."
+    );
+
+    assert_eq!(ws.feed(":q!<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md"]);
+    ws.feed(":e work/plan.md<CR>");
+    assert!(!ws.tab().editor.text().contains("Never written"));
+
+    ws.feed("GoNor this<Esc>:tabp<CR>");
+    assert_eq!(ws.tab().path, "index.md");
+    assert_eq!(ws.feed(":qa<CR>"), Flow::Continue);
+    assert_eq!(ws.tab().path, "work/plan.md");
+    assert_eq!(
+        said(&ws),
+        "E162: No write since last change for buffer \"work/plan.md\""
+    );
+    assert_eq!(ws.feed(":qa!<CR>"), Flow::Quit);
+    ws.shutdown().unwrap();
+    assert!(!on_disk(&dir, "work/plan.md").contains("Nor this"));
+}
+
+#[test]
+fn with_autosave_off_a_note_is_written_and_closed_at_once() {
+    let (dir, mut ws) = unsaving(NOTES);
+    ws.feed(":e work/plan.md<CR>GoBy wq<Esc>");
+    assert_eq!(ws.feed(":wq<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md"]);
+    assert!(on_disk(&dir, "work/plan.md").contains("By wq"));
+
+    ws.feed(":e journal.md<CR>GoBy ZZ<Esc>ZZ");
+    assert_eq!(paths(&ws), ["index.md"]);
+    assert!(on_disk(&dir, "journal.md").contains("By ZZ"));
+
+    ws.feed("GoIn the index<Esc>:e journal.md<CR>GoIn the journal<Esc>");
+    assert_eq!(ws.feed(":up<CR>"), Flow::Continue);
+    assert!(on_disk(&dir, "journal.md").contains("In the journal"));
+    assert!(!on_disk(&dir, "index.md").contains("In the index"));
+    assert_eq!(ws.feed(":wa<CR>"), Flow::Continue);
+    assert!(on_disk(&dir, "index.md").contains("In the index"));
+
+    ws.feed("GoLast<Esc>");
+    assert_eq!(ws.feed(":xa<CR>"), Flow::Quit);
+    ws.shutdown().unwrap();
+    assert!(on_disk(&dir, "journal.md").contains("Last"));
+}
+
+#[test]
+fn with_autosave_off_a_note_is_taken_back_to_what_was_written() {
+    let (dir, mut ws) = unsaving(NOTES);
+    ws.feed("GoKept<Esc>:w<CR>GoDropped<Esc>");
+    ws.feed(":e!<CR>");
+    assert!(!ws.view().unsaved);
+    let text = ws.tab().editor.text();
+    assert!(text.contains("Kept") && !text.contains("Dropped"), "{text}");
+
+    ws.feed("GoAfter<Esc>:w<CR>");
+    let written = on_disk(&dir, "index.md");
+    assert!(
+        written.contains("After") && !written.contains("Dropped"),
+        "{written}"
+    );
+    fs::write(
+        dir.path().join("index.md"),
+        format!("{written}added outside\n"),
+    )
+    .unwrap();
+    settle(&mut ws, "the outside edit arrives", |ws| {
+        ws.tab().editor.text().ends_with("added outside\n")
+    });
+    ws.shutdown().unwrap();
+}
+
+#[test]
+fn with_autosave_off_what_others_write_arrives_and_is_kept() {
+    let (dir, mut ws) = unsaving(NOTES);
+    ws.feed("ggOMine, unwritten<Esc>");
+    let index = dir.path().join("index.md");
+    let mut text = fs::read_to_string(&index).unwrap();
+    text.push_str("added outside\n");
+    fs::write(&index, text).unwrap();
+    settle(&mut ws, "the outside edit arrives", |ws| {
+        ws.tab().editor.text().ends_with("added outside\n")
+    });
+    assert!(ws.view().unsaved);
+    assert!(!on_disk(&dir, "index.md").contains("Mine"));
+
+    ws.feed(":w<CR>");
+    let written = on_disk(&dir, "index.md");
+    assert!(
+        written.starts_with("Mine, unwritten\n") && written.ends_with("added outside\n"),
+        "{written}"
+    );
+    ws.shutdown().unwrap();
+}
+
+#[test]
+fn with_autosave_off_a_new_note_is_in_the_vault_once_it_is_written() {
+    let (dir, mut ws) = unsaving(NOTES);
+    let file = dir.path().join("fresh.md");
+    ws.feed(":e fresh.md<CR>");
+    assert_eq!(said(&ws), "\"fresh.md\" [New]");
+    ws.session().flush().unwrap();
+    assert!(!file.exists());
+    assert_eq!(ws.feed("<Esc>:q<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md"]);
+
+    ws.feed(":e fresh.md<CR>a thought<Esc>");
+    assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md", "fresh.md"]);
+    assert!(!file.exists());
+    ws.feed(":w<CR>");
+    assert!(
+        said(&ws).starts_with("\"fresh.md\" [New] "),
+        "{}",
+        said(&ws)
+    );
+    assert!(fs::read_to_string(&file).unwrap().contains("a thought"));
+    ws.feed("u");
+    assert!(!ws.tab().editor.text().contains("a thought"));
+    ws.feed("<C-r>GoMore<Esc>:w<CR>");
+    assert!(fs::read_to_string(&file).unwrap().contains("More"));
+
+    ws.feed(":e other.md<CR>jotted<Esc>");
+    ws.feed("<Space>nr<C-u>renamed<CR>");
+    assert_eq!(ws.tab().path, "renamed.md");
+    ws.feed(":w<CR>");
+    assert!(on_disk(&dir, "renamed.md").contains("jotted"));
+    assert!(!dir.path().join("other.md").exists());
+
+    ws.feed(":e gone.md<CR>jotted<Esc><Space>ndy");
+    assert!(!paths(&ws).contains(&"gone.md"));
+    assert_eq!(ws.feed(":qa<CR>"), Flow::Quit);
+    ws.shutdown().unwrap();
+    assert!(!dir.path().join("gone.md").exists());
+}
+
+#[test]
+fn with_autosave_off_the_plain_keymap_writes_and_leaves_too() {
+    let (dir, mut ws) = workspace_set(NOTES, Keymap::Plain, NO_AUTOSAVE);
+    ws.feed("first <C-s>");
+    assert!(on_disk(&dir, "index.md").contains("first"));
+    ws.feed("second ");
+    assert_eq!(ws.request_quit(), Flow::Continue);
+    assert_eq!(
+        said(&ws),
+        "No write since last change. Close again to leave anyway."
+    );
+    assert_eq!(ws.request_quit(), Flow::Quit);
+    ws.shutdown().unwrap();
+    assert!(!on_disk(&dir, "index.md").contains("second"));
+}
+
+#[test]
+fn autosave_is_switched_off_and_on_again() {
+    let (dir, mut ws) = workspace(NOTES);
+    ws.feed("<Space>tw");
+    assert_eq!(said(&ws), "Autosave off");
+    assert!(!ws.settings().autosave);
+    ws.feed("GoHeld<Esc>:e fresh.md<CR>new<Esc>");
+    ws.session().flush().unwrap();
+    assert!(!on_disk(&dir, "index.md").contains("Held"));
+    assert!(!dir.path().join("fresh.md").exists());
+
+    ws.feed("<Space>tw");
+    assert_eq!(said(&ws), "Autosave on");
+    assert!(on_disk(&dir, "index.md").contains("Held"));
+    assert!(on_disk(&dir, "fresh.md").contains("new"));
+    ws.feed("GoTyped<Esc>");
+    ws.session().flush().unwrap();
+    assert!(on_disk(&dir, "fresh.md").contains("Typed"));
+    assert_eq!(ws.feed(":qa<CR>"), Flow::Quit);
     ws.shutdown().unwrap();
 }

@@ -257,6 +257,24 @@ fn handle(
             let doc = vault.create(NotePath::parse(&path)?, &text, actor)?;
             Ok(Response::Created { doc })
         }
+        Request::Adopt { doc, path, update } => {
+            let known = vault.path_of(doc).is_some();
+            vault.take_draft(doc, NotePath::parse(&path)?, &update)?;
+            if known {
+                let devices = Vec::new();
+                send(
+                    events,
+                    Some(conn),
+                    Scope::Subscribers(doc),
+                    Event::Update {
+                        doc,
+                        update,
+                        devices,
+                    },
+                );
+            }
+            Ok(Response::Done)
+        }
         Request::Open { note, version } => {
             let doc = match note {
                 NoteRef::Id(id) => id,

@@ -21,6 +21,7 @@ pub enum What {
     FullScreen,
     Spelling,
     Autocorrect,
+    Autosave,
     Suggestions,
     FetchPackages,
     Preset,

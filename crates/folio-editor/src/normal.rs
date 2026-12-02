@@ -254,7 +254,7 @@ impl Editor {
             (Wait::CapitalZ, Key::Char(key @ ('Z' | 'Q'))) => {
                 self.pending = Pending::default();
                 return Some(match key {
-                    'Z' => Request::Close,
+                    'Z' => Request::UpdateClose,
                     _ => Request::CloseAnyway,
                 });
             }

@@ -56,6 +56,7 @@ pub struct Settings {
     pub font_size: u32,
     pub preset: String,
     pub autocorrect: bool,
+    pub autosave: bool,
     pub checking: bool,
     /// What code prints written into the note under it. When this is off it
     /// is only shown, and the note holds nothing that was not typed into it.
@@ -105,6 +106,7 @@ impl Default for Settings {
             font_size: 15,
             preset: crate::presets::DEFAULT.to_owned(),
             autocorrect: false,
+            autosave: true,
             checking: true,
             keep_output: true,
             run_on_open: false,
@@ -275,6 +277,7 @@ pub const OWN: &[&str] = &[
     "spelling",
     "suggestions",
     "autocorrect",
+    "autosave",
     "checking",
     "smooth_scroll",
     "shell",

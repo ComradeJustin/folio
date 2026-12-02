@@ -325,6 +325,7 @@ impl Screen {
         path: &str,
         problem: Option<&str>,
         (connected, talking): (bool, bool),
+        unsaved: bool,
     ) {
         let words = self.word_count(editor, path);
         let lines = written_lines(editor.rope());
@@ -391,6 +392,7 @@ impl Screen {
             (Some(message), _) => (message.to_owned(), theme.warning, false),
             // What is wrong where the cursor is.
             (None, Some(problem)) => (problem.to_owned(), theme.warning, false),
+            (None, None) if unsaved => (format!("{path} [+]"), theme.status_text, true),
             (None, None) => (path.to_owned(), theme.status_text, true),
         };
         let lead = match label.is_empty() {

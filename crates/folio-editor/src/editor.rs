@@ -52,6 +52,12 @@ pub enum Request {
     CloseAnyway,
     /// Write pending changes to disk now.
     Save,
+    SaveAll,
+    Update,
+    WriteClose,
+    UpdateClose,
+    WriteQuit,
+    Revert,
     /// Open another note, by vault-relative path.
     Open(String),
     NextTab,
@@ -409,6 +415,7 @@ pub struct Editor {
     remote_changes: u64,
     undo_steps: Vec<StepPlace>,
     redo_steps: Vec<StepPlace>,
+    written_at: Option<usize>,
 }
 
 impl Editor {
@@ -473,6 +480,7 @@ impl Editor {
             remote_changes: 0,
             undo_steps: Vec::new(),
             redo_steps: Vec::new(),
+            written_at: Some(0),
         }
     }
 
@@ -555,6 +563,15 @@ impl Editor {
     /// Changes whenever the text does.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn is_modified(&self) -> bool {
+        self.step.is_some() || self.written_at != Some(self.undo_steps.len())
+    }
+
+    pub fn mark_written(&mut self) {
+        self.undo_checkpoint();
+        self.written_at = Some(self.undo_steps.len());
     }
 
     /// True when typed characters become text (rather than commands), which
@@ -1240,6 +1257,9 @@ impl Editor {
             return;
         };
         let top = step.top.min(self.rope.len_chars());
+        if self.written_at.is_some_and(|at| at > self.undo_steps.len()) {
+            self.written_at = None;
+        }
         self.undo_steps.push(StepPlace {
             cursor: step.cursor,
             top,
@@ -1254,6 +1274,7 @@ impl Editor {
         self.redo_steps.clear();
         if self.undo_steps.len() > STEPS_KEPT {
             self.undo_steps.remove(0);
+            self.written_at = self.written_at.and_then(|at| at.checked_sub(1));
         }
     }
 

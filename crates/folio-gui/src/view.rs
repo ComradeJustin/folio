@@ -1653,6 +1653,7 @@ impl Ui {
             view.path,
             view.problem,
             (view.connected, view.agent.is_some_and(|talk| talk.focused)),
+            view.unsaved,
             pad,
             status_height,
         );
@@ -4344,6 +4345,7 @@ impl Ui {
         path: &str,
         problem: Option<&str>,
         (connected, talking): (bool, bool),
+        unsaved: bool,
         pad: f32,
         height: f32,
     ) {
@@ -4433,6 +4435,7 @@ impl Ui {
             (Some(message), _) => (message.to_owned(), theme.warning, false),
             // What is wrong where the cursor is.
             (None, Some(problem)) => (problem.to_owned(), theme.warning, false),
+            (None, None) if unsaved => (format!("{path} [+]"), theme.status_text, true),
             (None, None) => (path.to_owned(), theme.status_text, true),
         };
         let lead = match label.is_empty() {
@@ -6969,6 +6972,7 @@ mod tests {
             font: "",
             font_size: 15.0,
             connected: true,
+            unsaved: false,
             smooth: true,
             other: None,
         }
@@ -8539,6 +8543,22 @@ mod tests {
         ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
         assert!(ui.status_left.lines[0].text().contains("NORMAL"));
         assert!(ui.typing_at().is_some());
+    }
+
+    #[test]
+    fn the_status_line_marks_a_note_that_has_not_been_written() {
+        let mut fonts = fonts();
+        let mut editor = editor();
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 900, 400, 1.0);
+        let mut shown = View {
+            unsaved: true,
+            ..view(&mut editor, &mut top, true)
+        };
+        ui.layout(&mut fonts, &mut shown);
+        assert!(ui.status_left.lines[0].text().ends_with(" [+]"));
+        ui.layout(&mut fonts, &mut view(&mut editor, &mut top, true));
+        assert!(!ui.status_left.lines[0].text().contains("[+]"));
     }
 
     #[test]

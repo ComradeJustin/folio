@@ -839,3 +839,38 @@ fn failed_atomic_replacement_preserves_existing_bytes() {
         assert_eq!(read(&dir, "locked/note.md"), "old");
     }
 }
+
+#[test]
+fn a_note_made_by_a_client_is_taken_in_as_the_client_has_it() {
+    let (dir, mut vault) = new_vault();
+    let made = NoteDoc::with_text("first\n", "client");
+    made.append("client", "second\n").unwrap();
+    let id = DocId::generate();
+    let all = made.export_since(&[]).unwrap();
+    vault.take_draft(id, note("made.md"), &all).unwrap();
+    assert_eq!(read(&dir, "made.md"), "first\nsecond\n");
+    assert_eq!(vault.resolve(&note("made.md")), Some(id));
+    assert!(matches!(
+        vault.take_events().as_slice(),
+        [VaultEvent::Created { .. }]
+    ));
+    assert_eq!(replica(&mut vault, id).version(), made.version());
+
+    let more = made.append("client", "third\n").unwrap();
+    vault.take_draft(id, note("made.md"), &more).unwrap();
+    vault.flush().unwrap();
+    assert_eq!(read(&dir, "made.md"), "first\nsecond\nthird\n");
+
+    let other = NoteDoc::with_text("theirs\n", "client");
+    let refused = vault.take_draft(
+        DocId::generate(),
+        note("made.md"),
+        &other.export_since(&[]).unwrap(),
+    );
+    assert!(matches!(refused, Err(Error::AlreadyExists(_))));
+    assert_eq!(vault.list().len(), 1);
+
+    drop(vault);
+    let mut vault = reopen(dir.path());
+    assert_eq!(vault.text(id).unwrap(), "first\nsecond\nthird\n");
+}

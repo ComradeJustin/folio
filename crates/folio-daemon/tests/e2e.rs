@@ -422,3 +422,92 @@ async fn backlinks_and_search_see_what_clients_just_typed() {
 
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_client_keeps_back_is_sent_when_it_writes() {
+    let dir = vault_dir();
+    write(&dir, "a.md", "start\n");
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let ui = connect(dir.path(), "ui").await;
+    let other = connect(dir.path(), "other").await;
+    let ui_note = ui.open("a.md").await.unwrap();
+    let other_note = other.open("a.md").await.unwrap();
+
+    ui_note.hold_edits(true);
+    ui_note.append("kept back\n").await.unwrap();
+    other_note.append("from other\n").await.unwrap();
+    eventually("the other's edit arrives", || async {
+        ui_note.text().contains("from other")
+    })
+    .await;
+    ui.flush_open_notes().await.unwrap();
+    assert_eq!(read(&dir, "a.md"), "start\nfrom other\n");
+    assert_eq!(other_note.text(), "start\nfrom other\n");
+
+    ui_note.write().await.unwrap();
+    ui.flush().await.unwrap();
+    eventually("the other client has what was written", || async {
+        other_note.text() == ui_note.text()
+    })
+    .await;
+    let written = read(&dir, "a.md");
+    assert_eq!(written, ui_note.text());
+    assert!(written.contains("kept back") && written.contains("from other"));
+
+    ui_note.append("never written\n").await.unwrap();
+    let fresh = ui.reopen(ui_note.id()).await.unwrap();
+    assert_eq!(fresh.text(), written);
+    other_note.append("later\n").await.unwrap();
+    eventually("the fresh replica is the one that hears", || async {
+        fresh.text().ends_with("later\n")
+    })
+    .await;
+    ui.flush_open_notes().await.unwrap();
+    assert!(!read(&dir, "a.md").contains("never written"));
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_is_with_its_client_alone_until_it_is_written() {
+    let dir = vault_dir();
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let ui = connect(dir.path(), "ui").await;
+    let other = connect(dir.path(), "other").await;
+
+    let draft = ui.draft("ideas/new.md", "# New\n");
+    draft.append("a thought\n").await.unwrap();
+    ui.flush_open_notes().await.unwrap();
+    assert!(draft.is_draft());
+    assert!(other.list().await.unwrap().is_empty());
+    assert!(!dir.path().join("ideas/new.md").exists());
+
+    draft.write().await.unwrap();
+    ui.flush().await.unwrap();
+    assert!(!draft.is_draft());
+    assert_eq!(read(&dir, "ideas/new.md"), "# New\na thought\n");
+    let theirs = other.open("ideas/new.md").await.unwrap();
+    assert_eq!(theirs.id(), draft.id());
+    theirs.append("from other\n").await.unwrap();
+    eventually("the client that made it hears of it", || async {
+        draft.text().ends_with("from other\n")
+    })
+    .await;
+    draft.append("more\n").await.unwrap();
+    eventually("and is heard", || async {
+        theirs.text().ends_with("more\n")
+    })
+    .await;
+
+    write(&dir, "taken.md", "here already\n");
+    let clash = ui.draft("taken.md", "mine\n");
+    let refused = clash.write().await;
+    assert!(matches!(
+        refused,
+        Err(IpcError::Remote(e)) if e.kind == ErrorKind::AlreadyExists
+    ));
+    assert!(clash.is_draft());
+    assert_eq!(read(&dir, "taken.md"), "here already\n");
+
+    daemon.shutdown().await.unwrap();
+}

@@ -42,6 +42,7 @@ In Normal mode, Space opens the command menu. In the plain keymap, use Ctrl-Spac
 | Line numbers | `Space t n` goes round: on, relative to the cursor, off |
 | Spell check | `Space t s` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
 | Suggestions | `Space t a` on or off. While typing: Tab takes one, Down/Up (Ctrl-N/Ctrl-P) choose, Esc waves them away |
+| Autosave | `Space t w` on or off. Off, a note is written with `:w` (Ctrl-S in the plain keymap), and a new note is in the vault only once it is written. `[+]` after the note's name marks what has not been |
 | How to write it | `Space ?`: formatting and math, searchable; Enter puts the thing in |
 | Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
 | Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
@@ -72,14 +73,14 @@ The modal keymap follows Neovim.
 | Registers | `"a`-`"z`, `"A` appends, `"0` last yank, `"_` discards, `"+` clipboard |
 | Undo | `u`, Ctrl-R. Undoes only your own edits, never another writer's |
 | Search | `/` and `?` with live preview and highlighting, where to land (`/word/e`, `/word/+1`), and one search after another (`/a/;/b`); `n N`; `*` `#`, on a word or on what is selected; `:noh` |
-| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:s/a//gn` to count, and the last one again (`&`, `g&`, `:s`, `:&&`); `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>`; `:q!`, `:qa!` and `ZQ` leave even when what was written could not be saved; cut short as in Neovim (`:nohl`, `:del`) |
+| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:s/a//gn` to count, and the last one again (`&`, `g&`, `:s`, `:&&`); `:d`, `:e`, `:e!`, `:w`, `:wa`, `:up`, `:wq`, `:x`, `:q`, `:qa`, `:<line>`; `:q!`, `:qa!` and `ZQ` leave even when what was written could not be saved; cut short as in Neovim (`:nohl`, `:del`) |
 | Windows | `Ctrl-W v` and `:vs` split, `:vs name` with another note; `Ctrl-W w`, `Ctrl-W Ctrl-W`, `Ctrl-W p` and `Ctrl-W W` go to the other pane, `Ctrl-W h` `l` (or the arrows, or `t` `b`) to the left and right one, `1 Ctrl-W w` to the first; `Ctrl-W c` and `:clo` close the pane, `Ctrl-W q` is `:q`, `Ctrl-W o` and `:on` close the other; `:bd` closes the note's tab |
 
 Where it differs from Neovim on purpose:
 
 - Space opens the quick-action menu instead of moving right.
 - Enter on a link follows it.
-- Notes are saved as you type, about a quarter of a second after each edit, so there is no unsaved buffer. `:w` writes at once. `:q` only objects when a save has failed, and `:q!` leaves anyway.
+- Notes are saved as you type, about a quarter of a second after each edit, so there is no unsaved buffer. `:w` writes at once. `:q` only objects when a save has failed, and `:q!` leaves anyway. With autosave off this is as in Neovim: nothing is written until `:w`; `:q` refuses a note that has changed, and `:q!`, `:qa!` and `ZQ` leave without writing it; `:wq`, `:x` and `ZZ` write and close; `:e!` goes back to what was written; and a note that is new is only in its tab until it is written. What other writers change in a note still arrives while it is unwritten, and is kept when it is written.
 - Yanks and deletes go to the system clipboard. Use Ctrl-V to paste in Insert mode, or `p` in Normal mode. Pasting a copied image file, or an image copied with no text beside it, saves it in the vault and inserts a Markdown image link. Text copied together with a picture of it, as from a spreadsheet, is pasted as the text.
 - `p` over a selection keeps the register, as Neovim's `P` does: what was
   pasted can be pasted again.

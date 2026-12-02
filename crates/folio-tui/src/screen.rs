@@ -603,6 +603,7 @@ impl Screen {
             view.path,
             view.problem,
             (view.connected, view.agent.is_some_and(|talk| talk.focused)),
+            view.unsaved,
         );
         self.layout_agent(view.agent);
 

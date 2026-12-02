@@ -348,15 +348,37 @@ impl Vault {
     // ---- client-facing operations -------------------------------------
 
     pub fn create(&mut self, path: NotePath, text: &str, actor: &str) -> Result<DocId> {
+        let id = DocId::generate();
+        self.admit(id, path, NoteDoc::with_text(text, actor))?;
+        Ok(id)
+    }
+
+    pub fn take_draft(&mut self, id: DocId, path: NotePath, update: &[u8]) -> Result<()> {
+        if self.manifest.path_of(id).is_some() {
+            return match update.is_empty() {
+                true => Ok(()),
+                false => self.import(id, update).map(drop),
+            };
+        }
+        if self.sidecar.trashed_snapshot(id).exists() {
+            return Err(Error::AlreadyExists(path.to_string()));
+        }
+        let doc = match update.is_empty() {
+            true => NoteDoc::new(),
+            false => NoteDoc::from_bytes(update)?,
+        };
+        self.admit(id, path, doc)
+    }
+
+    fn admit(&mut self, id: DocId, path: NotePath, doc: NoteDoc) -> Result<()> {
         if self.manifest.id_of(&path).is_some() || path.to_fs(&self.root).exists() {
             return Err(Error::AlreadyExists(path.to_string()));
         }
-        let id = DocId::generate();
         self.manifest.set(id, path.clone())?;
         self.loaded.insert(
             id,
             Loaded {
-                doc: NoteDoc::with_text(text, actor),
+                doc,
                 disk: None,
                 snapshot_stale: true,
                 meta_stale: true,
@@ -367,7 +389,7 @@ impl Vault {
         self.flush_now(id)?;
         self.save_manifest()?;
         self.events.push(VaultEvent::Created { id, path });
-        Ok(id)
+        Ok(())
     }
 
     /// Every note there is, with where it is.

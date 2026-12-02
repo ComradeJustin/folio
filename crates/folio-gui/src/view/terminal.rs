@@ -583,6 +583,7 @@ mod tests {
             font: "",
             font_size: 15.0,
             connected: true,
+            unsaved: false,
             smooth: false,
             other: None,
         }

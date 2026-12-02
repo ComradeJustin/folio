@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 /// Bumped on incompatible changes.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Largest accepted frame. A note's full history travels in one frame.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -51,6 +51,11 @@ pub enum Request {
     Create {
         path: String,
         text: String,
+    },
+    Adopt {
+        doc: DocId,
+        path: String,
+        update: ByteBuf,
     },
     /// Subscribe to a note and fetch what the caller is missing. `version` is
     /// the caller's version vector (empty for a fresh replica). Opening a note
