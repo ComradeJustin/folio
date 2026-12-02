@@ -102,7 +102,10 @@ impl Daemon {
         let watcher = watcher::start(&root, commands.clone())
             .context("could not watch the vault directory")?;
         vault.reconcile_all()?;
-        vault.flush()?;
+        // A note that cannot be written yet is tried again as the vault runs.
+        if let Err(e) = vault.flush() {
+            tracing::warn!(error = %e, "could not write every note on opening the vault");
+        }
         vault.take_events();
         tracing::info!(root = %root.display(), notes = vault.len(), "vault ready");
 

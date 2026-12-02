@@ -143,7 +143,6 @@ pub(crate) enum Action {
     /// Start syncing the vault with its other machines whenever they are
     /// on the same network, with no relay.
     StartNear,
-    /// Ask where the relay is, to start syncing the vault through it.
     AskRelay,
     /// Ask for the pairing code of a vault to join: in the vault that is
     /// open, or in a folder, which is asked for next.

@@ -512,6 +512,35 @@ async fn another_vaults_machines_are_not_found() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_note_that_cannot_be_written_does_not_change_how_joining_went() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("joined");
+    std::fs::create_dir_all(&root).unwrap();
+    folio_core::Vault::init(&root).unwrap();
+    {
+        let mut vault = folio_core::Vault::open(&root).unwrap();
+        let path = folio_core::NotePath::parse("stuck.md").unwrap();
+        let id = vault.create(path, "one\n", "test").unwrap();
+        let client =
+            folio_core::NoteDoc::from_bytes(&vault.export_since(id, &[]).unwrap()).unwrap();
+        std::fs::write(root.join("stuck.md"), [0xff, 0xfe, 0x00]).unwrap();
+        vault
+            .import(id, &client.append("client", "two\n").unwrap())
+            .unwrap();
+        assert!(vault.flush().is_err());
+    }
+    let code = folio_sync::code::encode(&VaultKey::generate().unwrap(), "");
+    let (root, _) = pair::join(&code, &root, Some("desk")).unwrap();
+    let refused = pair::joined(&root, "test", &mut |_| {}).await.unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<pair::Refused>(),
+        Some(&pair::Refused::Nobody),
+        "{refused:#}"
+    );
+    assert_eq!(Config::load(&root).unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn joining_a_vault_that_has_no_relay_where_none_of_it_is_joins_nothing() {
     // (As the tests are run, nothing is looked for on the network: see
     // `.cargo/config.toml`. Run without that, this looks, and finds

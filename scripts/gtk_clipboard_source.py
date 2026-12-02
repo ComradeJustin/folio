@@ -1,4 +1,4 @@
-"""Offer a PNG, a file selection, or text from a separate GTK process."""
+"""Offer a PNG, a file selection, text, or text with a PNG from a separate GTK process."""
 from pathlib import Path
 import sys
 
@@ -18,12 +18,16 @@ def activate(app):
     keys = Gtk.EventControllerKey()
 
     def publish(controller, key, code, modifiers):
-        offers = {"text/plain;charset=utf-8": b"clipboard text"}
+        text = {"text/plain;charset=utf-8": b"clipboard text"}
         if key == Gdk.KEY_1:
-            offers["image/png"] = path.read_bytes()
+            offers = {"image/png": path.read_bytes()}
         elif key == Gdk.KEY_2:
-            offers["text/uri-list"] = (path.as_uri() + "\r\n").encode()
-        elif key != Gdk.KEY_3:
+            offers = {**text, "text/uri-list": (path.as_uri() + "\r\n").encode()}
+        elif key == Gdk.KEY_3:
+            offers = text
+        elif key == Gdk.KEY_4:
+            offers = {"text/plain;charset=utf-8": b"cell text", "image/png": path.read_bytes()}
+        else:
             return False
         providers = [Gdk.ContentProvider.new_for_bytes(mime, GLib.Bytes.new(data))
                      for mime, data in offers.items()]

@@ -350,7 +350,9 @@ impl Settings {
     /// have changed since `since`, and any that were not kept before. The
     /// rest of the file is left as it is, since another window, on another
     /// vault, may have changed it meanwhile.
-    pub fn save_own(&self, folder: &Path, since: Option<&Settings>) -> io::Result<()> {
+    ///
+    /// Returns whether a file that could not be read was set aside.
+    pub fn save_own(&self, folder: &Path, since: Option<&Settings>) -> io::Result<bool> {
         use serde_json::Value;
         let listed = |settings: &Settings| match serde_json::to_value(settings) {
             Ok(Value::Object(listed)) => listed,
@@ -358,7 +360,8 @@ impl Settings {
         };
         let file = Self::own_file(folder);
         let (ours, was) = (listed(self), since.map(listed));
-        crate::config::update(&file, |kept: &mut serde_json::Map<String, Value>| {
+        let aside = folder.join(UNREADABLE);
+        let keep = |kept: &mut serde_json::Map<String, Value>| {
             for name in OWN {
                 let Some(value) = ours.get(*name) else {
                     continue;
@@ -368,7 +371,8 @@ impl Settings {
                     kept.insert((*name).to_owned(), value.clone());
                 }
             }
-        })
+        };
+        crate::config::update_or_replace(&file, &aside, keep)
     }
 }
 
@@ -507,6 +511,24 @@ mod tests {
         };
         off.save_own(folder.path(), None).unwrap();
         assert!(!Settings::default().with_own(folder.path()).embed_output);
+    }
+
+    #[test]
+    fn own_settings_that_cannot_be_read_are_kept_aside_and_begun_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        let nord = Settings {
+            theme: "nord".to_owned(),
+            ..Settings::default()
+        };
+        for broken in ["{\"theme\": \"li", "", "null", "[]"] {
+            std::fs::write(&file, broken).unwrap();
+            assert!(nord.save_own(folder.path(), None).unwrap(), "{broken:?}");
+            let kept = std::fs::read_to_string(folder.path().join(UNREADABLE)).unwrap();
+            assert_eq!(kept, broken);
+            assert_eq!(Settings::default().with_own(folder.path()).theme, "nord");
+        }
+        assert!(!nord.save_own(folder.path(), None).unwrap());
     }
 
     #[test]

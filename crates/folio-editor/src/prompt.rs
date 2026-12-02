@@ -17,6 +17,8 @@ enum Command {
     OnlyPane,
     Split,
     Quit,
+    WriteClose,
+    WriteQuit,
     Save,
     Edit,
     NextTab,
@@ -39,13 +41,13 @@ const COMMANDS: &[(&str, &str, Command)] = &[
     ("on", "only", Command::OnlyPane),
     ("vs", "vsplit", Command::Split),
     ("sp", "split", Command::Split),
-    ("wq", "wq", Command::Close),
-    ("x", "xit", Command::Close),
-    ("exi", "exit", Command::Close),
+    ("wq", "wq", Command::WriteClose),
+    ("x", "xit", Command::WriteClose),
+    ("exi", "exit", Command::WriteClose),
     ("qa", "qall", Command::Quit),
     ("quita", "quitall", Command::Quit),
-    ("wqa", "wqall", Command::Quit),
-    ("xa", "xall", Command::Quit),
+    ("wqa", "wqall", Command::WriteQuit),
+    ("xa", "xall", Command::WriteQuit),
     ("w", "write", Command::Save),
     ("wa", "wall", Command::Save),
     ("up", "update", Command::Save),
@@ -330,7 +332,10 @@ impl Editor {
             .find(|c: char| !c.is_ascii_alphabetic())
             .unwrap_or(rest.len());
         let (name, argument) = rest.split_at(name_len);
-        let argument = argument.strip_prefix('!').unwrap_or(argument);
+        let (forced, argument) = match argument.strip_prefix('!') {
+            Some(argument) => (true, argument),
+            None => (false, argument),
+        };
 
         // A range on its own goes to its last line, in the column the
         // cursor is keeping to, as `G` does.
@@ -349,8 +354,10 @@ impl Editor {
             return None;
         };
         match command {
-            Command::Close => Some(Request::Close),
+            Command::Close if forced => Some(Request::CloseAnyway),
+            Command::Close | Command::WriteClose => Some(Request::Close),
             Command::ClosePane => Some(Request::ClosePane),
+            Command::CloseTab if forced => Some(Request::CloseTabAnyway),
             Command::CloseTab => Some(Request::CloseTab),
             Command::OnlyPane => Some(Request::OnlyPane),
             // With a note's name, that note is the one shown beside this.
@@ -358,7 +365,8 @@ impl Editor {
                 "" => None,
                 path => Some(path.to_owned()),
             })),
-            Command::Quit => Some(Request::Quit),
+            Command::Quit if forced => Some(Request::QuitAnyway),
+            Command::Quit | Command::WriteQuit => Some(Request::Quit),
             Command::Save => Some(Request::Save),
             Command::Edit => match argument.trim() {
                 "" => Some(Request::FindNote),

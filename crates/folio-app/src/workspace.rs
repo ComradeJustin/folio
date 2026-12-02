@@ -555,6 +555,8 @@ pub struct Workspace {
     /// to be joined has not waited for it, and is not taken there from
     /// what they are typing when it is done.
     typed: u64,
+    /// Set when a close was refused over unsaved edits: `typed` then, and whether a key asked.
+    close_refused: Option<(u64, bool)>,
 }
 
 /// A Typst PDF export requested from the frontend renderer.
@@ -670,13 +672,11 @@ impl Workspace {
             pairing: 0,
             device: None,
             typed: 0,
+            close_refused: None,
         };
-        // Listened for before it is first read, so a change between the
-        // two is not missed.
         let waker = workspace.options.waker.clone();
         workspace.sync = workspace.session.watch_sync(move || waker());
         workspace.relay_lost = workspace.sync.state == SyncState::Unreached;
-        // What was switched on and off the last time this vault was open.
         let (settings, unread) = Settings::read(workspace.session.root());
         workspace.saved = settings.clone();
         // What is the user's own is as it was last chosen, in whichever
@@ -3484,7 +3484,14 @@ impl Workspace {
         // And what is the user's own, where every vault has it from.
         if let Some(folder) = &self.options.own {
             match self.settings.save_own(folder, Some(&self.saved_own)) {
-                Ok(()) => self.saved_own = self.settings.clone(),
+                Ok(replaced) => {
+                    self.saved_own = self.settings.clone();
+                    if replaced {
+                        self.message(
+                            "Your settings.json could not be read; it is kept as settings.unreadable.json",
+                        );
+                    }
+                }
                 Err(e) => tracing::warn!("could not keep your own settings: {e}"),
             }
         }
@@ -3778,8 +3785,7 @@ impl Workspace {
         // this network rather than through a relay.
         let (near_was, near) = (!was.nearby.is_empty(), !self.sync.nearby.is_empty());
         let has_relay = !self.sync.relay.is_empty();
-        // (A vault that was just started or joined says for itself how
-        // that went, when it has been waited for.)
+        // Pairing reports its own connection errors.
         let quiet = self.pairing != 0;
         match (self.sync.state, self.relay_lost) {
             (SyncState::Unreached, false) => {
@@ -3842,23 +3848,39 @@ impl Workspace {
     }
 
     pub fn request_quit(&mut self) -> Flow {
-        if self.save_before_close() {
-            Flow::Quit
-        } else {
-            Flow::Continue
+        match self.may_close(false) {
+            true => Flow::Quit,
+            false => Flow::Continue,
         }
     }
 
-    fn save_before_close(&mut self) -> bool {
-        match self.session.flush_edits() {
-            Ok(()) => true,
-            Err(e) => {
-                self.message(format!(
-                    "Could not save edits: {e:#}. The vault is still open."
-                ));
-                false
-            }
+    fn quit(&mut self) -> Flow {
+        match self.may_close(true) {
+            true => Flow::Quit,
+            false => Flow::Continue,
         }
+    }
+
+    /// Refuses to close while edits cannot be saved, unless asked again straight away.
+    fn may_close(&mut self, by_key: bool) -> bool {
+        let Err(e) = self.session.flush_edits() else {
+            self.close_refused = None;
+            return true;
+        };
+        let again = |(at, key): (u64, bool)| {
+            key == by_key && self.typed.wrapping_sub(at) == u64::from(by_key)
+        };
+        if self.close_refused.is_some_and(again) {
+            self.close_refused = None;
+            return true;
+        }
+        self.close_refused = Some((self.typed, by_key));
+        let way = match (by_key, self.options.keymap) {
+            (true, Keymap::Modal) => " (add ! to override)",
+            _ => ". Close again to leave anyway.",
+        };
+        self.message(format!("Could not save edits: {e:#}{way}"));
+        false
     }
 
     pub fn shutdown(mut self) -> anyhow::Result<()> {
@@ -3903,8 +3925,10 @@ impl Workspace {
         if vaults::same(root, self.session.root()) {
             return self.message(format!("{} is already open", vaults::name(root)));
         }
-        if !self.save_before_close() {
-            return;
+        if let Err(e) = self.session.flush_edits() {
+            return self.message(format!(
+                "Could not save edits: {e:#}. The vault is still open."
+            ));
         }
         let opened = (|| -> anyhow::Result<Workspace> {
             let root = vaults::prepare(root)?;
@@ -4052,14 +4076,20 @@ impl Workspace {
         }
         match request {
             None => Flow::Continue,
-            Some(Request::Quit) => self.request_quit(),
+            Some(Request::Quit) => self.quit(),
+            Some(Request::QuitAnyway) => Flow::Quit,
             // `:q` closes what Vim's closes, a window: the pane with the
             // keys where there are two, and otherwise the tab.
             Some(Request::Close) => match self.split {
                 Some(_) => self.run(Command::ClosePane),
                 None => self.run(Command::CloseTab),
             },
+            Some(Request::CloseAnyway) => match self.split {
+                Some(_) => self.run(Command::ClosePane),
+                None => self.close_tab(true),
+            },
             Some(Request::CloseTab) => self.run(Command::CloseTab),
+            Some(Request::CloseTabAnyway) => self.close_tab(true),
             Some(Request::ClosePane) => self.run(Command::ClosePane),
             Some(Request::OnlyPane) => {
                 match self.split {
@@ -4135,8 +4165,8 @@ impl Workspace {
         self.from_settings = false;
         self.from_page = false;
         match command {
-            Command::Quit => return self.request_quit(),
-            Command::CloseTab => return self.close_tab(),
+            Command::Quit => return self.quit(),
+            Command::CloseTab => return self.close_tab(false),
             Command::Save => {
                 let message = match self.session.flush_edits() {
                     Ok(()) => "Written to disk".to_owned(),
@@ -4154,7 +4184,7 @@ impl Workspace {
                 // tab page takes the page with it in Vim; but the last pane
                 // of the last tab is not closed this way, there either.
                 // (As Vim says it: a Vim key may have asked.)
-                (None, 2..) => return self.close_tab(),
+                (None, 2..) => return self.close_tab(false),
                 (None, _) => self.message("E444: Cannot close last window"),
             },
             Command::FollowLink => self.follow_link(),
@@ -4602,8 +4632,10 @@ impl Workspace {
         }
     }
 
-    fn close_tab(&mut self) -> Flow {
-        if !self.save_before_close() {
+    fn close_tab(&mut self, anyway: bool) -> Flow {
+        if anyway {
+            let _ = self.session.flush_edits();
+        } else if !self.may_close(true) {
             return Flow::Continue;
         }
         if self.tabs.len() == 1 {

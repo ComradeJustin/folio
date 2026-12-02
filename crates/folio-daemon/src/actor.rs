@@ -230,8 +230,6 @@ pub(crate) fn run(
     }
 
     let flushed = vault.flush();
-    // Stopping saves how far syncing got, if the vault wrote everything,
-    // and has what was looking on the network say that it has gone.
     if let Some(sync) = sync.take() {
         sync.stop(&mut vault, &runtime);
     }
@@ -327,11 +325,11 @@ fn handle(
         Request::Backlinks { doc } => {
             // Links are indexed as notes reach disk; make sure what clients
             // have just typed is counted.
-            vault.flush()?;
+            let _ = vault.flush();
             Ok(Response::Backlinks(vault.backlinks(doc)?))
         }
         Request::Overview { folder, label } => {
-            vault.flush()?;
+            let _ = vault.flush();
             Ok(Response::Overview(
                 vault.filtered_overview(&folder, label.as_deref()),
             ))

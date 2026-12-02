@@ -95,7 +95,7 @@ def test_clipboard(ipc, env, display, scratch, vault, target_id):
             keys(*chords)
 
         note = vault / "inbox.md"
-        paste(1, "Escape", "ctrl+v")
+        paste(1, "Escape", "p")
         image = wait_for(lambda: next((vault / "assets").glob("pasted-*.png"), None), "pasted PNG")
         link = f"![](assets/{image.name})"
         wait_for(lambda: link in note.read_text(), "pasted PNG link saved in the note")
@@ -109,6 +109,10 @@ def test_clipboard(ipc, env, display, scratch, vault, target_id):
         assert "clipboard text" not in note.read_text()
         paste(3, "a", "ctrl+v", "Escape")
         wait_for(lambda: "clipboard text" in note.read_text(), "plain text pasted in Insert mode")
+        pictures = sorted((vault / "assets").glob("pasted-*.png"))
+        paste(4, "p")
+        wait_for(lambda: "cell text" in note.read_text(), "text pasted rather than its picture")
+        assert sorted((vault / "assets").glob("pasted-*.png")) == pictures
     finally:
         if source.poll() is None:
             source.terminate()

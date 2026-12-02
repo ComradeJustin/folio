@@ -304,8 +304,11 @@ async fn take_up(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     drop(client);
-    if let Some(daemon) = daemon {
-        daemon.shutdown().await?;
+    // What could not be written now is written when the vault is next opened.
+    if let Some(daemon) = daemon
+        && let Err(e) = daemon.shutdown().await
+    {
+        tracing::warn!(error = %e, "could not write everything after pairing");
     }
     Ok(status)
 }

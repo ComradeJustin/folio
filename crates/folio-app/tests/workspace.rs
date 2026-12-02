@@ -14,6 +14,10 @@ use tempfile::TempDir;
 
 /// A vault holding the given notes, with the first one open.
 fn workspace(notes: &[(&str, &str)]) -> (TempDir, Workspace) {
+    workspace_with(notes, Keymap::Modal)
+}
+
+fn workspace_with(notes: &[(&str, &str)], keymap: Keymap) -> (TempDir, Workspace) {
     let dir = TempDir::new().unwrap();
     Vault::init(dir.path()).unwrap();
     for (path, text) in notes {
@@ -24,7 +28,7 @@ fn workspace(notes: &[(&str, &str)]) -> (TempDir, Workspace) {
     let session = Session::connect(dir.path(), "test").unwrap();
     let options = Options {
         actor: "test".into(),
-        keymap: Keymap::Modal,
+        keymap,
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
@@ -32,6 +36,21 @@ fn workspace(notes: &[(&str, &str)]) -> (TempDir, Workspace) {
     };
     let workspace = Workspace::open(session, notes[0].0, options).unwrap();
     (dir, workspace)
+}
+
+fn stop_saving(dir: &TempDir) -> impl FnOnce() {
+    let tmp = dir.path().join(".folio/tmp");
+    let kept = dir.path().join(".folio/tmp-before-test");
+    fs::rename(&tmp, &kept).unwrap();
+    fs::write(&tmp, "cannot stage files here").unwrap();
+    move || {
+        fs::remove_file(&tmp).unwrap();
+        fs::rename(&kept, &tmp).unwrap();
+    }
+}
+
+fn said(workspace: &Workspace) -> &str {
+    workspace.tab().editor.message().unwrap_or_default()
 }
 
 /// Keep taking in what arrives until `done` holds.
@@ -107,6 +126,50 @@ fn close_keeps_edits_available_when_a_save_fails() {
             .contains("Latest edit")
     );
     assert_eq!(ws.request_quit(), Flow::Quit);
+    ws.shutdown().unwrap();
+}
+
+#[test]
+fn what_cannot_be_saved_can_still_be_left() {
+    let (dir, mut ws) = workspace(NOTES);
+    ws.feed(":e work/plan.md<CR>");
+    let save_again = stop_saving(&dir);
+    ws.feed("GoLatest edit<Esc>");
+
+    assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
+    assert!(said(&ws).ends_with("(add ! to override)"), "{}", said(&ws));
+    assert_eq!(ws.feed(":q<CR>:wq!<CR>ZZ"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md", "work/plan.md"]);
+    assert_eq!(ws.feed("ZQ"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md"]);
+    ws.feed(":e work/plan.md<CR>");
+    assert_eq!(ws.feed(":q!<CR>"), Flow::Continue);
+    assert_eq!(paths(&ws), ["index.md"]);
+
+    assert_eq!(ws.request_quit(), Flow::Continue);
+    assert!(said(&ws).ends_with("Close again to leave anyway."));
+    ws.feed("j");
+    assert_eq!(ws.request_quit(), Flow::Continue);
+    assert_eq!(ws.request_quit(), Flow::Quit);
+    assert_eq!(ws.feed(":qa<CR>"), Flow::Continue);
+    assert_eq!(ws.feed(":qa!<CR>"), Flow::Quit);
+
+    save_again();
+    ws.shutdown().unwrap();
+    let plan = fs::read_to_string(dir.path().join("work/plan.md")).unwrap();
+    assert!(plan.contains("Latest edit"), "{plan}");
+}
+
+#[test]
+fn the_plain_keymap_quits_when_asked_twice() {
+    let (dir, mut ws) = workspace_with(NOTES, Keymap::Plain);
+    let save_again = stop_saving(&dir);
+    ws.feed("Latest edit");
+    assert_eq!(ws.feed("<C-q>"), Flow::Continue);
+    assert!(said(&ws).ends_with("Close again to leave anyway."));
+    assert_eq!(ws.feed("x<C-q>"), Flow::Continue);
+    assert_eq!(ws.feed("<C-q>"), Flow::Quit);
+    save_again();
     ws.shutdown().unwrap();
 }
 

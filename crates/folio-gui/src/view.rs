@@ -3632,9 +3632,11 @@ impl Ui {
                         let mark = (12.0 * pixels_per_pt).round();
                         self.float_quads.push(Quad {
                             x: x - (7.0 * scale).round(),
-                            y: (y + place.y_pt * pixels_per_pt - mark * 0.8)
-                                .round()
-                                .clamp(top, top + height - mark),
+                            y: between(
+                                (y + place.y_pt * pixels_per_pt - mark * 0.8).round(),
+                                top,
+                                top + height - mark,
+                            ),
                             w: (3.0 * scale).round(),
                             h: mark,
                             color: accent,
@@ -6456,11 +6458,10 @@ impl Ui {
     /// selection being dragged: a point outside the text counts as on its
     /// nearest edge.
     pub fn hit_text(&self, x: f32, y: f32, rope: &Rope) -> Option<usize> {
-        let x = x.clamp(
-            self.pane.body_left,
-            self.pane.body_left + self.pane.text_width,
-        );
-        let y = y.clamp(self.body_top + 1.0, self.body_top + self.body_height - 1.0);
+        let left = self.pane.body_left;
+        let x = between(x, left, left + self.pane.text_width);
+        let top = self.body_top + 1.0;
+        let y = between(y, top, self.body_top + self.body_height - 1.0);
         if let Some(cursor) = self
             .pane
             .body
@@ -6609,6 +6610,11 @@ fn ease(left: f32, moment: f32) -> f32 {
         true => left.signum() * left.abs().min(1.0),
         false => step,
     }
+}
+
+/// Like `clamp`, but gives `low` instead of panicking when `low > high`.
+fn between(place: f32, low: f32, high: f32) -> f32 {
+    place.min(high).max(low)
 }
 
 /// Exclude the empty line after a trailing newline.
@@ -7462,6 +7468,35 @@ mod tests {
         ui.layout_complete(&mut fonts, &mut typst);
         assert_eq!(ui.images.len(), 1);
         assert_ne!(Some(&*ui.images[0].picture), as_latex.as_deref());
+    }
+
+    #[test]
+    fn a_window_too_small_for_its_pages_is_still_laid_out() {
+        let mut fonts = fonts();
+        let mut editor = editor_with("= Title\n\nHello there.\n#pagebreak()\nSecond page.\n");
+        let mut top = 0;
+        let mut ui = window(&mut fonts, 1200, 600, 1.0);
+        editor.feed("2j");
+        ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
+        let preview = ui.renderer.preview("paper.typ").expect("compiled");
+        assert!(preview.cursor.is_some() && ui.preview_width > 0.0);
+        for width in [1200, 520, 200, 1] {
+            for height in (1..=140).rev() {
+                ui.resize(width, height, 1.0);
+                editor.feed(if height % 2 == 0 { "G" } else { "gg2j" });
+                ui.layout_complete(&mut fonts, &mut view_of("paper.typ", &mut editor, &mut top));
+                ui.hit_text(width as f32 / 2.0, height as f32 / 2.0, editor.rope());
+            }
+        }
+        let (mut note, mut top) = (super::tests::editor(), 0);
+        for width in [1200, 200, 1] {
+            for height in (1..=140).rev() {
+                ui.resize(width, height, 1.0);
+                note.feed(if height % 2 == 0 { "G" } else { "gg" });
+                ui.layout_complete(&mut fonts, &mut view(&mut note, &mut top, true));
+                ui.hit_text(width as f32 / 2.0, height as f32 / 2.0, note.rope());
+            }
+        }
     }
 
     #[test]
