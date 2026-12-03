@@ -1,16 +1,9 @@
-//! Packages a text imports: where they are looked for, and how one that is
-//! not on the machine is fetched.
-//!
-//! A package is looked for where the Typst command line keeps them: among
-//! those put there by hand, then among those that have been downloaded. One
-//! that is in neither place, and is of the registry's own namespace, is
-//! fetched from the registry into the second, so that folio and the command
-//! line share what either of them has fetched.
-//!
-//! A fetch takes as long as the network does, so nothing waits for one. The
-//! text that wanted the package is told that it is on its way, which is not
-//! the same as its being wrong; and whoever is watching is told when the
-//! fetch is over, to typeset again what was waiting for it.
+//! Finds the packages that a text imports, and fetches absent ones. Lookup
+//! order: the manual packages folder of the Typst command line, next its
+//! download folder. An absent package of the registry namespace goes into the
+//! download folder, which folio and the command line share. A fetch never
+//! blocks: the text reports the package as in fetch, and watchers receive a
+//! call when the fetch ends.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -26,57 +19,54 @@ use typst_kit::downloader::{Downloader, SystemDownloader};
 use typst_kit::files::FsRoot;
 use typst_kit::packages::{FsPackages, UniversePackages};
 
-/// The registry, which is the only place anything is fetched from, and
-/// only over HTTPS.
+/// Package registry URL, the only fetch source, over HTTPS only.
 pub const REGISTRY: &str = "https://packages.typst.org";
 
-/// How long a fetch that failed is left alone. A text is compiled again
-/// with every key, and a package that is not there, or a network that is
-/// down, should not be asked after as often as that.
+/// Delay before the retry of a failed fetch, because each key recompiles the
+/// text.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
-/// Where packages come from. Cheap to copy: every copy is the same one.
+/// Package sources. A clone is cheap and shares the same state.
 #[derive(Clone)]
 pub struct Packages {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    /// Packages put on the machine by hand.
+    /// Packages that the user installed manually.
     data: Option<FsPackages>,
-    /// Packages that were downloaded: by folio, or by the Typst command
-    /// line. What is fetched is put here.
+    /// Packages downloaded by folio or the Typst command line, and the target
+    /// of each fetch.
     cache: Option<FsPackages>,
-    /// What fetches, if anything does.
+    /// Package fetcher, if any.
     registry: Option<UniversePackages>,
-    /// Whether packages are fetched at all.
+    /// True if absent packages are fetched.
     on: AtomicBool,
     fetches: Mutex<HashMap<PackageSpec, Fetch>>,
     watch: OnceLock<Watch>,
 }
 
-/// A fetch that is not over, or that failed.
+/// State of a package fetch: in progress or failed.
 enum Fetch {
     Going,
-    /// Why, and when that was found out.
+    /// Failure reason, and the time of the failure.
     Failed(PackageError, Instant),
 }
 
-/// Whoever is to be told when a fetch starts and when it is over. Both are
-/// called from whichever thread it happens on.
+/// Callbacks for the start and end of a fetch, called on the fetch thread.
 struct Watch {
     started: Box<dyn Fn() + Send + Sync>,
     ended: Box<dyn Fn() + Send + Sync>,
 }
 
-/// Why a package cannot be read from.
+/// Reason that a package is not readable.
 pub(crate) enum Missing {
-    /// It is being fetched, and may be there before long.
+    /// The package is in fetch and can arrive soon.
     Fetching,
     Failed(PackageError),
 }
 
-/// Lets a request through only if it is one to the registry.
+/// A downloader wrapper that passes only requests to the registry.
 struct ToRegistry<D>(D);
 
 impl<D> ToRegistry<D> {
@@ -106,7 +96,7 @@ impl<D: Downloader> Downloader for ToRegistry<D> {
     }
 }
 
-/// Fetches by calling a function with the address of what is wanted.
+/// A downloader that calls a function with the URL of the requested file.
 struct By<F>(F);
 
 impl<F> Downloader for By<F>
@@ -120,11 +110,10 @@ where
 }
 
 impl Packages {
-    /// Packages as the Typst command line has them: in its folders on this
-    /// machine, and fetched into them from the registry. Nothing is fetched
-    /// until [`Self::set_fetching`] says that it may be.
+    /// Returns the package sources of the Typst command line, with fetches from
+    /// the registry. No fetch occurs until [`Self::set_fetching`] enables it.
     pub fn system() -> Self {
-        // The request says which program is asking, and nothing else.
+        // The user agent names the program and its version only.
         let fetcher = SystemDownloader::new(concat!("folio/", env!("CARGO_PKG_VERSION")));
         Self::new(
             FsPackages::system_data(),
@@ -133,11 +122,9 @@ impl Packages {
         )
     }
 
-    /// Packages kept in a folder, and fetched into it by a function that is
-    /// given the address of what is wanted and returns what is there. An
-    /// address with nothing at it is an error of the kind
-    /// [`io::ErrorKind::NotFound`]. This is how something other than the
-    /// network stands in for the registry.
+    /// Returns packages kept in `folder` and fetched by `fetch`, which receives
+    /// a URL and returns its contents. `fetch` returns
+    /// [`io::ErrorKind::NotFound`] for a URL with no content.
     pub fn fetched_by(
         folder: impl Into<PathBuf>,
         fetch: impl Fn(&str) -> io::Result<Vec<u8>> + Send + Sync + 'static,
@@ -166,13 +153,12 @@ impl Packages {
         }
     }
 
-    /// Say whether a package that is not on the machine is fetched. Returns
-    /// whether that is a change.
+    /// Sets whether absent packages are fetched. Returns true if the setting
+    /// changed.
     pub fn set_fetching(&self, on: bool) -> bool {
         let changed = self.inner.on.swap(on, Ordering::AcqRel) != on;
         if changed && on {
-            // What failed before is tried afresh: to switch this off and
-            // on again is to ask for that.
+            // A switch off and on again clears failed fetches, so they retry.
             self.inner
                 .fetches()
                 .retain(|_, fetch| matches!(fetch, Fetch::Going));
@@ -180,7 +166,7 @@ impl Packages {
         changed
     }
 
-    /// A package that is being fetched at present, by name, if any is.
+    /// Returns the name of a package in fetch, if any.
     pub fn fetching(&self) -> Option<String> {
         let fetches = self.inner.fetches();
         let mut going = fetches
@@ -189,8 +175,8 @@ impl Packages {
         going.next().map(|(spec, _)| spec.to_string())
     }
 
-    /// Have `started` called whenever a fetch starts and `ended` whenever
-    /// one is over, however it went. Only the first to ask is told.
+    /// Sets `started` and `ended` as calls for the start and end of each fetch.
+    /// Only the first call has an effect.
     pub(crate) fn watch(
         &self,
         started: impl Fn() + Send + Sync + 'static,
@@ -202,8 +188,8 @@ impl Packages {
         });
     }
 
-    /// The folder a package's files are in. One that is not on the machine
-    /// is sent for, if packages are fetched, and is missing meanwhile.
+    /// Returns the folder of a package. An absent package starts a fetch, if
+    /// enabled, and returns [`Missing`] until it arrives.
     pub(crate) fn obtain(&self, spec: &PackageSpec) -> Result<FsRoot, Missing> {
         let inner = &self.inner;
         let kept = [&inner.data, &inner.cache].into_iter().flatten();
@@ -234,16 +220,17 @@ impl Packages {
         let begun = std::thread::Builder::new()
             .name("typst-fetch".to_owned())
             .spawn(move || {
-                // (Whatever goes wrong in there, the fetch is over.)
+                // Any panic in the fetch still ends it, as a failure.
                 let fetch = || fetching.fetch(&wanted);
                 let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch));
-                let broke = || PackageError::Other(Some("fetching it stopped short".into()));
+                let broke =
+                    || PackageError::Other(Some("the fetch stopped before it was complete".into()));
                 fetching.ended(wanted, fetched.unwrap_or_else(|_| Err(broke())));
             });
         match begun {
             Ok(_) => Err(Missing::Fetching),
             Err(e) => {
-                let why = PackageError::Other(Some(format!("could not start a fetch: {e}").into()));
+                let why = PackageError::Other(Some(format!("cannot start a fetch: {e}").into()));
                 inner.ended(spec.clone(), Err(why.clone()));
                 Err(Missing::Failed(why))
             }
@@ -258,15 +245,15 @@ impl Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Fetch a package from the registry and unpack it among those that
-    /// were downloaded.
+    /// Downloads a package from the registry and unpacks it into the download
+    /// folder.
     fn fetch(&self, spec: &PackageSpec) -> Result<(), PackageError> {
         let (Some(registry), Some(cache)) = (&self.registry, &self.cache) else {
             return Err(PackageError::NotFound(spec.clone()));
         };
         let mut archive = registry.package(spec).map_err(|why| match why {
-            // What went wrong on the way is said of the registry, without
-            // the whole address of the archive: the package has been named.
+            // Report a network error with the registry host only, because the
+            // message already names the package.
             PackageError::NetworkFailed(Some(said)) => {
                 let rest = said.strip_prefix(REGISTRY);
                 let short = rest.and_then(|rest| rest.split_once(": "));
@@ -276,28 +263,29 @@ impl Inner {
             }
             other => other,
         })?;
-        // (Unpacked beside where it is to be and then moved there, so that
-        // a package is all there or not there at all.)
+        // Unpack beside the target and move it there, so a package is complete
+        // or absent.
         cache.store(spec, |folder| {
             archive
                 .unpack(folder)
                 .map_err(|e| PackageError::MalformedArchive(Some(e.to_string().into())))
         })?;
-        // A package that is not there after all has failed to be fetched,
-        // and is not sent for over and over.
+        // A package that is absent after the fetch counts as failed, to prevent
+        // repeated requests.
         match cache.obtain(spec) {
             Some(_) => Ok(()),
             None => Err(PackageError::Other(Some(
-                "it was fetched and is not there".into(),
+                "folio fetched it, but it is not there".into(),
             ))),
         }
     }
 
-    /// Note how a fetch went, and tell whoever is watching that it is over.
+    /// Records the result of a fetch and notifies the watcher.
     fn ended(&self, spec: PackageSpec, fetched: Result<(), PackageError>) {
         let mut fetches = self.fetches();
         match fetched {
-            // (It is among the downloaded ones now, and found there.)
+            // On success, the package is in the download folder, where lookup
+            // finds it.
             Ok(()) => fetches.remove(&spec),
             Err(why) => fetches.insert(spec, Fetch::Failed(why, Instant::now())),
         };

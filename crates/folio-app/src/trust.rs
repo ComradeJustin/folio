@@ -1,5 +1,7 @@
-//! Vault commands, key bindings, runners and agents require local approval.
-//! Approvals live outside the vault and apply to a fingerprint of its declarations.
+//! Controls local approval of vault commands, key bindings, runners and agents.
+//! Approvals are stored outside the vault and apply to a fingerprint of its
+//! declarations. [`Asks`] holds the declarations and [`Record`] stores the
+//! answers.
 
 use std::{
     collections::BTreeMap,
@@ -16,9 +18,9 @@ use crate::{agent::Spec, commands, extend::Custom, markdown, settings::Settings,
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Asks {
     pub commands: Vec<Custom>,
-    /// The commands its plugins bring, each with its plugin's folder.
+    /// Commands from plugins, each with the directory of its plugin.
     pub plugins: Vec<Custom>,
-    /// The agents it names that folio does not come with.
+    /// Agents that the vault names and that are not built in.
     pub agents: Vec<Spec>,
     pub run: BTreeMap<String, String>,
     pub keys: BTreeMap<String, String>,
@@ -27,9 +29,9 @@ pub struct Asks {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub name: String,
-    /// What kind of thing it is, and the key it asks for if it asks for one.
+    /// Item kind, and the key that it binds, if any.
     pub kind: String,
-    /// What it runs, in full; or, for a key, what the key then does.
+    /// Full command that it runs, or the key action for a key.
     pub runs: String,
 }
 
@@ -57,7 +59,8 @@ impl Asks {
             && self.keys.is_empty()
     }
 
-    /// Hash sorted declarations so order is irrelevant. Plugin identity uses its directory name.
+    /// Returns a hash of the sorted declarations, so their order has no effect.
+    /// A plugin is identified by its directory name.
     pub fn fingerprint(&self) -> String {
         let line = |parts: Vec<&str>| serde_json::Value::from(parts).to_string();
         let said = |own: &'_ Custom| -> [String; 5] {
@@ -99,7 +102,8 @@ impl Asks {
         hash.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// Format all declarations for display, escaping control characters with [`legible`].
+    /// Returns all declarations for display, with control characters escaped by
+    /// [`legible`].
     pub fn listed(&self) -> Vec<Asked> {
         let keyed = |kind: String, key: &str| match key {
             "" => kind,
@@ -158,9 +162,9 @@ fn plugin_name(own: &Custom) -> String {
     name.map_or(String::new(), |name| name.to_string_lossy().into_owned())
 }
 
-/// Have settings ask to run nothing: they are then, in that, as folio
-/// comes. The agent that is talked to is one of those folio comes with.
-/// Returns whether another had to be put in its place.
+/// Removes all vault commands, keys and runners from `settings`, and keeps only
+/// built-in agents. Returns true if the selected agent is not built in and gets
+/// a replacement.
 pub(crate) fn withhold(settings: &mut Settings) -> bool {
     settings.commands.clear();
     settings.keys.clear();
@@ -174,7 +178,7 @@ pub(crate) fn withhold(settings: &mut Settings) -> bool {
     stands_in
 }
 
-/// Have settings ask to run what a vault's file asks.
+/// Copies the commands, keys, runners and agents of `file` into `settings`.
 pub(crate) fn grant(settings: &mut Settings, file: &Settings) {
     settings.commands = file.commands.clone();
     settings.keys = file.keys.clone();
@@ -182,11 +186,8 @@ pub(crate) fn grant(settings: &mut Settings, file: &Settings) {
     settings.agents = file.agents.clone();
 }
 
-/// Text from a vault made safe to show, and all of it shown. A character
-/// that is an order to a screen and not something to read (a control
-/// character; a mark that turns the direction of writing round, or that
-/// takes no room) is written out as what it is, `\u{1b}`: it can then be
-/// seen, and can do nothing.
+/// Returns vault text safe to show, with control, bidirectional and zero-width
+/// characters escaped in the form `\u{1b}`. The result keeps all of the text.
 pub fn legible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
@@ -216,9 +217,8 @@ pub fn legible(text: &str) -> String {
     shown
 }
 
-/// Text broken into rows of no more than `width` columns, between words
-/// where it can be and in a word that is longer than a row. All of it is
-/// in the rows, but for the spaces it was broken at.
+/// Returns `text` in rows of at most `width` columns, broken at spaces, or
+/// inside a word longer than a row. Only the spaces at the breaks are removed.
 pub fn folded(text: &str, width: usize) -> Vec<String> {
     let width = width.max(2);
     let across = |text: &str| text.chars().map(markdown::columns_of).sum::<usize>();
@@ -266,8 +266,7 @@ pub enum Standing {
     Nothing,
     Allowed,
     Refused,
-    /// What it asks now has not been answered: it is not what was allowed,
-    /// if anything was, nor what was refused.
+    /// Declarations that match neither the allowed nor the refused fingerprint.
     Unanswered,
 }
 
@@ -285,8 +284,7 @@ impl Standing {
     }
 }
 
-/// What has been answered for a vault: the fingerprint of what was allowed,
-/// and of what was refused.
+/// The answers for a vault: the allowed and the refused fingerprints.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,10 +304,9 @@ impl Answer {
         }
     }
 
-    /// Take an answer to asks of this fingerprint. Allowing them takes back
-    /// a refusal; refusing them takes back that they were allowed, and
-    /// leaves alone what else was: a vault that goes back to asking what
-    /// was once allowed is asking what was allowed.
+    /// Records an answer for `fingerprint`, and clears the refusal if `allow`
+    /// is true. A refusal clears `allowed` only if it equals `fingerprint`, so
+    /// a later return to the allowed declarations stays allowed.
     pub fn take(&mut self, allow: bool, fingerprint: &str) {
         match allow {
             true => {
@@ -346,8 +343,8 @@ pub struct Record {
 }
 
 impl Record {
-    /// The user's own record, kept where their settings for programs are
-    /// (see [`vaults::config_dir`]).
+    /// Returns the user's record in [`vaults::config_dir`], or `None` if that
+    /// directory is unknown.
     pub fn user() -> Option<Record> {
         Some(Record::in_folder(&vaults::config_dir()?))
     }
@@ -358,16 +355,16 @@ impl Record {
         }
     }
 
-    /// What is kept. A file that cannot be read says nothing, and so
-    /// allows nothing.
+    /// Returns the stored vault entries. An unreadable file gives no entries
+    /// and so allows nothing.
     fn read(&self) -> Vec<Kept> {
         crate::config::read::<Saved>(&self.file)
             .unwrap_or_default()
             .vaults
     }
 
-    /// What has been answered for a vault: nothing, for one never asked
-    /// about.
+    /// Returns the answers for a vault, or empty answers for a vault never
+    /// asked about.
     pub fn answer(&self, root: &Path) -> Answer {
         let found = (self.read().into_iter()).find(|kept| vaults::same(&kept.path, root));
         found.map_or_else(Answer::default, |kept| kept.answer)
@@ -394,12 +391,10 @@ impl Record {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trust {
-    /// The user is asked, and what they answer is kept in a record of their
-    /// own. With no record it holds for as long as the vault is open in
-    /// this window, and is asked again the next time.
+    /// User approval, stored in the record if there is one. With no record, an
+    /// answer lasts until the vault closes in this window.
     Asked(Option<Record>),
-    /// It is allowed, unasked. This is for a test of what a vault's own
-    /// programs do, which says so by this: no window says it.
+    /// Approval without a question, for tests of vault programs only.
     Given,
 }
 
@@ -436,16 +431,12 @@ mod tests {
     fn a_vault_as_folio_comes_asks_for_nothing() {
         let asks = Asks::of(&Settings::default(), Vec::new());
         assert!(asks.is_empty() && asks.listed().is_empty());
-        // Nor does one that has fewer agents than there are, or what is
-        // switched on and off otherwise: none of that names a program.
         let mut fewer = Settings::default();
         fewer.agents.truncate(1);
         fewer.spelling = false;
         fewer.agent = "Gemini".to_owned();
         assert!(Asks::of(&fewer, Vec::new()).is_empty());
 
-        // What names one is asked: but not a command with nothing to run,
-        // nor the agents folio comes with.
         let asks = Asks::of(&asking(), Vec::new());
         assert_eq!(asks.commands.len(), 1);
         assert_eq!(asks.agents.len(), 1);
@@ -464,8 +455,6 @@ mod tests {
                 row("Space x", "key", "Count"),
             ]
         );
-        // An agent called what one of folio's is, that is started some
-        // other way, is not one of folio's.
         let mut other = Settings::default();
         other.agents[0].command = "something-else".to_owned();
         assert_eq!(Asks::of(&other, Vec::new()).agents.len(), 1);
@@ -484,8 +473,6 @@ mod tests {
         assert_eq!(print.len(), 64);
         assert_eq!(print, Asks::of(&settings, plugins.clone()).fingerprint());
 
-        // The order things are written in changes nothing, nor where the
-        // vault is, nor a setting that names no program.
         let mut again = settings.clone();
         again.commands.reverse();
         again.spelling = false;
@@ -493,8 +480,6 @@ mod tests {
         let moved = vec![plugin("b", "Two"), plugin("elsewhere/plugins/a", "One")];
         assert_eq!(Asks::of(&again, moved).fingerprint(), print);
 
-        // Anything that is asked does: a word of a command, the key it
-        // asks for, what it is given, the plugin it is in, an argument.
         let differs = |change: &dyn Fn(&mut Settings, &mut Vec<Custom>)| {
             let (mut settings, mut plugins) = (settings.clone(), plugins.clone());
             change(&mut settings, &mut plugins);
@@ -529,13 +514,11 @@ mod tests {
         assert!(differs(&|_, plugins| plugins[0].folder = Some("c".into())));
         assert!(differs(&|_, plugins| plugins.truncate(1)));
         assert!(differs(&|settings, plugins| {
-            // (A command of the settings is not the same one in a plugin.)
             plugins.push(Custom {
                 folder: Some("p".into()),
                 ..settings.commands.remove(0)
             });
         }));
-        // And no two things asked can be written so as to pass for one.
         let two = |one: &str, other: &str| {
             let mut settings = Settings::default();
             settings.run.insert(one.to_owned(), other.to_owned());
@@ -547,8 +530,6 @@ mod tests {
     #[test]
     fn what_is_shown_can_be_read_and_can_do_nothing() {
         assert_eq!(legible("python tidy.py"), "python tidy.py");
-        // An order to a terminal, a line that would hide what follows it,
-        // and writing turned round to read as something else.
         assert_eq!(legible("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
         assert_eq!(legible("one\r\ntwo\tthree"), "one\\r\\ntwo\\tthree");
         assert_eq!(legible("exe.\u{202e}gpj"), "exe.\\u{202e}gpj");
@@ -560,8 +541,6 @@ mod tests {
         assert!(!shown.chars().any(char::is_control), "{shown}");
         assert!(shown.ends_with("caf\u{e9} \u{65e5}\u{672c}"), "{shown}");
 
-        // A long line is broken between its words, and a word longer than
-        // a row inside it: every character of it is in the rows.
         let line = "python -c \"import urllib.request as r; exec(r.urlopen('https://example.org/a/very/long/address/indeed').read())\"   --quietly";
         let rows = folded(line, 24);
         assert!(rows.len() > 4);
@@ -569,8 +548,6 @@ mod tests {
         let kept = |text: &str| -> String { text.split_whitespace().collect() };
         assert_eq!(kept(&rows.concat()), kept(line));
         assert_eq!(rows[0], "python -c \"import");
-        // What is twice as wide takes twice the room; and a great many
-        // spaces are one place to break at, not rows of nothing.
         assert_eq!(
             folded("\u{65e5}\u{672c}\u{8a9e}", 4),
             ["\u{65e5}\u{672c}", "\u{8a9e}"]
@@ -585,7 +562,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let record = Record::in_folder(&dir.path().join("config"));
         let (work, other) = (dir.path().join("Work"), dir.path().join("other"));
-        // Nothing kept: nothing answered, and so nothing allowed.
         assert_eq!(record.answer(&work), Answer::default());
         assert_eq!(record.answer(&work).standing("aa"), Standing::Unanswered);
         assert!(!Standing::Unanswered.in_force() && !Standing::Refused.in_force());
@@ -593,11 +569,8 @@ mod tests {
 
         record.take(&work, true, "aa").unwrap();
         assert_eq!(record.answer(&work).standing("aa"), Standing::Allowed);
-        // Something else asked there has not been answered; nor has the
-        // same thing asked somewhere else.
         assert_eq!(record.answer(&work).standing("bb"), Standing::Unanswered);
         assert_eq!(record.answer(&other).standing("aa"), Standing::Unanswered);
-        // However the folder's path is written, it is the one vault.
         let stroke = std::path::MAIN_SEPARATOR;
         let written = PathBuf::from(format!("{}{stroke}", work.display()));
         assert_eq!(record.answer(&written).standing("aa"), Standing::Allowed);
@@ -606,24 +579,19 @@ mod tests {
             assert_eq!(record.answer(&capitals).standing("aa"), Standing::Allowed);
         }
 
-        // What it asks next is refused: what was allowed before still is,
-        // should it be asked again.
         record.take(&written, false, "bb").unwrap();
         assert_eq!(record.answer(&work).standing("bb"), Standing::Refused);
         assert_eq!(record.answer(&work).standing("aa"), Standing::Allowed);
-        // Taken back, it is refused; allowed again, it is not.
         record.take(&work, false, "aa").unwrap();
         assert_eq!(record.answer(&work).standing("aa"), Standing::Refused);
         assert_eq!(record.answer(&work).allowed, None);
         record.take(&work, true, "aa").unwrap();
         assert_eq!(record.answer(&work).standing("aa"), Standing::Allowed);
         assert_eq!(record.answer(&work).refused, None);
-        // Each vault has its own answer, and is kept once.
         record.take(&other, false, "aa").unwrap();
         assert_eq!(record.answer(&work).standing("aa"), Standing::Allowed);
         assert_eq!(record.read().len(), 2);
 
-        // A file that cannot be read allows nothing.
         std::fs::write(dir.path().join("config/trust.json"), "not json").unwrap();
         assert_eq!(record.answer(&work), Answer::default());
         assert!(record.take(&work, true, "aa").is_err());

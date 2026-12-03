@@ -1,4 +1,5 @@
-//! Editor frame layout in terminal cells.
+//! Lays out the editor frame in terminal cells. [`Screen`] holds a frame of the
+//! workspace as a grid, with pictures and the cursor.
 
 use std::{sync::Arc, time::Duration};
 
@@ -22,19 +23,18 @@ use pane::{Pane, Shared, Showing};
 /// Maximum wrapped line width in cells.
 const MAX_COLUMNS: usize = 88;
 
-/// Hide the inactive pane below this width in cells.
+/// Minimum width of the inactive pane, in cells, below which it is hidden.
 const NARROWEST_PANE: usize = 24;
 
-/// The size math is typeset at, in points. Only its ratio to the pixels it
-/// is drawn with matters.
+/// Font size of typeset math, in points. Only its ratio to the pixel size
+/// matters.
 const MATH_PT: f32 = 11.0;
 
-/// The size math is set at where a pixel is half a cell: as small as can
-/// still be read.
+/// Math font size in pixels for half blocks, where a pixel is half a cell: the
+/// smallest readable size.
 const BLOCK_FONT_PX: f32 = 10.0;
 
-/// Cells of the screen: `left` and `top` are in it, `right` and `bottom`
-/// just past it.
+/// A rectangle of screen cells, with `right` and `bottom` exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub left: usize,
@@ -65,10 +65,10 @@ impl Rect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Text(usize),
-    /// The checkbox of the task on the line that holds this position.
+    /// Checkbox of the task on the line that contains this position.
     Checkbox(usize),
     OtherPane,
-    /// A heading in the side panel, by its line.
+    /// Side panel heading, by line.
     Heading(usize),
     Note(String),
     Folder(String),
@@ -79,24 +79,23 @@ pub enum Target {
     Menu,
     Tab(usize),
     Row(usize),
-    /// A button on a row of the list: the row, and which of its buttons.
+    /// Button on a list row: the row index and the button index.
     RowButton(usize, usize),
     MenuEntry(usize),
-    /// Somewhere on a list or menu that does nothing in itself; a click
-    /// there is not a click away from it.
+    /// Inactive area of a list or menu: a click there does not close it.
     Inside,
     Setting(usize),
-    /// A part of what changes a row of that list: the row, and which part.
+    /// Part of the control of a settings row: the row and the part index.
     SettingPart(usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
-    /// On a character: Normal mode, and a selection.
+    /// Block on a character, for Normal mode and a selection.
     Block,
-    /// Before a character: where what is typed goes.
+    /// Bar before a character, at the insert position.
     Bar,
-    /// Under a character: what is typed takes its place.
+    /// Underline under a character, which typed text replaces.
     Underline,
 }
 
@@ -110,38 +109,37 @@ pub struct Cursor {
 /// A frame of the workspace, laid out in cells.
 pub struct Screen {
     theme: Theme,
-    /// What the vault has said of the colours, which `theme` was made from.
+    /// Vault colour settings, the source of `theme`.
     colours: Colours,
     cols: usize,
     rows: usize,
     /// Graphics protocol and cell dimensions in pixels.
     graphics: Graphics,
     cell: (usize, usize),
-    /// How many colours the terminal shows: what is behind a picture is
-    /// made the colour the terminal will show beside it.
+    /// Terminal colour depth, which sets picture backgrounds to the colour that
+    /// the terminal shows.
     depth: Depth,
     renderer: Renderer,
     grid: Grid,
     cursor: Option<Cursor>,
-    /// The pictures of the frame, for a terminal that is sent them apart
-    /// from its cells; and those made, kept while they are shown.
+    /// Frame pictures for a terminal that draws them apart from cells, and the
+    /// canvas cache.
     placements: Vec<Placement>,
     canvases: Canvases,
-    /// Where pictures are not to show through: under a list, a menu, or
-    /// what is being suggested.
+    /// Areas where pictures stay hidden: under a list, a menu or the completion
+    /// list.
     covers: Vec<Rect>,
-    /// Pane currently being laid out. The active pane is restored after layout.
+    /// Pane in the current layout, reset to the active pane after the layout.
     pane: Pane,
     other: Option<Pane>,
     keys_right: Option<bool>,
-    /// A change of view asked for by a command, applied at the next
-    /// layout; and how many rows a command or the wheel has asked the view
-    /// to move by.
+    /// View change from a command, applied at the next layout, and rows of
+    /// scroll from a command or the wheel.
     pending_scroll: Option<Scroll>,
     pending_rows: isize,
     numbers: Numbers,
     running: Option<String>,
-    /// How many words the note has, for the note and revision counted.
+    /// Word count of the note, with the note path and revision that it is for.
     counted: Option<(String, u64, usize)>,
     tab_rows: usize,
     side_width: usize,
@@ -151,14 +149,15 @@ pub struct Screen {
     body_rows: usize,
     side_scroll: usize,
     agent_scroll: usize,
-    /// Which conversation was last laid out: another is shown from its
-    /// end.
+    /// Id of the last conversation laid out. A different conversation shows
+    /// from its end.
     agent_shown: Option<u64>,
     list_first: usize,
     page_first: usize,
-    /// What can be clicked outside the note's text. Later ones are on top.
+    /// Click targets outside the note text. Later entries are on top.
     targets: Vec<(Rect, Target)>,
-    /// Overlay hit targets and bounds for dismissing it with an outside click.
+    /// Overlay click targets and bounds. A click outside the bounds closes the
+    /// overlay.
     overlay_targets: Vec<(Rect, Target)>,
     overlay_frame: Option<Rect>,
 }
@@ -221,7 +220,7 @@ impl Screen {
 
     pub fn set_graphics(&mut self, graphics: Graphics, cell: (usize, usize)) {
         let cell = match graphics {
-            // Half a cell is a pixel.
+            // In block mode, a pixel is half a cell.
             Graphics::Blocks => (1, 2),
             _ => (cell.0.clamp(2, 64), cell.1.clamp(4, 128)),
         };
@@ -242,12 +241,12 @@ impl Screen {
         self.depth = depth;
     }
 
-    /// How many pixels a cell is taken to be, across and down.
+    /// Returns the assumed cell size in pixels, across and down.
     pub fn cell(&self) -> (usize, usize) {
         self.cell
     }
 
-    /// The frame laid out by the last call to [`Screen::layout`].
+    /// Returns the frame from the last call to [`Screen::layout`].
     pub fn grid(&self) -> &Grid {
         &self.grid
     }
@@ -256,13 +255,13 @@ impl Screen {
         self.cursor
     }
 
-    /// The pictures of the frame, where they are not cells of the grid:
-    /// those a terminal is sent by the kitty protocol, or as sixels.
+    /// Returns the frame pictures that are not grid cells: kitty or sixel
+    /// pictures.
     pub fn placements(&self) -> &[Placement] {
         &self.placements
     }
 
-    /// The pictures let go since this was last asked, by their numbers.
+    /// Returns and clears the ids of pictures released since the last call.
     pub fn take_dropped(&mut self) -> Vec<u32> {
         self.canvases.take_dropped()
     }
@@ -274,15 +273,14 @@ impl Screen {
 
     pub fn scroll(&mut self, scroll: Scroll) {
         match scroll {
-            // By so many rows, as the wheel does it; and as with the
-            // wheel, what is asked for twice before a frame is drawn is
-            // gone twice as far.
+            // Line scrolls accumulate until the next frame, as wheel notches
+            // do.
             Scroll::Lines(delta) => self.pending_rows += delta,
             _ => self.pending_scroll = Some(scroll),
         }
     }
 
-    /// Reset vault-relative caches and the renderer when switching vaults.
+    /// Resets vault-relative caches and the renderer after a vault change.
     pub fn new_vault(&mut self, renderer: Renderer) {
         self.renderer = renderer;
         self.pane = Pane::default();
@@ -292,13 +290,13 @@ impl Screen {
         (self.side_scroll, self.agent_scroll, self.agent_shown) = (0, 0, None);
     }
 
-    /// Say whether a Typst package that is not on the machine is fetched,
-    /// as the settings have it.
+    /// Sets whether the renderer fetches Typst packages that are not on the
+    /// device.
     pub fn set_fetching(&self, on: bool) {
         self.renderer.set_fetching(on);
     }
 
-    /// Notify the workspace when the PDF export finishes.
+    /// Starts the PDF export and notifies the workspace when it finishes.
     pub fn export(&self, export: folio_app::Export) {
         let (path, text, file) = (
             export.path.clone(),
@@ -309,23 +307,24 @@ impl Screen {
             .export(&path, text, file, move |written| export.done(written));
     }
 
-    /// Wait for everything asked of the renderer so far, for a frame that
-    /// must be complete.
+    /// Blocks until the renderer finishes all queued work, or until `limit`
+    /// passes.
     pub fn wait_for_pictures(&self, limit: Duration) {
         self.renderer.wait_idle(limit);
     }
 
-    /// Goes up each time the renderer has made something new to show.
+    /// Returns a counter that increases each time the renderer makes a new
+    /// picture.
     pub fn pictures_made(&self) -> u64 {
         self.renderer.generation()
     }
 
-    /// Lay out a frame with every picture it calls for in place, waiting
-    /// for them to be made. For frames drawn once.
+    /// Lays out a frame for a single draw, and waits until all its pictures are
+    /// in place.
     pub fn layout_complete(&mut self, view: &mut View<'_>) {
         let mut seen = None;
-        // A picture arriving can call for another (one that is too wide is
-        // asked for again, to fit), so go round until nothing new comes.
+        // A new picture can request another, such as a refit of a wide one, so
+        // repeat until no new picture arrives.
         for _ in 0..12 {
             self.layout(view);
             self.wait_for_pictures(Duration::from_secs(60));
@@ -337,14 +336,13 @@ impl Screen {
         }
     }
 
-    /// The colour of text, and what is behind it, where nothing says
-    /// otherwise.
+    /// Returns the default text and background style.
     fn plain(&self) -> Style {
         Style::new(self.theme.text, self.theme.background)
     }
 
-    /// The size text is taken to be, in the pixels pictures are made in:
-    /// math is set to sit in a line of it.
+    /// Returns the text size in picture pixels, which sets the inline math
+    /// size.
     fn font_px(&self) -> f32 {
         match self.graphics {
             Graphics::Blocks => BLOCK_FONT_PX,
@@ -352,24 +350,24 @@ impl Screen {
         }
     }
 
-    /// How far below the top of its cell the baseline of text is, in
-    /// pixels: math in a line is set on it.
+    /// Returns the baseline offset below the top of a cell, in pixels, for
+    /// inline math.
     fn text_base(&self) -> i64 {
         (self.cell.1 as f32 * 0.78).round() as i64
     }
 
-    /// How typeset pieces should look to sit well in the text.
+    /// Returns the look that makes typeset pieces match the text.
     fn look(&self) -> Look {
         let Rgb(red, green, blue) = self.theme.text;
         Look::new([red, green, blue], MATH_PT, self.font_px() / MATH_PT)
     }
 
-    /// How wide the text of the pane being laid out is, in pixels.
+    /// Returns the text width of the current pane, in pixels.
     fn text_px(&self) -> f32 {
         (self.pane.text_width * self.cell.0) as f32
     }
 
-    /// What to ask the renderer for, for a piece of the note being shown.
+    /// Returns the renderer request for a typeset piece of the note.
     fn piece(&self, typeset: &Typeset) -> Piece {
         let per_pt = self.look().pixels_per_pt();
         match typeset {
@@ -385,17 +383,17 @@ impl Screen {
             },
             Typeset::Typst(source) => Piece::Markup {
                 source: source.clone(),
-                // As wide as the column of text.
+                // Typst blocks use the width of the text column.
                 width_pt: (self.text_px() / per_pt).floor().max(40.0) as u32,
                 folder: self.pane.folder.clone(),
             },
             Typeset::Image(path) => {
-                // No taller than most of the screen.
+                // An image is at most 80 percent of the body height.
                 let tallest = (self.body_rows * self.cell.1) as f32 * 0.8;
                 Piece::Image {
                     path: path.clone(),
                     folder: self.pane.folder.clone(),
-                    // One of its pixels to one of the screen's.
+                    // Scale to one image pixel per screen pixel.
                     scale: (1000.0 / per_pt).round() as u32,
                     widest_pt: (self.text_px() / per_pt).floor().max(8.0) as u32,
                     tallest_pt: (tallest / per_pt).floor().max(8.0) as u32,
@@ -404,12 +402,13 @@ impl Screen {
         }
     }
 
-    /// The picture of a piece, if it has been made and can be shown.
+    /// Returns the picture of a piece, if it is ready and the graphics mode can
+    /// show it.
     fn picture_of(&self, typeset: &Typeset) -> Option<Arc<Picture>> {
         match (self.graphics, typeset) {
             (Graphics::None, _) => return None,
-            // With two pixels to a cell, math that sat in a line would
-            // make the line five or six rows tall: it is left as written.
+            // Half blocks make a line with inline math five or six rows tall,
+            // so the math shows as written.
             (Graphics::Blocks, Typeset::Math(_)) => return None,
             _ => {}
         }
@@ -417,8 +416,8 @@ impl Screen {
             Outcome::Picture(picture) => picture,
             Outcome::Failed(_) | Outcome::Fetching(_) => return None,
         };
-        // (Math made smaller to fit could not be read with half blocks:
-        // there it is shown as written instead.)
+        // Shrunk math is unreadable with half blocks, so wide math shows as
+        // written there.
         let math = matches!(typeset, Typeset::Math(_) | Typeset::Display(_));
         let wide = picture.width as f32 > self.text_px();
         match (math && wide, self.graphics) {
@@ -427,10 +426,9 @@ impl Screen {
         }
     }
 
-    /// A picture of math no wider than the text. One that is wider is
-    /// asked for again, to fit: all of a long formula is shown, smaller,
-    /// rather than as much of it as there is room for. (Until that has
-    /// been made, the wide one is shown as far as it goes.)
+    /// Returns a picture of math no wider than the text, and requests a smaller
+    /// version of a wide one. The wide picture shows, clipped, until the
+    /// smaller one is ready.
     fn fitted(&self, typeset: &Typeset, picture: Arc<Picture>) -> Arc<Picture> {
         let math = matches!(typeset, Typeset::Math(_) | Typeset::Display(_));
         if !math || picture.width as f32 <= self.text_px() {
@@ -446,17 +444,16 @@ impl Screen {
         }
     }
 
-    /// How wide a piece that is fitted to the text may be, in points: in
-    /// steps, so that a terminal being made wider or narrower does not ask
-    /// for every long formula again at each cell of the way.
+    /// Returns the maximum width of a fitted piece in points, rounded to steps
+    /// of 8 to limit refits on resize.
     fn widest_pt(&self) -> u32 {
         let points = self.text_px() / self.look().pixels_per_pt();
         (((points - 1.0) / 8.0).floor() * 8.0).max(16.0) as u32
     }
 
-    /// Lay out a frame. Scrolls just enough to keep the cursor on screen.
+    /// Lays out a frame. Scrolls only as far as necessary to keep the cursor on
+    /// screen.
     pub fn layout(&mut self, view: &mut View<'_>) {
-        // The colours it is to be shown in.
         if self.colours != *view.theme {
             self.colours = view.theme.clone();
             self.theme = Theme::of(&self.colours);
@@ -468,8 +465,8 @@ impl Screen {
         self.covers.clear();
         self.targets.clear();
 
-        // A row of tabs where there are tabs to choose between, and the
-        // status line along the foot.
+        // A tab row only when there are two or more tabs, and a status line at
+        // the bottom.
         self.tab_rows = usize::from(view.tabs.len() > 1 && self.rows > 3);
         let status_rows = 1;
         self.side_width = match view.panel {
@@ -477,15 +474,13 @@ impl Screen {
             _ => 0,
         };
 
-        // The conversation with an agent has the right-hand side of the
-        // screen, where there is room for it beside the note.
+        // The agent conversation takes the right side when there is room beside
+        // the note.
         let free = self.cols - self.side_width;
         self.agent_width = match view.agent {
             Some(_) if free >= 64 => (free * 2 / 5).clamp(34, 60),
-            // A screen too narrow for both: while the conversation has the
-            // keys, or is asking something, it has the room, so that what
-            // is typed and what is asked can be seen. The note has it back
-            // when the keys go back to the note.
+            // On a narrow screen, the conversation takes all the room while it
+            // has focus or asks a question.
             Some(talk) if talk.focused || talk.asking.is_some() => free,
             _ => 0,
         };
@@ -506,13 +501,14 @@ impl Screen {
             covered: !matches!(view.overlay, Overlay::None),
             elsewhere: view.agent.is_some_and(|talk| talk.focused),
         };
-        // Skip spelling marks on the word being edited.
+        // Skip spelling marks on the word under edit in Insert mode.
         let typing = (view.editor.mode() == Mode::Insert).then(|| view.editor.line_col());
 
-        // The note's room: what the side panel and the conversation leave.
+        // The note area is the space that the side panel and the conversation
+        // leave.
         let (from, to) = (self.side_width, self.cols - self.agent_width);
-        // What is kept of each pane stays with its side of the screen when
-        // the keys go from one to the other.
+        // Swap the pane state when focus changes sides, so each state stays
+        // with its side of the screen.
         let keys_right = (view.other.as_ref().filter(|_| two)).map(|other| other.left);
         if let (Some(was), Some(is), Some(other)) =
             (self.keys_right, keys_right, self.other.as_mut())
@@ -523,7 +519,8 @@ impl Screen {
         self.keys_right = keys_right;
         match view.other.as_mut().filter(|_| two) {
             Some(other) => {
-                // Halves, with a line between them.
+                // Split the area into halves, with a divider column between
+                // them.
                 let middle = (from + to - 1) / 2;
                 let (left, right) = ((from, middle), (middle + 1, to));
                 let (mine, theirs) = match other.left {
@@ -546,8 +543,8 @@ impl Screen {
                     Beside::Note(editor) => {
                         self.lay_pane(editor, other.scroll_top, showing, shared)
                     }
-                    // The one note from its other place: the editor looks
-                    // from there while this pane is laid out, and back.
+                    // For the same note in both panes, swap in the other view
+                    // for this layout and swap it back.
                     Beside::Same(aside) => {
                         showing.typing = typing;
                         view.editor.swap_view(aside);
@@ -564,7 +561,7 @@ impl Screen {
                 (self.pane.left, self.pane.right) = mine;
             }
             None => {
-                // Preserve the surviving pane's scroll state.
+                // Preserve the scroll state of the pane that remains.
                 if let Some(other) = self.other.take() {
                     let here = |pane: &Pane| {
                         pane.lift_of == view.path && pane.top_line == *view.scroll_top
@@ -609,8 +606,8 @@ impl Screen {
 
         self.overlay_targets.clear();
         self.overlay_frame = None;
-        // What is being suggested floats over the note; a menu or list is
-        // over everything.
+        // Show completions only without an overlay: a menu or list covers
+        // everything.
         let floats = matches!(view.overlay, Overlay::None) && editor.prompt().is_none();
         self.layout_completion(view.completion.filter(|_| floats));
         match view.overlay {
@@ -621,8 +618,8 @@ impl Screen {
             Overlay::Settings(page) => self.layout_settings(page),
         }
 
-        // A picture that something is over is not shown at all: part of
-        // one, cut by the corner of a list, would say little.
+        // Hide a covered picture entirely: a part cut by a list corner is of
+        // little use.
         let covers = std::mem::take(&mut self.covers);
         self.placements
             .retain(|placement| !covers.iter().any(|cover| cover.meets(placement.cells())));
@@ -630,12 +627,10 @@ impl Screen {
         self.canvases.frame_done();
     }
 
-    /// Put a picture on screen: over cells of the grid with half blocks,
-    /// or kept to be sent to the terminal apart from them. `top` is the
-    /// row of the screen its first row would be on, which may be off the
-    /// top of it, and `clip` the rows it may be seen in.
+    /// Places a picture as half blocks in the grid, or as a placement for the
+    /// terminal. `top` is the screen row of its first row, and `clip` is the
+    /// visible row range.
     fn show_picture(&mut self, placement: Placement, top: isize, clip: (usize, usize)) {
-        // The rows of it that are in sight.
         let first = (clip.0 as isize - top).max(0);
         let last = (clip.1 as isize - top).min(placement.canvas.rows as isize);
         if last <= first || placement.x + placement.canvas.cols > self.cols {
@@ -653,16 +648,15 @@ impl Screen {
         }
     }
 
-    // ---- what the pointer is over --------------------------------------
+    // ---- the item under the pointer ------------------------------------
 
-    /// What is at a cell of the screen. `rope` is the note's text.
+    /// Returns the target at a screen cell. `rope` is the text of the note.
     pub fn hit(&self, x: usize, y: usize, rope: &Rope) -> Option<Target> {
         let topmost = |targets: &[(Rect, Target)]| {
             let found = targets.iter().rev().find(|(rect, _)| rect.holds(x, y));
             found.map(|(_, target)| target.clone())
         };
-        // A menu or list that is up is over everything else.
-        // And has every click while it is up.
+        // An open menu or list is on top and takes every click.
         if let Some(frame) = &self.overlay_frame {
             let inside = frame.holds(x, y).then_some(Target::Inside);
             return topmost(&self.overlay_targets).or(inside);
@@ -673,7 +667,8 @@ impl Screen {
         if x < self.side_width || y < self.body_top || y >= self.body_top + self.body_rows {
             return None;
         }
-        // Re-run hit testing after focus changes.
+        // Return `OtherPane`: the caller focuses that pane and runs the hit
+        // test again.
         if self.over_other(x) {
             return Some(Target::OtherPane);
         }
@@ -689,9 +684,8 @@ impl Screen {
         }
     }
 
-    /// The place in the note's text nearest a cell of the screen, for a
-    /// selection being dragged: a cell outside the text counts as on its
-    /// nearest edge.
+    /// Returns the text position nearest a screen cell, for a drag selection. A
+    /// cell outside the text counts as its nearest edge.
     pub fn hit_text(&self, x: usize, y: usize, rope: &Rope) -> Option<usize> {
         let pane = &self.pane;
         let x = x.clamp(pane.body_left, pane.body_left + pane.text_width);
@@ -699,7 +693,7 @@ impl Screen {
         let y = y.clamp(self.body_top, last_row);
         let (line, column, _) = match pane.at(x, y, self.body_top) {
             Some(found) => found,
-            // Below the last line: the end of what is shown.
+            // A cell below the last line maps to the end of the shown text.
             None => (pane.last_line()?, usize::MAX, false),
         };
         let line = line.min(rope.len_lines() - 1);
@@ -707,53 +701,50 @@ impl Screen {
         Some(start.saturating_add(column).min(end))
     }
 
-    /// Whether a cell across the screen is over the side panel.
+    /// Returns true if column `x` is over the side panel.
     pub fn over_side(&self, x: usize) -> bool {
         x < self.side_width
     }
 
-    /// Scroll the side panel by rows.
+    /// Scrolls the side panel by `rows`.
     pub fn scroll_side(&mut self, rows: isize) {
-        // Held within what there is at the next layout.
+        // The next layout clamps the scroll to the content.
         self.side_scroll = self.side_scroll.saturating_add_signed(rows);
     }
 
-    /// Whether a cell across the screen is over the conversation with an
-    /// agent.
+    /// Returns true if column `x` is over the agent conversation.
     pub fn over_agent(&self, x: usize) -> bool {
         self.agent_width > 0 && x >= self.agent_left
     }
 
-    /// Scroll the conversation by rows: back to what was said earlier, or
-    /// on to the latest.
+    /// Scrolls the conversation by `rows`: negative toward earlier entries,
+    /// positive toward the latest.
     pub fn scroll_agent(&mut self, rows: isize) {
         self.agent_scroll = self.agent_scroll.saturating_add_signed(-rows);
     }
 
-    /// Scroll a list that is up, or the settings, by rows.
+    /// Scrolls an open list, or the settings, by `rows`.
     pub fn scroll_list(&mut self, rows: isize) {
-        // (Both are held within what there is at the next layout.)
+        // The next layout clamps both offsets to the content.
         self.list_first = self.list_first.saturating_add_signed(rows);
         self.page_first = self.page_first.saturating_add_signed(rows);
     }
 
-    /// Whether a cell across the screen is over the pane that has not got
-    /// the keys, where there are two panes.
+    /// Returns true if column `x` is over the pane without focus, in a split.
     pub fn over_other(&self, x: usize) -> bool {
         let over = |pane: &Pane| x >= pane.left && x < pane.right;
         self.other.as_ref().is_some_and(over)
     }
 
-    /// Scroll the note by so many rows, as the wheel does, taking the
-    /// cursor along if it would leave the screen.
+    /// Scrolls the note by `rows`, as the wheel does. Moves the cursor with the
+    /// note if the cursor leaves the screen.
     pub fn scroll_by(&mut self, view: &mut View<'_>, rows: isize) {
         self.pane.wheel += rows;
         self.layout(view);
     }
 
-    /// Scroll the pane that has not got the keys, as [`Screen::scroll_by`]
-    /// scrolls the one that has: the wheel moves the pane it is over, and
-    /// the keys stay where they are.
+    /// Scrolls the pane without focus, as [`Screen::scroll_by`] does for the
+    /// focused pane. Focus does not move.
     pub fn scroll_other(&mut self, view: &mut View<'_>, rows: isize) {
         if let Some(other) = self.other.as_mut() {
             other.wheel += rows;
@@ -761,31 +752,30 @@ impl Screen {
         }
     }
 
-    /// Where a line of the note is on screen in the pane with the keys,
-    /// and how many rows of the screen it has: for what looks at a frame.
+    /// Returns the first screen row and the row count of `line` in the focused
+    /// pane, for frame inspection.
     pub fn rows_of_line(&self, line: usize) -> Option<(usize, usize)> {
         self.pane.rows_of_line(line, self.body_top, self.body_rows)
     }
 
-    /// The cells the note's text is set in, in the pane with the keys:
-    /// where it starts across the screen, and how many cells wide it is.
+    /// Returns the first column and the width, in cells, of the note text in
+    /// the focused pane.
     pub fn text_columns(&self) -> (usize, usize) {
         (self.pane.body_left, self.pane.text_width)
     }
 
-    /// The first line of the note in view in the pane with the keys.
+    /// Returns the first visible line of the note in the focused pane.
     pub fn top_line(&self) -> usize {
         self.pane.top_line
     }
 }
 
-/// How many cells a stretch of text takes.
+/// Returns the width of `text` in cells.
 fn wide(text: &str) -> usize {
     crate::grid::columns_of(text)
 }
 
-/// A stretch of text cut to the cells there are for it, with a mark at its
-/// end that it was cut.
+/// Returns `text` cut to `room` cells, with an ellipsis at the cut.
 fn cut(text: &str, room: usize) -> String {
     if wide(text) <= room {
         return text.to_owned();
@@ -806,8 +796,8 @@ fn cut(text: &str, room: usize) -> String {
     }
 }
 
-/// The same, cut at its start: for the path of a note, whose end is what
-/// tells it from another.
+/// Returns `text` cut at its start to `room` cells, for note paths, whose ends
+/// differ most.
 fn cut_start(text: &str, room: usize) -> String {
     if wide(text) <= room {
         return text.to_owned();
@@ -829,8 +819,8 @@ fn cut_start(text: &str, room: usize) -> String {
     }
 }
 
-/// Text broken into rows of no more than `width` cells: at a space where
-/// there is one, and within a word where the word is longer than a row.
+/// Breaks `text` into rows of at most `width` cells, at spaces, and inside
+/// words longer than a row.
 fn wrapped(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut rows = Vec::new();
@@ -856,14 +846,15 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Exclude the empty line after a trailing newline.
+/// Returns the line count of `rope`, without the empty line after a final
+/// newline.
 fn written_lines(rope: &Rope) -> usize {
     let (lines, chars) = (rope.len_lines(), rope.len_chars());
     let ends_broken = chars > 0 && rope.char(chars - 1) == '\n';
     if ends_broken { lines - 1 } else { lines }
 }
 
-/// Which way math is written in a note.
+/// Returns the math syntax of a note.
 fn syntax(typst_math: bool) -> MathSyntax {
     match typst_math {
         true => MathSyntax::Typst,
@@ -879,7 +870,7 @@ mod tests {
     fn text_is_cut_and_broken_by_the_cells_it_takes() {
         assert_eq!(cut("short", 9), "short");
         assert_eq!(cut("a long name", 6), "a lon\u{2026}");
-        // A wide character is two cells of the room there is.
+        // A wide character takes two cells.
         assert_eq!(
             cut("\u{4e2d}\u{6587}\u{5b57}\u{7b26}", 6),
             "\u{4e2d}\u{6587}\u{2026}"

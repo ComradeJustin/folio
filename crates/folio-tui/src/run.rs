@@ -1,5 +1,6 @@
-//! The terminal as a frontend: input in, frames out. Everything in between
-//! is the workspace.
+//! Runs the terminal frontend: reads input and writes frames. The workspace
+//! handles everything between input and frames. Main types: [`Event`],
+//! [`Wakes`] and [`Options`].
 
 use std::{
     io::Write,
@@ -25,23 +26,23 @@ use crate::{
     terminal,
 };
 
-/// What the loop is woken by.
+/// An event that wakes the main loop.
 pub enum Event {
-    /// Something from the terminal: a key, the mouse, a paste, a new size.
+    /// Terminal input: a key, a mouse event, a paste or a resize.
     Input(Input),
-    /// Something arrived for the workspace: an edit from another writer,
-    /// search results, a picture that has been typeset.
+    /// Workspace update: an edit from another writer, search results or a
+    /// typeset picture.
     Wake,
-    /// The program is to end: the terminal has gone, or the system says so.
+    /// Request to end the program: the terminal is gone or the system sends a
+    /// stop signal.
     Quit,
 }
 
-/// What wakes the loop, and what the loop is woken through.
+/// The sender of loop events and the receiver of the loop.
 pub struct Wakes {
     pub events: Sender<Event>,
     pub woken: Receiver<Event>,
-    /// Whether a wake is already on its way, so that a hundred things
-    /// arriving at once are one wake and not a hundred.
+    /// True if a wake is queued: simultaneous updates send one wake only.
     pending: Arc<AtomicBool>,
 }
 
@@ -55,7 +56,7 @@ impl Wakes {
         }
     }
 
-    /// Something that wakes the loop from another thread.
+    /// Returns a closure that wakes the loop from another thread.
     pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
         let (events, pending) = (self.events.clone(), self.pending.clone());
         Arc::new(move || {
@@ -72,21 +73,20 @@ impl Default for Wakes {
     }
 }
 
-/// How the terminal is to be used.
+/// Options for the terminal frontend.
 pub struct Options {
-    /// Keys to type as soon as the screen is up, in Vim notation.
+    /// Keys to type when the screen opens, in Vim notation.
     pub keys: String,
-    /// How pictures are shown, if that was said; asked of the terminal if
-    /// it was not.
+    /// Picture method that the user sets. `None` means a terminal query.
     pub graphics: Option<Graphics>,
-    /// How many colours there are, if that was said.
+    /// Colour depth that the user sets, if any.
     pub depth: Option<Depth>,
-    /// How many pixels a cell is, if that was said.
+    /// Cell size in pixels that the user sets, if any.
     pub cell: Option<(usize, usize)>,
 }
 
-/// A click on the note's text: when it was, where in the text and where on
-/// the screen, and how many there have been in quick succession.
+/// A click on note text: time, text position, screen cell and count of quick
+/// successive clicks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Click {
     when: Instant,
@@ -96,12 +96,8 @@ struct Click {
 }
 
 impl Click {
-    /// The click that a press is, coming after the last one. One soon
-    /// after another on the same cell counts up: the second selects a
-    /// word, the third a line. Such a click is on what the first of them
-    /// was on: the first moves the cursor to its line, which is then shown
-    /// as written, and what is under the pointer after that may not be
-    /// what was pointed at.
+    /// Returns the click for a press after `last`. A press within 450 ms on the
+    /// same cell counts up to three and keeps the first position.
     fn after(last: Option<Click>, pos: usize, cell: (usize, usize)) -> Click {
         let quick =
             |last: &Click| last.when.elapsed() < Duration::from_millis(450) && last.cell == cell;
@@ -127,21 +123,21 @@ struct App {
     painter: Painter,
     keyboard: Keyboard,
     wakes: Wakes,
-    /// What the terminal said of the size of a cell, when it was asked.
+    /// Terminal replies to the startup query, with the cell size.
     answers: terminal::Answers,
     options: Options,
-    /// Where in the text the left button went down, while it is still
-    /// down, and on which cell: moving the mouse from there selects.
+    /// Text position and cell of the held left-button press, the start of a
+    /// drag selection.
     pressed: Option<(usize, (usize, usize))>,
-    /// Whether the pointer has since gone to another cell: a press that
-    /// has not moved is a click, and not the start of a selection.
+    /// True if the pointer left the press cell: a press without a move is a
+    /// click.
     dragging: bool,
     /// The last click on the text.
     clicked: Option<Click>,
 }
 
-/// Show the workspace in the terminal and run until it is quit. The
-/// terminal is given back as it was found, however this ends.
+/// Shows the workspace in the terminal and runs until the user quits. Restores
+/// the terminal state on every exit path.
 pub fn run(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Result<Workspace> {
     terminal::mind_panics();
     if let Err(error) = terminal::take() {
@@ -154,15 +150,13 @@ pub fn run(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Resu
 }
 
 fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Result<Workspace> {
-    // What the terminal can do is asked of it, unless everything that
-    // would be asked has been said. (How keys are sent is asked too,
-    // except on Windows, whose console hands them over itself.)
+    // Skip the terminal query only on Windows with graphics and cell size set:
+    // the console handles key encoding.
     let said = options.graphics.is_some() && options.cell.is_some() && cfg!(windows);
     let answers = match said {
         true => terminal::Answers::default(),
-        // (A terminal answers in a moment. One that is a long way off is
-        // given time: an answer that came after the waiting was over would
-        // be taken for keys.)
+        // Wait up to two seconds for a remote terminal: a late reply is read as
+        // keys.
         false => terminal::ask(Duration::from_secs(2)),
     };
     let keyboard = terminal::keyboard(&answers);
@@ -176,8 +170,8 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let (cols, rows) = (cols as usize, rows as usize);
 
-    // Typesetting happens on a thread of its own, which wakes the loop
-    // when a picture is ready to be shown.
+    // The renderer typesets on a separate thread and wakes the loop when a
+    // picture is ready.
     let wake = wakes.waker();
     let renderer = Renderer::new(Some(workspace.session().root()), move || wake());
     let mut screen = Screen::new(renderer, cols, rows, graphics, terminal::USUAL_CELL);
@@ -196,13 +190,14 @@ fn run_taken(workspace: Workspace, wakes: Wakes, options: Options) -> anyhow::Re
     };
     app.measure(cols, rows);
 
-    // The system says when the program is to end by another way than its
-    // own keys: the terminal is given back first.
+    // A system stop signal sends `Event::Quit`, so the loop restores the
+    // terminal before exit.
     let events = app.wakes.events.clone();
     terminal::when_told_to_end(app.workspace.session().runtime(), move || {
         let _ = events.send(Event::Quit);
     });
-    // Crossterm's blocking read must leave the event loop free to draw.
+    // The Crossterm read blocks, so it runs on a separate thread and leaves the
+    // event loop free to draw.
     let events = app.wakes.events.clone();
     std::thread::spawn(move || {
         loop {
@@ -246,9 +241,8 @@ pub fn no_terminal_pane(workspace: &mut Workspace) {
 }
 
 impl App {
-    /// Find out how many pixels a cell is, for pictures: as was said when
-    /// the program was started; or as the system says; or as the terminal
-    /// answered when it was asked; or, failing all of them, the usual.
+    /// Sets the cell size in pixels from the options, else the system, else the
+    /// terminal reply, else the default.
     fn measure(&mut self, cols: usize, rows: usize) {
         let from_system = crossterm::terminal::window_size().ok().and_then(|size| {
             let cell = (
@@ -264,7 +258,7 @@ impl App {
         self.screen.set_graphics(self.screen.graphics(), cell);
     }
 
-    /// Take in one thing that woke the loop. Says whether to quit.
+    /// Handles one loop event and returns true to quit.
     fn event(&mut self, event: Event) -> bool {
         match event {
             Event::Quit => true,
@@ -283,8 +277,8 @@ impl App {
                 Some(press) => self.workspace.key(press),
                 None => Flow::Continue,
             },
-            // What is pasted arrives whole, and is put in as text: into
-            // the line being typed, or the note.
+            // A paste arrives whole and goes in as text, to the command line or
+            // the note.
             Input::Paste(text) => {
                 self.workspace.text_input(&text);
                 Flow::Continue
@@ -296,13 +290,13 @@ impl App {
                 self.painter.forget();
                 Flow::Continue
             }
-            // What changed while the terminal was turned away from is
-            // taken in when it is turned to again.
+            // Apply updates that arrived without focus when the terminal
+            // regains focus.
             Input::FocusGained => {
                 self.workspace.pump();
                 Flow::Continue
             }
-            // A terminal that is no longer typed in holds no button down.
+            // A terminal without focus holds no button down.
             Input::FocusLost => {
                 self.pressed = None;
                 Flow::Continue
@@ -311,12 +305,11 @@ impl App {
         }
     }
 
-    /// Bring what is around the workspace up to date with it, before a
-    /// frame.
+    /// Updates the screen state to match the workspace before a frame.
     fn refresh(&mut self) {
         no_terminal_pane(&mut self.workspace);
-        // Another vault is being shown: what was kept for the last one is
-        // let go, and pictures are made from the files of this one.
+        // On a vault change, drop the old vault's pictures and render from the
+        // new vault's files.
         if self.workspace.take_vault_changed() {
             let wake = self.wakes.waker();
             let renderer = Renderer::new(Some(self.workspace.session().root()), move || wake());
@@ -326,7 +319,6 @@ impl App {
         if let Some(scroll) = self.workspace.take_scroll() {
             self.screen.scroll(scroll);
         }
-        // Typst packages are fetched, or not, as the settings now say.
         self.screen
             .set_fetching(self.workspace.settings().fetch_packages);
         if let Some(export) = self.workspace.take_export() {
@@ -334,7 +326,8 @@ impl App {
         }
     }
 
-    /// Lay out a frame and write what of it the terminal has not got.
+    /// Lays out a frame and writes only the parts that the terminal does not
+    /// show.
     fn draw(&mut self) -> std::io::Result<()> {
         self.screen
             .layout(&mut self.workspace.view_for_width(self.screen.picker_columns()));
@@ -344,7 +337,8 @@ impl App {
         out.flush()
     }
 
-    /// Focus the clicked pane before hit-testing its contents.
+    /// Returns the target at `x`, `y`. Focuses the clicked pane before the hit
+    /// test.
     fn pressed_on(&mut self, x: usize, y: usize) -> Option<Target> {
         let under = |app: &App| {
             let rope = app.workspace.tab().editor.rope();
@@ -367,8 +361,7 @@ impl App {
             .contains(crossterm::event::KeyModifiers::SHIFT);
         match mouse.kind {
             MouseEventKind::Up(MouseButton::Left) => self.pressed = None,
-            // With the button down, the text from where it went down to
-            // here is selected.
+            // A drag selects only after the pointer leaves the press cell.
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some((from, cell)) = self.pressed {
                     self.dragging |= cell != (x, y);
@@ -379,8 +372,8 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => return self.left_pressed(x, y, shift),
-            // The other button: other spellings of a misspelled word, and
-            // anywhere else the menu of everything there is to do.
+            // The right button opens spelling suggestions on a misspelled word,
+            // else the command menu.
             MouseEventKind::Down(MouseButton::Right) => {
                 let hit = self.pressed_on(x, y);
                 self.pressed = None;
@@ -389,7 +382,7 @@ impl App {
                     _ => None,
                 });
             }
-            // Three rows to a notch of the wheel.
+            // One wheel notch scrolls three rows.
             MouseEventKind::ScrollUp => self.wheel(x, -3),
             MouseEventKind::ScrollDown => self.wheel(x, 3),
             _ => {}
@@ -400,8 +393,8 @@ impl App {
     fn left_pressed(&mut self, x: usize, y: usize, shift: bool) -> Flow {
         let overlay_open = !matches!(self.workspace.overlay(), Overlay::None);
         let hit = self.pressed_on(x, y);
-        // Clicks in quick succession on one place count up: the second
-        // selects a word, the third a line.
+        // Quick successive clicks on one place count up: two select a word,
+        // three a line.
         let mut click = None;
         self.pressed = None;
         if let (Some(Target::Text(pos)), false) = (&hit, overlay_open) {
@@ -410,8 +403,8 @@ impl App {
             (self.pressed, self.dragging) = (Some((this.pos, (x, y))), false);
             click = Some(this);
         }
-        // A click on something does that thing; a click away from a menu
-        // or list that is up puts it away.
+        // A click on a target acts on it, and a click outside an open list or
+        // menu closes it.
         if !overlay_open && hit.is_none() {
             return Flow::Continue;
         }
@@ -427,14 +420,13 @@ impl App {
                 return workspace.settings_click(row, Some(part));
             }
             Some(Target::Inside | Target::OtherPane) => {}
-            // (A list that is up has every click, so what is under it is
-            // not found: this is a click away.)
+            // An open list takes every click, so `None` here means a click
+            // outside it.
             None => workspace.click(None),
             Some(Target::Text(pos)) => match click {
-                // (The word, or the line, that the first of the clicks was
-                // on.)
+                // Select the word or line under the first click of the series.
                 Some(click) if click.count > 1 => workspace.click_again(click.pos, click.count),
-                // With Shift, from the cursor to the click.
+                // Shift-click selects from the cursor to the click.
                 _ if shift => workspace.drag(workspace.tab().editor.cursor(), pos),
                 _ => workspace.click(Some(pos)),
             },
@@ -452,10 +444,9 @@ impl App {
         Flow::Continue
     }
 
-    /// The wheel moves what the pointer is over: a list that is up, the
-    /// side panel, the conversation, the note. (A list moves under the
-    /// pointer and what is selected with it, so that the selection stays
-    /// where it was on the screen.)
+    /// Scrolls the element under the pointer: an open list, the side panel, the
+    /// conversation or the note. A list moves its selection too, to keep it at
+    /// the same screen position.
     fn wheel(&mut self, x: usize, rows: isize) {
         match self.workspace.overlay() {
             Overlay::Picker(_) => {
@@ -469,7 +460,8 @@ impl App {
             Overlay::Menu(_) | Overlay::Input(_) => {}
             Overlay::None if self.screen.over_side(x) => self.screen.scroll_side(rows),
             Overlay::None if self.screen.over_agent(x) => self.screen.scroll_agent(rows),
-            // (The keys stay in the pane they are in.)
+            // Scroll the other pane without focus: keys stay in the current
+            // pane.
             Overlay::None if self.screen.over_other(x) => {
                 self.screen.scroll_other(&mut self.workspace.view(), rows);
             }
@@ -486,16 +478,14 @@ mod tests {
     fn clicks_on_one_cell_count_up_and_are_on_what_the_first_was_on() {
         let first = Click::after(None, 10, (20, 5));
         assert_eq!((first.pos, first.count), (10, 1));
-        // The line has been shown as written since, so that another
-        // character is under the pointer.
+        // The first click shows the line as written, so the pointer is over
+        // another character.
         let second = Click::after(Some(first), 14, (20, 5));
         assert_eq!((second.pos, second.count), (10, 2));
         let third = Click::after(Some(second), 14, (20, 5));
         assert_eq!((third.pos, third.count), (10, 3));
-        // A fourth starts again, where it is.
         let fourth = Click::after(Some(third), 14, (20, 5));
         assert_eq!((fourth.pos, fourth.count), (14, 1));
-        // Another cell is a click of its own, and so is one long after.
         let away = Click::after(Some(first), 30, (21, 5));
         assert_eq!((away.pos, away.count), (30, 1));
         let long_ago = Click {

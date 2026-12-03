@@ -1,15 +1,7 @@
-//! Versions, as replicas tell them to each other.
-//!
-//! A version says how much of each replica's writing a note holds. Replicas
-//! exchange them encoded, as [`NoteDoc::version`] gives them, to work out
-//! what the other lacks. Whatever keeps count of what another replica has
-//! (a device keeping count of what its relay has, say) needs to put two
-//! versions together and to tell whether one covers another, without
-//! holding the notes they are of: that is what is here.
-//!
-//! An empty version is that of a note nothing has been written in.
-//!
-//! [`NoteDoc::version`]: crate::NoteDoc::version
+//! Encoded versions of notes, for exchange between replicas. A version states
+//! how much of the writes of each replica a note contains. The functions here
+//! merge two versions and compare them, without the notes. An empty version
+//! belongs to a note with no writes.
 
 use loro::{LoroDoc, VersionVector};
 
@@ -22,18 +14,18 @@ fn decode(version: &[u8]) -> Result<VersionVector> {
     VersionVector::decode(version).map_err(Error::crdt)
 }
 
-/// What an update, or a whole snapshot, carries.
+/// Version data that an update or a snapshot carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carried {
-    /// The version a replica is at least at once it has taken this in:
-    /// for each replica whose writing is in it, how far that writing goes.
+    /// Minimum version of a replica after the import of this data, with the
+    /// extent of the writes of each replica in it.
     pub version: Vec<u8>,
-    /// The replicas whose writing is in it.
+    /// Replicas whose writes the data contains.
     pub replicas: Vec<u64>,
 }
 
-/// What an update or a snapshot carries, read from its first few bytes
-/// without taking it in.
+/// Returns the version data of an update or a snapshot from its header, without
+/// an import.
 pub fn carried(blob: &[u8]) -> Result<Carried> {
     let meta = LoroDoc::decode_import_blob_meta(blob, false).map_err(Error::crdt)?;
     let mut replicas: Vec<u64> = meta.partial_end_vv.keys().copied().collect();
@@ -44,20 +36,20 @@ pub fn carried(blob: &[u8]) -> Result<Carried> {
     })
 }
 
-/// The version that holds everything either of two does.
+/// Returns the version that contains all writes of either version.
 pub fn merged(one: &[u8], other: &[u8]) -> Result<Vec<u8>> {
     let mut both = decode(one)?;
     both.merge(&decode(other)?);
     Ok(both.encode())
 }
 
-/// Whether a replica at version `one` has everything a replica at `other`
+/// Returns true if a replica at version `one` has all that a replica at `other`
 /// has.
 pub fn covers(one: &[u8], other: &[u8]) -> Result<bool> {
     Ok(decode(one)?.includes_vv(&decode(other)?))
 }
 
-/// The replicas that have written anything by a version.
+/// Returns the replicas with writes in a version.
 pub fn replicas(version: &[u8]) -> Result<Vec<u64>> {
     let mut replicas: Vec<u64> = decode(version)?.keys().copied().collect();
     replicas.sort_unstable();
@@ -92,8 +84,6 @@ mod tests {
         let other = NoteDoc::from_bytes(&note.snapshot().unwrap()).unwrap();
         let update = other.append("b", "two\n").unwrap();
 
-        // Only the replica that wrote it; and with what was there before,
-        // it comes to what the writer now has.
         let carried = carried(&update).unwrap();
         assert_eq!(carried.replicas.len(), 1);
         assert!(!replicas(&before).unwrap().contains(&carried.replicas[0]));
@@ -112,7 +102,6 @@ mod tests {
         assert!(covers(&[], &[]).unwrap());
         assert_eq!(merged(&[], &note.version()).unwrap(), note.version());
         assert!(replicas(&[]).unwrap().is_empty());
-        // What is not a version, or an update, is an error and no panic.
         assert!(covers(&[0xff, 0xff, 0xff], &[]).is_err());
         assert!(carried(b"not an update").is_err());
     }

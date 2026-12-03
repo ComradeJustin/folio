@@ -1,10 +1,3 @@
-//! Machines that find each other on the network they are on, with no relay
-//! or with one that cannot be reached: two or three vaults in folders of
-//! their own, each with its own daemon, as each would have on a machine of
-//! its own. What they say to be found is said on this machine only, each to
-//! the others' ports and to nothing else, so that nothing here depends on
-//! the network the tests are run on or is heard on it.
-
 use std::{
     fs,
     future::Future,
@@ -21,8 +14,6 @@ use tempfile::TempDir;
 
 const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-/// Ports of this machine that nothing is listening on, for the machines of
-/// a test to be heard on.
 fn ports<const N: usize>() -> [u16; N] {
     let held: Vec<UdpSocket> = (0..N)
         .map(|_| UdpSocket::bind((HERE, 0)).unwrap())
@@ -61,7 +52,6 @@ fn options(listen: u16, others: &[u16]) -> Options {
     }
 }
 
-/// Poll until `check` holds; panic with `what` if it does not within 20s.
 async fn eventually<F, Fut>(what: &str, mut check: F)
 where
     F: FnMut() -> Fut,
@@ -76,7 +66,6 @@ where
     panic!("timed out waiting until {what}");
 }
 
-/// A machine: a folder that is a vault, its daemon, and someone writing.
 struct Machine {
     name: &'static str,
     dir: TempDir,
@@ -86,8 +75,6 @@ struct Machine {
 }
 
 impl Machine {
-    /// A machine whose vault is synced, through `relay` or (given none)
-    /// with its other machines only, and whose daemon is running.
     async fn new(name: &'static str, key: &VaultKey, relay: &str, options: Options) -> Machine {
         let dir = TempDir::new().unwrap();
         Vault::init(dir.path()).unwrap();
@@ -139,17 +126,14 @@ impl Machine {
         note.append(text).await.unwrap();
     }
 
-    /// Wait until a note's file here says this.
     async fn has(&self, path: &str, text: &str) {
         let wanted = Some(text.to_owned());
         let what = format!("{} has {path} as {text:?}", self.name);
         eventually(&what, || async { self.read(path) == wanted }).await;
     }
 
-    /// Wait until this machine is in step with these others, on this
-    /// network.
     async fn in_step_with(&self, others: &[&str]) {
-        let what = format!("{} is in step with {others:?}", self.name);
+        let what = format!("{} is in sync with {others:?}", self.name);
         eventually(&what, || async {
             let status = self.status().await;
             let mut nearby = status.nearby.clone();
@@ -159,15 +143,12 @@ impl Machine {
         .await;
     }
 
-    /// The number this machine is known by to the others: the lowest of
-    /// those that meet carries the vault.
     fn number(&self) -> u64 {
         let kept = fs::read_to_string(self.file(".folio/sync/host/id")).unwrap();
         u64::from_str_radix(kept.trim(), 16).unwrap()
     }
 }
 
-/// Every file under a folder, with how long each is.
 fn sizes(dir: &Path) -> Vec<(PathBuf, u64)> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -196,8 +177,6 @@ async fn machines_with_no_relay_find_each_other_and_stay_in_step() {
         .await
         .unwrap();
 
-    // The desk has an empty folder and the vault's key, and nothing says
-    // where the laptop is.
     let desk = Machine::new("desk", &key, "", options(at_desk, &[at_laptop])).await;
     desk.has("journal/monday.md", "# Monday\n").await;
     eventually("the desk has the map", || async {
@@ -205,24 +184,19 @@ async fn machines_with_no_relay_find_each_other_and_stay_in_step() {
     })
     .await;
 
-    // And back, in the same note: it is one note on both.
     desk.append("journal/monday.md", "Rain.\n").await;
     laptop.has("journal/monday.md", "# Monday\nRain.\n").await;
     laptop.append("journal/monday.md", "Then sun.\n").await;
     desk.has("journal/monday.md", "# Monday\nRain.\nThen sun.\n")
         .await;
 
-    // Each says whom it is in step with, and that it is so here and not
-    // through a relay.
     laptop.in_step_with(&["desk"]).await;
     desk.in_step_with(&["laptop"]).await;
     let status = desk.status().await;
-    assert_eq!(status.said(), "in step nearby");
+    assert_eq!(status.said(), "in sync nearby");
     assert!(status.looking && status.relay.is_empty());
     assert_eq!(status.state, SyncState::Connected);
 
-    // What one of them carries for the other is sealed: nothing a note
-    // says is in it.
     let carried: Vec<u8> = [&laptop, &desk]
         .iter()
         .flat_map(|machine| sizes(&machine.file(".folio/sync/host")))
@@ -251,7 +225,6 @@ async fn a_machine_that_is_alone_says_so_and_is_found_when_another_comes() {
     let laptop = Machine::new("laptop", &key, "", options(at_laptop, &[at_desk])).await;
     laptop.client().create("alone.md", "alone\n").await.unwrap();
 
-    // It looks, and says so; and having looked, says it found nobody.
     let status = laptop.status().await;
     assert_eq!(
         (status.state, status.said().as_str()),
@@ -264,16 +237,13 @@ async fn a_machine_that_is_alone_says_so_and_is_found_when_another_comes() {
     let status = laptop.status().await;
     assert_eq!(status.said(), "no device nearby");
     assert!(!status.in_step() && status.nearby.is_empty());
-    assert!(status.trouble.unwrap().contains("was found"));
-    // Nothing is carried for anyone while nobody is there.
+    assert!(status.trouble.unwrap().contains("cannot find"));
     assert!(sizes(&laptop.file(".folio/sync/host/rooms")).is_empty());
 
-    // Whenever another comes, it is found.
     let desk = Machine::new("desk", &key, "", options(at_desk, &[at_laptop])).await;
     desk.has("alone.md", "alone\n").await;
     laptop.in_step_with(&["desk"]).await;
 
-    // And when it goes, the laptop is alone again, and says so.
     let mut desk = desk;
     desk.stop().await;
     eventually("the laptop says nobody is near again", || async {
@@ -281,7 +251,6 @@ async fn a_machine_that_is_alone_says_so_and_is_found_when_another_comes() {
         status.state != SyncState::Connected && status.nearby.is_empty()
     })
     .await;
-    // What is written meanwhile is there for the desk when it is back.
     laptop.append("alone.md", "and again\n").await;
     desk.start().await;
     desk.has("alone.md", "alone\nand again\n").await;
@@ -311,16 +280,12 @@ async fn when_the_machine_that_carries_goes_the_others_carry_on() {
         machine.in_step_with(&others).await;
     }
 
-    // Only one of them carries: the others have nothing in what they
-    // would carry it in.
     let carrying: Vec<&str> = (machines.iter())
         .filter(|machine| !sizes(&machine.file(".folio/sync/host/rooms")).is_empty())
         .map(|machine| machine.name)
         .collect();
     assert_eq!(carrying.len(), 1, "{carrying:?}");
 
-    // It goes. The two that are left find that out, one of them carries
-    // instead, and what either writes the other has.
     let at = (machines.iter())
         .position(|machine| machine.name == carrying[0])
         .unwrap();
@@ -334,8 +299,6 @@ async fn when_the_machine_that_carries_goes_the_others_carry_on() {
     first.in_step_with(&[second.name]).await;
     second.in_step_with(&[first.name]).await;
 
-    // The one that went comes back, and has what it missed. It does not
-    // take the vault back: it joins what it finds.
     gone.start().await;
     gone.has("shared.md", "one\ntwo\nthree\n").await;
     let mut others = [first.name, second.name];
@@ -344,7 +307,6 @@ async fn when_the_machine_that_carries_goes_the_others_carry_on() {
     gone.append("shared.md", "four\n").await;
     first.has("shared.md", "one\ntwo\nthree\nfour\n").await;
     second.has("shared.md", "one\ntwo\nthree\nfour\n").await;
-    // (Each has a number, and they are not the same one.)
     assert_ne!(first.number(), second.number());
 }
 
@@ -369,24 +331,21 @@ async fn a_vault_whose_relay_is_gone_is_kept_in_step_here_and_goes_back() {
         "note 19, with enough said in it to be told from a little\n",
     )
     .await;
-    // Through the relay, and not looking anywhere else.
     for machine in [&laptop, &desk] {
-        eventually("in step through the relay", || async {
+        eventually("in sync through the relay", || async {
             let status = machine.status().await;
             status.in_step() && !status.looking && status.nearby.is_empty()
         })
         .await;
-        assert_eq!(machine.status().await.said(), "in step");
-        // Nothing is carried, or even kept to carry by.
+        assert_eq!(machine.status().await.said(), "in sync");
         assert!(!machine.file(".folio/sync/host").exists());
     }
     let kept_before: u64 = sizes(data.path()).iter().map(|(_, size)| size).sum();
 
-    // The relay goes. They find each other, and go on.
     relay.shutdown().await;
     laptop.in_step_with(&["desk"]).await;
     desk.in_step_with(&["laptop"]).await;
-    assert_eq!(laptop.status().await.said(), "in step nearby");
+    assert_eq!(laptop.status().await.said(), "in sync nearby");
     laptop
         .append("notes/00.md", "written without the relay\n")
         .await;
@@ -394,19 +353,16 @@ async fn a_vault_whose_relay_is_gone_is_kept_in_step_here_and_goes_back() {
         "note 0, with enough said in it to be told from a little\nwritten without the relay\n";
     desk.has("notes/00.md", without).await;
 
-    // The relay comes back. They go back to it, and stop looking.
     let relay = Relay::start(&address, data.path(), Limits::default())
         .await
         .unwrap();
     for machine in [&laptop, &desk] {
-        eventually("back in step through the relay", || async {
+        eventually("back in sync through the relay", || async {
             let status = machine.status().await;
             status.in_step() && !status.looking && status.nearby.is_empty()
         })
         .await;
     }
-    // The relay is given what was written while it was away, and no more
-    // than that: what a machine had sent it before is not sent again.
     let kept_after: u64 = sizes(data.path()).iter().map(|(_, size)| size).sum();
     assert!(kept_after > kept_before, "the relay has the new line");
     assert!(
@@ -414,7 +370,6 @@ async fn a_vault_whose_relay_is_gone_is_kept_in_step_here_and_goes_back() {
         "the relay was sent {} bytes more, having held {kept_before}",
         kept_after - kept_before
     );
-    // A machine that only ever reaches the relay has it all.
     let alone = Options {
         nearby: Nearby::as_told(Some("off")),
         ..options(0, &[])
@@ -424,11 +379,6 @@ async fn a_vault_whose_relay_is_gone_is_kept_in_step_here_and_goes_back() {
     relay.shutdown().await;
 }
 
-/// A picture that both machines have, through the relay; then, with the
-/// relay gone and the other machine off, one of them changes it. When they
-/// meet on the network, where neither has been in step before, the changed
-/// one is taken and nothing is kept beside it: there was only ever one
-/// change.
 async fn a_picture_changed_alone_is_taken_when_they_meet(
     changes: &'static str,
     stale: &'static str,
@@ -454,7 +404,7 @@ async fn a_picture_changed_alone_is_taken_when_they_meet(
     })
     .await;
     for machine in [&changer, &other] {
-        eventually("in step through the relay", || async {
+        eventually("in sync through the relay", || async {
             machine.status().await.in_step()
         })
         .await;
@@ -485,8 +435,6 @@ async fn a_picture_changed_alone_is_taken_when_they_meet(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_picture_changed_while_apart_is_taken_cleanly_where_machines_first_meet() {
-    // Whichever of the two would have its say stand, were they said at
-    // once: the one that changed the picture, or the one that did not.
     a_picture_changed_alone_is_taken_when_they_meet("laptop", "desk").await;
     a_picture_changed_alone_is_taken_when_they_meet("desk", "laptop").await;
 }
@@ -499,8 +447,6 @@ async fn another_vaults_machines_are_not_found() {
     let laptop = Machine::new("laptop", &mine, "", options(one, &[two])).await;
     let stranger = Machine::new("stranger", &theirs, "", options(two, &[one])).await;
     laptop.client().create("mine.md", "mine\n").await.unwrap();
-    // Each speaks to the other all the while, and neither hears a device
-    // of its own vault.
     for machine in [&laptop, &stranger] {
         eventually("it says nobody is near", || async {
             machine.status().await.state == SyncState::Unreached
@@ -542,9 +488,6 @@ async fn a_note_that_cannot_be_written_does_not_change_how_joining_went() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn joining_a_vault_that_has_no_relay_where_none_of_it_is_joins_nothing() {
-    // (As the tests are run, nothing is looked for on the network: see
-    // `.cargo/config.toml`. Run without that, this looks, and finds
-    // nobody.)
     let key = VaultKey::generate().unwrap();
     let code = folio_sync::code::encode(&key, "");
     let dir = TempDir::new().unwrap();
@@ -559,7 +502,6 @@ async fn joining_a_vault_that_has_no_relay_where_none_of_it_is_joins_nothing() {
         refused.downcast_ref::<pair::Refused>(),
         Some(&pair::Refused::Nobody)
     );
-    // The folder is left without settings it cannot sync by.
     assert_eq!(Config::load(&root).unwrap(), None);
     assert!(!root.join(".folio/sync").exists());
 }

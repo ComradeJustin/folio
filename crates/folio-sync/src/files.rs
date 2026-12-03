@@ -1,10 +1,7 @@
-//! The files a note links to, as a device has them on disk.
-//!
-//! Notes travel as updates to their CRDTs. A picture, a PDF, or anything
-//! else a note links to travels whole, as a blob named by the hash of its
-//! content. Everything here is about such a file on this device: whether a
-//! path is one that may be carried at all, what the file there is now, and
-//! putting one that has arrived where it goes.
+//! Handles the files that notes link to, as they are on disk on this device.
+//! Notes travel as CRDT updates, but a linked file travels whole as a blob
+//! named by its content hash. The module checks if a path can be carried, reads
+//! the current file state, and writes received files into place.
 
 use std::{
     fs, io,
@@ -15,23 +12,20 @@ use std::{
 use folio_core::{Hash, NOTE_EXTENSIONS, SIDECAR_DIR, atomic_write, hash_bytes};
 use serde::{Deserialize, Serialize};
 
-/// A file as it was when it was last looked at.
+/// The state of a file at the last check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seen {
     /// The hash of its content.
     pub hash: Hash,
     pub len: u64,
-    /// When it was last written, in nanoseconds since the Unix epoch. With
-    /// `len`, what says without reading it that it has not changed.
+    /// Time of the last write, in nanoseconds since the Unix epoch. With `len`,
+    /// it shows an unchanged file without a read.
     pub modified: i64,
 }
 
-/// Whether a path in a vault is one whose file may be carried: a path
-/// inside the vault, of a file that is not a note (those travel as their
-/// edits), not hidden, and not in anything hidden. That keeps out `.folio`
-/// with the vault's settings and the key, and whatever else begins with a
-/// dot; and it is checked of what arrives as of what is sent, so that
-/// nothing another device says can be written outside the vault.
+/// Returns true if the file at a vault path can be carried: inside the vault,
+/// not a note, and not hidden. Received paths get the same check, so no device
+/// can write outside the vault or into `.folio`.
 pub fn is_carried(path: &str) -> bool {
     let inside = !path.is_empty()
         && path.split('/').all(|part| {
@@ -52,16 +46,15 @@ pub fn is_carried(path: &str) -> bool {
     inside && !note
 }
 
-/// Where a path of the vault is on disk.
+/// Returns the disk path of a vault path.
 pub fn on_disk(root: &Path, path: &str) -> PathBuf {
     let mut file = root.to_path_buf();
     file.extend(path.split('/'));
     file
 }
 
-/// What the file at a path of the vault is now, or nothing if there is no
-/// file there. `known` is what it was when last looked at: if it is as
-/// long as it was and was last written when it was, it is not read again.
+/// Returns the current state of the file at `path`, or `None` if no file is
+/// there. Reuses `known` without a read if the length and write time match.
 pub fn look(root: &Path, path: &str, known: Option<&Seen>) -> Option<Seen> {
     let file = on_disk(root, path);
     let meta = fs::metadata(&file).ok().filter(|meta| meta.is_file())?;
@@ -87,10 +80,9 @@ fn modified(meta: &fs::Metadata) -> i64 {
     }
 }
 
-/// Put a file that has arrived where it goes in the vault, all of it or
-/// none. If a file is there already and `keep_as` names a device, that
-/// file is not written over: it is kept beside the new one, under a name
-/// that says whose it was.
+/// Writes a received file to its vault path atomically. If a file is there and
+/// `keep_as` names a device, renames the old file beside it with that device
+/// name.
 pub fn place(root: &Path, path: &str, bytes: &[u8], keep_as: Option<&str>) -> io::Result<Seen> {
     let file = on_disk(root, path);
     if let Some(device) = keep_as
@@ -108,8 +100,8 @@ pub fn place(root: &Path, path: &str, bytes: &[u8], keep_as: Option<&str>) -> io
     })
 }
 
-/// A name beside a file that nothing has yet, saying which device the file
-/// was on: `chart (from laptop).png`, and then `chart (from laptop 2).png`.
+/// Returns an unused name beside `file` that names the device, such as `chart
+/// (from laptop).png` or `chart (from laptop 2).png`.
 fn free_beside(file: &Path, device: &str) -> PathBuf {
     let stem = file
         .file_stem()
@@ -176,18 +168,14 @@ mod tests {
         fs::write(dir.path().join("assets/a.png"), b"pixels").unwrap();
         let seen = look(dir.path(), "assets/a.png", None).unwrap();
         assert_eq!((seen.hash, seen.len), (hash_bytes(b"pixels"), 6));
-        // A folder is not a file.
         assert_eq!(look(dir.path(), "assets", None), None);
 
-        // What is known of it is believed while its length and its time
-        // are what they were;
         let mut believed = seen.clone();
         believed.hash = [0; 32];
         assert_eq!(
             look(dir.path(), "assets/a.png", Some(&believed)),
             Some(believed)
         );
-        // and it is read again when they are not.
         fs::write(dir.path().join("assets/a.png"), b"more pixels").unwrap();
         let again = look(dir.path(), "assets/a.png", Some(&seen)).unwrap();
         assert_eq!(again.hash, hash_bytes(b"more pixels"));
@@ -198,15 +186,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let read = |path: &str| fs::read(dir.path().join(path)).ok();
 
-        // Into a folder that is not there yet.
         let seen = place(dir.path(), "assets/a.png", b"first", None).unwrap();
         assert_eq!(read("assets/a.png").unwrap(), b"first");
         assert_eq!(look(dir.path(), "assets/a.png", None), Some(seen));
 
-        // Over what is there, when that is what is wanted;
         place(dir.path(), "assets/a.png", b"second", None).unwrap();
         assert_eq!(read("assets/a.png").unwrap(), b"second");
-        // or beside it, with what was there kept under the device's name.
         place(dir.path(), "assets/a.png", b"third", Some("laptop")).unwrap();
         assert_eq!(read("assets/a.png").unwrap(), b"third");
         assert_eq!(read("assets/a (from laptop).png").unwrap(), b"second");

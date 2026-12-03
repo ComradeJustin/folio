@@ -1,4 +1,4 @@
-/// A key, after the frontend has applied the keyboard layout and Shift.
+/// A key after the frontend applies the keyboard layout and Shift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -22,8 +22,8 @@ pub struct KeyPress {
     pub key: Key,
     pub ctrl: bool,
     pub alt: bool,
-    /// Only meaningful for keys that are not characters; for characters
-    /// Shift is already part of which character it is.
+    /// True if Shift is down, for keys that are not characters. A character key
+    /// already includes the effect of Shift.
     pub shift: bool,
 }
 
@@ -47,11 +47,8 @@ impl KeyPress {
     }
 }
 
-/// Parse Vim-style key notation: plain characters stand for themselves, and
-/// `<Esc>`, `<CR>`, `<BS>`, `<Del>`, `<Tab>`, `<Left>`, `<Right>`, `<Up>`,
-/// `<Down>`, `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<Space>` and `<lt>`
-/// name the rest. `C-`, `S-` and `A-` (or `M-`) prefixes add modifiers, as in
-/// `<C-r>` or `<C-S-Tab>`. Anything else in angle brackets is typed as is.
+/// Parses Vim key notation, with `C-`, `S-`, `A-` and `M-` prefixes, into key
+/// presses. Text in angle brackets that is not a key name is typed as is.
 pub fn parse_keys(notation: &str) -> Vec<KeyPress> {
     let mut out = Vec::new();
     let mut rest = notation;
@@ -71,7 +68,7 @@ pub fn parse_keys(notation: &str) -> Vec<KeyPress> {
 }
 
 fn named(name: &str) -> Option<KeyPress> {
-    // Modifier prefixes, in any order.
+    // Modifier prefixes can come in any order.
     let mut press = KeyPress::plain(Key::Esc);
     let mut rest = name;
     while rest.len() > 2
@@ -104,7 +101,8 @@ fn named(name: &str) -> Option<KeyPress> {
         "space" => Key::Char(' '),
         "lt" => Key::Char('<'),
         _ => {
-            // `<C-r>`: a modifier with a single character.
+            // A single character is a key name only with a modifier, as in
+            // `<C-r>`.
             let mut chars = rest.chars();
             match (modified, chars.next(), chars.next()) {
                 (true, Some(c), None) => Key::Char(c),

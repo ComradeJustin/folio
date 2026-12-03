@@ -1,13 +1,8 @@
-//! Spelling: which words of a note are not words, and what they may have
-//! been meant to be.
-//!
-//! Only prose is checked. Code, math, links, labels and front matter are
-//! left alone, and so are things that are not meant to be dictionary words:
-//! names in capitals, `camelCase`, anything with a digit in it, file names
-//! and addresses.
-//!
-//! The dictionary is English, and comes with the program. Words a user says
-//! are fine are kept in the vault, in `.folio/words.txt`, one to a line.
+//! Spell check of note prose, with suggestions for misspelled words. Code,
+//! math, links, labels, front matter, capitalised names, `camelCase`, words
+//! with digits, file names and addresses are not checked. The English
+//! dictionary comes with the program, and accepted words are in
+//! `.folio/words.txt`, one for each line.
 
 use std::{
     cell::RefCell,
@@ -23,23 +18,24 @@ use harper_core::spell::{Dictionary, FstDictionary, suggest_correct_spelling_str
 
 use crate::markdown::{Block, Line, LineKind, Tone, render_line, skip_line};
 
-/// Read the dictionary into memory. The first call in a process takes a
-/// moment; it is worth making it somewhere that does not keep anyone waiting.
+/// Loads the dictionary into memory. The first load in a process is slow, so
+/// call it where the delay does not block the user.
 pub fn warm_up() {
     let _ = FstDictionary::curated();
 }
 
 pub struct Speller {
     dictionary: Arc<FstDictionary>,
-    /// Words the user has said are fine, in lower case.
+    /// Words that the user accepts, in lower case.
     own: HashSet<String>,
     file: PathBuf,
-    /// What has been looked up already.
+    /// Cache of earlier lookups, by word.
     known: RefCell<HashMap<String, bool>>,
 }
 
 impl Speller {
-    /// The dictionary, with the vault's own words.
+    /// Returns the speller with the dictionary and the accepted words of the
+    /// vault.
     pub fn open(root: &Path) -> Speller {
         let file = root.join(SIDECAR_DIR).join("words.txt");
         let own = std::fs::read_to_string(&file).unwrap_or_default();
@@ -55,12 +51,12 @@ impl Speller {
         }
     }
 
-    /// Whether a word is spelled as some word is.
+    /// Returns true if the word is spelled correctly.
     pub fn knows(&self, word: &str) -> bool {
         if let Some(known) = self.known.borrow().get(word) {
             return *known;
         }
-        // The dictionary writes its apostrophes straight.
+        // The dictionary uses straight apostrophes.
         let plain = word.replace('\u{2019}', "'");
         let stem = plain.strip_suffix("'s").unwrap_or(&plain);
         let known = self.own.contains(&plain.to_lowercase())
@@ -70,10 +66,10 @@ impl Speller {
         known
     }
 
-    /// Words that `word` may have been meant to be, likeliest first.
+    /// Returns suggestions for `word`, most likely first.
     pub fn suggest(&self, word: &str) -> Vec<String> {
         let mut found = suggest_correct_spelling_str(word, 8, 2, &self.dictionary);
-        // Written the way the word was: capitalised if it was.
+        // Capitalise the suggestions if the word is capitalised.
         if word.chars().next().is_some_and(char::is_uppercase) {
             for suggestion in &mut found {
                 let mut chars = suggestion.chars();
@@ -86,11 +82,9 @@ impl Speller {
         found
     }
 
-    /// What a misspelled word was surely meant to be, if that is clear
-    /// enough to put right without asking: a word one slip of the fingers
-    /// away that starts as this one does, when two letters changing places
-    /// gives exactly one such word, or failing that when there is only one
-    /// such word at all.
+    /// Returns the certain correction of a misspelled word, if any. The
+    /// correction is one edit away, starts with the same letter, and is the
+    /// only transposition match, else the only match.
     pub fn correction(&self, word: &str) -> Option<String> {
         let typed = word.to_lowercase();
         let first = typed.chars().next()?;
@@ -118,7 +112,7 @@ impl Speller {
             ([], [only]) => only.clone(),
             _ => return None,
         };
-        // Written the way the word was: capitalised if it was.
+        // Capitalise the correction if the word is capitalised.
         let mut chars = meant.chars();
         match (
             word.chars().next().is_some_and(char::is_uppercase),
@@ -129,7 +123,7 @@ impl Speller {
         }
     }
 
-    /// Take a word as spelled correctly from now on, in this vault.
+    /// Accepts a word as correct in this vault, and writes it to the word file.
     pub fn accept(&mut self, word: &str) -> io::Result<()> {
         let word = word.replace('\u{2019}', "'").to_lowercase();
         if self.own.insert(word) {
@@ -141,7 +135,8 @@ impl Speller {
         Ok(())
     }
 
-    /// The misspelled words of a line as it is displayed: bytes of its text.
+    /// Returns the byte ranges of misspelled words in the text of a displayed
+    /// line.
     pub fn misspelled(&self, line: &Line) -> Vec<Range<usize>> {
         let prose = matches!(
             line.kind,
@@ -172,16 +167,14 @@ impl Speller {
         wrong
     }
 
-    /// The first misspelled word after a position in a note (or the last
-    /// before it), going round the ends: its line, and its columns in
-    /// characters.
+    /// Returns the next misspelled word after `from`, or the previous one
+    /// before it, with wraparound. Returns its line and its character columns.
     pub fn next_misspelling(
         &self,
         lines: &[&str],
         from: (usize, usize),
         forward: bool,
     ) -> Option<(usize, Range<usize>)> {
-        // Every misspelling, in order; then the one that comes after.
         let mut block = Block::default();
         let mut all = Vec::new();
         for (index, source) in lines.iter().enumerate() {
@@ -207,8 +200,8 @@ impl Speller {
         }
     }
 
-    /// The misspelled word that a column of a line is in, if it is in one,
-    /// as columns in characters. `block` is where the line is in the note.
+    /// Returns the character columns of the misspelled word at `column`, if
+    /// any. `block` is the block position of the line.
     pub fn misspelling_at(
         &self,
         source: &str,
@@ -225,8 +218,8 @@ impl Speller {
     }
 }
 
-/// How many slips of the fingers lie between two words: a letter wrong,
-/// one missing, one too many, or two next to each other changed round.
+/// Returns the edit distance between two words, with substitution, deletion,
+/// insertion and adjacent transposition.
 fn slips(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
@@ -251,7 +244,7 @@ fn slips(a: &str, b: &str) -> usize {
     rows[a.len()][b.len()]
 }
 
-/// Where the block structure of a note stands at the start of a line.
+/// Returns the block position at the start of `line`.
 pub fn block_before(lines: &[&str], line: usize) -> Block {
     let mut block = Block::default();
     lines
@@ -261,8 +254,7 @@ pub fn block_before(lines: &[&str], line: usize) -> Block {
     block
 }
 
-/// The words in a stretch of text that are worth checking, as bytes of the
-/// whole text.
+/// Returns the byte ranges of the words in `within` that need a check.
 fn words(text: &str, within: Range<usize>) -> Vec<Range<usize>> {
     let part = |c: char| c.is_alphabetic() || matches!(c, '\'' | '\u{2019}');
     let mut found = Vec::new();
@@ -276,7 +268,7 @@ fn words(text: &str, within: Range<usize>) -> Vec<Range<usize>> {
             (None, true) => start = Some(at),
             (Some(from), false) => {
                 start = None;
-                // Quotation marks are not part of the word they are round.
+                // Quotation marks around a word are not part of it.
                 let raw = &text[from..at];
                 let word = raw.trim_matches(['\'', '\u{2019}']);
                 let from = from + (raw.len() - raw.trim_start_matches(['\'', '\u{2019}']).len());
@@ -290,7 +282,7 @@ fn words(text: &str, within: Range<usize>) -> Vec<Range<usize>> {
     found
 }
 
-/// Whether a word is one a dictionary could be expected to have.
+/// Returns true if the word is a candidate for a dictionary lookup.
 fn worth_checking(text: &str, word: Range<usize>) -> bool {
     let letters = &text[word.clone()];
     let before = text[..word.start].chars().next_back();
@@ -298,12 +290,13 @@ fn worth_checking(text: &str, word: Range<usize>) -> bool {
     let (next, then) = (after.next(), after.next());
     let glued =
         |c: char| c.is_ascii_digit() || matches!(c, '_' | '/' | '\\' | '@' | '#' | '~' | '$' | '`');
-    // "file.txt", "example.com": a full stop with no space after it.
+    // A period with no space after it marks a file name or an address, as in
+    // "file.txt" or "example.com".
     let dotted =
         before == Some('.') || (next == Some('.') && then.is_some_and(char::is_alphanumeric));
     letters.chars().count() > 1
         && letters.is_ascii()
-        // Names in capitals, and capitals in the middle.
+        // Skip all-capital names and words with inner capitals.
         && !letters.chars().skip(1).any(char::is_uppercase)
         && !before.is_some_and(glued)
         && !next.is_some_and(glued)
@@ -321,7 +314,7 @@ mod tests {
         (vault, speller)
     }
 
-    /// The misspelled words of a line of a note, as text.
+    /// Returns the misspelled words of `source` as strings.
     fn wrong(speller: &Speller, source: &str, hide: bool) -> Vec<String> {
         let mut block = block_before(&[], 0);
         render_line("x", &mut block, false);
@@ -349,8 +342,6 @@ mod tests {
             .is_empty()
         );
         assert!(wrong(&speller, "Capitals At The Start Are Fine", true).is_empty());
-        // In a heading, a list and a quotation too, with the markup out of
-        // the way or not.
         assert_eq!(wrong(&speller, "## A **bolld** claim", true), ["bolld"]);
         assert_eq!(wrong(&speller, "## A **bolld** claim", false), ["bolld"]);
         assert_eq!(wrong(&speller, "- [ ] by the dentst", true), ["dentst"]);
@@ -374,7 +365,6 @@ mod tests {
                 "{source}"
             );
         }
-        // Code blocks and front matter are not prose at all.
         let lines = [
             "---",
             "tags: [zxqv]",
@@ -408,7 +398,6 @@ mod tests {
         );
         assert_eq!(speller.next_misspelling(&["all fine"], (0, 0), true), None);
 
-        // The word under the cursor, anywhere in it or at its end.
         let block = block_before(&lines, 2);
         assert_eq!(speller.misspelling_at(lines[2], block, 9), Some(7..12));
         assert_eq!(speller.misspelling_at(lines[2], block, 12), Some(7..12));
@@ -431,7 +420,6 @@ mod tests {
         assert!(speller.knows("qwertzia") && speller.knows("Qwertzia"));
         assert!(wrong(&speller, "my qwertzia grows", true).is_empty());
 
-        // Another session in the same vault knows it too.
         let again = Speller::open(vault.path());
         assert!(again.knows("qwertzia"));
         assert!(!again.knows("qwzx"));
@@ -447,23 +435,18 @@ mod tests {
 
         let (_vault, mut speller) = speller();
         let meant = |word: &str| speller.correction(word);
-        // Letters changed round: there is one word they can have been.
         assert_eq!(meant("teh").as_deref(), Some("the"));
         assert_eq!(meant("Teh").as_deref(), Some("The"), "written as it was");
         assert_eq!(meant("recieve").as_deref(), Some("receive"));
         assert_eq!(meant("taht").as_deref(), Some("that"));
-        // One letter out, and only one word it can be.
         assert_eq!(meant("mistaek").as_deref(), Some("mistake"));
         assert_eq!(meant("adress").as_deref(), Some("address"));
-        // Several words it could be: left for the writer to say.
         assert_eq!(meant("thr"), None);
         assert_eq!(meant("wich"), None);
-        // Nothing near it, nothing wrong with it, or too short to tell.
         assert_eq!(meant("qwertzia"), None);
         assert_eq!(meant("the"), None);
         assert_eq!(meant("te"), None);
 
-        // A word the vault has made its own is not corrected.
         speller.accept("teh").unwrap();
         assert_eq!(speller.correction("teh"), None);
     }

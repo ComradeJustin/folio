@@ -1,13 +1,9 @@
-//! The settings: everything that can be switched or chosen, in sections,
-//! each with what it is now and a control to change it by. They are shown
-//! as a list over the note, with a line to type in that narrows them down,
-//! as the lists of notes and of commands are.
-//!
-//! The page is a picture of the settings as they stand. It changes nothing
-//! itself: the workspace does what a control asks, and makes the page
-//! again.
+//! Settings page: all settings in sections, each with its value and a control.
+//! The page shows as a list over the note, with a filter line, as the note and
+//! command lists do. The page is a snapshot of the settings and changes
+//! nothing. The workspace applies each control request and rebuilds the page.
 
-/// Which setting a row is of.
+/// The setting that a row is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
     Theme,
@@ -36,22 +32,22 @@ pub enum What {
     Trust,
 }
 
-/// What a row is changed with.
+/// Control that changes a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
     /// On or off.
     Switch(bool),
-    /// One of a few, all of them shown: which is chosen.
+    /// One of a few options, all shown, with the index of the chosen option.
     Choice {
         options: Vec<&'static str>,
         chosen: usize,
     },
-    /// One of many, by its name. The one before and the one after are a
-    /// key away, and so is a list of them all.
+    /// One of many options, by name. The previous option, the next option and a
+    /// list of all options are each one key away.
     Value(String),
-    /// A number, to make larger or smaller.
+    /// A number that the user can increase or decrease.
     Number(u32),
-    /// Somewhere to go, and what is there now.
+    /// A destination, with its current content.
     Go(String),
 }
 
@@ -59,7 +55,7 @@ pub enum Control {
 pub struct Row {
     pub what: What,
     pub name: &'static str,
-    /// What it does, said while it is the row chosen.
+    /// Description of the setting, shown while the row is selected.
     pub about: &'static str,
     pub control: Control,
 }
@@ -70,33 +66,32 @@ pub struct Section {
     pub rows: Vec<Row>,
 }
 
-/// The page, as it stands.
+/// Snapshot of the settings page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsPage {
     /// The vault whose settings these are.
     pub vault: String,
-    /// What has been typed to find a setting by. The sections hold only
-    /// the rows it finds.
+    /// Filter text for settings. The sections contain only the rows that match.
     pub query: String,
     pub sections: Vec<Section>,
-    /// The row chosen, counting through every section.
+    /// Index of the selected row, across all sections.
     pub selected: usize,
 }
 
-/// What is asked of a row.
+/// Request for a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
-    /// What Enter does: a switch goes over, a choice goes on to the next,
-    /// a list of values opens.
+    /// Enter action: a switch toggles, a choice moves to the next option, a
+    /// value opens its list.
     Press,
-    /// The one before or after, or a number down or up.
+    /// Step to the previous or next value, or down or up for a number.
     Step(i32),
-    /// One of a choice's options, by where it is among them.
+    /// One option of a choice, by its index.
     Pick(usize),
 }
 
 impl SettingsPage {
-    /// Every row, in order.
+    /// Returns all rows, in order.
     pub fn rows(&self) -> impl Iterator<Item = &Row> {
         self.sections.iter().flat_map(|section| &section.rows)
     }
@@ -109,19 +104,18 @@ impl SettingsPage {
         self.len() == 0
     }
 
-    /// The row chosen.
+    /// Returns the selected row.
     pub fn row(&self) -> Option<&Row> {
         self.rows().nth(self.selected)
     }
 
-    /// Choose the row so many further on, stopping at either end.
+    /// Moves the selection by `by` rows, and stops at the first or last row.
     pub(crate) fn move_selection(&mut self, by: isize) {
         let last = self.len().saturating_sub(1) as isize;
         self.selected = (self.selected as isize + by).clamp(0, last) as usize;
     }
 
-    /// Choose the first row of the section after this one, or of the one
-    /// before.
+    /// Selects the first row of the next or previous section.
     pub(crate) fn move_section(&mut self, forward: bool) {
         let mut starts = Vec::with_capacity(self.sections.len());
         let mut at = 0;

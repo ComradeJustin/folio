@@ -1,4 +1,6 @@
-//! Framing: a 4-byte big-endian length, then one MessagePack value.
+//! Encodes and decodes frames for the protocol between a client and the daemon.
+//! Each frame is a 4-byte big-endian length and one MessagePack value. The main
+//! types are `FrameReader` and `FrameWriter`.
 
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncWrite};

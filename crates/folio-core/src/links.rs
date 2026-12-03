@@ -1,18 +1,9 @@
-//! Links between notes.
-//!
-//! Two forms are recognised:
-//!
-//! - wiki links, `[[Name]]`, `[[Name|label]]`, `[[folder/Name#Heading]]`,
-//!   which name a note and are found wherever it lives in the vault;
-//! - Markdown links, `[label](../folder/name.md)`, which are paths relative to
-//!   the note that contains them.
-//!
-//! Links are stored as written and resolved when asked, against the notes that
-//! exist at that moment. Renaming or moving a note therefore never leaves a
-//! stale entry behind: a link either finds its note or it does not.
-//!
-//! So that it does find it, the links a move would break are written again
-//! when a note moves: see [`edits_for_move`].
+//! Links between notes, as wiki links and Markdown links. A wiki link such as
+//! `[[Name]]`, `[[Name|label]]` or `[[folder/Name#Heading]]` names a note
+//! anywhere in the vault. A Markdown link such as `[label](../folder/name.md)`
+//! is a path relative to its note. Links are stored as written and resolved
+//! against the current notes, and [`edits_for_move`] rewrites links that a move
+//! breaks.
 
 use std::collections::HashMap;
 
@@ -22,9 +13,9 @@ use crate::{DocId, NOTE_EXTENSIONS, NotePath};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinkKind {
-    /// `[[Name]]`: a note's name, looked up across the vault.
+    /// `[[Name]]`: a note name, resolved across the whole vault.
     Wiki,
-    /// `[label](path)`: a path relative to the linking note.
+    /// `[label](path)`: a path relative to the note that contains the link.
     Path,
 }
 
@@ -34,33 +25,32 @@ pub struct Link {
     pub kind: LinkKind,
     /// The note name or path, without any `|label`, `#heading` or title.
     pub target: String,
-    /// The heading in that note the link is to, if it names one.
+    /// Heading in the target note, if the link names one.
     pub heading: Option<String>,
-    /// Where the whole link sits in its line, as a half-open range of
-    /// characters.
+    /// Position of the whole link in its line, as a half-open character range.
     pub start: usize,
     pub end: usize,
 }
 
-/// A note that links to another, and where.
+/// A note that links to another note, with the place of the link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backlink {
     pub doc: DocId,
     pub path: NotePath,
-    /// Zero-based line of the link in the linking note.
+    /// Line of the link in the note that contains it, zero-based.
     pub line: usize,
-    /// That line's text, trimmed.
+    /// Text of that line, trimmed.
     pub context: String,
 }
 
-/// True for a line that opens or closes a fenced code block.
+/// Returns true if the line opens or closes a fenced code block.
 pub fn is_fence(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
-/// Every link in a note, with the zero-based line it is on. Text inside
-/// fenced code blocks and inline code is not searched.
+/// Returns each link in a note with its line, zero-based. The search skips
+/// fenced code blocks and inline code.
 pub fn links_in_text(text: &str) -> Vec<(usize, Link)> {
     let mut out = Vec::new();
     let mut in_fence = false;
@@ -74,7 +64,7 @@ pub fn links_in_text(text: &str) -> Vec<(usize, Link)> {
     out
 }
 
-/// The links in one line of text.
+/// Returns the links in one line of text.
 pub fn links_in_line(line: &str) -> Vec<Link> {
     let chars: Vec<char> = line.chars().collect();
     let text = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
@@ -85,7 +75,7 @@ pub fn links_in_line(line: &str) -> Vec<Link> {
     while i < chars.len() {
         match chars[i] {
             '\\' => i += 2,
-            // Inline code: skip to the closing backtick.
+            // Links in inline code do not count: skip to the closing backtick.
             '`' => i = find(i + 1, '`').map_or(chars.len(), |close| close + 1),
             '[' if chars.get(i + 1) == Some(&'[') => {
                 let close = (i + 2..chars.len().saturating_sub(1))
@@ -135,13 +125,9 @@ pub fn links_in_line(line: &str) -> Vec<Link> {
     out
 }
 
-/// The files a note names that are not notes, as it writes them: what its
-/// Markdown links and pictures lead to (`![](../assets/chart.png)`,
-/// `[the paper](paper.pdf)`), and what is named between double quotes, as
-/// a Typst note names what it shows or reads (`image("chart.png")`) and
-/// as code names what it opens. A name counts if it ends as a file's does
-/// and is not an address; whether there is such a file is for whoever asks
-/// to find out, with [`file_path`].
+/// Returns the non-note files that a note names, as written in the note.
+/// Sources are the targets of Markdown links and images, and quoted names such
+/// as `image("chart.png")`.
 pub fn files_in_text(text: &str) -> Vec<String> {
     let mut out: Vec<String> = links_in_text(text)
         .into_iter()
@@ -166,9 +152,8 @@ pub fn files_in_text(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether what is written could be the path of a file that is not a note:
-/// it ends in an extension, is not a note's, and is not an address or
-/// something no path has in it.
+/// Returns true if `written` has a non-note file extension and is not an
+/// address.
 fn names_a_file(written: &str) -> bool {
     let name = written.rsplit(['/', '\\']).next().unwrap_or("");
     let ends_as_one = name.rsplit_once('.').is_some_and(|(stem, extension)| {
@@ -184,9 +169,9 @@ fn names_a_file(written: &str) -> bool {
         && !written.contains(['<', '>', '|', '*', '?', '"', '\n', '\t'])
 }
 
-/// Where in the vault a file is that a note at `from` names as `written`:
-/// beside the note unless it is written from the top of the vault. Nothing
-/// if that would be outside the vault.
+/// Returns the vault path that `written` names, relative to the note `from`, or
+/// to the root after an initial `/`. Returns `None` for a path outside the
+/// vault.
 pub fn file_path(from: &NotePath, written: &str) -> Option<String> {
     let written = written.replace('\\', "/");
     match written.strip_prefix('/') {
@@ -195,14 +180,15 @@ pub fn file_path(from: &NotePath, written: &str) -> Option<String> {
     }
 }
 
-/// The link under a character position in a line, if any.
+/// Returns the link at a character position in a line, if any.
 pub fn link_at(line: &str, column: usize) -> Option<Link> {
     links_in_line(line)
         .into_iter()
         .find(|link| (link.start..link.end).contains(&column))
 }
 
-/// What follows a `#`, if anything does: the heading a link is to.
+/// Returns the trimmed text after a `#`, the heading of a link, if it is not
+/// empty.
 fn heading_of(named: Option<&str>) -> Option<String> {
     let heading = named?.trim();
     (!heading.is_empty()).then(|| heading.to_owned())
@@ -218,7 +204,7 @@ fn path_target(destination: &str) -> Option<(String, Option<String>)> {
     let destination = destination.trim();
     let destination = match destination.strip_prefix('<') {
         Some(rest) => rest.split('>').next()?,
-        // A title may follow the path: `(note.md "Title")`.
+        // A title can follow the path, as in `(note.md "Title")`.
         None => destination.split_whitespace().next()?,
     };
     if destination.starts_with('#') || destination.starts_with("//") || has_scheme(destination) {
@@ -232,7 +218,8 @@ fn path_target(destination: &str) -> Option<(String, Option<String>)> {
     (!decoded.is_empty()).then(|| (decoded, heading_of(heading.as_deref())))
 }
 
-/// `https:`, `mailto:` and the like: not a note.
+/// Returns true if the destination starts with a URL scheme such as `https:` or
+/// `mailto:`.
 fn has_scheme(destination: &str) -> bool {
     let Some((scheme, _)) = destination.split_once(':') else {
         return false;
@@ -278,8 +265,8 @@ fn strip_note_extension(name: &str) -> &str {
     }
 }
 
-/// Join a `/`-separated relative path onto a directory, resolving `.` and
-/// `..`. `None` if it would climb out of the vault.
+/// Joins a `/`-separated relative path to a directory and resolves `.` and
+/// `..`. Returns `None` if the path leaves the vault.
 fn join(directory: &str, relative: &str) -> Option<String> {
     let mut parts: Vec<&str> = directory
         .split('/')
@@ -297,8 +284,8 @@ fn join(directory: &str, relative: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// How to get from a folder to a path, both from the top of the vault: from
-/// `projects` to `assets/a.png` is `../assets/a.png`.
+/// Returns the relative path from `directory` to `path`, both relative to the
+/// vault root.
 fn relative(directory: &str, path: &str) -> String {
     let from: Vec<&str> = directory
         .split('/')
@@ -306,30 +293,16 @@ fn relative(directory: &str, path: &str) -> String {
         .collect();
     let to: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    // Not past the file's own name.
+    // The shared part excludes the file name of `path`.
     let shared = shared.min(to.len().saturating_sub(1));
     let mut parts = vec![".."; from.len() - shared];
     parts.extend(&to[shared..]);
     parts.join("/")
 }
 
-/// The changes to a note's text that keep its links leading where they did,
-/// after things in the vault have moved.
-///
-/// `here` is the note the text is of: where it was, and where it is.
-/// `moved` says where a path of the vault has gone, for those that have
-/// gone anywhere: a note, or any other file. `before` and `after` look
-/// links up among the notes as they were and as they are.
-///
-/// A link to a note that moved is written again to name it where it is now,
-/// in the way it was written: a name stays a name, a path a path. A link
-/// that is found from where a note is (to another note by its path, to a
-/// picture or some other file) is written again if the note is somewhere
-/// else now, or what it leads to is.
-///
-/// Each change is a stretch of the text, in characters, and what to put in
-/// its place. The last in the text comes first, so that making them in the
-/// order given leaves the places of those still to be made as they were.
+/// Returns the text edits that keep the links of a note on their targets after
+/// vault paths move. Each edit is a character range and its replacement, last
+/// in the text first, so edits apply in order.
 pub fn edits_for_move(
     text: &str,
     here: (&NotePath, &NotePath),
@@ -367,8 +340,7 @@ pub fn edits_for_move(
     edits
 }
 
-/// Whether a link, as it is written, has to be written again for it to lead
-/// where it did.
+/// Returns true if a link needs a rewrite to keep its target after the move.
 pub(crate) fn link_changes(
     kind: LinkKind,
     target: &str,
@@ -380,8 +352,8 @@ pub(crate) fn link_changes(
     target_after_move(kind, target, here, moved, before, after).is_some()
 }
 
-/// What a link has to say to lead where it did, if what it says now no
-/// longer does.
+/// Returns the link target that keeps the original destination, or `None` if
+/// the current target still leads there.
 fn target_after_move(
     kind: LinkKind,
     target: &str,
@@ -402,8 +374,8 @@ fn target_after_move(
                 LinkKind::Path if rooted => format!("/{now}"),
                 LinkKind::Path => relative(here.1.parent(), now.as_str()),
                 LinkKind::Wiki => {
-                    // As it was written: with its extension or without, and
-                    // by name alone if that still finds it.
+                    // The new link keeps the old form: the extension or none,
+                    // and a bare name if it still resolves.
                     let extension = strip_note_extension(target).len() != target.len();
                     let (name, full) = match extension {
                         true => (now.file_name(), now.as_str()),
@@ -416,15 +388,15 @@ fn target_after_move(
                 }
             })
         }
-        // Not a note: a picture or some other file, found from where the
-        // note is.
+        // No note matches: the target is an image or another file, relative to
+        // the note.
         None => {
             if kind != LinkKind::Path || rooted {
                 return None;
             }
             let file = join(here.0.parent(), target)?;
             let now = moved(&file).unwrap_or(file);
-            // Left as written if that still leads to the file.
+            // The link stays as written if it still leads to the file.
             if join(here.1.parent(), target).as_deref() == Some(now.as_str()) {
                 return None;
             }
@@ -433,8 +405,8 @@ fn target_after_move(
     }
 }
 
-/// A link as it is written, with another target in place of its own. Its
-/// label, the heading it names and its title are kept.
+/// Returns the written link with `target` in place of its target. The label,
+/// heading and title stay.
 fn with_target(written: &str, kind: LinkKind, target: &str) -> Option<String> {
     match kind {
         LinkKind::Wiki => {
@@ -447,8 +419,8 @@ fn with_target(written: &str, kind: LinkKind, target: &str) -> Option<String> {
             let destination = destination.strip_suffix(')')?;
             let rest = destination.trim_start();
             let space = &destination[..destination.len() - rest.len()];
-            // The path is in angle brackets, or runs to the first space;
-            // a title may follow it.
+            // The path is in angle brackets or ends at the first space, and a
+            // title can follow it.
             let (token, after, bracketed) = match rest.strip_prefix('<') {
                 Some(inside) => {
                     let close = inside.find('>')?;
@@ -469,9 +441,8 @@ fn with_target(written: &str, kind: LinkKind, target: &str) -> Option<String> {
     }
 }
 
-/// Where a link points if no note exists for it yet, so that following it
-/// can create one: next to the linking note for a bare name, or at the path
-/// it spells out.
+/// Returns the path where an unresolved link creates its note, relative to
+/// `from` unless the target starts at the vault root.
 pub fn default_path(kind: LinkKind, target: &str, from: &NotePath) -> Option<NotePath> {
     let path = match (kind, target.strip_prefix('/')) {
         (LinkKind::Path, Some(from_root)) => join("", from_root),
@@ -486,7 +457,7 @@ pub fn default_path(kind: LinkKind, target: &str, from: &NotePath) -> Option<Not
     NotePath::parse(&named).ok()
 }
 
-/// Looks links up against a fixed set of notes.
+/// Link resolver for a fixed set of notes.
 pub struct Resolver<'a> {
     notes: &'a [NotePath],
     by_path: HashMap<String, usize>,
@@ -511,8 +482,8 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The note a link written in `from` points at. Names and paths match
-    /// without regard to case.
+    /// Returns the note that a link in `from` points to, with a
+    /// case-insensitive match of names and paths.
     pub fn resolve(&self, kind: LinkKind, target: &str, from: &NotePath) -> Option<&'a NotePath> {
         match (kind, target.strip_prefix('/')) {
             (LinkKind::Path, Some(from_root)) => self.by_full_path(&join("", from_root)?),
@@ -521,8 +492,8 @@ impl<'a> Resolver<'a> {
             (LinkKind::Wiki, _) => {
                 let name = strip_note_extension(target).to_lowercase();
                 let candidates = self.by_name.get(&name)?;
-                // Several notes may share a name: prefer one beside the
-                // linking note, then the one nearest the vault root.
+                // Several notes can share a name: prefer one beside the source
+                // note, else the one nearest the vault root.
                 candidates
                     .iter()
                     .map(|&index| &self.notes[index])
@@ -540,7 +511,7 @@ impl<'a> Resolver<'a> {
     fn by_full_path(&self, path: &str) -> Option<&'a NotePath> {
         let path = path.to_lowercase();
         let index = self.by_path.get(&path).copied().or_else(|| {
-            // The extension may be left off.
+            // A path without an extension also matches a note.
             NOTE_EXTENSIONS
                 .iter()
                 .find_map(|ext| self.by_path.get(&format!("{path}.{ext}")).copied())
@@ -645,7 +616,6 @@ mod tests {
                 .map(NotePath::as_str)
         };
 
-        // A bare name is found anywhere, whatever its case or extension.
         assert_eq!(
             resolve(LinkKind::Wiki, "INDEX", "work/Plan.md"),
             Some("index.md")
@@ -654,8 +624,6 @@ mod tests {
             resolve(LinkKind::Wiki, "index.md", "work/Plan.md"),
             Some("index.md")
         );
-        // A shared name goes to the note beside the linking one, else the
-        // one nearest the root.
         assert_eq!(
             resolve(LinkKind::Wiki, "plan", "home/x.md"),
             Some("home/plan.typ")
@@ -674,7 +642,6 @@ mod tests {
         );
         assert_eq!(resolve(LinkKind::Wiki, "missing", "index.md"), None);
 
-        // A Markdown path is relative to the linking note.
         assert_eq!(
             resolve(LinkKind::Path, "notes/plan.md", "work/Plan.md"),
             Some("work/notes/plan.md")
@@ -724,7 +691,6 @@ mod tests {
         assert_eq!(found[1].target, "a/b.md");
     }
 
-    /// A note's text after the note at `from` moved to `to`, among `notes`.
     fn after_move(text: &str, here: &str, from: &str, to: &str, notes: &[&str]) -> String {
         let moved = |path: &str| (path == from).then(|| to.to_owned());
         let now =
@@ -750,8 +716,6 @@ mod tests {
     #[test]
     fn links_to_a_note_that_moves_are_written_again() {
         let notes = ["index.md", "work/Plan.md", "work/Ideas.md", "home/Plan.md"];
-        // Renamed: a name becomes the new name, with its label and heading
-        // kept; a path becomes the new path.
         let text = "See [[Ideas]], [[Ideas|some]], [[ideas#Later]] and [them](work/Ideas.md \"t\").\n\
                     ```\n[[Ideas]] in code is left\n```\r\nAnd [[Plan]] is another note.\n";
         assert_eq!(
@@ -765,8 +729,6 @@ mod tests {
             "See [[Thoughts]], [[Thoughts|some]], [[Thoughts#Later]] and [them](work/Thoughts.md \"t\").\n\
              ```\n[[Ideas]] in code is left\n```\r\nAnd [[Plan]] is another note.\n"
         );
-        // Moved to another folder under the same name: a name still finds
-        // it, and is left; a path does not, and is written again.
         let text = "[[Ideas]] and [it](work/Ideas.md#Later) and [[work/Ideas]]";
         assert_eq!(
             after_move(
@@ -778,7 +740,6 @@ mod tests {
             ),
             "[[Ideas]] and [it](archive/2026/Ideas.md#Later) and [[archive/2026/Ideas]]"
         );
-        // A name that would now find another note is spelled out.
         let two = ["home/Plan.md", "work/Ideas.md"];
         assert_eq!(
             after_move(
@@ -790,7 +751,6 @@ mod tests {
             ),
             "[[work/Plan]]"
         );
-        // A link that never led to the note is not touched.
         let others = "[[Nothing]] [web](https://example.com/Ideas.md)";
         assert_eq!(
             after_move(others, "index.md", "work/Ideas.md", "x.md", &notes),
@@ -814,7 +774,6 @@ mod tests {
             "[ideas](../../work/Ideas.md), [[Ideas]], ![chart](../../work/pics/chart.png), ![logo](<../../my assets/logo.png>),\n\
              [top](/index.md), [site](https://example.com) and [gone](../../work/missing/file.pdf)\n"
         );
-        // Renamed where it is, nothing in it needs to change.
         assert_eq!(
             after_move(
                 text,
@@ -825,7 +784,6 @@ mod tests {
             ),
             text
         );
-        // A path with a space in it is written so that it stays one path.
         assert_eq!(
             after_move(
                 "[p](work/Plan.md)",

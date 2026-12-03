@@ -1,24 +1,20 @@
-//! Labels a vault keeps for itself.
-//!
-//! A label is in a vault because a note has it. A vault can also keep
-//! labels that no note has yet, so that the names it means to sort its
-//! notes by are there to be chosen before the first note that wants one:
-//! they are a list of names in `.folio/labels.json`. A kept label stays
-//! kept when notes come to have it, and so is still there when the last of
-//! them gives it up.
+//! Labels that a vault keeps in addition to the labels in its notes. A kept
+//! label is available before any note has it. The vault stores the kept labels
+//! as a list of names in `.folio/labels.json`. A kept label stays kept when
+//! notes get it and after the last note removes it.
 
 use std::{io, path::Path};
 
 use crate::{SIDECAR_DIR, atomic_write, structure};
 
-/// The file the kept labels are in, in the vault's own folder.
+/// Name of the kept-labels file in the vault sidecar folder.
 pub const FILE: &str = "labels.json";
 
-/// The longest a label's name is taken to be.
+/// Maximum length of a label name, in characters.
 const LONGEST: usize = 100;
 
-/// A name as a label can have it: no `#` before it, and nothing in it
-/// that a label in a note could not have. Nothing, if that leaves no name.
+/// Returns `typed` without an initial `#`, or `None` if it is empty, too long
+/// or has an invalid character.
 pub fn name(typed: &str) -> Option<String> {
     let name = typed.trim().trim_start_matches('#');
     let fits = !name.is_empty()
@@ -27,14 +23,13 @@ pub fn name(typed: &str) -> Option<String> {
     fits.then(|| name.to_owned())
 }
 
-/// Whether two names are one label: capitals do not tell labels apart.
+/// Returns true if two names are one label, without regard to letter case.
 fn same(one: &str, other: &str) -> bool {
     one.to_lowercase() == other.to_lowercase()
 }
 
-/// The labels a vault keeps, in the order of their names. A file that is
-/// not there, or cannot be read as a list of names, keeps none; and a name
-/// in it that no label could have is passed over.
+/// Returns the kept labels of a vault, ordered by name. An absent or unreadable
+/// file gives no labels, and invalid names in it are skipped.
 pub fn kept(root: &Path) -> Vec<String> {
     let said = std::fs::read_to_string(root.join(SIDECAR_DIR).join(FILE)).unwrap_or_default();
     let listed: Vec<String> = serde_json::from_str(&said).unwrap_or_default();
@@ -55,7 +50,7 @@ fn write(root: &Path, kept: &[String]) -> io::Result<()> {
     atomic_write(&folder.join("tmp"), &folder.join(FILE), said.as_bytes())
 }
 
-/// Keep a label. Whether it was not kept already.
+/// Adds a label to the kept labels and returns true if it was not kept before.
 pub fn keep(root: &Path, label: &str) -> io::Result<bool> {
     let Some(label) = name(label) else {
         return Ok(false);
@@ -69,7 +64,7 @@ pub fn keep(root: &Path, label: &str) -> io::Result<bool> {
     write(root, &kept).map(|()| true)
 }
 
-/// Keep a label no longer. Whether it was kept.
+/// Removes a label from the kept labels and returns true if it was kept.
 pub fn forget(root: &Path, label: &str) -> io::Result<bool> {
     let mut kept = kept(root);
     let before = kept.len();
@@ -80,8 +75,8 @@ pub fn forget(root: &Path, label: &str) -> io::Result<bool> {
     write(root, &kept).map(|()| true)
 }
 
-/// Call a kept label something else. Given the name of another label that
-/// is kept, the two are one from then on. Whether it was kept.
+/// Renames a kept label and returns true if it was kept. If `to` is another
+/// kept label, the two labels merge.
 pub fn rename(root: &Path, label: &str, to: &str) -> io::Result<bool> {
     let Some(to) = name(to) else {
         return Ok(false);
@@ -118,8 +113,6 @@ mod tests {
         assert!(keep(root, "#Ideas").unwrap());
         assert!(!keep(root, "READING").unwrap(), "kept already");
         assert_eq!(kept(root), ["Ideas", "reading"]);
-        // It is a list of names in the vault's own folder, and nothing
-        // is left behind of the writing of it.
         let said = std::fs::read_to_string(root.join(".folio/labels.json")).unwrap();
         assert_eq!(said, "[\n  \"Ideas\",\n  \"reading\"\n]\n");
         assert!(forget(root, "ideas").unwrap());
@@ -163,8 +156,6 @@ mod tests {
             name(" #project/folio_2 ").as_deref(),
             Some("project/folio_2")
         );
-        // A file written by something else is read for the names in it
-        // that are names, once each; and one that is no list keeps none.
         let file = root.join(".folio/labels.json");
         let written = r#"["ok", "two words", "OK", "esc\u001b[2J", "also-ok"]"#;
         std::fs::write(&file, written).unwrap();

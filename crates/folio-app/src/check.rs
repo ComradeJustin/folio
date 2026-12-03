@@ -1,17 +1,7 @@
-//! Looking a note's code over for mistakes, as it is written.
-//!
-//! Python is read (never run) by a Python that is kept going for the
-//! purpose: what will not parse, names used that nothing in the note
-//! defines, and things imported and never used. The blocks of a note are
-//! taken together, as they are when they run: one may use what another
-//! defines. JavaScript is given to `node --check`. And the note itself is
-//! looked at for blocks that are opened and never closed.
-//!
-//! The same reading says what names there are to suggest while typing: what
-//! the note's code defines, and what is in the things it imports.
-//!
-//! All of it happens on a thread of its own, a moment after the typing
-//! stops, so that nothing waits for it.
+//! Background code checks for notes. A persistent Python process parses the
+//! Python blocks together, without execution, for errors and unused imports.
+//! `node --check` checks JavaScript, and the note check finds unclosed blocks.
+//! The same parse supplies names for suggestions.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -33,37 +23,36 @@ use crate::{
     run,
 };
 
-/// How long the typing has to have stopped before the note is looked over.
+/// Idle time after the last key press before a check.
 const PAUSE: Duration = Duration::from_millis(250);
 
-/// Something found wrong with a note.
+/// A problem in the code of a note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
-    /// The line of the note it is on.
+    /// Line of the note, zero-based.
     pub line: usize,
-    /// Where on the line, in characters. May be empty: at the end of a line,
-    /// say.
+    /// Character range on the line, possibly empty, such as at the line end.
     pub columns: Range<usize>,
     pub message: String,
-    /// Whether it only looks wrong. What is not a warning will not run.
+    /// True for a warning. Other problems are errors that prevent a run.
     pub warning: bool,
 }
 
-/// The names in a note's code, for suggesting them.
+/// Names in the code of a note, for suggestions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Names {
-    /// What the note's Python defines, with what kind of thing each is.
+    /// Names that the Python of the note defines, each with its kind.
     pub defined: Vec<(String, String)>,
-    /// What is in the things it imports, by the name they are imported
-    /// under: `np` has `array`, `linspace` and the rest.
+    /// Members of each import, by import name, such as `array` and `linspace`
+    /// for `np`.
     pub members: BTreeMap<String, Vec<String>>,
 }
 
-/// What looking over a note found.
+/// Result of a note check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub doc: DocId,
-    /// Which text of the note was looked at.
+    /// Revision of the note text that the check read.
     pub revision: u64,
     pub problems: Vec<Problem>,
     pub names: Names,
@@ -73,28 +62,28 @@ struct Request {
     doc: DocId,
     revision: u64,
     text: String,
-    /// The folder the note is in, which its code runs in.
+    /// Folder of the note, where its code runs.
     folder: PathBuf,
-    /// The Pythons to try, in order.
+    /// Python commands to try, in order.
     python: Vec<String>,
 }
 
-/// The thread that looks notes over.
+/// A background thread that checks notes.
 pub struct Checker {
     requests: Sender<Request>,
     reports: Receiver<Report>,
 }
 
 impl Checker {
-    /// `waker` is called, from the checker's thread, when a report is ready.
+    /// Starts the checker thread, which calls `waker` when a report is ready.
     pub fn start(waker: Arc<dyn Fn() + Send + Sync>) -> Checker {
         let (requests, asked) = channel::<Request>();
         let (found, reports) = channel();
         std::thread::spawn(move || {
             let mut tools = Tools::default();
             while let Ok(mut request) = asked.recv() {
-                // While the typing goes on, wait; then look at what is
-                // there at the end of it.
+                // Wait for `PAUSE` without a new request, and check only the
+                // latest text.
                 loop {
                     match asked.recv_timeout(PAUSE) {
                         Ok(newer) => request = newer,
@@ -118,8 +107,8 @@ impl Checker {
         Checker { requests, reports }
     }
 
-    /// Ask for a note to be looked over. An earlier asking that has not been
-    /// started on is forgotten.
+    /// Requests a check of a note. A newer request replaces an earlier request
+    /// that is not started.
     pub fn check(
         &self,
         doc: DocId,
@@ -137,14 +126,14 @@ impl Checker {
         });
     }
 
-    /// The reports that have come in since the last call.
+    /// Returns the reports received since the last call.
     pub fn take(&self) -> Vec<Report> {
         self.reports.try_iter().collect()
     }
 }
 
-/// What the note's own structure has wrong with it: a block of code or of
-/// math that is opened and never closed swallows the rest of the note.
+/// Returns the structure problems of the note. An unclosed code or math block
+/// contains the rest of the note.
 pub fn structure(lines: &[&str]) -> Vec<Problem> {
     let mut block = Structure::default();
     let (mut code_from, mut math_from) = (0, 0);
@@ -161,7 +150,7 @@ pub fn structure(lines: &[&str]) -> Vec<Problem> {
     let unclosed = |line: usize, what: &str| Problem {
         line,
         columns: 0..lines[line].chars().count().max(1),
-        message: format!("This block of {what} is never closed"),
+        message: format!("This block of {what} is not closed"),
         warning: false,
     };
     let mut problems = Vec::new();
@@ -174,8 +163,8 @@ pub fn structure(lines: &[&str]) -> Vec<Problem> {
     problems
 }
 
-/// What reads Python: the script is given the blocks of a note as a line of
-/// JSON, and answers with a line of JSON.
+/// Python script that reads the blocks of a note as one JSON line and writes
+/// one JSON line as the answer.
 const PYTHON_CHECK: &str = r#"
 import sys
 
@@ -368,7 +357,7 @@ for line in sys.stdin:
     out.flush()
 "#;
 
-/// A Python kept going to read code with.
+/// A persistent Python process that reads code.
 struct Reader {
     child: Child,
     stdin: ChildStdin,
@@ -405,7 +394,8 @@ impl Reader {
         })
     }
 
-    /// Have the blocks read. Nothing if the Python has gone away.
+    /// Sends the blocks to the Python process and returns its answer. Returns
+    /// `None` if the process is gone.
     fn read(&mut self, blocks: &[&str]) -> Option<serde_json::Value> {
         let request = serde_json::json!({ "blocks": blocks }).to_string();
         writeln!(self.stdin, "{request}").ok()?;
@@ -419,14 +409,14 @@ impl Reader {
     }
 }
 
-/// What the checker's thread keeps between one look and the next.
+/// State that the checker thread keeps between checks.
 #[derive(Default)]
 struct Tools {
     python: Option<Reader>,
-    /// There is no Python to be had; there is no use looking again.
+    /// True if no Python is available and a new search has no use.
     no_python: bool,
     no_node: bool,
-    /// What node said of JavaScript it has seen already.
+    /// Cached `node` results, by JavaScript source.
     javascript: HashMap<String, Option<(usize, usize, String)>>,
 }
 
@@ -436,13 +426,12 @@ impl Tools {
         let mut problems = structure(&lines);
         let mut names = Names::default();
         let blocks = run::blocks(&lines);
-        // A place in a block, as a place in the note.
+        // Maps a position in a block to a position in the note.
         let within = |block: &run::Block, line: usize, columns: Range<usize>| {
             let line = (block.open + 1 + line).min(block.close.saturating_sub(1));
             let length = lines.get(line).map_or(0, |text| text.chars().count());
-            // On a character of the line, so that it is somewhere a cursor
-            // can be: what is wrong at the end of a line is marked on the
-            // last thing on it.
+            // Keep the start on a character of the line, where the cursor can
+            // be, so an end-of-line problem marks the last character.
             let start = columns.start.min(length.saturating_sub(1));
             (
                 line,
@@ -507,7 +496,7 @@ impl Tools {
             return None;
         }
         let code: Vec<&str> = blocks.iter().map(|block| block.code.as_str()).collect();
-        // One that has died is started again, once.
+        // Restart a dead Python process once.
         for _ in 0..2 {
             if self.python.is_none() {
                 self.python = Reader::start(&request.python, &request.folder);
@@ -524,8 +513,8 @@ impl Tools {
         None
     }
 
-    /// What node makes of some JavaScript: where it stops being able to
-    /// read it (line and column, from nothing) and why, if it does.
+    /// Returns the zero-based line, column and message of a `node` syntax error
+    /// in `code`, if any.
     fn check_javascript(&mut self, code: &str) -> Option<(usize, usize, String)> {
         if let Some(known) = self.javascript.get(code) {
             return known.clone();
@@ -559,7 +548,7 @@ impl Tools {
     }
 }
 
-/// Read what `node --check` says of a file it cannot parse:
+/// Parses the output of `node --check` for a file that fails to parse:
 ///
 /// ```text
 /// C:\tmp\block.js:3

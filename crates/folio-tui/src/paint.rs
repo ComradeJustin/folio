@@ -1,6 +1,6 @@
-//! What is written to a terminal for a frame: the cells that differ from
-//! the frame before, the pictures that are new or have moved (and the
-//! taking away of those that have gone), and the cursor.
+//! Writes a frame to the terminal: changed cells, new or moved pictures,
+//! removal of gone pictures, and the cursor. The main types are [`Frame`] and
+//! [`Painter`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,14 +11,14 @@ use crate::{
     screen::{Cursor, Screen, Shape},
 };
 
-/// The sequence that puts the terminal's cursor at a cell.
+/// Returns the sequence that moves the terminal cursor to cell `x`, `y`,
+/// zero-based.
 fn go_to(x: usize, y: usize) -> String {
     format!("\x1b[{};{}H", y + 1, x + 1)
 }
 
-/// A frame as it is to be written: its cells, the pictures that are not
-/// cells of it and how those are shown, the cursor, and the pictures that
-/// are kept no longer (by their numbers).
+/// A frame to write: its cells, its pictures and their graphics mode, the
+/// cursor, and the ids of dropped pictures.
 pub struct Frame<'a> {
     pub graphics: Graphics,
     pub grid: &'a Grid,
@@ -27,22 +27,21 @@ pub struct Frame<'a> {
     pub dropped: Vec<u32>,
 }
 
-/// What a terminal has been shown, and how it is written to.
+/// The terminal output state: what the terminal shows, and how to write to it.
 pub struct Painter {
     pen: Pen,
-    /// The frame the terminal is showing, as far as is known.
+    /// The frame that the terminal shows, as far as known.
     last: Option<Grid>,
-    /// The pictures it is showing, and those it has been given to keep.
+    /// Pictures on screen, and ids of pictures that the terminal stores.
     shown: Vec<Placement>,
     given: HashSet<u32>,
-    /// Pictures as sixels, by which rows of which canvas they are of: to
-    /// work one out again for every frame it is redrawn in would be slow.
+    /// Cache of sixel strings, by canvas id and row range.
     sixels: HashMap<(u32, usize, usize), String>,
-    /// The shape the cursor was last given.
+    /// Cursor shape last written to the terminal.
     shape: Option<Shape>,
 }
 
-/// Most pictures kept as sixels at once.
+/// Maximum number of pictures kept as sixels at the same time.
 const SIXELS_KEPT: usize = 48;
 
 impl Painter {
@@ -57,16 +56,15 @@ impl Painter {
         }
     }
 
-    /// Nothing is known of what the terminal shows (it is another size, or
-    /// something else has written to it): the next frame is written whole.
+    /// Discards the record of the terminal contents after a resize or an
+    /// outside write. The next frame is written in full.
     pub fn forget(&mut self) {
         self.last = None;
         self.shown.clear();
         self.shape = None;
     }
 
-    /// What to write for the terminal to show the frame a screen has laid
-    /// out.
+    /// Returns the output that makes the terminal show the frame of `screen`.
     pub fn frame(&mut self, screen: &mut Screen) -> String {
         let dropped = screen.take_dropped();
         self.paint(Frame {
@@ -78,7 +76,7 @@ impl Painter {
         })
     }
 
-    /// What to write for the terminal to show a frame.
+    /// Returns the output that makes the terminal show `frame`.
     pub fn paint(&mut self, frame: Frame<'_>) -> String {
         let Frame {
             graphics,
@@ -87,9 +85,8 @@ impl Painter {
             cursor,
             dropped,
         } = frame;
-        // Nothing of the frame is shown until all of it is written, where
-        // the terminal can hold it back; and the cursor is out of sight
-        // while it is moved about to write with.
+        // Mode 2026 delays display until the frame is complete, and `?25l`
+        // hides the cursor during the write.
         let mut out = String::from("\x1b[?2026h\x1b[?25l");
         let whole = self.last.is_none();
         if whole {
@@ -97,9 +94,8 @@ impl Painter {
         }
         let moved = wanted != self.shown.as_slice() || whole;
 
-        // Pictures that have gone, or moved, are taken off the screen
-        // first: by saying so where the terminal keeps pictures apart from
-        // text, and by writing their cells again where it does not.
+        // Remove old and moved pictures first: kitty clears them, and sixel
+        // rewrites the cells under them.
         let mut redrawn: Vec<usize> = Vec::new();
         match graphics {
             Graphics::Kitty if moved => out.push_str(pictures::kitty_clear()),
@@ -109,9 +105,8 @@ impl Painter {
                         spoil(last, old.cells());
                     }
                 }
-                // A picture is drawn again if it is new, or if any cell
-                // under it is written: writing a cell wipes what was
-                // drawn there.
+                // Redraw a picture if it is new or a cell under it changes: a
+                // cell write erases a sixel.
                 for (index, placement) in wanted.iter().enumerate() {
                     let stays = self.shown.contains(placement)
                         && self
@@ -177,7 +172,8 @@ impl Painter {
             }
             _ => {}
         }
-        // What is no longer kept here need not be kept by the terminal.
+        // The terminal and the sixel cache release the canvases that the screen
+        // dropped.
         for id in dropped {
             if self.given.remove(&id) {
                 out.push_str(&pictures::kitty_forget(id));
@@ -185,7 +181,7 @@ impl Painter {
             self.sixels.retain(|(of, ..), _| *of != id);
         }
 
-        // The cursor, last: where it is, in the shape of the mode.
+        // Write the cursor last: its position, and the shape of the mode.
         if let Some(Cursor { x, y, shape }) = cursor {
             out.push_str(&go_to(x, y));
             if self.shape != Some(shape) {
@@ -205,8 +201,7 @@ impl Painter {
     }
 }
 
-/// Make cells of a frame that was shown unlike any that will be: they are
-/// written again whatever is in them next.
+/// Marks cells of a shown frame as spoilt, so the next frame rewrites them.
 fn spoil(grid: &mut Grid, [left, top, right, bottom]: [usize; 4]) {
     for y in top..bottom {
         for x in left..right {
@@ -217,7 +212,7 @@ fn spoil(grid: &mut Grid, [left, top, right, bottom]: [usize; 4]) {
     }
 }
 
-/// Whether two frames have the same in some cells.
+/// Returns true if `one` and `other` have equal cells in the rectangle.
 fn same_cells(one: &Grid, other: &Grid, [left, top, right, bottom]: [usize; 4]) -> bool {
     (top..bottom).all(|y| (left..right).all(|x| one.cell(x, y) == other.cell(x, y)))
 }
@@ -240,7 +235,6 @@ mod tests {
         spoil(&mut shown, [1, 1, 3, 2]);
         assert!(!same_cells(&shown, &next, [1, 0, 4, 3]));
         assert!(same_cells(&shown, &next, [3, 0, 6, 3]));
-        // Only those two cells are written to bring it back.
         let wrote = next.changes(Some(&shown), Pen::new(Depth::True));
         assert!(wrote.starts_with("\x1b[2;2H") && wrote.contains("mbc\x1b[0m"));
     }

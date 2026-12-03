@@ -6,13 +6,13 @@ pub type Result<T, E = IpcError> = std::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
-    #[error("no daemon is running for the vault at {0}; start one with `folio daemon`")]
+    #[error("no daemon runs for the vault at {0}: start one with `folio daemon`")]
     NotRunning(PathBuf),
 
     #[error("the daemon closed the connection")]
     Disconnected,
 
-    #[error("the daemon speaks protocol version {theirs}, this client speaks {ours}")]
+    #[error("the daemon uses protocol version {theirs}, but this client uses version {ours}")]
     VersionMismatch { ours: u32, theirs: u32 },
 
     #[error(transparent)]

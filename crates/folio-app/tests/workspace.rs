@@ -1,5 +1,5 @@
-//! The application driven by keystrokes, on a real vault with a real daemon,
-//! and no screen anywhere.
+//! Tests of the application, driven by keys. Each test uses a real vault with a
+//! real daemon and no screen.
 
 use std::{
     fs,
@@ -12,7 +12,8 @@ use folio_core::Vault;
 use folio_editor::{Keymap, Mode};
 use tempfile::TempDir;
 
-/// A vault holding the given notes, with the first one open.
+/// Returns a temporary vault with the given notes and a workspace that has the
+/// first note open.
 fn workspace(notes: &[(&str, &str)]) -> (TempDir, Workspace) {
     workspace_with(notes, Keymap::Modal)
 }
@@ -68,7 +69,8 @@ fn said(workspace: &Workspace) -> &str {
     workspace.tab().editor.message().unwrap_or_default()
 }
 
-/// Keep taking in what arrives until `done` holds.
+/// Waits until `done` returns true, and calls `pump` on each pass. Fails after
+/// 10 seconds.
 fn settle(workspace: &mut Workspace, what: &str, done: impl Fn(&Workspace) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -125,7 +127,7 @@ fn close_keeps_edits_available_when_a_save_fails() {
             .editor
             .message()
             .unwrap()
-            .contains("Could not save edits")
+            .contains("folio cannot save the edits")
     );
     assert_eq!(ws.request_quit(), Flow::Continue);
     let other = tempfile::tempdir().unwrap();
@@ -162,7 +164,7 @@ fn what_cannot_be_saved_can_still_be_left() {
     assert_eq!(paths(&ws), ["index.md"]);
 
     assert_eq!(ws.request_quit(), Flow::Continue);
-    assert!(said(&ws).ends_with("Close again to leave anyway."));
+    assert!(said(&ws).ends_with("Close again to close without a save."));
     ws.feed("j");
     assert_eq!(ws.request_quit(), Flow::Continue);
     assert_eq!(ws.request_quit(), Flow::Quit);
@@ -181,7 +183,7 @@ fn the_plain_keymap_quits_when_asked_twice() {
     let save_again = stop_saving(&dir);
     ws.feed("Latest edit");
     assert_eq!(ws.feed("<C-q>"), Flow::Continue);
-    assert!(said(&ws).ends_with("Close again to leave anyway."));
+    assert!(said(&ws).ends_with("Close again to close without a save."));
     assert_eq!(ws.feed("x<C-q>"), Flow::Continue);
     assert_eq!(ws.feed("<C-q>"), Flow::Quit);
     save_again();
@@ -200,7 +202,6 @@ fn notes_open_in_tabs() {
     );
     assert_eq!(ws.view().tabs, ["index", "plan"]);
 
-    // Opening a note that is already open goes to its tab.
     ws.feed(":e index<CR>");
     assert_eq!((paths(&ws).len(), ws.active()), (2, 0));
 
@@ -217,7 +218,6 @@ fn notes_open_in_tabs() {
     ws.feed("9gt");
     assert_eq!(ws.tab().editor.message(), Some("There is no tab 9"));
 
-    // `:q` closes a tab; closing the last one quits.
     assert_eq!(ws.feed(":q<CR>"), Flow::Continue);
     assert_eq!(paths(&ws), ["index.md"]);
     assert_eq!(ws.feed(":q<CR>"), Flow::Quit);
@@ -234,14 +234,16 @@ fn each_tab_keeps_its_own_editor() {
     );
     ws.feed("gT");
     assert!(ws.tab().editor.text().ends_with("first\n"));
-    // Undo belongs to the tab it was done in.
     ws.feed("u");
     assert!(!ws.tab().editor.text().contains("first"));
     ws.feed("gt");
     assert!(ws.tab().editor.text().starts_with("second"));
 
     ws.feed(":w<CR>");
-    assert_eq!(ws.tab().editor.message(), Some("Written to disk"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("folio wrote the changes to disk")
+    );
     assert!(
         fs::read_to_string(dir.path().join("journal.md"))
             .unwrap()
@@ -264,25 +266,21 @@ fn space_opens_a_menu_of_quick_actions() {
     );
     assert!(menu.entries.iter().any(|entry| entry.key == "s"));
 
-    // A key from the menu runs its action.
     ws.feed("f");
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Notes));
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None));
 
-    // Any other key just closes it, and is not typed into the note.
     let before = ws.tab().editor.text();
     ws.feed("<Space>z");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.tab().editor.text(), before);
 
-    // Digits go to tabs.
     ws.feed(":e journal<CR><Space>1");
     assert_eq!(ws.active(), 0);
     ws.feed("<Space>wn");
     assert_eq!(ws.active(), 1);
 
-    // The palette lists every command and runs the chosen one.
     ws.feed("<Space>p");
     assert!(picker_labels(&ws).len() > 8);
     ws.feed("close<CR>");
@@ -304,11 +302,12 @@ fn the_note_picker_filters_opens_and_creates() {
     ws.feed("<CR>");
     assert_eq!(ws.tab().path, "work/plan.md");
 
-    // Moving the selection, then choosing "Create".
     ws.feed("<Space>fnew thought<Down><Up><C-n><C-p><CR>");
     assert_eq!(ws.tab().path, "new thought.md");
-    assert_eq!(ws.tab().editor.message(), Some("Created new thought.md"));
-    // A new note starts with its name as a heading, and is ready to type in.
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("folio created new thought.md")
+    );
     assert_eq!(ws.tab().editor.mode(), Mode::Insert);
     ws.feed("hello<Esc>:w<CR>");
     assert_eq!(
@@ -316,7 +315,6 @@ fn the_note_picker_filters_opens_and_creates() {
         "---\ntags: []\n---\n# new thought\n\nhello"
     );
 
-    // Typing into the picker never reaches the note.
     ws.feed("<Space>fzzz<Esc>");
     assert_eq!(
         ws.tab().editor.text(),
@@ -329,32 +327,34 @@ fn the_note_picker_filters_opens_and_creates() {
 #[test]
 fn links_can_be_followed_and_retraced() {
     let (dir, mut ws) = workspace(NOTES);
-    // Onto the first link, then Enter.
     ws.feed("2jf[<CR>");
     assert_eq!(ws.tab().path, "work/plan.md");
 
-    // Back lands on the link we left from; forward returns.
     ws.feed("<C-o>");
     assert_eq!(ws.tab().path, "index.md");
     assert_eq!(ws.tab().editor.line_col(), (2, 4));
     ws.feed("<C-i>");
     assert_eq!(ws.tab().path, "work/plan.md");
     ws.feed("<C-i>");
-    assert_eq!(ws.tab().editor.message(), Some("Nowhere to go forward to"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("There is no later position")
+    );
 
-    // A link in the other direction, with `gd`.
     ws.feed("2jf[gd");
     assert_eq!(ws.tab().path, "index.md");
 
-    // A link to a note that does not exist creates it beside this one.
     ws.feed("2j$F[gd");
     assert_eq!(ws.tab().path, "Ideas.md");
-    assert_eq!(ws.tab().editor.message(), Some("Created Ideas.md"));
+    assert_eq!(ws.tab().editor.message(), Some("folio created Ideas.md"));
     ws.feed("<Esc>:w<CR>");
     assert!(dir.path().join("Ideas.md").exists());
 
     ws.feed("gd");
-    assert_eq!(ws.tab().editor.message(), Some("No link under the cursor"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("There is no link under the cursor")
+    );
     ws.shutdown().unwrap();
 }
 
@@ -368,7 +368,10 @@ fn jumps_within_a_note_can_be_retraced_too() {
     ws.feed("<C-i>");
     assert_eq!(ws.tab().editor.line_col().0, 2);
     ws.feed("gg<C-o><C-o><C-o>");
-    assert_eq!(ws.tab().editor.message(), Some("Nowhere to go back to"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("There is no earlier position")
+    );
     ws.shutdown().unwrap();
 }
 
@@ -383,11 +386,13 @@ fn backlinks_list_the_notes_that_link_here() {
         ("work/plan.md", 2)
     );
 
-    // A link typed a moment ago already counts.
     ws.feed(":e journal<CR>oalso see [[plan]]<Esc>:e work/plan<CR><Space>b");
     assert_eq!(picker_labels(&ws), ["index.md:3", "journal.md:2"]);
     ws.feed("<Esc>:e journal<CR><Space>b");
-    assert_eq!(ws.tab().editor.message(), Some("No other note links here"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("No other note has a link to this note")
+    );
     ws.shutdown().unwrap();
 }
 
@@ -410,10 +415,8 @@ fn search_lists_matching_lines_and_opens_them() {
     ws.feed("<CR>");
     assert_eq!(ws.tab().path, "work/plan.md");
     assert_eq!(ws.tab().editor.line_col(), (3, 2));
-    // The search carries into the note.
     assert_eq!(ws.tab().editor.highlights(3, 3).len(), 1);
 
-    // Results follow the query as it changes.
     ws.feed("<Space>sstriped");
     settle(
         &mut ws,
@@ -436,7 +439,6 @@ fn edits_from_outside_reach_every_open_tab() {
     let (dir, mut ws) = workspace(NOTES);
     ws.feed(":e journal<CR>");
 
-    // Another program appends to a note that is open in a background tab.
     let index = dir.path().join("index.md");
     let mut text = fs::read_to_string(&index).unwrap();
     text.push_str("added outside\n");
@@ -635,7 +637,7 @@ fn with_autosave_off_the_plain_keymap_writes_and_leaves_too() {
     assert_eq!(ws.request_quit(), Flow::Continue);
     assert_eq!(
         said(&ws),
-        "No write since last change. Close again to leave anyway."
+        "No write since last change. Close again to close without a save."
     );
     assert_eq!(ws.request_quit(), Flow::Quit);
     ws.shutdown().unwrap();
@@ -646,7 +648,7 @@ fn with_autosave_off_the_plain_keymap_writes_and_leaves_too() {
 fn autosave_is_switched_off_and_on_again() {
     let (dir, mut ws) = workspace(NOTES);
     ws.feed("<Space>tw");
-    assert_eq!(said(&ws), "Autosave off");
+    assert_eq!(said(&ws), "Autosave is off");
     assert!(!ws.settings().autosave);
     ws.feed("GoHeld<Esc>:e fresh.md<CR>new<Esc>");
     ws.session().flush().unwrap();
@@ -654,7 +656,7 @@ fn autosave_is_switched_off_and_on_again() {
     assert!(!dir.path().join("fresh.md").exists());
 
     ws.feed("<Space>tw");
-    assert_eq!(said(&ws), "Autosave on");
+    assert_eq!(said(&ws), "Autosave is on");
     assert!(on_disk(&dir, "index.md").contains("Held"));
     assert!(on_disk(&dir, "fresh.md").contains("new"));
     ws.feed("GoTyped<Esc>");

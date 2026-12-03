@@ -1,6 +1,7 @@
-//! Drawing a [`Scene`] with the GPU: one small pipeline for rectangles, one
-//! for pictures, and glyphon for text. The same code draws to a window
-//! surface and to an off-screen texture (used for screenshots).
+//! Draws a [`Scene`] with the GPU: a pipeline for rectangles, a pipeline for
+//! images, and glyphon for text. The same code draws to a window surface and to
+//! an off-screen texture for screenshots. [`Painter`] holds the pipelines for
+//! one texture format.
 
 use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
@@ -14,8 +15,7 @@ use folio_typst::Picture;
 
 use crate::scene::{Rgba, Scene};
 
-/// A picture's texture is let go once this many frames have been drawn
-/// without it.
+/// Number of frames without use after which a picture texture is released.
 const KEEP_FRAMES: u64 = 30;
 
 pub struct Gpu {
@@ -26,8 +26,8 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Pick an adapter (one that can present to `surface`, if given) and
-    /// open a device on it.
+    /// Selects an adapter that can present to `surface`, if given, and opens a
+    /// device on it.
     pub async fn new(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
@@ -42,7 +42,7 @@ impl Gpu {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor::default())
             .await
-            .context("could not open the graphics device")?;
+            .context("cannot open the graphics device")?;
         Ok(Gpu {
             instance,
             adapter,
@@ -57,15 +57,15 @@ impl Gpu {
 struct Vertex {
     position: [f32; 2],
     color: [f32; 4],
-    /// Where in its rectangle this is, in pixels from the middle of it;
-    /// half the rectangle's size; and how round its corners are.
+    /// Position in the rectangle, in pixels from its middle. `half` is half the
+    /// rectangle size, and `radius` is the corner radius.
     local: [f32; 2],
     half: [f32; 2],
     radius: f32,
 }
 
-/// Rectangles, with corners that may be rounded: each pixel is as opaque as
-/// it is far inside the shape, so that a curve has a smooth edge.
+/// Shader for rectangles with optional round corners. Pixel opacity increases
+/// with depth inside the shape, for a smooth curved edge.
 const QUAD_SHADER: &str = r#"
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -107,7 +107,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ImageVertex {
     position: [f32; 2],
-    /// Where in the picture, from 0 to 1 each way.
+    /// Texture coordinate in the picture, 0 to 1 on each axis.
     at: [f32; 2],
 }
 
@@ -134,21 +134,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// A picture as the graphics card holds it.
+/// A picture stored on the graphics card.
 struct Held {
-    /// Kept so that the address it is known by is not given to another.
+    /// Reference that prevents reuse of the picture address by another picture.
     _picture: Arc<Picture>,
     bind_group: wgpu::BindGroup,
-    /// The frame it was last drawn in.
+    /// Number of the last frame that drew the picture.
     used: u64,
 }
 
-/// Draws scenes into targets of one texture format.
+/// A renderer of scenes into targets of one texture format.
 pub struct Painter {
     pub format: wgpu::TextureFormat,
     quad_pipeline: wgpu::RenderPipeline,
     quad_buffer: wgpu::Buffer,
-    /// How many vertices `quad_buffer` holds.
+    /// Vertex capacity of `quad_buffer`.
     quad_capacity: usize,
     vertices: Vec<Vertex>,
     image_pipeline: wgpu::RenderPipeline,
@@ -157,14 +157,13 @@ pub struct Painter {
     image_buffer: wgpu::Buffer,
     image_capacity: usize,
     image_vertices: Vec<ImageVertex>,
-    /// Pictures already sent to the graphics card, by where they are in
-    /// memory.
+    /// Pictures on the graphics card, keyed by memory address.
     held: HashMap<usize, Held>,
     frame: u64,
     swash: SwashCache,
     atlas: TextAtlas,
     viewport: Viewport,
-    /// One text renderer per layer, since each holds the glyphs of exactly
+    /// One text renderer per layer, because each renderer holds the glyphs of
     /// one batch of text.
     text: Vec<TextRenderer>,
 }
@@ -284,9 +283,8 @@ impl Painter {
 
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
-        // Where the target is not one that turns light into colours itself,
-        // text is blended as colours, the way browsers and most programs
-        // blend it: see [`target_format`].
+        // On a target without sRGB encoding, blend text as colours, as browsers
+        // do: see [`target_format`].
         let mode = match format.is_srgb() {
             true => ColorMode::Accurate,
             false => ColorMode::Web,
@@ -332,7 +330,8 @@ impl Painter {
         })
     }
 
-    /// Send a picture to the graphics card, unless it is there already.
+    /// Uploads a picture to the graphics card unless it is there, and returns
+    /// its key.
     fn hold(&mut self, gpu: &Gpu, picture: &Arc<Picture>) -> usize {
         let key = Arc::as_ptr(picture) as usize;
         if let Some(held) = self.held.get_mut(&key) {
@@ -344,8 +343,8 @@ impl Painter {
             height: picture.height.max(1),
             depth_or_array_layers: 1,
         };
-        // Pictures hold sRGB colours. Where the target encodes sRGB itself,
-        // the texture must decode them, so that the two cancel out.
+        // Pictures hold sRGB colours, so an sRGB target needs an sRGB texture
+        // to cancel the encoding.
         let format = if self.format.is_srgb() {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
@@ -404,8 +403,8 @@ impl Painter {
         key
     }
 
-    /// A colour as the render target expects it: linear if the target does
-    /// the sRGB encoding itself, unchanged otherwise.
+    /// Returns `c` in the form that the target expects: linear for an sRGB
+    /// target, else unchanged.
     fn color(&self, c: Rgba) -> [f32; 4] {
         let channel = |v: u8| {
             let v = v as f32 / 255.0;
@@ -420,7 +419,7 @@ impl Painter {
         [channel(c.0), channel(c.1), channel(c.2), c.3 as f32 / 255.0]
     }
 
-    /// Draw `scene` into `target`, which is `width` by `height` pixels.
+    /// Draws `scene` into `target`, which is `width` by `height` pixels.
     pub fn paint(
         &mut self,
         gpu: &Gpu,
@@ -429,8 +428,8 @@ impl Painter {
         (width, height): (u32, u32),
         scene: &Scene<'_>,
     ) -> anyhow::Result<()> {
-        // Rectangles of every layer go into one vertex buffer: two triangles
-        // each, already in clip space.
+        // All layers share one vertex buffer of rectangles, two triangles each,
+        // in clip space.
         self.vertices.clear();
         let (w, h) = (width.max(1) as f32, height.max(1) as f32);
         let mut quad_ranges: Vec<Range<u32>> = Vec::with_capacity(scene.layers.len());
@@ -443,7 +442,7 @@ impl Painter {
                 let right = (quad.x + quad.w) / w * 2.0 - 1.0;
                 let top = 1.0 - quad.y / h * 2.0;
                 let bottom = 1.0 - (quad.y + quad.h) / h * 2.0;
-                // How round its corners are, if they are.
+                // Corner radius of this rectangle, or zero.
                 while rounds.next_if(|(at, _)| *at < index).is_some() {}
                 let radius = rounds
                     .next_if(|(at, _)| *at == index)
@@ -475,7 +474,7 @@ impl Painter {
         gpu.queue
             .write_buffer(&self.quad_buffer, 0, bytemuck::cast_slice(&self.vertices));
 
-        // Pictures: two triangles each, cut down to the part that shows.
+        // Images: two triangles each, clipped to the visible part.
         self.frame += 1;
         self.image_vertices.clear();
         let mut image_draws: Vec<Vec<(usize, Range<u32>)>> = Vec::with_capacity(scene.layers.len());
@@ -519,7 +518,7 @@ impl Painter {
             bytemuck::cast_slice(&self.image_vertices),
         );
 
-        // Text, one batch per layer.
+        // Text: one batch per layer.
         self.viewport
             .update(&gpu.queue, Resolution { width, height });
         while self.text.len() < scene.layers.len() {
@@ -555,11 +554,8 @@ impl Painter {
                     custom_glyphs: &[],
                 };
                 areas.push(area(within));
-                // Letters that the target would leave thin (see [`thin`])
-                // are drawn a second time over themselves, which fills
-                // their soft edges in by about as much as the other way of
-                // mixing would have: each stretch of them by itself, so
-                // that the letters beside them are drawn once.
+                // Draw glyphs that the target makes thin a second time, run by
+                // run, to fill their soft edges: see [`thin`].
                 let own = [block.color.0, block.color.1, block.color.2];
                 let mut last: Option<([u8; 3], bool)> = None;
                 for run in block.buffer.layout_runs() {
@@ -598,7 +594,7 @@ impl Painter {
                     areas,
                     &mut self.swash,
                 )
-                .map_err(|e| anyhow!("could not prepare text: {e:?}"))?;
+                .map_err(|e| anyhow!("cannot prepare the text: {e:?}"))?;
         }
 
         let background = self.color(scene.background);
@@ -627,7 +623,8 @@ impl Painter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            // Bottom layer first: its rectangles, its pictures, its text.
+            // Draw the bottom layer first, and in each layer the rectangles,
+            // images and text in that order.
             let layers = quad_ranges.into_iter().zip(image_draws).zip(&self.text);
             for ((range, images), renderer) in layers {
                 if !range.is_empty() {
@@ -647,7 +644,7 @@ impl Painter {
                 }
                 renderer
                     .render(&self.atlas, &self.viewport, &mut pass)
-                    .map_err(|e| anyhow!("could not draw text: {e:?}"))?;
+                    .map_err(|e| anyhow!("cannot draw the text: {e:?}"))?;
             }
         }
         gpu.queue.submit(Some(encoder.finish()));
@@ -658,16 +655,9 @@ impl Painter {
     }
 }
 
-/// The format to draw a frame in, of those a target can have: its usual one
-/// (which holds colours, and is given light to turn into them), or its
-/// plain one (which is given the colours as they are), if it has one.
-///
-/// Which it is decides how the soft edges of letters are mixed with what is
-/// behind them: as light, or as colours. Mixed as light, light letters on a
-/// dark ground come out full and dark letters on a light ground come out
-/// thin and grey, which is why the same text looked well in a dark theme
-/// and weak in a light one. So a light theme is drawn the plain way, as
-/// browsers draw everything, and a dark theme the way it always was.
+/// Returns the plain format for a light theme if the target has one, else the
+/// usual format. Blends of glyph edges as light make dark text on a light
+/// ground thin and grey.
 pub fn target_format(
     light: bool,
     usual: wgpu::TextureFormat,
@@ -679,7 +669,7 @@ pub fn target_format(
     }
 }
 
-/// How bright a colour is, as light: from nothing to one.
+/// Returns the linear brightness of a colour, from 0 to 1.
 fn brightness([red, green, blue]: [u8; 3]) -> f32 {
     let light = |v: u8| {
         let v = v as f32 / 255.0;
@@ -691,21 +681,13 @@ fn brightness([red, green, blue]: [u8; 3]) -> f32 {
     0.2126 * light(red) + 0.7152 * light(green) + 0.0722 * light(blue)
 }
 
-/// Whether letters of a colour come out thin in a target, which mixes
-/// their soft edges with what is behind them either as light or as colours
-/// (see [`target_format`]). Mixed as light, letters darker than what they
-/// are on are thin; mixed as colours, letters lighter than it are.
-///
-/// What they are on is the ground of the scene, unless they are much the
-/// colour of that ground themselves. Then they are on something else, or
-/// they could not be read: on a fill that stands out from the ground, as
-/// the mark of the mode does, which is lighter than a dark ground and
-/// darker than a light one.
+/// Returns true if `ink` glyphs look thin: darker than the ground with
+/// `as_light`, else lighter than it. Ink close to the ground colour is on a
+/// fill: lighter than a dark ground, darker than a light one.
 pub fn thin(ink: [u8; 3], ground: Rgba, as_light: bool) -> bool {
-    /// How little two colours differ in brightness, as a ratio, for one to
-    /// be much the colour of the other.
+    /// Maximum brightness ratio for two colours that count as alike.
     const ALIKE: f32 = 1.5;
-    /// The brightest a ground can be and still be a dark one.
+    /// Maximum brightness of a dark ground.
     const DARK: f32 = 0.2;
     let (ink, ground) = (brightness(ink), brightness([ground.0, ground.1, ground.2]));
     let alike = (ink.max(ground) + 0.05) / (ink.min(ground) + 0.05) < ALIKE;
@@ -716,9 +698,8 @@ pub fn thin(ink: [u8; 3], ground: Rgba, as_light: bool) -> bool {
     darker == as_light
 }
 
-/// The stretches of a line whose letters are marked, each from where it
-/// starts to where it ends across the line. Each letter is given as where
-/// it starts, how wide it is, and whether it is marked.
+/// Returns the horizontal extent of each run of marked letters in a line. Each
+/// letter is its start, its width and its mark flag.
 fn stretches(letters: impl IntoIterator<Item = (f32, f32, bool)>) -> Vec<(f32, f32)> {
     let mut found: Vec<(f32, f32)> = Vec::new();
     let mut open = false;
@@ -733,14 +714,14 @@ fn stretches(letters: impl IntoIterator<Item = (f32, f32, bool)>) -> Vec<(f32, f
     found
 }
 
-/// The formats of the off-screen target used for screenshots: the usual
-/// one, and the plain one.
+/// Off-screen target formats for screenshots: the usual format and the plain
+/// format.
 pub const OFFSCREEN_FORMATS: (wgpu::TextureFormat, wgpu::TextureFormat) = (
     wgpu::TextureFormat::Rgba8UnormSrgb,
     wgpu::TextureFormat::Rgba8Unorm,
 );
 
-/// Draw one frame off-screen and save it as a PNG.
+/// Draws one frame off-screen and saves it as a PNG.
 pub fn render_to_png(
     gpu: &Gpu,
     painter: &mut Painter,
@@ -805,14 +786,14 @@ pub fn render_to_png(
     });
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| anyhow!("waiting for the GPU failed: {e:?}"))?;
+        .map_err(|e| anyhow!("cannot wait for the GPU: {e:?}"))?;
     receiver
         .recv()?
-        .map_err(|e| anyhow!("could not read the frame back: {e:?}"))?;
+        .map_err(|e| anyhow!("cannot read the frame back: {e:?}"))?;
 
     let mapped = readback
         .get_mapped_range(..)
-        .map_err(|e| anyhow!("could not read the frame back: {e:?}"))?;
+        .map_err(|e| anyhow!("cannot read the frame back: {e:?}"))?;
     let mut pixels = Vec::with_capacity((row_bytes * height) as usize);
     for row in mapped.chunks(padded_row_bytes as usize) {
         pixels.extend_from_slice(&row[..row_bytes as usize]);
@@ -823,8 +804,7 @@ pub fn render_to_png(
         std::fs::create_dir_all(parent)?;
     }
     let out = std::io::BufWriter::new(
-        std::fs::File::create(file)
-            .with_context(|| format!("could not create {}", file.display()))?,
+        std::fs::File::create(file).with_context(|| format!("cannot create {}", file.display()))?,
     );
     let mut encoder = png::Encoder::new(out, width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -841,23 +821,14 @@ mod tests {
     fn letters_that_a_target_leaves_thin_are_told_from_those_it_does_not() {
         let (dark, light) = (Rgba::rgb(40, 40, 40), Rgba::rgb(250, 249, 246));
         let (pale, inky) = ([235, 219, 178], [50, 48, 47]);
-        // Mixed as light, as a dark theme is: light letters on the dark
-        // ground are full, and letters of the ground's own colour, which
-        // are on some lighter fill, are thin.
         assert!(!thin(pale, dark, true));
         assert!(thin(inky, dark, true));
         assert!(thin([0, 0, 0], dark, true));
-        // What only recedes is still lighter than the ground it is on.
         assert!(!thin([146, 131, 116], dark, true));
-        // Mixed as colours, as a light theme is: dark letters on the light
-        // ground are as they should be, and letters of the ground's own
-        // colour, on some darker fill, are thin.
         assert!(!thin(inky, light, false));
         assert!(thin([232, 231, 226], light, false));
         assert!(thin([255, 255, 255], light, false));
-        // And where a theme has to be mixed the other way from its own (a
-        // target with one format only), it is all its ordinary letters
-        // that are thin, and those on a fill that are not.
+        // A light theme blended as light models a target with only one format.
         assert!(thin(inky, light, true));
         assert!(!thin([232, 231, 226], light, true));
         assert!(thin(pale, dark, false));
@@ -868,8 +839,6 @@ mod tests {
     fn letters_that_are_marked_are_gathered_into_stretches() {
         assert_eq!(stretches([]), []);
         assert_eq!(stretches([(0.0, 8.0, false), (8.0, 8.0, false)]), []);
-        // One stretch for letters that follow each other, and another
-        // after a letter that is not marked.
         let line = [
             (0.0, 8.0, true),
             (8.0, 8.0, true),
@@ -877,7 +846,6 @@ mod tests {
             (24.0, 8.0, true),
         ];
         assert_eq!(stretches(line), [(0.0, 16.0), (24.0, 32.0)]);
-        // Letters that run from right to left are a stretch all the same.
         assert_eq!(
             stretches([(16.0, 8.0, true), (8.0, 8.0, true)]),
             [(8.0, 24.0)]

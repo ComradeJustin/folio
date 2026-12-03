@@ -1,8 +1,6 @@
-//! Questions about text that motions and edits keep asking.
-//!
-//! Positions are indices in Unicode scalar values, the same unit the note
-//! replica uses. Lines are separated by `\n`; a `\r` right before it is
-//! treated as part of the line break, so CRLF files work.
+//! Text queries for motions and edits. Positions are indices in Unicode scalar
+//! values, the same unit as the note replica. Lines end with `\n`, and a `\r`
+//! before it is part of the line break, for CRLF files.
 
 use ropey::Rope;
 use unicode_segmentation::UnicodeSegmentation;
@@ -15,10 +13,8 @@ pub fn line_of(rope: &Rope, pos: usize) -> usize {
     rope.char_to_line(pos.min(rope.len_chars()))
 }
 
-/// How much of a line being typed is left when the word at its end is
-/// taken off it, as Ctrl-W does: a length in bytes, to cut the text to. (A
-/// space can be more than one byte: the wide space of a Chinese or Japanese
-/// keyboard is three.)
+/// Returns the byte length of `text` without its last word, as Ctrl-W removes
+/// it. A space can be more than one byte, such as the three-byte CJK space.
 pub fn before_last_word(text: &str) -> usize {
     let words = text.trim_end();
     let space = words.char_indices().rev().find(|(_, c)| c.is_whitespace());
@@ -29,8 +25,8 @@ pub fn line_start(rope: &Rope, line: usize) -> usize {
     rope.line_to_char(line)
 }
 
-/// End of a line's content: the position of its line break, or the end of
-/// the text for the last line.
+/// Returns the end of the line content: the position of its line break, or the
+/// text end on the last line.
 pub fn line_end(rope: &Rope, line: usize) -> usize {
     let slice = rope.line(line);
     let mut len = slice.len_chars();
@@ -43,7 +39,7 @@ pub fn line_end(rope: &Rope, line: usize) -> usize {
     rope.line_to_char(line) + len
 }
 
-/// Just past a line and its line break.
+/// Returns the position after a line and its line break.
 pub fn line_end_with_break(rope: &Rope, line: usize) -> usize {
     if line + 1 < rope.len_lines() {
         rope.line_to_char(line + 1)
@@ -61,15 +57,14 @@ pub fn is_blank_line(rope: &Rope, line: usize) -> bool {
     (line_start(rope, line)..line_end(rope, line)).all(|i| rope.char(i).is_whitespace())
 }
 
-/// True for a line with nothing on it at all. A line of spaces is blank but
-/// not empty, and paragraphs end at empty lines only.
+/// Returns true if a line has no characters. A line of spaces is blank but not
+/// empty, and only empty lines end paragraphs.
 pub fn is_empty_line(rope: &Rope, line: usize) -> bool {
     line_start(rope, line) == line_end(rope, line)
 }
 
-/// The next place a cursor can rest going right: the character after this
-/// one, or the start of the next line from the last character of a line.
-/// `last_line` is the last line there is to go to.
+/// Returns the next cursor position to the right, or the next line start after
+/// the last character of a line. `last_line` is the last available line.
 pub fn next_place(rope: &Rope, pos: usize, last_line: usize) -> Option<usize> {
     let line = line_of(rope, pos);
     let next = next_grapheme(rope, pos);
@@ -82,8 +77,8 @@ pub fn next_place(rope: &Rope, pos: usize, last_line: usize) -> Option<usize> {
     }
 }
 
-/// The place before this one: the character to the left, or the last
-/// character of the line above from the start of a line.
+/// Returns the previous cursor position, or the last character of the line
+/// above at a line start.
 pub fn prev_place(rope: &Rope, pos: usize) -> Option<usize> {
     let line = line_of(rope, pos);
     if pos > line_start(rope, line) {
@@ -95,8 +90,8 @@ pub fn prev_place(rope: &Rope, pos: usize) -> Option<usize> {
     }
 }
 
-/// Position of the first non-whitespace character of a line, or the end of
-/// the line if there is none.
+/// Returns the position of the first non-white-space character of a line, or
+/// the line end if there is none.
 pub fn first_non_blank(rope: &Rope, line: usize) -> usize {
     let end = line_end(rope, line);
     (line_start(rope, line)..end)
@@ -104,8 +99,8 @@ pub fn first_non_blank(rope: &Rope, line: usize) -> usize {
         .unwrap_or(end)
 }
 
-/// Character offsets of the grapheme boundaries in `text`, from 0 to its
-/// length inclusive.
+/// Returns the character offsets of the grapheme boundaries in `text`, from 0
+/// to its length inclusive.
 fn boundaries(text: &str) -> Vec<usize> {
     let mut out = vec![0];
     let mut chars = 0;
@@ -116,7 +111,7 @@ fn boundaries(text: &str) -> Vec<usize> {
     out
 }
 
-/// One user-perceived character to the right, never past the end of the line.
+/// Returns the position one grapheme to the right, at most the line end.
 pub fn next_grapheme(rope: &Rope, pos: usize) -> usize {
     let line = line_of(rope, pos);
     let (start, end) = (line_start(rope, line), line_end(rope, line));
@@ -132,7 +127,7 @@ pub fn next_grapheme(rope: &Rope, pos: usize) -> usize {
             .unwrap_or(end - start)
 }
 
-/// One user-perceived character to the left, never past the start of the line.
+/// Returns the position one grapheme to the left, at least the line start.
 pub fn prev_grapheme(rope: &Rope, pos: usize) -> usize {
     let line = line_of(rope, pos);
     let start = line_start(rope, line);
@@ -149,13 +144,14 @@ pub fn prev_grapheme(rope: &Rope, pos: usize) -> usize {
             .unwrap_or(0)
 }
 
-/// Start of the last character of a line; the line's start if it is empty.
+/// Returns the start of the last character of a line, or the line start if it
+/// is empty.
 pub fn last_char_start(rope: &Rope, line: usize) -> usize {
     prev_grapheme(rope, line_end(rope, line))
 }
 
-/// Vim's three kinds of character. With `big` set, punctuation counts as part
-/// of a word (the `W`, `B`, `E` motions).
+/// One of the three Vim character classes. With `big`, punctuation is part of a
+/// word, as for `W`, `B` and `E`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Space,
@@ -177,7 +173,7 @@ fn is_empty_line_at(rope: &Rope, pos: usize) -> bool {
     pos < rope.len_chars() && rope.char(pos) == '\n' && (pos == 0 || rope.char(pos - 1) == '\n')
 }
 
-/// Start of the next word (`w`). Empty lines count as words.
+/// Returns the start of the next word, for `w`. An empty line counts as a word.
 pub fn word_forward(rope: &Rope, pos: usize, big: bool) -> usize {
     let len = rope.len_chars();
     if pos >= len {
@@ -199,7 +195,7 @@ pub fn word_forward(rope: &Rope, pos: usize, big: bool) -> usize {
     i
 }
 
-/// Start of the current or previous word (`b`).
+/// Returns the start of the current or previous word, for `b`.
 pub fn word_backward(rope: &Rope, pos: usize, big: bool) -> usize {
     if pos == 0 {
         return 0;
@@ -221,7 +217,7 @@ pub fn word_backward(rope: &Rope, pos: usize, big: bool) -> usize {
     i
 }
 
-/// End of the current or next word (`e`).
+/// Returns the end of the current or next word, for `e`.
 pub fn word_end(rope: &Rope, pos: usize, big: bool) -> usize {
     let len = rope.len_chars();
     let mut i = pos + 1;
@@ -238,8 +234,8 @@ pub fn word_end(rope: &Rope, pos: usize, big: bool) -> usize {
     i
 }
 
-/// The word (or run of spaces, or run of punctuation) around `pos`, within
-/// its line, as a half-open range.
+/// Returns the word, space run or punctuation run around `pos` in its line, as
+/// a half-open range.
 pub fn word_around(rope: &Rope, pos: usize, big: bool) -> (usize, usize) {
     let line = line_of(rope, pos);
     let (start, end) = (line_start(rope, line), line_end(rope, line));
@@ -258,13 +254,13 @@ pub fn word_around(rope: &Rope, pos: usize, big: bool) -> (usize, usize) {
     (from, to)
 }
 
-/// Where the first difference between two texts is.
+/// Returns the position of the first difference between two texts.
 pub fn first_difference(a: &Rope, b: &Rope) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
 
-/// End of the previous word (`ge`). An empty line counts as a word, as it
-/// does going forward.
+/// Returns the end of the previous word, for `ge`. An empty line counts as a
+/// word, as for forward motions.
 pub fn word_end_backward(rope: &Rope, pos: usize, big: bool) -> usize {
     let len = rope.len_chars();
     let class_at = |i: usize| {
@@ -280,7 +276,7 @@ pub fn word_end_backward(rope: &Rope, pos: usize, big: bool) -> usize {
     }
     let here = class_at(i);
     i -= 1;
-    // Leave the word the cursor is in.
+    // Skip the word under the cursor first.
     while here != Class::Space && class_at(i) == here {
         if i == 0 {
             return 0;
@@ -293,7 +289,7 @@ pub fn word_end_backward(rope: &Rope, pos: usize, big: bool) -> usize {
     i
 }
 
-/// Start of the last non-blank character of a line (`g_`).
+/// Returns the start of the last non-blank character of a line, for `g_`.
 pub fn last_non_blank(rope: &Rope, line: usize) -> usize {
     let start = line_start(rope, line);
     let mut end = line_end(rope, line);
@@ -303,8 +299,8 @@ pub fn last_non_blank(rope: &Rope, line: usize) -> usize {
     prev_grapheme(rope, end).max(start)
 }
 
-/// The bracket that matches the first bracket at or after `pos` on its line
-/// (`%`).
+/// Returns the position of the bracket that matches the first bracket at or
+/// after `pos` on its line, for `%`.
 pub fn matching_bracket(rope: &Rope, pos: usize) -> Option<usize> {
     const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
     let end = line_end(rope, line_of(rope, pos));
@@ -345,7 +341,7 @@ pub fn matching_bracket(rope: &Rope, pos: usize) -> Option<usize> {
     }
 }
 
-/// How a case-changing command treats each letter.
+/// The case change that a command applies to each letter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Case {
     Lower,
@@ -389,7 +385,8 @@ mod tests {
 
     #[test]
     fn graphemes_move_as_one() {
-        // "e" + combining acute, then a family emoji joined with ZWJs.
+        // The text is `e` with a combining acute accent, a ZWJ family emoji,
+        // and `x`.
         let rope = Rope::from_str("e\u{301}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}x");
         assert_eq!(next_grapheme(&rope, 0), 2);
         assert_eq!(next_grapheme(&rope, 2), 7);
@@ -401,11 +398,11 @@ mod tests {
     #[test]
     fn word_motions() {
         let rope = Rope::from_str("foo.bar  baz\n\nqux");
-        assert_eq!(word_forward(&rope, 0, false), 3); // foo -> .
-        assert_eq!(word_forward(&rope, 3, false), 4); // . -> bar
-        assert_eq!(word_forward(&rope, 0, true), 9); // foo.bar -> baz
-        assert_eq!(word_forward(&rope, 9, false), 13); // baz -> the empty line
-        assert_eq!(word_forward(&rope, 13, false), 14); // empty line -> qux
+        assert_eq!(word_forward(&rope, 0, false), 3);
+        assert_eq!(word_forward(&rope, 3, false), 4);
+        assert_eq!(word_forward(&rope, 0, true), 9);
+        assert_eq!(word_forward(&rope, 9, false), 13);
+        assert_eq!(word_forward(&rope, 13, false), 14);
         assert_eq!(word_backward(&rope, 14, false), 13);
         assert_eq!(word_backward(&rope, 13, false), 9);
         assert_eq!(word_backward(&rope, 9, false), 4);

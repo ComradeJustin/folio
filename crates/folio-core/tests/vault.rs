@@ -1,5 +1,3 @@
-//! The vault's promises, tested against a real directory.
-
 use std::{fs, path::Path};
 
 use folio_core::{DocId, Error, NoteDoc, NotePath, SIDECAR_DIR, Vault, VaultEvent};
@@ -32,7 +30,6 @@ fn write(dir: &TempDir, path: &str, text: &str) {
     fs::write(file, text).unwrap();
 }
 
-/// A client replica that is in sync with the vault.
 fn replica(vault: &mut Vault, id: DocId) -> NoteDoc {
     NoteDoc::from_bytes(&vault.export_since(id, &[]).unwrap()).unwrap()
 }
@@ -79,13 +76,12 @@ fn an_external_edit_and_an_unflushed_client_edit_both_survive() {
     let id = vault.create(note("a.md"), "alpha\nbeta\n", "test").unwrap();
     vault.take_events();
 
-    // A client appends a line; the daemon has it in memory but not on disk.
+    // The import has no flush, so the line is in memory but not on disk.
     let client = replica(&mut vault, id);
     vault
         .import(id, &client.append("client", "gamma\n").unwrap())
         .unwrap();
 
-    // Meanwhile another program rewrites the file from what it read earlier.
     write(&dir, "a.md", "ALPHA\nbeta\n");
     vault.reconcile_paths(&[dir.path().join("a.md")]).unwrap();
 
@@ -104,7 +100,6 @@ fn an_external_edit_and_an_unflushed_client_edit_both_survive() {
     vault.flush().unwrap();
     assert_eq!(read(&dir, "a.md"), "ALPHA\nbeta\ngamma\n");
 
-    // The client converges by applying the broadcast update.
     client.import(update).unwrap();
     assert_eq!(client.text(), "ALPHA\nbeta\ngamma\n");
 }
@@ -118,7 +113,8 @@ fn flush_merges_an_external_write_it_was_never_told_about() {
     vault
         .import(id, &client.append("client", "three\n").unwrap())
         .unwrap();
-    // No reconcile: the watcher event has not arrived yet.
+    // No reconcile here: the test needs a write before the watcher event
+    // arrives.
     write(&dir, "a.md", "zero\none\ntwo\n");
     vault.flush().unwrap();
 
@@ -221,7 +217,6 @@ fn renaming_and_deleting_through_the_vault_moves_the_files() {
     assert!(!dir.path().join("sub/b.md").exists());
     assert!(vault.is_empty());
 
-    // The filesystem events that follow change nothing.
     vault.take_events();
     vault.reconcile_all().unwrap();
     assert!(vault.take_events().is_empty());
@@ -272,8 +267,8 @@ fn a_crash_between_saving_the_snapshot_and_writing_the_file_is_repaired() {
     vault.flush().unwrap();
     drop(vault);
 
-    // Rewind the file and its record, as if the process had died right after
-    // the snapshot was saved.
+    // The old file and record simulate a crash immediately after the snapshot
+    // save.
     write(&dir, "a.md", "old");
     fs::write(&meta, meta_before).unwrap();
 
@@ -301,8 +296,7 @@ fn a_crash_between_writing_the_file_and_recording_it_does_not_duplicate_text() {
     vault.flush().unwrap();
     drop(vault);
 
-    // Only the record is stale: the file looks externally modified, but its
-    // content is exactly what the CRDT already holds.
+    // Only the record is stale: the file content already equals the CRDT text.
     fs::write(&meta, meta_before).unwrap();
 
     let mut vault = reopen(dir.path());
@@ -326,7 +320,6 @@ fn a_plain_directory_is_not_a_vault() {
     assert!(matches!(Vault::open(dir.path()), Err(Error::NotAVault(_))));
 }
 
-/// The notes linking to `path`, as (linking note, line) pairs.
 fn backlinks(vault: &Vault, path: &str) -> Vec<(String, usize)> {
     let id = vault.resolve(&note(path)).unwrap();
     vault
@@ -357,7 +350,6 @@ fn backlinks_keep_up_with_edits_moves_and_restarts() {
     assert_eq!(backlinks(&vault, "journal/log.md"), [from("index.md", 2)]);
     assert_eq!(backlinks(&vault, "index.md"), [from("work/plan.md", 0)]);
 
-    // A client adds a link; it counts once it has reached disk.
     let log = vault.resolve(&note("journal/log.md")).unwrap();
     let client = replica(&mut vault, log);
     vault
@@ -369,7 +361,6 @@ fn backlinks_keep_up_with_edits_moves_and_restarts() {
         [from("index.md", 2), from("journal/log.md", 1)]
     );
 
-    // Moving the target does not break links made by name.
     fs::rename(dir.path().join("work/plan.md"), dir.path().join("plan.md")).unwrap();
     vault.reconcile_all().unwrap();
     assert_eq!(
@@ -377,17 +368,14 @@ fn backlinks_keep_up_with_edits_moves_and_restarts() {
         [from("index.md", 2), from("journal/log.md", 1)]
     );
 
-    // Another program removes a link.
     write(&dir, "index.md", "# Index\n");
     vault.reconcile_all().unwrap();
     assert_eq!(backlinks(&vault, "plan.md"), [from("journal/log.md", 1)]);
 
-    // Deleting a linking note removes its links.
     fs::remove_file(dir.path().join("journal/log.md")).unwrap();
     vault.reconcile_all().unwrap();
     assert_eq!(backlinks(&vault, "plan.md"), []);
 
-    // The index is rebuilt when the vault is opened again.
     drop(vault);
     let vault = reopen(dir.path());
     assert_eq!(backlinks(&vault, "index.md"), [from("plan.md", 0)]);
@@ -412,7 +400,6 @@ fn search_reads_every_note() {
     };
     let hit = |path: &str, line: usize, column: usize| (path.to_owned(), line, column);
 
-    // Lowercase ignores case; one hit per matching line, in path order.
     assert_eq!(
         search("needle", 10),
         [
@@ -421,7 +408,6 @@ fn search_reads_every_note() {
             hit("sub/b.typ", 2, 0)
         ]
     );
-    // An uppercase letter makes the search exact.
     assert_eq!(search("Needle", 10), [hit("a.md", 1, 4)]);
     assert_eq!(search("needle", 2).len(), 2);
     assert_eq!(search("absent", 10), []);
@@ -450,7 +436,6 @@ fn a_note_that_moves_takes_the_links_to_it_along() {
         .unwrap();
     vault.take_events();
 
-    // Renamed and moved in one go.
     vault
         .rename(plan, note("archive/Roadmap.md"), "ben")
         .unwrap();
@@ -462,8 +447,6 @@ fn a_note_that_moves_takes_the_links_to_it_along() {
         read(&dir, "archive/Roadmap.md"),
         "# Plan\n\n![chart](../work/pics/chart.png)\n"
     );
-    // Whoever has the notes open hears of the changes, and they are in the
-    // history as made by whoever moved the note.
     let events = vault.take_events();
     let changed = |id: DocId| {
         let of_it = |event: &&VaultEvent| matches!(event, VaultEvent::Updated { id: doc, .. } if *doc == id);
@@ -473,20 +456,18 @@ fn a_note_that_moves_takes_the_links_to_it_along() {
     let last = vault.history(index).unwrap().remove(0);
     assert_eq!(last.actor.as_deref(), Some("ben"));
 
-    // And back: the links follow again.
     vault.rename(plan, note("work/Plan.md"), "ben").unwrap();
     assert_eq!(
         read(&dir, "index.md"),
         "See [[Plan]] and [the plan](work/Plan.md).\n"
     );
-    // (A link that still leads where it did is left as it is written, even
-    // where there is now a shorter way to write it.)
+    // A link that still resolves stays as written, even if a shorter form
+    // exists.
     assert_eq!(
         read(&dir, "work/Plan.md"),
         "# Plan\n\n![chart](../work/pics/chart.png)\n"
     );
 
-    // It all survives being opened again.
     drop(vault);
     let vault = reopen(dir.path());
     assert_eq!(vault.backlinks(plan).unwrap().len(), 2);
@@ -509,7 +490,6 @@ fn deleted_notes_can_be_brought_back() {
     assert!(listed.contains(&(first, "a.md")) && listed.contains(&(second, "sub/b.md")));
     assert!(trashed.iter().all(|note| note.deleted.is_some()));
 
-    // Back where it was, as the same note with its history.
     assert_eq!(vault.restore_trashed(second).unwrap(), note("sub/b.md"));
     assert_eq!(read(&dir, "sub/b.md"), "second");
     assert_eq!(vault.resolve(&note("sub/b.md")), Some(second));
@@ -520,7 +500,6 @@ fn deleted_notes_can_be_brought_back() {
         Some(VaultEvent::Created { id, .. }) if *id == second
     ));
 
-    // Where something else has taken its place, it comes back beside it.
     vault.create(note("a.md"), "another", "ana").unwrap();
     assert_eq!(
         vault.restore_trashed(first).unwrap(),
@@ -534,7 +513,6 @@ fn deleted_notes_can_be_brought_back() {
         Err(Error::UnknownDoc(_))
     ));
 
-    // The trash is still there the next time the vault is opened.
     vault.delete(second).unwrap();
     drop(vault);
     let mut vault = reopen(dir.path());
@@ -577,8 +555,6 @@ fn a_folder_moves_with_everything_in_it() {
     assert!(!dir.path().join("work").exists(), "nothing is left behind");
     assert_eq!(vault.resolve(&note("projects/client/Plan.md")), Some(plan));
 
-    // What moved together is linked as it was; what is linked from outside
-    // is found where it is now.
     assert_eq!(
         read(&dir, "projects/client/Plan.md"),
         "![chart](pics/chart.png) [goals](2026/Goals.md) [[Index]]\n"
@@ -592,7 +568,6 @@ fn a_folder_moves_with_everything_in_it() {
         "![chart](projects/client/pics/chart.png) [[Plan]] [g](projects/client/2026/Goals.md)\n"
     );
 
-    // A folder cannot go into itself, nor over notes that are there.
     assert!(matches!(
         vault.rename_folder("projects", "projects/inner", "ben"),
         Err(Error::InvalidPath { .. })
@@ -829,7 +804,8 @@ fn failed_atomic_replacement_preserves_existing_bytes() {
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
     let held = folder.join("note.md");
     fs::hard_link(&held, dir.path().join("original")).unwrap();
-    // Administrators may still replace the file.
+    // An administrator account can still replace the file, so both results are
+    // valid.
     let result = folio_core::atomic_write(&dir.path().join("tmp"), &folder.join("note.md"), b"new");
     fs::set_permissions(&folder, previous).unwrap();
     assert_eq!(read(&dir, "original"), "old");

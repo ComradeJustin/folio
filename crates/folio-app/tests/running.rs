@@ -1,8 +1,6 @@
-//! Running the code in a note, for real: these start Python (and Node, where
-//! it is installed) and look at what ends up written in the note.
-//!
-//! A machine without an interpreter skips the tests that need it rather than
-//! failing them.
+//! Tests that run the code in a note. They start Python, and Node where it is
+//! installed, and check the text written in the note. A test returns early if
+//! its interpreter is missing.
 
 use std::{
     fs,
@@ -18,8 +16,8 @@ use tempfile::TempDir;
 fn workspace(note: &str) -> (TempDir, Workspace) {
     let dir = TempDir::new().unwrap();
     Vault::init(dir.path()).unwrap();
-    // These are about code as folio runs it by itself, whether or not the
-    // machine has Jupyter kernels: `kernels.rs` is about those.
+    // The `kernels` setting is false: folio runs the code itself, on any
+    // device.
     let settings = dir.path().join(".folio/settings.json");
     fs::write(settings, r#"{"kernels": false}"#).unwrap();
     fs::create_dir_all(dir.path().join("lab")).unwrap();
@@ -37,7 +35,8 @@ fn workspace(note: &str) -> (TempDir, Workspace) {
     (dir, workspace)
 }
 
-/// Type keys, then wait for whatever they set running to finish.
+/// Sends `keys`, waits until no run is active, and returns the text of the
+/// current tab.
 fn run(ws: &mut Workspace, keys: &str) -> String {
     ws.feed(keys);
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -51,9 +50,9 @@ fn run(ws: &mut Workspace, keys: &str) -> String {
     }
 }
 
-/// Whether a run could not happen because the program for it is missing.
+/// Returns true if the text reports a missing program or module.
 fn missing(text: &str) -> bool {
-    text.contains("was not found") || text.contains("No module named")
+    text.contains("folio cannot find") || text.contains("No module named")
 }
 
 #[test]
@@ -76,11 +75,9 @@ fn a_block_is_run_and_what_it_prints_goes_under_it() {
         ws.tab()
             .editor
             .message()
-            .is_some_and(|message| message.starts_with("Ran python"))
+            .is_some_and(|message| message.starts_with("folio ran python"))
     );
 
-    // Running it again replaces what was there, from anywhere in the block
-    // or its output; and it is one step to undo.
     ws.feed("f6r7");
     let text = run(&mut ws, "3j<Space>rr");
     assert_eq!(
@@ -90,12 +87,10 @@ fn a_block_is_run_and_what_it_prints_goes_under_it() {
     ws.feed("u");
     assert!(ws.tab().editor.text().contains("```output\n42\n```"));
 
-    // A block that prints nothing loses its old output.
     ws.feed("4Gccpass<Esc>");
     let text = run(&mut ws, "<Space>rr");
     assert_eq!(text, "# Lab\n\n```python\npass\n```\n\nAfter.\n");
 
-    // Where there is no code, nothing happens.
     ws.feed("G<Space>rr");
     assert!(!ws.is_running());
     assert_eq!(
@@ -111,11 +106,9 @@ fn blocks_of_python_share_what_they_define() {
     if missing(&run(&mut ws, "gg<Space>rr")) {
         return;
     }
-    // The value of a block's last line is shown, as at a prompt.
     let text = run(&mut ws, "G<Space>rr");
     assert!(text.ends_with("```\n```output\n12.57\n```\n"), "{text}");
 
-    // An error is output too, and the session lives on past it.
     ws.feed("Go<CR>```python<CR>1 / 0<CR>```<Esc>");
     let text = run(&mut ws, "k<Space>rr");
     assert!(
@@ -130,7 +123,7 @@ fn blocks_of_python_share_what_they_define() {
         ws.tab()
             .editor
             .message()
-            .is_some_and(|message| message.contains("did not finish cleanly"))
+            .is_some_and(|message| message.contains("did not finish correctly"))
     );
     ws.feed("ggjjoradius += 1<Esc>");
     assert!(run(&mut ws, "<Space>rr").contains("radius = 2\nradius += 1\n```"));
@@ -146,7 +139,6 @@ fn a_whole_note_is_run_from_the_top() {
     if missing(&text) {
         return;
     }
-    // Each ran in turn, the later ones seeing what the earlier ones did.
     let expected = "```python\ntotal = 1\n```\n```python\ntotal += 41\nprint(total)\n```\n```output\n42\n```\n\n```text\nnot code\n```\n```python\nprint(total * 2)\n```\n```output\n84\n```\n";
     assert_eq!(text, expected);
 }
@@ -159,7 +151,6 @@ fn figures_are_saved_in_the_vault_and_shown_under_the_block() {
     if missing(&text) {
         return;
     }
-    // The note is in a folder; the picture is in the vault's assets.
     let link = text
         .lines()
         .find(|line| line.starts_with("![output]("))
@@ -175,7 +166,6 @@ fn figures_are_saved_in_the_vault_and_shown_under_the_block() {
         "showing a figure is not something to warn about: {text}"
     );
 
-    // Run again, the same figure is the same file and the same link.
     assert_eq!(run(&mut ws, "<Space>rr"), text);
     assert_eq!(dir.path().join("assets").read_dir().unwrap().count(), 1);
 }
@@ -189,13 +179,12 @@ fn running_code_can_be_stopped() {
         return;
     }
     assert_eq!(ws.view().running, Some("python"));
-    // A second run has to wait for the first.
     ws.feed("<Space>rr");
     assert!(
         ws.tab()
             .editor
             .message()
-            .is_some_and(|message| message.contains("still running"))
+            .is_some_and(|message| message.contains("previous run is not complete"))
     );
 
     std::thread::sleep(Duration::from_millis(1500));
@@ -205,10 +194,9 @@ fn running_code_can_be_stopped() {
         return;
     }
     assert!(started.elapsed() < Duration::from_secs(30));
-    assert!(text.contains("the Python session ended"), "{text}");
+    assert!(text.contains("the Python session stopped"), "{text}");
     assert!(ws.view().running.is_none());
 
-    // The next run starts a new session.
     ws.feed("ggjdGoprint('again')<Esc>");
     ws.feed("o```<Esc>");
     let text = run(&mut ws, "k<Space>rr");
@@ -223,14 +211,13 @@ fn other_languages_run_a_block_at_a_time() {
     if !missing(&text) {
         assert!(text.starts_with("```js\nconsole.log([1, 2, 3].map(n => n * 2).join(' '))\n```\n```output\n2 4 6\n```\n"), "{text}");
     }
-    // A language nothing is known to run says so, and nothing is written.
     let before = ws.tab().editor.text();
     ws.feed("G<Space>rr");
     assert_eq!(ws.tab().editor.message(), Some("Nothing here runs cobol"));
     assert_eq!(ws.tab().editor.text(), before);
 }
 
-/// Whether a program can be run at all here.
+/// Returns true if running `program` with `arg` succeeds.
 fn have(program: &str, arg: &str) -> bool {
     let ran = std::process::Command::new(program).arg(arg).output();
     ran.is_ok_and(|ran| ran.status.success())
@@ -245,16 +232,11 @@ fn blocks_of_javascript_share_what_they_define() {
     let (_dir, mut ws) = workspace(note);
     let text = run(&mut ws, "gg<Space>rr");
     assert!(!missing(&text), "{text}");
-    // What the first block defined is there for the second; and the value
-    // of a block's last line is shown, as at a prompt.
     let text = run(&mut ws, "G<Space>rr");
     assert!(text.ends_with("```\n```output\n6\n4\n```\n"), "{text}");
-    // A block can be run again without tripping over what it declared.
     let text = run(&mut ws, "gg<Space>rr");
     assert!(!text.contains("already been declared"), "{text}");
 
-    // An error is output, without the lines of what ran it, and the
-    // session lives on past it.
     ws.feed("Go<CR>```js<CR>nothing.here<CR>```<Esc>");
     let text = run(&mut ws, "k<Space>rr");
     assert!(
@@ -270,8 +252,8 @@ fn blocks_of_javascript_share_what_they_define() {
 
 #[test]
 fn blocks_of_shell_share_what_they_set() {
-    // (A `bash` that is only the way into a Linux that is not installed
-    // answers `--version` with an error, and is no shell to run.)
+    // A `bash` that only starts an uninstalled Linux answers `--version` with
+    // an error and is not a shell.
     if !have("bash", "--version") {
         return;
     }
@@ -284,14 +266,13 @@ fn blocks_of_shell_share_what_they_set() {
         text.ends_with("```\n```output\nhello folio\n```\n"),
         "{text}"
     );
-    // A command that fails says so, and the shell is still there after.
     ws.feed("Go<CR>```bash<CR>ls /no/such/place<CR>```<Esc>");
     let text = run(&mut ws, "k<Space>rr");
     assert!(
         ws.tab()
             .editor
             .message()
-            .is_some_and(|message| message.contains("did not finish cleanly")),
+            .is_some_and(|message| message.contains("did not finish correctly")),
         "{text}"
     );
     ws.feed("Go<CR>```bash<CR>echo $name again<CR>```<Esc>");
@@ -302,14 +283,12 @@ fn blocks_of_shell_share_what_they_set() {
 
 #[test]
 fn what_is_running_is_stopped_when_the_window_goes() {
-    // Code that takes its time, and then leaves a file to show it got
-    // to the end.
     let note = "# Lab\n\n```python\nimport time\ntime.sleep(4)\nopen('late.txt', 'w').write('still going')\n```\n";
     let (dir, mut ws) = workspace(note);
     ws.feed("4G<Space>rr");
     std::thread::sleep(Duration::from_millis(1500));
     ws.pump();
-    // (Where there is no Python it has stopped already, saying so.)
+    // Without Python the run stops at once and reports it.
     if !ws.is_running() {
         return;
     }

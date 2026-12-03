@@ -1,4 +1,6 @@
-//! The daemon supplies full-text search results. Other pickers filter their items locally.
+//! Picker lists of the application, with `PickerKind` for each kind and `Item`
+//! for each row. The daemon supplies full-text search results. Other pickers
+//! filter their items locally.
 
 use std::ops::Range;
 
@@ -40,7 +42,7 @@ pub enum PickerKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// Open a note, optionally at a zero-based line and column.
+    /// Request to open a note, at an optional zero-based line and column.
     Open {
         path: String,
         at: Option<(usize, usize)>,
@@ -49,18 +51,17 @@ pub(crate) enum Action {
         path: String,
     },
     ToggleLabel(String),
-    /// Keep a label in the vault that no note has yet.
+    /// Request to keep a label in the vault that no note has yet.
     KeepLabel(String),
     Run(Command),
-    /// Put text in place of a stretch of the current note, given in
-    /// characters.
+    /// Replacement of a character range of the current note with text.
     Replace {
         start: usize,
         end: usize,
         text: String,
     },
-    /// Put text in at the cursor, and leave the cursor this far before its
-    /// end.
+    /// Insertion of text at the cursor, with the cursor `back` characters
+    /// before the text end.
     Insert {
         text: &'static str,
         back: usize,
@@ -115,7 +116,7 @@ pub(crate) enum Action {
     Restore(DocId),
     SetAgent(String),
     SetTheme(String),
-    /// Run one of the vault's own commands, by where it is among them.
+    /// Run of a vault command, by its index.
     Custom(usize),
     OpenVault(std::path::PathBuf),
     ForgetVault(std::path::PathBuf),
@@ -123,8 +124,8 @@ pub(crate) enum Action {
         new: bool,
     },
     BrowseVault,
-    /// Make the note what it was just after one of its changes: the
-    /// replica that made the change, and the last of its operations.
+    /// Request to restore the note to its state just after one change. `peer`
+    /// is the replica that made the change, `counter` its last operation.
     RestoreVersion {
         peer: u64,
         counter: i32,
@@ -140,12 +141,10 @@ pub(crate) enum Action {
     UndoChange {
         path: String,
     },
-    /// Start syncing the vault with its other machines whenever they are
-    /// on the same network, with no relay.
     StartNear,
     AskRelay,
-    /// Ask for the pairing code of a vault to join: in the vault that is
-    /// open, or in a folder, which is asked for next.
+    /// Request for a pairing code to join, in the open vault or in a folder
+    /// that the user selects next.
     AskCode {
         folder: bool,
     },
@@ -154,12 +153,13 @@ pub(crate) enum Action {
     StopSync,
     ConfirmStopSync,
     KeepSyncing,
-    /// Apply the answer only to the fingerprint the user reviewed.
+    /// Trust answer that applies only to the fingerprint that the user
+    /// reviewed.
     Trust {
         allow: bool,
         asked: String,
     },
-    /// Nothing: a row that is there to be read, and the list stays up.
+    /// No action: the row is for display only, and the list stays open.
     Read,
     TrustHeading,
 }
@@ -168,14 +168,13 @@ pub(crate) enum Action {
 pub(crate) enum When {
     #[default]
     Always,
-    /// Only while nothing has been typed: the rows of a place being looked
-    /// round.
+    /// Only while the query is empty: rows of the place that the user browses.
     Browsing,
-    /// Only once something has been typed: what is everywhere, to be found.
+    /// Only after the user types a query: rows from all places, for a search.
     Searching,
 }
 
-/// Something more that can be done with a row than choosing it.
+/// An action on a row, other than the selection of the row.
 #[derive(Debug, Clone)]
 pub struct Button {
     pub label: &'static str,
@@ -189,8 +188,8 @@ pub struct Item {
     pub detail: String,
     /// Characters of `label` that matched the query, for emphasis.
     pub matched: Vec<usize>,
-    /// Characters of `detail` to emphasise: where, in a line that a search
-    /// found, what was searched for is.
+    /// Characters of `detail` to emphasise. In a search result line, the
+    /// characters of the search text.
     pub found: Range<usize>,
     pub checked: Option<bool>,
     pub buttons: Vec<Button>,
@@ -283,25 +282,25 @@ impl Item {
 pub struct Picker {
     pub kind: PickerKind,
     pub query: String,
-    /// How far back from the end of what is typed the cursor is, in
-    /// characters.
+    /// Cursor distance from the end of the query, in characters.
     pub back: usize,
-    /// What is listed now, best match first.
+    /// Current items, best match first.
     pub items: Vec<Item>,
     pub selected: usize,
     pub loading: bool,
-    /// Where in the vault the list is of, when it is of one place: the
-    /// folder being looked round.
+    /// Vault folder of the list, if the list is for one place: the folder that
+    /// the user browses.
     pub place: String,
-    /// What the list is of, where that is not always the same thing.
+    /// Name of the list subject, if it is not fixed.
     pub named: Option<String>,
-    /// Everything that could be listed, before filtering.
+    /// All items before the filter.
     source: Vec<Item>,
-    /// Identifies the latest search, so that a slower, older one is ignored.
+    /// Id of the latest search. An older search that ends later is ignored.
     pub(crate) generation: u64,
 }
 
-/// Keep the selected row visible while preserving the current scroll position when possible.
+/// Returns the first visible row that keeps the selected row visible, and keeps
+/// the scroll position if possible.
 pub fn first_visible_row(previous: usize, selected: usize, visible: usize, total: usize) -> usize {
     let visible = visible.max(1);
     let selected = selected.min(total.saturating_sub(1));
@@ -329,7 +328,7 @@ impl Picker {
         picker
     }
 
-    /// Where in what is typed the cursor is, in bytes.
+    /// Returns the cursor position in the query, in bytes.
     pub fn caret(&self) -> usize {
         crate::field::caret(&self.query, self.back)
     }
@@ -366,7 +365,7 @@ impl Picker {
         }
     }
 
-    /// The title, and where in the vault the list is of.
+    /// Returns the list name, or the title with the vault folder of the list.
     pub fn heading(&self) -> String {
         match (&self.named, self.place.as_str()) {
             (Some(named), _) => named.clone(),
@@ -375,9 +374,8 @@ impl Picker {
         }
     }
 
-    /// How many things the list is of: its rows, without those that are
-    /// ways to make another, or to go somewhere else. Nothing, where its
-    /// rows are not things to be counted: the answers to a question.
+    /// Returns the number of items, without rows that create an item or go
+    /// elsewhere. Returns `None` for a confirmation list.
     pub fn count(&self) -> Option<usize> {
         if self.kind == PickerKind::Confirm {
             return None;
@@ -395,15 +393,14 @@ impl Picker {
             | Action::AcceptWord(_)
             | Action::KeepLabel(_)
             | Action::Back => false,
-            // (Nor the rows of a code, which is one thing; nor what is done
-            // about syncing.)
+            // Sync action rows and pairing code rows are not items.
             Action::StartNear
             | Action::AskRelay
             | Action::AskCode { .. }
             | Action::AskDevice
             | Action::CopyCode
             | Action::StopSync => false,
-            // (The way back up out of a folder; a label yet to be made.)
+            // The `..` row and a label that does not exist yet are not items.
             Action::Browse(_) => item.label != "..",
             Action::ToggleLabel(_) => item.checked.is_some(),
             _ => true,
@@ -411,10 +408,10 @@ impl Picker {
         Some(self.items.iter().filter(thing).count())
     }
 
-    /// What can be done here beyond choosing a row, to say under the list.
+    /// Returns the key hint for actions other than row selection, shown under
+    /// the list.
     pub fn hint(&self) -> &'static str {
-        // (What can be done to a row is said while a row it can be done to
-        // is the one chosen.)
+        // Show a row action only while the selected row has that action.
         let can = |wanted: &str| {
             let chosen = self.items.get(self.selected);
             chosen.is_some_and(|item| item.buttons.iter().any(|button| button.label == wanted))
@@ -438,17 +435,17 @@ impl Picker {
         }
     }
 
-    /// What to show when there is nothing to list.
+    /// Returns the text to show when the list is empty.
     pub fn empty_text(&self) -> &'static str {
         match (self.kind, self.loading, self.query.trim().chars().count()) {
             (PickerKind::Search, true, _) => "Searching...",
             (PickerKind::Search, _, 0..=1) => "Type at least two characters",
             (PickerKind::Labels, _, 0) => "Type a name to make one",
-            (PickerKind::Problems, _, 0) => "Nothing was found wrong",
-            (PickerKind::Trash, _, 0) => "Nothing has been deleted",
+            (PickerKind::Problems, _, 0) => "folio found no problems",
+            (PickerKind::Trash, _, 0) => "There are no deleted notes",
             (PickerKind::VaultLabels, _, 0) => "Type a name to make one",
-            (PickerKind::Changed, _, 0) => "Nobody else has changed anything",
-            _ => "No matches",
+            (PickerKind::Changed, _, 0) => "No other writer changed a note",
+            _ => "There are no matches",
         }
     }
 
@@ -469,8 +466,8 @@ impl Picker {
         self.selected = 0;
     }
 
-    /// Swap in a new list to choose from, keeping what was typed and, as far
-    /// as possible, which row was selected.
+    /// Replaces the source items, and keeps the query and, if possible, the
+    /// selected row.
     pub(crate) fn replace_source(&mut self, source: Vec<Item>) {
         let selected = self.selected;
         self.source = source;
@@ -478,8 +475,8 @@ impl Picker {
         self.selected = selected.min(self.items.len().saturating_sub(1));
     }
 
-    /// Recompute the list from the query. Search results are not filtered
-    /// here; they are replaced when the daemon answers.
+    /// Recomputes the list from the query. Search results are not filtered
+    /// here, and the daemon answer replaces them.
     pub(crate) fn refilter(&mut self) {
         if self.kind == PickerKind::Search {
             return;
@@ -496,8 +493,7 @@ impl Picker {
             .filter(listed)
             .filter_map(|item| {
                 let (score, matched) = fuzzy(query, &item.label).or_else(|| {
-                    // Context lines, labels and key hints can be matched too,
-                    // but count for less and are not emphasised.
+                    // Details also match, with a lower score and no emphasis.
                     fuzzy(query, &item.detail).map(|(score, _)| (score - 50, Vec::new()))
                 })?;
                 Some((
@@ -509,19 +505,19 @@ impl Picker {
                 ))
             })
             .collect();
-        // Best first; equal scores keep their original order. With nothing
-        // typed, that is simply the order they were given in.
+        // Sort by best score, stable, so an empty query keeps the original
+        // order.
         ranked
             .sort_by_key(|(score, _)| std::cmp::Reverse(if query.is_empty() { 0 } else { *score }));
         self.items = ranked.into_iter().map(|(_, item)| item).collect();
 
-        // Offer to make what was typed, if it does not exist yet.
+        // Offer to create the typed item if it does not exist.
         if !query.is_empty() {
             match self.kind {
-                // (Not when looking notes up by `#label`.)
+                // Not for a note search by `#label`.
                 PickerKind::Notes if !query.starts_with('#') => {
-                    // (What cannot be a note's path is offered as typed,
-                    // and making it says why it cannot.)
+                    // Text that is not a valid note path is offered as typed,
+                    // and its creation reports the reason.
                     let path = crate::folders::note_path(query, "md")
                         .map_or_else(|_| query.to_owned(), |path| path.to_string());
                     if !self
@@ -549,8 +545,8 @@ impl Picker {
                         self.items.push(offer);
                     }
                 }
-                // A label that is not in the vault is offered to be kept
-                // there, for the notes that are to have it.
+                // Offer to keep a label that is not in the vault, for later
+                // notes.
                 PickerKind::VaultLabels => {
                     let name = folio_core::labels::name(&label_name(query));
                     let known = |name: &String| {
@@ -570,7 +566,7 @@ impl Picker {
     }
 }
 
-/// What was typed, as a label: no `#`, no spaces.
+/// Returns typed text as a label name, without `#` and with spaces as `-`.
 pub(crate) fn label_name(typed: &str) -> String {
     typed
         .trim()
@@ -580,10 +576,9 @@ pub(crate) fn label_name(typed: &str) -> String {
         .join("-")
 }
 
-/// Match `query` against `candidate` as a sequence of characters that appear
-/// in order, not necessarily together. Words of the query are matched
-/// separately and must all be present. Returns a score (higher is better) and
-/// the matched character positions.
+/// Matches each word of `query` as an in-order character sequence in
+/// `candidate`, and all words must match. Returns a score, where higher is
+/// better, and the matched positions.
 pub(crate) fn fuzzy(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     let text: Vec<char> = candidate.chars().collect();
     let lowered: Vec<char> = text.iter().flat_map(|c| c.to_lowercase().next()).collect();
@@ -591,8 +586,8 @@ pub(crate) fn fuzzy(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     let mut positions = Vec::new();
     for word in query.split_whitespace() {
         let wanted: Vec<char> = word.chars().flat_map(|c| c.to_lowercase().next()).collect();
-        // Try once preferring the starts of words, once taking the first
-        // occurrence of each character, and keep the better.
+        // Try with a preference for word starts and without it, and keep the
+        // better score.
         let (score, found) = [true, false]
             .into_iter()
             .filter_map(|prefer_starts| match_word(&wanted, &text, &lowered, prefer_starts))
@@ -602,7 +597,7 @@ pub(crate) fn fuzzy(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     }
     positions.sort_unstable();
     positions.dedup();
-    // Among equal matches, shorter candidates first.
+    // Among equal matches, shorter candidates come first.
     Some((total - text.len() as i32 / 8, positions))
 }
 
@@ -640,7 +635,7 @@ fn match_word(
         if positions.last() == Some(&at.wrapping_sub(1)) {
             score += 14;
         }
-        // Characters skipped over cost a little.
+        // Each skipped character costs one point, to a maximum of six.
         score -= (at - from).min(6) as i32;
         positions.push(at);
         from = at + 1;
@@ -684,19 +679,16 @@ mod tests {
             Item::new("b.md", "", open("b.md")),
         ];
         assert_eq!(Picker::new(PickerKind::Manage, rows).count(), Some(3));
-        // A note that could be made is not one that is there.
         let mut notes = Picker::new(PickerKind::Notes, vec![Item::new("a.md", "", open("a.md"))]);
         notes.query = "zzz".to_owned();
         notes.refilter();
         assert_eq!(notes.items.len(), 1, "the way to make it");
         assert_eq!(notes.count(), Some(0));
-        // Nor is a label that could be.
         let labels = vec![
             Item::new("work", "", Action::ToggleLabel("work".to_owned())).checked(true),
             Item::new("New label: x", "", Action::ToggleLabel("x".to_owned())),
         ];
         assert_eq!(Picker::new(PickerKind::Labels, labels).count(), Some(1));
-        // The answers to a question are not counted at all.
         let asked = vec![Item::new("Keep it", "", Action::Back)];
         assert_eq!(Picker::new(PickerKind::Confirm, asked).count(), None);
     }
@@ -733,7 +725,6 @@ mod tests {
 
     #[test]
     fn ranks_the_obvious_match_first() {
-        // Whole-word and start-of-word matches beat scattered letters.
         assert_eq!(
             rank(
                 "plan",
@@ -745,12 +736,10 @@ mod tests {
             rank("ml", &["email.md", "meeting-log.md"])[0],
             "meeting-log.md"
         );
-        // Shorter wins when otherwise equal.
         assert_eq!(
             rank("note", &["notes/archive/note.md", "note.md"])[0],
             "note.md"
         );
-        // Every word of the query must match.
         assert_eq!(
             rank(
                 "work plan",

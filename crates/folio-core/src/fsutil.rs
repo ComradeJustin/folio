@@ -6,16 +6,16 @@ use std::{
     time::Duration,
 };
 
-/// BLAKE3 hash of a file's bytes. Used to tell "the file still holds what we
-/// last wrote" from "something else changed it".
+/// BLAKE3 hash of the bytes of a file, to detect an external change after the
+/// last write.
 pub type Hash = [u8; 32];
 
 pub fn hash_bytes(bytes: &[u8]) -> Hash {
     *blake3::hash(bytes).as_bytes()
 }
 
-/// Atomically replace a file. A destination on a different filesystem
-/// needs a staging file in its own directory.
+/// Replaces `dest` atomically through a temporary file in `tmp_dir`. On a
+/// cross-device error, the temporary file goes in the directory of `dest`.
 pub fn atomic_write(tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = parent_dir(dest);
     fs::create_dir_all(parent)?;
@@ -34,14 +34,15 @@ fn parent_dir(dest: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// Stage beside the destination when a separate staging directory is unnecessary.
+/// Replaces `dest` atomically through a temporary file in its own directory.
 pub fn atomic_write_sibling(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = parent_dir(dest);
     fs::create_dir_all(parent)?;
     replace_from(parent, dest, bytes, false)
 }
 
-/// Sync the staged file before replacement and restrict it to its owner on Unix.
+/// Replaces `dest` atomically and syncs the temporary file before the
+/// replacement. On Unix, only the owner can use the file.
 pub fn atomic_write_private(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = parent_dir(dest);
     fs::create_dir_all(parent)?;

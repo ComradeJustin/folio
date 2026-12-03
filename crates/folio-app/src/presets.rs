@@ -1,35 +1,30 @@
-//! What a new note starts with.
-//!
-//! A preset is a note to copy: its labels, its headings, whatever a kind of
-//! note always begins with. `{{title}}`, `{{date}}` and `{{time}}` in it are
-//! filled in when it is used.
-//!
-//! A few come with the program. A vault adds its own, or replaces those, by
-//! keeping notes in a `templates` folder: `templates/meeting.md` is the
-//! preset called `meeting`. They are ordinary notes, edited like any other.
+//! Presets: notes that a new note copies, with `{{title}}`, `{{date}}` and
+//! `{{time}}` filled in. Built-in presets come with the program. A vault adds
+//! or replaces presets with notes in its `templates` folder, and
+//! `templates/meeting.md` is the preset `meeting`.
 
 use std::path::Path;
 
-/// The folder of a vault that its own presets are kept in.
+/// Vault folder that holds the presets of the vault.
 pub const FOLDER: &str = "templates";
 
-/// The preset that notes start from when no other is chosen.
+/// Preset for a new note when the user selects no other preset.
 pub const DEFAULT: &str = "note";
 
-/// The preset for the note of a day.
+/// Preset for the daily note.
 pub const DAILY: &str = "daily";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preset {
     pub name: String,
-    /// A line saying what it is for.
+    /// One-line description of the preset use.
     pub about: String,
     pub text: String,
-    /// Whether it is one of the vault's own, in its `templates` folder.
+    /// True if the preset is in the `templates` folder of the vault.
     pub own: bool,
 }
 
-/// The presets that come with the program: name, what for, and text.
+/// Built-in presets, each as name, description and text.
 const BUILT_IN: &[(&str, &str, &str)] = &[
     (
         DEFAULT,
@@ -64,14 +59,14 @@ const BUILT_IN: &[(&str, &str, &str)] = &[
     ("plain", "only a title", "# {{title}}\n\n"),
 ];
 
-/// What a preset's text says it is for: its first line of prose, if a
-/// built-in of the same name does not say.
+/// Returns the description of a preset: the built-in description of that name,
+/// else the first prose line of `text`.
 fn about(name: &str, text: &str) -> String {
     if let Some((_, about, _)) = BUILT_IN.iter().find(|(known, ..)| *known == name) {
         return (*about).to_owned();
     }
     let mut lines = text.lines().map(str::trim);
-    // Past any front matter.
+    // Skip any front matter.
     if lines.clone().next() == Some("---") {
         lines
             .by_ref()
@@ -81,14 +76,14 @@ fn about(name: &str, text: &str) -> String {
     }
     let prose = lines.find(|line| !line.is_empty() && !line.starts_with('#'));
     prose
-        .unwrap_or("one of this vault's own")
+        .unwrap_or("a preset of this vault")
         .chars()
         .take(60)
         .collect()
 }
 
-/// Every preset a vault has: its own first, then those that come with the
-/// program and that it has not replaced.
+/// Returns all presets of a vault: vault presets first, built-in presets that
+/// the vault does not replace last.
 pub fn all(root: &Path) -> Vec<Preset> {
     let mut own: Vec<Preset> = std::fs::read_dir(root.join(FOLDER))
         .map(|entries| entries.flatten().collect::<Vec<_>>())
@@ -122,7 +117,7 @@ pub fn all(root: &Path) -> Vec<Preset> {
     own.into_iter().chain(built_in).collect()
 }
 
-/// The preset of a name, or the usual one if there is none of that name.
+/// Returns the preset `name`, else the [`DEFAULT`] preset.
 pub fn find(root: &Path, name: &str) -> Preset {
     let mut presets = all(root);
     let at = presets.iter().position(|preset| preset.name == name);
@@ -132,7 +127,8 @@ pub fn find(root: &Path, name: &str) -> Preset {
     presets.swap_remove(at)
 }
 
-/// A preset's text for a note called `title`, now.
+/// Returns the preset text with `{{title}}` as `title`, and `{{date}}` and
+/// `{{time}}` as the current local time.
 pub fn fill(text: &str, title: &str) -> String {
     let now = chrono::Local::now();
     text.replace("{{title}}", title)
@@ -165,7 +161,6 @@ mod tests {
                 .all(|preset| !preset.own && !preset.about.is_empty())
         );
 
-        // Its own come first, and replace those of the same name.
         std::fs::create_dir(vault.path().join(FOLDER)).unwrap();
         std::fs::write(
             vault.path().join("templates/meeting.md"),
@@ -189,7 +184,6 @@ mod tests {
         assert_eq!(recipe.about, "Serves four.");
         assert!(find(vault.path(), "meeting").text.contains("[team]"));
 
-        // One that is not there is the usual one.
         assert_eq!(find(vault.path(), "no such").name, DEFAULT);
     }
 
@@ -203,7 +197,6 @@ mod tests {
         assert!(text.starts_with(&format!("# Budget\n\n{today} at ")));
         assert!(text.ends_with(", about Budget.\n"));
         assert!(!text.contains("{{"));
-        // Every one that comes with the program has a title and ends a line.
         for (name, _, text) in BUILT_IN {
             assert!(text.contains("{{title}}") && text.ends_with('\n'), "{name}");
         }

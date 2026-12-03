@@ -1,5 +1,5 @@
-//! A real relay on a real port of this machine, spoken to as devices speak
-//! to it: by peers that keep to the protocol, and by peers that do not.
+//! Tests of a real relay on a local port, with peers that follow the protocol
+//! and peers that break it.
 
 use std::{
     path::Path,
@@ -32,7 +32,7 @@ fn keys() -> Keys {
     Keys::derive(&VaultKey::generate().unwrap())
 }
 
-/// A peer that says exactly what a test has it say.
+/// A test peer that sends exactly the messages that a test gives it.
 struct Peer {
     incoming: proto::FrameReader<OwnedReadHalf>,
     outgoing: proto::FrameWriter<OwnedWriteHalf>,
@@ -53,7 +53,8 @@ impl Peer {
         self.outgoing.send(frame).await.unwrap();
     }
 
-    /// What the relay says next, or nothing if it has hung up.
+    /// Returns the next relay message, or `None` if the relay closed the
+    /// connection. Panics after ten seconds of silence.
     async fn hear(&mut self) -> Option<FromRelay> {
         let waiting = tokio::time::timeout(Duration::from_secs(10), self.incoming.next());
         let frame = waiting
@@ -72,7 +73,7 @@ impl Peer {
         self.hear().await
     }
 
-    /// Enter a room and hear all there is in it. Returns what there was.
+    /// Enters a room and reads all its entries. Returns the entries.
     async fn enter(relay: &Relay, keys: &Keys) -> (Peer, Vec<(u64, Vec<u8>)>) {
         let mut peer = Peer::connect(relay).await;
         let welcome = peer.hello(keys).await;
@@ -114,7 +115,6 @@ async fn what_one_device_appends_the_others_hear_and_a_late_one_catches_up() {
     let (mut two, _) = Peer::enter(&relay, &keys).await;
     assert!(before.is_empty(), "a room starts empty");
 
-    // Whoever appended is told where it went; the other is sent it.
     let stored = one.append(7, b"first").await;
     assert!(matches!(
         stored,
@@ -135,8 +135,6 @@ async fn what_one_device_appends_the_others_hear_and_a_late_one_catches_up() {
         matches!(&heard, Some(FromRelay::Entry { seq: 2, data }) if data.as_ref() == b"second")
     );
 
-    // A device that comes later is sent all of it, in order; and one that
-    // was away, what it missed.
     let (_late, all) = Peer::enter(&relay, &keys).await;
     assert_eq!(all, [(1, b"first".to_vec()), (2, b"second".to_vec())]);
     let mut back = Peer::connect(&relay).await;
@@ -183,8 +181,8 @@ async fn a_wrong_token_is_refused_and_learns_nothing() {
     let (mut member, _) = Peer::enter(&relay, &keys).await;
     member.append(1, b"sealed").await.unwrap();
 
-    // The room's name, which someone watching the network could have
-    // seen, with a token that is not the room's.
+    // The room name is visible on the network, so the test uses it with a false
+    // token.
     let mut stranger = Peer::connect(&relay).await;
     stranger
         .say(ToRelay::Hello {
@@ -197,15 +195,11 @@ async fn a_wrong_token_is_refused_and_learns_nothing() {
         stranger.hear().await,
         Some(FromRelay::Refused(Refusal::Token))
     ));
-    // That is all it is told, and it is hung up on: it cannot ask for the
-    // log, and nothing of the room was sent with the refusal.
     assert!(stranger.hear().await.is_none());
 
-    // Another key altogether is another room, with nothing in it.
     let (_, entries) = Peer::enter(&relay, &self::keys()).await;
     assert!(entries.is_empty());
 
-    // And the room is as it was for those who belong to it.
     let (_, entries) = Peer::enter(&relay, &keys).await;
     assert_eq!(entries, [(1, b"sealed".to_vec())]);
     relay.shutdown().await;
@@ -222,8 +216,8 @@ async fn what_is_not_the_protocol_ends_only_the_connection_that_said_it() {
     let keys = keys();
     let (mut steady, _) = Peer::enter(&relay, &keys).await;
 
-    // Bytes that are no frame at all; a frame that says it is a gigabyte
-    // long; a frame of something that is no message.
+    // Test data: bytes that are not a frame, a frame header of one gigabyte,
+    // and a frame that is not a message.
     for garbage in [
         &b"GET / HTTP/1.1\r\nHost: relay\r\n\r\n"[..],
         &[0x40, 0, 0, 0, 1, 2, 3][..],
@@ -234,7 +228,6 @@ async fn what_is_not_the_protocol_ends_only_the_connection_that_said_it() {
         let _ = stream.write_all(garbage).await;
         let (read_half, _write_half) = stream.into_split();
         let mut incoming = proto::reader(read_half, 1 << 20);
-        // It is refused or hung up on; either way it is over.
         while let Ok(Some(Ok(frame))) =
             tokio::time::timeout(Duration::from_secs(10), incoming.next()).await
         {
@@ -243,8 +236,6 @@ async fn what_is_not_the_protocol_ends_only_the_connection_that_said_it() {
         }
     }
 
-    // A peer that is in a room and then breaks the rules: a frame longer
-    // than the relay takes, a message out of turn, something unreadable.
     let (mut long, _) = Peer::enter(&relay, &keys).await;
     long.say(ToRelay::Append {
         id: 1,
@@ -295,8 +286,6 @@ async fn what_is_not_the_protocol_ends_only_the_connection_that_said_it() {
         Some(FromRelay::Refused(Refusal::Protocol))
     ));
 
-    // None of which was added to the room, or is any trouble to a peer
-    // that keeps to the rules.
     let stored = steady.append(9, b"still here").await;
     assert!(matches!(
         stored,
@@ -336,7 +325,6 @@ async fn a_relay_that_is_started_again_has_what_it_had() {
     assert!(peer.hear().await.is_none(), "stopping hangs up on everyone");
 
     let second = relay(data.path(), Limits::default()).await;
-    // The room is the room it was, and its token is still its token.
     let mut asking = Peer::connect(&second).await;
     assert_eq!(epoch(asking.hello(&keys).await), before);
     let (mut peer, entries) = Peer::enter(&second, &keys).await;
@@ -408,7 +396,6 @@ async fn blobs_are_kept_under_their_names_and_given_back() {
         peer.hear().await,
         Some(FromRelay::Blob { id: 3, data: None })
     ));
-    // Another room has no blob of that name.
     let (mut other, _) = Peer::enter(&relay, &self::keys()).await;
     other
         .say(ToRelay::BlobGet {
@@ -440,8 +427,6 @@ async fn a_room_holds_no_more_than_it_may_and_there_are_no_more_rooms_than_may_b
         stored,
         Some(FromRelay::Appended { id: 1, seq: 1 })
     ));
-    // What would take the room past what it may hold is not kept, as an
-    // entry or as a blob; what still fits is.
     assert!(matches!(
         peer.append(2, &[2; 600]).await,
         Some(FromRelay::Full { id: 2 })
@@ -461,7 +446,6 @@ async fn a_room_holds_no_more_than_it_may_and_there_are_no_more_rooms_than_may_b
     let (_, entries) = Peer::enter(&relay, &keys).await;
     assert_eq!(entries.len(), 2);
 
-    // A second room is made; a third is not.
     Peer::enter(&relay, &self::keys()).await;
     let mut third = Peer::connect(&relay).await;
     assert!(matches!(
@@ -481,17 +465,14 @@ async fn a_peer_that_says_nothing_is_hung_up_on() {
     let relay = relay(data.path(), limits).await;
     let keys = keys();
 
-    // One that never says which room it is for;
     let mut mute = Peer::connect(&relay).await;
     assert!(matches!(
         mute.hear().await,
         Some(FromRelay::Refused(Refusal::Malformed))
     ));
     assert!(mute.hear().await.is_none());
-    // one that enters a room and then goes quiet;
     let (mut quiet, _) = Peer::enter(&relay, &keys).await;
     assert!(quiet.hear().await.is_none());
-    // and one that keeps saying it is there, which is kept.
     let (mut steady, _) = Peer::enter(&relay, &keys).await;
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -503,7 +484,7 @@ async fn a_peer_that_says_nothing_is_hung_up_on() {
 
 // ---- devices' links -------------------------------------------------------
 
-/// A link, and what it has told so far.
+/// A test link and the messages that it sent so far.
 struct Linked {
     asks: tokio::sync::mpsc::UnboundedSender<Outbound>,
     told: Receiver<Inbound>,
@@ -542,7 +523,7 @@ impl Linked {
         self._root.path()
     }
 
-    /// What the link tells next, waiting for it as long as ten seconds.
+    /// Returns the next message from the link. Panics after ten seconds.
     async fn hear(&mut self) -> Inbound {
         for _ in 0..1000 {
             if let Ok(inbound) = self.told.try_recv() {
@@ -553,8 +534,8 @@ impl Linked {
         panic!("the link told nothing for ten seconds");
     }
 
-    /// Wait to be let into the room, then ask for the log after `after`
-    /// and hear all there is of it. Returns what the log said.
+    /// Waits for admission to the room, requests the log after `after` and
+    /// returns all of it.
     async fn all_after(&mut self, after: u64) -> Vec<LogItem> {
         loop {
             match self.hear().await {
@@ -583,7 +564,8 @@ impl Linked {
         }
     }
 
-    /// The same, where all of it is entries that open: those entries.
+    /// Returns the log after `after` as opened entries. Panics on any other log
+    /// item.
     async fn catch_up(&mut self, after: u64) -> Vec<(u64, String, Body)> {
         let entry = |item| match item {
             LogItem::Entry { seq, envelope } => (seq, envelope.device, envelope.body),
@@ -592,7 +574,7 @@ impl Linked {
         self.all_after(after).await.into_iter().map(entry).collect()
     }
 
-    /// The next thing the log says.
+    /// Returns the next log item and requests the next batch.
     async fn log(&mut self) -> LogItem {
         loop {
             if let Inbound::Log { conn, mut items } = self.hear().await {
@@ -612,7 +594,7 @@ fn note(text: &str) -> Body {
     }
 }
 
-/// Every file under a folder, read whole.
+/// Returns every file under `dir`, with its full content.
 fn everything_in(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -635,8 +617,6 @@ async fn links_carry_entries_and_files_sealed_and_the_relay_holds_nothing_plain(
     assert!(laptop.catch_up(0).await.is_empty());
     assert!(desk.catch_up(0).await.is_empty());
 
-    // An entry: the sender is told it is in the log, the other is given
-    // it opened, with who sent it.
     let body = note("the quick brown fox jumps over the lazy dog");
     let (conn, tag) = (laptop.conn, 5);
     let append = Outbound::Append {
@@ -659,7 +639,6 @@ async fn links_carry_entries_and_files_sealed_and_the_relay_holds_nothing_plain(
         other => panic!("{other:?}"),
     }
 
-    // A file: looked at, given to the relay, and fetched by the other.
     let picture = b"not really a picture, but the bytes of one: zebra crossing";
     std::fs::create_dir_all(laptop.root().join("assets")).unwrap();
     std::fs::write(laptop.root().join("assets/zebra.png"), picture).unwrap();
@@ -677,7 +656,6 @@ async fn links_carry_entries_and_files_sealed_and_the_relay_holds_nothing_plain(
     };
     let hash = seen.hash;
     for _ in 0..2 {
-        // (The second time the relay has it already, and says so.)
         let upload = Outbound::Upload {
             conn,
             path: path.clone(),
@@ -709,8 +687,6 @@ async fn links_carry_entries_and_files_sealed_and_the_relay_holds_nothing_plain(
         std::fs::read(desk.root().join("assets/zebra.png")).unwrap(),
         picture
     );
-    // A file the relay has not got; and a file that is not what it was
-    // said to be when it comes to be sent.
     desk.asks.send(fetch([9; 32])).unwrap();
     assert!(matches!(
         desk.hear().await,
@@ -733,8 +709,6 @@ async fn links_carry_entries_and_files_sealed_and_the_relay_holds_nothing_plain(
         }
     ));
 
-    // Nothing the relay keeps has any of it in the plain: not the text,
-    // not the file, not the file's name, not the device's.
     let kept = everything_in(data.path());
     assert!(
         kept.len() >= 3,
@@ -759,8 +733,6 @@ async fn links_carry_entries_and_files_sealed_and_the_relay_holds_nothing_plain(
         assert!(!name.contains("zebra") && !name.contains("laptop"));
     }
 
-    // A device with another key is in another room: it hears nothing of
-    // this one. And what one room's device sealed does not open in it.
     let mut stranger = Linked::start(&address, &VaultKey::generate().unwrap(), "stranger");
     assert!(stranger.catch_up(0).await.is_empty());
     relay.shutdown().await;
@@ -787,7 +759,6 @@ async fn a_link_finds_its_relay_again_and_hears_what_it_missed() {
     assert!(matches!(laptop.log().await, LogItem::Stored { seq: 1, .. }));
     assert!(matches!(desk.log().await, LogItem::Entry { seq: 1, .. }));
 
-    // The relay goes away. Both are told, and keep trying by themselves.
     first.shutdown().await;
     for link in [&mut laptop, &mut desk] {
         loop {
@@ -796,11 +767,8 @@ async fn a_link_finds_its_relay_again_and_hears_what_it_missed() {
             }
         }
     }
-    // What is asked of a connection that has gone is not done later.
     append(&laptop, 2, "into the void");
 
-    // It comes back where it was. The laptop is there first and adds
-    // something; the desk, coming after, hears it as what it missed.
     let second = Relay::start(&address, data.path(), Limits::default())
         .await
         .unwrap();
@@ -814,8 +782,6 @@ async fn a_link_finds_its_relay_again_and_hears_what_it_missed() {
     assert_eq!(missed.len(), 1);
     assert_eq!((missed[0].0, missed[0].1.as_str()), (2, "laptop"));
 
-    // A link with a token the room does not know keeps being refused, and
-    // says why.
     let mut wrong = Keys::derive(&key).token().to_vec();
     wrong[0] ^= 1;
     let mut peer = Peer::connect(&second).await;
@@ -839,8 +805,6 @@ async fn what_was_not_sealed_with_the_vaults_key_is_passed_over() {
     let key = VaultKey::generate().unwrap();
     let keys = Keys::derive(&key);
 
-    // Someone who has the room's token but not its key (having watched
-    // the network, say) can add to the log; what they add opens nowhere.
     let (mut intruder, _) = Peer::enter(&relay, &keys).await;
     intruder.append(1, b"not sealed at all").await.unwrap();
     let forged = self::keys().seal(folio_sync::keys::Kind::Entry, b"", b"forged");
@@ -871,14 +835,11 @@ async fn a_relay_for_one_vault_lets_in_no_other_and_cannot_be_taken_first() {
     };
     let relay = relay(data.path(), limits).await;
 
-    // Another vault is not let in, though there is no room here yet.
     let mut other = Peer::connect(&relay).await;
     assert!(matches!(
         other.hello(&self::keys()).await,
         Some(FromRelay::Refused(Refusal::Rooms))
     ));
-    // Someone who names the vault's room before any of its devices has,
-    // with a token of their own, does not make the room theirs.
     let mut stranger = Peer::connect(&relay).await;
     stranger
         .say(ToRelay::Hello {
@@ -892,7 +853,6 @@ async fn a_relay_for_one_vault_lets_in_no_other_and_cannot_be_taken_first() {
         Some(FromRelay::Refused(Refusal::Token))
     ));
 
-    // The vault's own devices are let in, and it is their room.
     let (mut member, entries) = Peer::enter(&relay, &keys).await;
     assert!(entries.is_empty());
     member.append(1, b"sealed").await.unwrap();

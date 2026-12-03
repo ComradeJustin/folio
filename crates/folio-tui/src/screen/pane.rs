@@ -1,5 +1,6 @@
-//! A note in a pane of the screen: its lines set out in rows of cells from
-//! where the view is, what is drawn around them, and the cursor.
+//! Lays out a note in a pane: its lines in rows of cells from the view
+//! position, the decorations around them, and the cursor. [`Shared`] holds the
+//! state common to both panes, and [`Showing`] holds the note of one pane.
 
 use std::{ops::Range, sync::Arc};
 
@@ -20,32 +21,32 @@ use crate::{
     pictures::{Graphics, Placement},
 };
 
-/// What both panes of a frame are laid out with.
+/// Layout state common to both panes of a frame.
 #[derive(Clone, Copy)]
 pub(super) struct Shared<'a> {
     pub rendered: bool,
     pub spelling: Option<&'a Speller>,
-    /// A menu or list is up over the note.
+    /// True if a menu or list covers the note.
     pub covered: bool,
-    /// The keys are somewhere other than a note: an agent has them.
+    /// True if an agent has focus, not a note.
     pub elsewhere: bool,
 }
 
-/// A note as a pane is to show it.
+/// A note and its state, as a pane shows it.
 pub(super) struct Showing<'a> {
     pub path: &'a str,
     pub typst_math: bool,
     pub others: &'a [(usize, usize)],
     pub problems: &'a [Problem],
     pub outputs: &'a [Output],
-    /// Whether this is the pane that has the keys.
+    /// True if this pane has focus.
     pub keys: bool,
-    /// Where text is being typed in the note, if it is being typed from
-    /// the other pane: the line, and the column.
+    /// Line and column of the insert position, if the user types from the other
+    /// pane.
     pub typing: Option<(usize, usize)>,
 }
 
-/// What a note is laid out from, apart from its text.
+/// Layout inputs of a note, other than its text.
 #[derive(Clone, Copy)]
 struct Shown<'a> {
     path: &'a str,
@@ -53,8 +54,8 @@ struct Shown<'a> {
     outputs: &'a [Output],
 }
 
-/// Where a displayed character is: which row of its line, how many cells
-/// from the left edge of the text, and how many cells it takes.
+/// Position of a displayed character: row in its line, cells from the text
+/// edge, and width in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Place {
     pub row: usize,
@@ -62,13 +63,13 @@ pub(super) struct Place {
     pub wide: usize,
 }
 
-/// A row of a line. Its text is on one row of cells; a picture in it may
-/// stand taller than that, and is given rows above and below.
+/// One row of a line. Text uses one row of cells, and a tall picture adds rows
+/// above and below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RowBox {
     pub above: usize,
     pub below: usize,
-    /// The displayed characters that are on it.
+    /// Range of displayed characters on the row.
     pub chars: Range<usize>,
 }
 
@@ -78,25 +79,23 @@ impl RowBox {
     }
 }
 
-/// What a laid-out line is of.
+/// Kind of content in a laid-out line.
 enum What {
     /// A line of the note.
     Line,
-    /// Something shown under a line that is not in the note: what code
-    /// printed, or a picture it made.
+    /// Content under a line that is not in the note: code output or a picture
+    /// from code.
     Under,
-    /// Room made under a piece that is being edited, for the picture of
-    /// that piece (or why it has none, a row to a line of it, and in which
-    /// colour): the cells of it, from the left edge of the text.
+    /// Space under a piece in edit, for its picture or its error lines in a
+    /// colour. `panel` is the cell range from the text edge.
     Room {
         message: Option<(Vec<String>, Rgb)>,
         panel: Range<usize>,
     },
 }
 
-/// A picture in a laid-out line: which of its rows it is on, and where its
-/// top left corner is, in pixels from the left edge of the text and from
-/// the top of the cells that row's text is in.
+/// A picture in a laid-out line, on row `row`. `x` and `y` are pixel offsets
+/// from the text edge and from the top of the row text.
 struct Spot {
     picture: Arc<Picture>,
     row: usize,
@@ -107,18 +106,16 @@ struct Spot {
 
 /// A line set out in rows of cells.
 struct Laid {
-    /// The line of the note it is; or, for what is not one, the line it
-    /// is under.
+    /// Line of the note, or for added content, the line above it.
     line: usize,
     what: What,
     shown: markdown::Line,
-    /// The byte each displayed character starts at, and where the text
-    /// ends.
+    /// Byte offset of each displayed character, followed by the text length.
     starts: Vec<usize>,
     places: Vec<Place>,
     rows: Vec<RowBox>,
     spots: Vec<Spot>,
-    /// How many rows of cells are above it, from the first line laid out.
+    /// Rows of cells above it, counted from the first laid-out line.
     top: usize,
 }
 
@@ -127,22 +124,22 @@ impl Laid {
         self.rows.iter().map(RowBox::tall).sum()
     }
 
-    /// The row of cells that the text of one of its rows is on, counted
-    /// from the first line laid out.
+    /// Returns the cell row of the text of row `row`, counted from the first
+    /// laid-out line.
     fn text_row(&self, row: usize) -> usize {
         let above: usize = self.rows[..row].iter().map(RowBox::tall).sum();
         self.top + above + self.rows[row].above
     }
 
-    /// Which displayed character a byte of the displayed text is in.
+    /// Returns the index of the displayed character that contains `byte`.
     fn char_at(&self, byte: usize) -> usize {
         self.starts
             .partition_point(|start| *start < byte)
             .min(self.starts.len().saturating_sub(1))
     }
 
-    /// The displayed character that shows a column of the source, or the
-    /// next shown one after it.
+    /// Returns the displayed character for a source column, or the next shown
+    /// character after it.
     fn display_index(&self, source_column: usize) -> usize {
         match &self.shown.map {
             None => source_column.min(self.places.len()),
@@ -158,76 +155,72 @@ impl Laid {
     }
 }
 
-/// Cells of the screen that some characters are in: for each character,
-/// the cell it starts at, its row, and how many cells it takes.
+/// Screen cells of characters: start column, row and width in cells, one entry
+/// for each character.
 type Cells = Vec<(usize, usize, usize)>;
 
-/// Where the cursor is among the rows laid out.
+/// Position of the cursor in the laid-out rows.
 #[derive(Debug, Clone, Copy)]
 struct Caret {
     /// Cells from the left edge of the text.
     x: usize,
-    /// The row of cells it is on, and the first and the one past the last
-    /// of the rows its row of text has, counted from the first line laid
-    /// out.
+    /// Cursor cell row, with the first and past-the-end rows of its text row,
+    /// from the first laid-out line.
     row: usize,
     top: usize,
     foot: usize,
 }
 
-/// A note as one pane of the screen shows it: where the view is in it,
-/// its lines laid out, and where that is on screen. A screen has one, or
-/// two side by side.
+/// A note as one pane shows it: the view position, the laid-out lines and the
+/// screen area. A screen has one pane, or two side by side.
 #[derive(Default)]
 pub(super) struct Pane {
-    /// The pane's own stretch of the screen, from its left edge to its
-    /// right.
+    /// Screen columns of the pane: `left` inclusive, `right` exclusive.
     pub left: usize,
     pub right: usize,
     /// First line of the note on screen.
     pub top_line: usize,
-    /// How many rows of that line (and of what is under it) are above the
-    /// top of the view: a line may be many rows tall, wrapped or with a
-    /// picture in it, and the view is not held to whole lines. And the
-    /// note it is so for.
+    /// Rows of `top_line` and its added content above the top of the view, and
+    /// the note path that they apply to.
     pub lift: usize,
     pub lift_of: String,
-    /// How many rows the wheel has still to move the view, down the note.
+    /// Rows of wheel scroll still to apply, positive down the note.
     pub wheel: isize,
-    /// Cursor and revision at the last manual scroll. Resume following on a change to either.
+    /// Cursor and revision at the last manual scroll. If either changes, the
+    /// view follows the cursor again.
     adrift: Option<(usize, u64)>,
-    /// Revision and anchor of the inactive pane's first visible line.
+    /// Revision and anchor of the first visible line of the inactive pane.
     held: Option<(u64, Anchor)>,
     lines: Vec<Laid>,
-    /// The block state at `top_line`, so that a frame of a long note does
-    /// not read everything above again.
+    /// Cache of the block state at `top_line`, which saves a rescan of all
+    /// lines above it.
     block_at_top: Option<(String, u64, usize, Block)>,
-    /// How the note being shown writes its math, and where in the vault it
-    /// is.
+    /// Math syntax of the shown note, and its folder in the vault.
     pub math: MathSyntax,
     pub folder: String,
-    /// Keep the old preview during rendering. The key is the note, opening line and source offset.
+    /// Last preview picture, shown while the renderer works, by note, opening
+    /// line and source offset.
     last_preview: Option<((String, usize, usize), Arc<Picture>)>,
-    /// Where the text starts across the screen, and how wide it is.
+    /// First screen column of the text, and the text width in cells.
     pub body_left: usize,
     pub text_width: usize,
 }
 
 impl Pane {
-    /// The laid-out line that is a line of the note.
+    /// Returns the laid-out line for note line `line`.
     fn find(&self, line: usize) -> Option<&Laid> {
         self.lines
             .iter()
             .find(|laid| laid.is_line() && laid.line == line)
     }
 
-    /// Where the cursor is, at a column of a line of the note.
+    /// Returns the cursor position for a column of a note line.
     fn caret(&self, line: usize, column: usize) -> Option<Caret> {
         let laid = self.find(line)?;
         let at = laid.display_index(column);
         let (row, x) = match (laid.places.get(at), laid.places.last()) {
             (Some(place), _) => (place.row, place.x),
-            // Past the end of what is shown: after its last character.
+            // Past the end of the shown text: after its last character.
             (None, Some(last)) => (last.row, last.x + last.wide),
             (None, None) => (0, 0),
         };
@@ -241,7 +234,7 @@ impl Pane {
         })
     }
 
-    /// The last line of the note that is laid out.
+    /// Returns the last laid-out line of the note.
     pub fn last_line(&self) -> Option<usize> {
         let lines = self.lines.iter().rev();
         lines
@@ -250,16 +243,14 @@ impl Pane {
             .next()
     }
 
-    /// The row of the screen that a laid-out row of cells is on, if it is
-    /// on one.
+    /// Returns the screen row of a laid-out row, if it is on screen.
     fn on_screen(&self, row: usize, top: usize, rows: usize) -> Option<usize> {
         let down = row.checked_sub(self.lift)?;
         (down < rows).then_some(top + down)
     }
 
-    /// What of the note is at a cell of the screen: the line, the column of
-    /// its source, and whether that is the box of a task. `top` is the row
-    /// of the screen the note starts at.
+    /// Returns the note line, source column and checkbox flag at a screen cell.
+    /// `top` is the first screen row of the note.
     pub fn at(&self, x: usize, y: usize, top: usize) -> Option<(usize, usize, bool)> {
         let row = y.checked_sub(top)? + self.lift;
         let across = x.saturating_sub(self.body_left);
@@ -277,9 +268,8 @@ impl Pane {
             from += found.tall();
             here
         })?;
-        // The character there; or, past the end of the line, the place
-        // after its last. (Past the end of a row that the line goes on
-        // from, the last character of the row.)
+        // Past the line end, map to the position after it, and past a wrapped
+        // row, to its last character.
         let on = |at: &usize| {
             let place = laid.places[*at];
             across < place.x + place.wide.max(1)
@@ -298,8 +288,8 @@ impl Pane {
         Some((laid.line, laid.shown.source_column(at), boxed))
     }
 
-    /// The first row of the screen a line of the note is on, and how many
-    /// rows of the screen it has: nothing, if none of it is in view.
+    /// Returns the first screen row and the row count of `line`, or `None` if
+    /// no part of it is in view.
     pub fn rows_of_line(&self, line: usize, top: usize, rows: usize) -> Option<(usize, usize)> {
         let laid = self.find(line)?;
         let seen: Vec<usize> = (laid.top..laid.top + laid.tall())
@@ -309,30 +299,27 @@ impl Pane {
     }
 }
 
-/// Set a line of text out in rows of no more than `width` cells: broken at
-/// a space where there is one, and within a word where the word is longer
-/// than a row. A table's row is never broken (`breaks` is not set): what
-/// does not fit is cut off.
+/// Sets out `text` in rows of at most `width` cells, with breaks at spaces and
+/// inside long words. Without `breaks`, the text stays on one row.
 pub(super) fn set_out(text: &str, width: usize, breaks: bool) -> (Vec<Place>, Vec<RowBox>) {
     let chars: Vec<char> = text.chars().collect();
     let mut places: Vec<Place> = Vec::with_capacity(chars.len());
     let mut rows: Vec<RowBox> = Vec::new();
-    // Where the row being filled starts, how far along it is, and the
-    // character that would start the next row if it were broken at the
-    // last space.
+    // Row start, current width, and the first character of the next row for a
+    // break at the last space.
     let (mut start, mut x, mut after_space) = (0, 0, None);
     let mut joined = false;
     let mut at = 0;
     while at < chars.len() {
         let c = chars[at];
         let cells = match c {
-            // To the next of the places that are eight cells apart.
+            // A tab advances to the next multiple of eight cells.
             '\t' => 8 - x % 8,
             _ if joined => 0,
             _ => columns(c),
         };
-        // (A space at the end of a row hangs over the edge, unseen, rather
-        // than start the next row.)
+        // A space at the row end overhangs the edge and does not start a new
+        // row.
         if breaks && x + cells > width && x > 0 && c != ' ' {
             let next = match after_space.take() {
                 Some(next) if next > start => next,
@@ -343,7 +330,7 @@ pub(super) fn set_out(text: &str, width: usize, breaks: bool) -> (Vec<Place>, Ve
                 below: 0,
                 chars: start..next,
             });
-            // What came after the space goes to the new row with it.
+            // Characters after the break space move to the new row.
             x = 0;
             for place in &mut places[next..at] {
                 (place.row, place.x) = (rows.len(), x);
@@ -372,19 +359,14 @@ pub(super) fn set_out(text: &str, width: usize, breaks: bool) -> (Vec<Place>, Ve
     (places, rows)
 }
 
-/// Where a picture that sits in a line of text goes, down the rows of
-/// cells. It is given as few rows as hold it, a row of text being all the
-/// room a terminal has to spare; and of the places it can have in them,
-/// the one that puts its baseline nearest the text's. `tall` is how tall
-/// it is and `baseline` how far down it its baseline is, `base` how far
-/// down a cell the text's baseline is, and `cell` how tall a cell is, all
-/// in pixels. Returns how many rows of cells it has above the text's own
-/// and below it, and where its top is from the top of the text's row.
+/// Places an inline picture in the fewest rows, with its baseline nearest the
+/// text baseline. Returns the rows above and below the text row, and the top
+/// offset in pixels.
 fn seat(tall: i64, baseline: i64, base: i64, cell: i64) -> (usize, usize, i64) {
     let rows = ((tall + cell - 1) / cell).max(1);
     let spare = rows * cell - tall;
-    // Which of its rows the text is on, where its top is from the top of
-    // the first of them, and how far its baseline is from the text's.
+    // `best` holds the text row index, the top offset in the first row, and the
+    // baseline distance.
     let mut best = (0, 0, i64::MAX);
     for row in 0..rows {
         let wanted = row * cell + base - baseline;
@@ -398,7 +380,7 @@ fn seat(tall: i64, baseline: i64, base: i64, cell: i64) -> (usize, usize, i64) {
     (row as usize, (rows - 1 - row) as usize, top - row * cell)
 }
 
-/// The row made under a piece being edited: nothing of the note's is on it.
+/// Returns an empty line for the space under a piece in edit.
 fn room_line() -> markdown::Line {
     markdown::Line {
         text: String::new(),
@@ -413,8 +395,7 @@ fn room_line() -> markdown::Line {
     }
 }
 
-/// A line of what code printed, shown under the code without being a line
-/// of the note.
+/// Returns a code output line, shown under the code and not part of the note.
 fn printed_line(text: String) -> markdown::Line {
     let style = markdown::Style {
         tone: Tone::Quote,
@@ -433,7 +414,7 @@ fn printed_line(text: String) -> markdown::Line {
     }
 }
 
-/// A row for a picture that code made, shown in the same way.
+/// Returns a row for a picture from code, shown under the code.
 fn picture_line(piece: Typeset) -> markdown::Line {
     markdown::Line {
         text: " ".to_owned(),
@@ -448,7 +429,8 @@ fn picture_line(piece: Typeset) -> markdown::Line {
     }
 }
 
-/// A line of a Typst note: shown as written, with headings picked out.
+/// Returns a line of a Typst note as written, with headings in the heading
+/// style.
 fn typst_line(source: &str) -> markdown::Line {
     let level = source.chars().take_while(|&c| c == '=').count();
     let heading = (1..=6).contains(&level) && source[level..].starts_with(' ');
@@ -472,9 +454,9 @@ fn typst_line(source: &str) -> markdown::Line {
     }
 }
 
-/// What is said where a Typst package is waited for.
+/// Returns the message for a Typst package fetch.
 fn fetching(package: &str) -> String {
-    format!("Fetching {package}\u{2026}")
+    format!("folio fetches {package}\u{2026}")
 }
 
 impl Screen {
@@ -492,7 +474,8 @@ impl Screen {
             .rsplit_once('/')
             .map_or(String::new(), |(folder, _)| folder.to_owned());
 
-        // Line numbers get a margin as wide as the last line's number.
+        // The gutter is as wide as the number of the last line, at least three
+        // digits.
         let digits = written_lines(editor.rope()).to_string().len().max(3);
         let gutter = match self.numbers {
             Numbers::Off => 0,
@@ -521,8 +504,8 @@ impl Screen {
             self.pane.top_line = rope.char_to_line(pos.min(rope.len_chars()));
             *scroll_top = self.pane.top_line;
         }
-        // Another note, or this one somewhere else, starts at the top of a
-        // line and stays where it is put.
+        // A new note or a new top line starts at the top of a line and resets
+        // the manual scroll.
         if self.pane.lift_of != showing.path || self.pane.top_line != *scroll_top {
             self.pane.lift_of = showing.path.to_owned();
             (self.pane.lift, self.pane.wheel, self.pane.adrift) = (0, 0, None);
@@ -535,12 +518,8 @@ impl Screen {
             outputs: showing.outputs,
         };
 
-        // The cursor's line put at the top, the middle or the foot of the
-        // view. It is put at the top, and the view then taken up the note
-        // by as much room as is wanted above it: measured, since a line
-        // may be several rows tall, or have a picture in it. The view ends
-        // on the start of a line, as it does in Vim. (It is asked of the
-        // pane with the keys.)
+        // For a top, centre or bottom scroll, measure the rows above, because
+        // one line can span several rows.
         let asked = match keys {
             true => self.pending_scroll.take(),
             false => None,
@@ -557,9 +536,8 @@ impl Screen {
             };
             if above > 0 {
                 self.shift(editor, shown, -(above as isize));
-                // Part of a line showing at the top: in the middle, the
-                // whole of that line is shown; at the foot, none of it, or
-                // the cursor's line would be cut off.
+                // A partial top line shows whole, except for a bottom scroll,
+                // which hides it to keep the cursor line whole.
                 if self.pane.lift > 0 && asked == Some(Scroll::Bottom) {
                     self.pane.top_line = (self.pane.top_line + 1).min(cursor_line);
                 }
@@ -567,22 +545,21 @@ impl Screen {
             }
         }
 
-        // What the wheel asked for. The cursor is taken along.
+        // Apply the wheel scroll, and move the cursor with the view.
         if self.pane.wheel != 0 {
             let by = std::mem::take(&mut self.pane.wheel);
             self.shift(editor, shown, by);
             self.take_cursor_along(editor, shown);
         }
 
-        // Then just far enough for the cursor to be in view, and no
-        // further: by the row, not by the line, since a line with a
-        // picture in it can be most of the screen tall.
+        // Scroll only far enough to show the cursor, by rows, because a line
+        // with a picture can fill the screen.
         let (cursor_line, cursor_col) = editor.line_col();
         if self.pane.adrift != Some((editor.cursor(), editor.revision())) {
             self.pane.adrift = None;
             for _ in 0..rows + 4 {
                 match self.out_of_view(editor, shown, cursor_line, cursor_col) {
-                    // Not among the lines laid out: straight to where it is.
+                    // If the cursor line is not laid out, jump to it directly.
                     None => {
                         self.pane.top_line = match cursor_line < self.pane.top_line {
                             true => cursor_line,
@@ -604,7 +581,8 @@ impl Screen {
         }
         self.build(editor, shown);
         *scroll_top = self.pane.top_line;
-        // Page motions count fully visible document lines. A wrapped line or an image can occupy several rows.
+        // Page motions count fully visible note lines, because a wrapped line
+        // or an image can span several rows.
         let foot = self.pane.lift + rows;
         let whole = self.pane.lines.iter().filter(|laid| laid.is_line());
         let in_view = whole
@@ -619,15 +597,14 @@ impl Screen {
         self.pane.held = editor.anchor(first).map(|first| (editor.revision(), first));
     }
 
-    /// Lay out the lines that may be in view, from the pane's first line.
+    /// Lays out the lines that can be in view, from the first line of the pane.
     fn build(&mut self, editor: &Editor, shown: Shown<'_>) {
         let total = editor.rope().len_lines();
         self.pane.top_line = self.pane.top_line.min(total - 1);
         let first = self.pane.top_line;
         let rows = self.body_rows;
-        // Lines folded away into a picture take no room, and more lines
-        // may be wanted than the height suggests: more are laid out until
-        // the view is full.
+        // Folded lines take no rows, so lay out more lines until the view is
+        // full.
         let mut upto = (first + rows + 2).min(total);
         loop {
             let mut lines = self.lay(editor, shown, first..upto, true);
@@ -644,9 +621,8 @@ impl Screen {
         }
     }
 
-    /// Set out some lines of the note, and what goes under them that is
-    /// not in the note. `kept` says that these are the lines of the view,
-    /// whose place in the note's blocks is worth remembering.
+    /// Lays out note lines and the content under them that is not in the note.
+    /// `kept` marks the view lines, whose block state is cached.
     fn lay(
         &mut self,
         editor: &Editor,
@@ -665,9 +641,8 @@ impl Screen {
                 .to_string()
         };
 
-        // What block the first line is in (a code block, the front matter)
-        // depends on every line above it: read from the top of the note,
-        // or from where the view was last known to be, if that is above.
+        // The block of the first line depends on all lines above, so scan from
+        // the cached state or from the top.
         let revision = editor.revision();
         let (known, mut block) = match &self.pane.block_at_top {
             Some((path, at, top, block))
@@ -686,8 +661,8 @@ impl Screen {
             let written = lines.clone().map(|line| typst_line(&line_text(line)));
             (written.collect::<Vec<_>>(), None)
         } else {
-            // A piece has a picture once the renderer has made one; in a
-            // line of text it takes as many cells as it is wide.
+            // A piece with a ready picture takes as many cells as the picture
+            // is wide.
             let cell = self.cell.0;
             let pictures = |typeset: &Typeset| {
                 let picture = self.picture_of(typeset)?;
@@ -713,15 +688,13 @@ impl Screen {
             let hide = rendered && line != cursor_line;
             laid.push(self.lay_line(line, What::Line, shown_line, hide));
 
-            // The piece the cursor is in is shown as written, so its
-            // picture gets rows of its own right under it: in the flow of
-            // the text, where it covers nothing.
+            // The piece at the cursor shows as written, so its picture gets
+            // rows directly below it.
             if let Some((typeset, first_line, last_line)) = &under_cursor
                 && *last_line == line
             {
-                // Which piece this is, for showing its last picture while
-                // the next is being made: typing in it changes what it
-                // says, not where it starts.
+                // Key the piece by its start, which edits inside it do not
+                // move, to keep its last picture visible.
                 let own = laid.iter().find(|laid| laid.line == cursor_line);
                 let starts = own
                     .and_then(|laid| {
@@ -750,7 +723,7 @@ impl Screen {
         laid
     }
 
-    /// Set one line out in rows.
+    /// Sets out one line in rows.
     fn lay_line(&self, line: usize, what: What, shown: markdown::Line, hide: bool) -> Laid {
         let mut starts: Vec<usize> = shown.text.char_indices().map(|(byte, _)| byte).collect();
         starts.push(shown.text.len());
@@ -767,12 +740,12 @@ impl Screen {
         let cell = (self.cell.0 as i64, self.cell.1 as i64);
         let ground = self.theme.background;
         match laid.shown.kind {
-            // A line folded into the picture above it has no rows; nor
-            // have the fences of front matter, once rendered.
+            // A folded line has no rows, nor have front matter fences when
+            // rendered.
             LineKind::Collapsed => {}
             LineKind::FrontFence if hide => {}
-            // A picture with the line to itself: math in the middle of
-            // the column, anything else from its left edge.
+            // A picture on its own line: display math centred, anything else at
+            // the left edge.
             LineKind::Picture { .. } => {
                 let embed = laid.shown.embeds.first();
                 let picture = embed.and_then(|embed| self.picture_of(&embed.piece));
@@ -797,7 +770,7 @@ impl Screen {
                         true => (spare / 2).max(0),
                         false => 0,
                     };
-                    // (In the middle of the rows it has, down them.)
+                    // Centre the picture vertically in its rows.
                     let over = (tall * self.cell.1) as i64 - picture.height as i64;
                     laid.spots.push(Spot {
                         picture,
@@ -811,11 +784,8 @@ impl Screen {
             kind => {
                 let breaks = kind != LineKind::Table;
                 (laid.places, laid.rows) = set_out(&laid.shown.text, self.pane.text_width, breaks);
-                // Math and pictures within the line: each in the room left
-                // for it, on the row its room starts on, as near the
-                // baseline of the text as the rows of cells allow. One
-                // that stands taller than a row of text is given rows
-                // above and below.
+                // Each inline picture goes on the first row of its space, near
+                // the text baseline, with extra rows if tall.
                 let base = self.text_base();
                 for embed in &laid.shown.embeds {
                     let Some(room) = &embed.shown else { continue };
@@ -831,8 +801,8 @@ impl Screen {
                     let x = place.x as i64 * cell.0 + ((cells * cell.0 - wide) / 2).max(0);
                     let baseline = match picture.baseline {
                         Some(baseline) => baseline.round() as i64,
-                        // (What has none is set half above the middle of
-                        // the text and half below.)
+                        // Without a baseline, centre the picture on the middle
+                        // of the text.
                         None => (tall + base - (cell.1 - base)) / 2,
                     };
                     let (above, below, y) = seat(tall, baseline, base, cell.1);
@@ -852,8 +822,8 @@ impl Screen {
         laid
     }
 
-    /// The room under a piece that is being edited: its picture, or why it
-    /// has none. Nothing, where there is nothing to show yet.
+    /// Returns the space under a piece in edit, with its picture or error.
+    /// Returns `None` if there is nothing to show yet.
     fn room(
         &mut self,
         typeset: &Typeset,
@@ -866,14 +836,14 @@ impl Screen {
         let made = self.renderer.piece(&self.piece(typeset), &self.look());
         let (picture, why) = match made {
             Some(Outcome::Picture(picture)) => {
-                // (No wider than the text, as it is when it is not being
-                // edited.)
+                // Fit the picture to the text width, as outside edit.
                 let fitted = self.fitted(typeset, picture);
                 self.pane.last_preview = Some((which, fitted.clone()));
                 (Some(fitted), None)
             }
             Some(Outcome::Failed(why)) => (None, Some((why.to_string(), self.theme.warning))),
-            // (Waiting for a package is not something wrong with it.)
+            // A package fetch is not an error, so the message uses the dim
+            // colour.
             Some(Outcome::Fetching(package)) => (None, Some((fetching(&package), self.theme.dim))),
             None => {
                 let last = self
@@ -928,21 +898,20 @@ impl Screen {
         Some(laid)
     }
 
-    /// How many rows a line of the note has, with what is under it.
+    /// Returns the row count of a note line and its added content.
     fn group_tall(&mut self, editor: &Editor, shown: Shown<'_>, line: usize) -> usize {
         let laid = self.lay(editor, shown, line..line + 1, false);
         laid.iter().map(Laid::tall).sum()
     }
 
-    /// Move the view by so many rows: down the note if more than nothing,
-    /// up it if less, and no further than the note goes. Returns how far
-    /// it moved.
+    /// Moves the view by `by` rows, positive down the note, within the note
+    /// bounds. Returns the distance moved.
     fn shift(&mut self, editor: &Editor, shown: Shown<'_>, by: isize) -> isize {
         let last = editor.rope().len_lines() - 1;
         let mut lift = self.pane.lift as isize + by;
-        // What could not be moved, there being no more note.
+        // `short` is the part of the move that the note bounds block.
         let mut short = 0;
-        // Up: past the lines above, each as tall as it is.
+        // Up: step past each line above, by its full height.
         while lift < 0 {
             if self.pane.top_line == 0 {
                 (short, lift) = (lift, 0);
@@ -951,8 +920,8 @@ impl Screen {
             self.pane.top_line -= 1;
             lift += self.group_tall(editor, shown, self.pane.top_line) as isize;
         }
-        // Down: the lines that are wholly above the top of the view now
-        // are passed. The last line is not scrolled past.
+        // Down: pass lines wholly above the view, but never scroll past the
+        // last line.
         while lift > 0 || self.pane.top_line < last {
             let tall = self.group_tall(editor, shown, self.pane.top_line) as isize;
             if self.pane.top_line >= last {
@@ -973,11 +942,8 @@ impl Screen {
         by - short
     }
 
-    /// How far the view has to move, in rows down the note, for the cursor
-    /// to be in it: nothing if it is. If the cursor is in a piece whose
-    /// picture is under it, far enough for the picture too, where there is
-    /// room for both. Nothing can be said (`None`) if the cursor's line is
-    /// not among those laid out.
+    /// Returns the rows to scroll down to show the cursor, and its picture
+    /// below if both fit. Returns `None` if the cursor line is not laid out.
     fn out_of_view(
         &mut self,
         editor: &Editor,
@@ -994,7 +960,7 @@ impl Screen {
         if caret.top < lift {
             return Some(caret.top as isize - lift as isize);
         }
-        // (The room under the cursor's piece goes with it.)
+        // Include the space under the cursor piece.
         let rooms = self
             .pane
             .lines
@@ -1005,19 +971,18 @@ impl Screen {
             .next()
             .filter(|foot| foot - caret.top <= self.body_rows)
             .unwrap_or(caret.foot);
-        // (Never so far that the cursor's own row goes off the top.)
+        // Never scroll the cursor row off the top.
         let over = (foot as isize - (lift + self.body_rows) as isize).max(0);
         Some(over.min(caret.top as isize - lift as isize))
     }
 
-    /// After the wheel has moved the view: keep the cursor on a line that
-    /// is wholly in it. Where there is no such line (one row is taller
-    /// than the screen), the cursor is left, and the view with it.
+    /// Moves the cursor onto a line fully in view, after a wheel scroll. If no
+    /// such line exists, the cursor stays and the view follows it.
     fn take_cursor_along(&mut self, editor: &mut Editor, shown: Shown<'_>) {
         self.build(editor, shown);
         let (top, foot) = (self.pane.lift, self.pane.lift + self.body_rows);
-        // Each line of the note laid out, from its first row to the foot
-        // of what is under it.
+        // Span of each note line, from its first row to the end of its added
+        // content.
         let mut spans: Vec<(usize, usize, usize)> = Vec::new();
         for laid in &self.pane.lines {
             let end = laid.top + laid.tall();
@@ -1027,7 +992,7 @@ impl Screen {
                 _ => {}
             }
         }
-        // (A line with no rows, folded away, is not one to be left on.)
+        // A folded line has no rows and cannot hold the cursor.
         let mut inside = spans
             .iter()
             .filter(|(_, from, to)| *from >= top && *to <= foot && to > from)
@@ -1041,7 +1006,7 @@ impl Screen {
         }
     }
 
-    /// How each displayed character of a line is drawn.
+    /// Returns the style of each displayed character of a line.
     fn styles_of(theme: &Theme, laid: &Laid, ground: Rgb) -> Vec<Style> {
         let count = laid.starts.len() - 1;
         let mut styles = vec![Style::new(theme.text, ground); count];
@@ -1074,8 +1039,7 @@ impl Screen {
         styles
     }
 
-    /// Draw the pane that was laid out: its lines, what is drawn around
-    /// them, what is marked in them, and its cursor.
+    /// Draws the laid-out pane: its lines, decorations, marks and cursor.
     fn draw_pane(&mut self, editor: &Editor, showing: &Showing<'_>, shared: Shared<'_>) {
         let theme = self.theme.clone();
         let keys = showing.keys;
@@ -1086,8 +1050,8 @@ impl Screen {
         let written = written_lines(editor.rope());
         let visual = keys && matches!(editor.mode(), Mode::Visual | Mode::VisualLine);
         let typst_note = showing.path.ends_with(".typ");
-        // The cells beside the text that a line's ground reaches into, and
-        // the one that marks are drawn in.
+        // `edge` and `far` are the cells beside the text that the line
+        // background covers, and `edge` holds marks.
         let edge = left.saturating_sub(1).max(pane_left);
         let far = (left + width + 1).min(pane_right);
 
@@ -1095,8 +1059,8 @@ impl Screen {
         for laid in &lines {
             let kind = laid.shown.kind;
             let rendered = laid.shown.map.is_some();
-            // What is behind the line: code is set apart, and where the
-            // keys are the cursor's line has a faint band.
+            // Code has its own background, and the cursor line has a faint band
+            // in the focused pane.
             let ground = match kind {
                 LineKind::Code | LineKind::Fence => theme.code_background,
                 _ if keys && !visual && laid.is_line() && laid.line == cursor_line => {
@@ -1119,8 +1083,7 @@ impl Screen {
                         self.grid
                             .fill((edge, y), (far, y + 1), Style::new(theme.text, ground));
                     }
-                    // What code printed is marked off down its side, and
-                    // so is a quotation.
+                    // Code output and quotations get a bar down the left side.
                     let barred = kind == LineKind::Printed || (kind == LineKind::Quote && rendered);
                     if barred && edge < left {
                         let bar = Style::new(theme.rule, ground);
@@ -1135,7 +1098,6 @@ impl Screen {
                 let Some(y) = self.pane.on_screen(text_row, top, rows) else {
                     continue;
                 };
-                // A rule across.
                 if kind == LineKind::Rule && rendered {
                     let rule = Style::new(theme.rule, ground);
                     for x in left..(left + width).min(pane_right) {
@@ -1154,7 +1116,7 @@ impl Screen {
                 for at in found.chars.clone() {
                     let (place, c) = (laid.places[at], chars[at]);
                     let x = left + place.x;
-                    // (What hangs over the edge of the text is not seen.)
+                    // Text past the edge stays hidden.
                     if place.x + place.wide > width || x + place.wide > pane_right {
                         continue;
                     }
@@ -1162,13 +1124,12 @@ impl Screen {
                         ('\t', _) => {
                             self.grid.fill((x, y), (x + place.wide, y + 1), styles[at]);
                         }
-                        // A mark goes on the character before it. (What
-                        // is no character at all, but an order to a
-                        // terminal, is not passed on to one.)
+                        // A zero-width mark goes on the previous character, and
+                        // control characters are not sent to the terminal.
                         (_, 0) if c.is_control() => {}
                         (_, 0) => self.mark(x, y, c),
-                        // The room for a picture is written as spaces
-                        // that no line is broken at.
+                        // Picture space uses no-break spaces, which the wrap
+                        // does not break at.
                         ('\u{a0}', _) => {
                             self.grid.set(x, y, ' ', styles[at]);
                         }
@@ -1177,7 +1138,6 @@ impl Screen {
                         }
                     }
                 }
-                // The box of a task: empty, or filled in when it is done.
                 if let (Some(bytes), LineKind::Task { checked }) = (&laid.shown.checkbox, kind) {
                     let at = laid.char_at(bytes.start);
                     if found.chars.contains(&at) {
@@ -1189,10 +1149,8 @@ impl Screen {
                         self.grid.set(x, y, mark, Style::new(ink, ground));
                     }
                 }
-                // The number of the line, beside its first row. Lines
-                // folded away have none; nor has the empty line after the
-                // note's last line break, which is somewhere to type and
-                // not a line of the note.
+                // Number only the first row of a line, and skip folded lines
+                // and the empty line after the last newline.
                 let numbered = self.numbers != Numbers::Off
                     && index == 0
                     && laid.is_line()
@@ -1207,7 +1165,8 @@ impl Screen {
                         true => theme.text,
                         false => theme.dim,
                     };
-                    // Right-aligned, a cell to the left of the text's edge.
+                    // Line numbers are right-aligned, one cell left of the text
+                    // edge.
                     let end = left.saturating_sub(1);
                     if let Some(x) = end.checked_sub(text.len()).filter(|x| *x >= pane_left) {
                         let style = Style::new(ink, theme.background);
@@ -1215,8 +1174,7 @@ impl Screen {
                     }
                 }
             }
-            // A bar in the margin beside the lines that another writer has
-            // lately changed.
+            // A margin bar marks lines that another writer changed recently.
             let theirs = |(first, last): &(usize, usize)| (*first..=*last).contains(&laid.line);
             if laid.is_line() && showing.others.iter().any(theirs) && edge < left {
                 for row in laid.top..laid.top + laid.tall() {
@@ -1230,7 +1188,7 @@ impl Screen {
         self.pane.lines = lines;
         self.draw_pictures();
 
-        // Misspelled words are marked, but not the one still being typed.
+        // Mark misspelled words, except the word under edit.
         if let Some(speller) = shared.spelling.filter(|_| !typst_note) {
             let typing = match keys {
                 true => (editor.mode() == Mode::Insert).then_some((cursor_line, cursor_col)),
@@ -1255,15 +1213,14 @@ impl Screen {
             return;
         };
         let x = (left + caret.x).min(pane_right.saturating_sub(1));
-        // The pane without the keys shows where it is in its note without
-        // saying that what is typed goes there.
+        // The unfocused pane shows a faint cursor, which marks the position
+        // without input focus.
         if !keys {
             let faint = theme.cursor.mixed(theme.background, 0.4);
             self.grid.ground(x, y, faint);
             return;
         }
-        // (While the keys are an agent's, or a list's, the note has no
-        // cursor to show.)
+        // When an agent or a list has focus, the note shows no cursor.
         if editor.prompt().is_none() && !shared.covered && !shared.elsewhere {
             let shape = match (editor.mode(), editor.replacing()) {
                 (Mode::Insert, true) => Shape::Underline,
@@ -1274,7 +1231,7 @@ impl Screen {
         }
     }
 
-    /// Put a mark on the character that ends just before a cell.
+    /// Puts a zero-width mark on the character that ends before cell `x`.
     fn mark(&mut self, x: usize, y: usize, mark: char) {
         let Some(before) = x.checked_sub(1) else {
             return;
@@ -1290,7 +1247,7 @@ impl Screen {
         }
     }
 
-    /// Show the pictures of the lines laid out, where they are in view.
+    /// Places the pictures of the laid-out lines that are in view.
     fn draw_pictures(&mut self) {
         let (left, top, rows) = (self.pane.body_left, self.body_top, self.body_rows);
         let (cell_wide, cell_tall) = (self.cell.0 as i64, self.cell.1 as i64);
@@ -1300,7 +1257,8 @@ impl Screen {
         for laid in &self.pane.lines {
             for spot in &laid.spots {
                 let (wide, tall) = (spot.picture.width as i64, spot.picture.height as i64);
-                // The whole cells it touches, and where on them it is.
+                // Compute the whole cells that the picture touches, and its
+                // pixel offset in them.
                 let cells_x = spot.x.div_euclid(cell_wide)
                     ..(spot.x + wide + cell_wide - 1).div_euclid(cell_wide);
                 let cells_y = spot.y.div_euclid(cell_tall)
@@ -1329,12 +1287,13 @@ impl Screen {
             }
         }
         for (picture, size, at, ground, x, down) in wanted {
-            // (None of it in view: nothing is made of it.)
+            // Skip a picture with no part in view.
             let y = top as isize + down;
             if y >= clip.1 as isize || y + size.1 as isize <= clip.0 as isize {
                 continue;
             }
-            // (Over the colour the terminal shows its cells in there.)
+            // Use the background colour that the terminal shows for those
+            // cells.
             let ground = self.depth.shown(ground);
             let canvas = self.canvases.canvas(&picture, size, self.cell, at, ground);
             let placement = Placement {
@@ -1347,8 +1306,8 @@ impl Screen {
         }
     }
 
-    /// The cells of the screen that some displayed characters of a line
-    /// are in: each with its row, where it starts, and how many it takes.
+    /// Returns the screen cells of a range of displayed characters: column, row
+    /// and width.
     fn cells_of(&self, laid: &Laid, chars: Range<usize>) -> Cells {
         let (left, width) = (self.pane.body_left, self.pane.text_width);
         let mut cells = Vec::new();
@@ -1364,9 +1323,8 @@ impl Screen {
         cells
     }
 
-    /// A line under each misspelled word on screen. `typing` is the line
-    /// and column the cursor is at while text is being typed, where a word
-    /// is not marked until it is finished.
+    /// Underlines each misspelled word on screen. `typing` is the insert
+    /// position, where an unfinished word stays unmarked.
     fn mark_spelling(&mut self, speller: &Speller, typing: Option<(usize, usize)>) {
         let ink = self.theme.misspelled;
         let mut marks = Vec::new();
@@ -1387,15 +1345,14 @@ impl Screen {
         self.underline(&marks, Underline::Curly, ink);
     }
 
-    /// A line under each thing found wrong that is on screen: one colour
-    /// under what will not run or cannot be typeset, another under what
-    /// only looks wrong.
+    /// Underlines each problem on screen: errors in one colour, warnings in
+    /// another.
     fn mark_problems(&mut self, problems: &[Problem]) {
         let (wrong, doubtful) = (self.theme.error, self.theme.warning);
         let mut marks: Vec<(Cells, Rgb)> = Vec::new();
         for laid in self.pane.lines.iter().filter(|laid| laid.is_line()) {
-            // Where a stretch of the source is shown: at least a cell of
-            // it, since what is wrong may be at the very end of a line.
+            // A mark covers at least one cell, because a problem can be at the
+            // end of a line.
             let shown = |columns: Range<usize>| {
                 let chars = laid.shown.display_columns(columns)?;
                 let chars = chars.start..chars.end.max(chars.start + 1);
@@ -1407,16 +1364,15 @@ impl Screen {
                     false => wrong,
                 };
                 let cells = shown(problem.columns.clone());
-                // (At the end of a line there is no character to put it
-                // under: it goes under the one before.)
+                // At the end of a line, the mark goes under the last character.
                 let cells = cells.filter(|cells| !cells.is_empty()).or_else(|| {
                     let last = laid.places.len().checked_sub(1)?;
                     Some(self.cells_of(laid, last..last + 1))
                 });
                 marks.extend(cells.map(|cells| (cells, ink)));
             }
-            // Math, pictures and Typst that could not be typeset, where
-            // they are written.
+            // Mark math, pictures and Typst that failed to typeset, at their
+            // source.
             for embed in &laid.shown.embeds {
                 if self.graphics == Graphics::None {
                     continue;
@@ -1434,7 +1390,7 @@ impl Screen {
         }
     }
 
-    /// Draw a line under some cells.
+    /// Underlines `cells` in colour `ink`.
     fn underline(&mut self, cells: &[(usize, usize, usize)], line: Underline, ink: Rgb) {
         for (x, y, _) in cells {
             if let Some(cell) = self.grid.cell_mut(*x, *y) {
@@ -1444,10 +1400,8 @@ impl Screen {
         }
     }
 
-    /// A colour behind a range of the note's text: a selection, or a
-    /// search match. A selection (`whole_lines`) also shows on lines with
-    /// no text of their own to colour: empty ones, and those that are a
-    /// picture.
+    /// Paints a background on a text range for a selection or a search match.
+    /// With `whole_lines`, empty lines and picture lines also show selection.
     fn paint_range(
         &mut self,
         editor: &Editor,
@@ -1469,15 +1423,14 @@ impl Screen {
             if laid.line < start_line || laid.line > end_line {
                 continue;
             }
-            // A match that is entirely inside hidden markup has nothing
-            // to show.
+            // A match entirely inside hidden markup has nothing to show.
             let hidden = start_line == end_line
                 && end_col > start_col
                 && laid.shown.display_columns(start_col..end_col).is_none();
             if hidden {
                 continue;
             }
-            // A picture standing for a whole block is selected whole.
+            // A picture that stands for a whole block is selected whole.
             if whole_lines && matches!(laid.shown.kind, LineKind::Picture { .. }) {
                 for row in laid.top..laid.top + laid.tall() {
                     if let Some(y) = self.pane.on_screen(row, self.body_top, self.body_rows) {
@@ -1496,7 +1449,7 @@ impl Screen {
                 false => laid.places.len(),
             };
             let found = self.cells_of(laid, from..to);
-            // Show that an empty line (or a line break) is selected too.
+            // Mark an empty line in the selection with one cell.
             if whole_lines && found.is_empty() && laid.places.is_empty() && laid.line < end_line {
                 let first = laid.rows.first().map(|_| laid.text_row(0));
                 let seen =
@@ -1513,9 +1466,8 @@ impl Screen {
         }
     }
 
-    /// Where on screen the cursor would be at a column of a line of the
-    /// note, in the pane with the keys: for what goes under what is being
-    /// typed.
+    /// Returns the screen cell of the cursor at a column of a line in the
+    /// focused pane, for the completion list.
     pub(super) fn cell_at(&self, line: usize, column: usize) -> Option<(usize, usize)> {
         let caret = self.pane.caret(line, column)?;
         let y = self
@@ -1545,12 +1497,11 @@ mod tests {
         assert_eq!(rows_of("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(rows_of("ab cdefghij", 4), ["ab ", "cdef", "ghij"]);
         assert_eq!(rows_of("", 4), [""]);
-        // Wide characters are two cells each, and are not cut in half.
+        // A wide character takes two cells and never splits.
         assert_eq!(
             rows_of("\u{4e2d}\u{6587}\u{5b57}\u{7b26}\u{5bbd}", 5),
             ["\u{4e2d}\u{6587}", "\u{5b57}\u{7b26}", "\u{5bbd}"]
         );
-        // Each character knows its row and its cell.
         let (places, rows) = set_out("a\u{4e2d}b cd", 4, true);
         let seen: Vec<(usize, usize, usize)> = places
             .iter()
@@ -1568,30 +1519,24 @@ mod tests {
             ]
         );
         assert_eq!(rows.len(), 2);
-        // The room for a picture is not broken: it goes to the next row
+        // No-break spaces mark picture space, which moves to the next row
         // whole.
         assert_eq!(
             rows_of("ab \u{a0}\u{a0}\u{a0} c", 5),
             ["ab ", "\u{a0}\u{a0}\u{a0} c"]
         );
-        // A row of a table is never broken.
         let (_, rows) = set_out("| a | b | c |", 4, false);
         assert_eq!(rows.len(), 1);
     }
 
     #[test]
     fn math_in_a_line_has_as_few_rows_as_hold_it_and_sits_near_the_baseline() {
-        // In a cell twenty pixels tall, the text's baseline sixteen down.
-        // What fits in a row has the row, with its baseline on the text's.
+        // The cell is 20 pixels tall, with the text baseline 16 pixels down.
         assert_eq!(seat(18, 14, 16, 20), (0, 0, 2));
-        // What only just fits is moved to fit, and not given a row more.
         assert_eq!(seat(20, 18, 16, 20), (0, 0, 0));
         assert_eq!(seat(12, 4, 16, 20), (0, 0, 8));
-        // What is taller has two rows: the one that is the text's is the
-        // one that leaves its baseline where the text's is.
         assert_eq!(seat(30, 26, 16, 20), (1, 0, -10));
         assert_eq!(seat(30, 12, 16, 20), (0, 1, 4));
-        // A fraction, half above the line and half below, has three.
         assert_eq!(seat(50, 28, 16, 20), (1, 1, -12));
     }
 }

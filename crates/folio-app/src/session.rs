@@ -1,9 +1,6 @@
-//! A frontend's connection to a vault.
-//!
-//! A frontend is an ordinary client of the vault's daemon. If no daemon is
-//! running for the vault, the session runs one itself for as long as it is
-//! open, so a single window "just works" and a second window, a CLI command
-//! or an agent can still join in.
+//! Connection of a frontend to a vault. `Session` is a client of the vault
+//! daemon. If no daemon runs, the session runs one while it is open, and other
+//! clients can connect to it.
 
 use std::{
     path::{Path, PathBuf},
@@ -19,11 +16,11 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 pub struct Session {
     root: PathBuf,
     runtime: Runtime,
-    /// Present when this process is the one running the vault's daemon.
+    /// Daemon of the vault, if this process runs it.
     daemon: Option<Daemon>,
     client: Client,
-    /// How the vault stands with its relay, as the daemon last said it had
-    /// changed, until it is taken.
+    /// Latest relay sync status change from the daemon, until the code takes
+    /// it.
     sync_news: Arc<Mutex<Option<SyncStatus>>>,
 }
 
@@ -38,9 +35,8 @@ impl Session {
             match Client::connect(&root, actor).await {
                 Ok(client) => anyhow::Ok((None, client)),
                 Err(IpcError::NotRunning(_)) => {
-                    // A daemon that has only just stopped (a window closed a
-                    // moment ago) may not have let go of the vault yet. Give
-                    // it a little while before saying it cannot be had.
+                    // A daemon that stopped a moment ago can still hold the
+                    // vault, so retry for up to two seconds.
                     let mut tries = 0;
                     let daemon = loop {
                         match Daemon::start(&root, DaemonOptions::default()) {
@@ -67,14 +63,15 @@ impl Session {
         })
     }
 
-    /// How the vault stands with its relay: whether it is synced with
-    /// other machines at all, and if it is, whether it is in step.
+    /// Returns the relay sync status of the vault: off, or on and whether it is
+    /// in sync.
     pub fn sync_status(&self) -> SyncStatus {
         let asked = self.runtime.block_on(self.client.sync_status());
         asked.unwrap_or_else(|_| SyncStatus::off())
     }
 
-    /// Subscribe before reading the initial status so a completed sync cannot be missed.
+    /// Watches sync status changes and returns the initial status. Subscribes
+    /// before the initial read, so a completed sync is not lost.
     pub fn watch_sync(&self, wake: impl Fn() + Send + 'static) -> SyncStatus {
         let mut events = self.client.events();
         let initial = self.sync_status();
@@ -99,18 +96,18 @@ impl Session {
         initial
     }
 
-    /// How the vault stands with its relay, if that has changed since this
-    /// was last asked.
+    /// Returns the relay sync status if it changed since the last call.
     pub fn take_sync_news(&self) -> Option<SyncStatus> {
         self.sync_news.lock().unwrap().take()
     }
 
-    /// The code that takes this vault to another machine, if it is synced.
+    /// Returns the pairing code of the vault for another device, if the vault
+    /// syncs.
     pub fn pairing_code(&self) -> Option<String> {
         folio_daemon::pairing_code(&self.root)
     }
 
-    /// The vault's directory.
+    /// Returns the vault directory.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -123,11 +120,9 @@ impl Session {
         self.client.is_connected()
     }
 
-    /// Find the vault's daemon again after the one this session was using
-    /// went away (the window, or the agent, that was running it closed): the
-    /// one that is there now, or this session's own if there is none. The
-    /// notes that are open stay open, and nothing typed meanwhile is lost.
-    /// Returns whether the session is connected.
+    /// Reconnects to the current vault daemon, or starts one in this session,
+    /// and keeps open notes and edits. Returns true if the session is
+    /// connected.
     pub fn reconnect(&mut self) -> bool {
         if self.client.is_connected() {
             return true;
@@ -139,9 +134,8 @@ impl Session {
                 Err(IpcError::NotRunning(_)) => {}
                 Err(e) => return Err(anyhow::Error::from(e)),
             }
-            // Nobody is running one: this session does, from now on. (The
-            // process that was may not have let go of the vault yet; the
-            // next try will find out.)
+            // No daemon runs, so start one here, and a later call retries if
+            // the old process still holds the vault.
             let daemon = Daemon::start(&root, DaemonOptions::default())?;
             client.reconnect(&root).await?;
             Ok(Some(daemon))
@@ -154,15 +148,14 @@ impl Session {
         self.client.is_connected()
     }
 
-    /// Whether this session is the one running the vault's daemon: the
-    /// first to have the vault open.
+    /// Returns true if this session runs the vault daemon.
     pub fn is_host(&self) -> bool {
         self.daemon.is_some()
     }
 
-    /// Open a note for editing. If it does not exist it is created holding
-    /// what `initial` returns; the second value says whether that happened.
-    /// Updates from other writers are held for the editor to apply itself.
+    /// Opens a note for edits, and creates it with the text of `initial` if it
+    /// does not exist. The second value is true if the note is new, and the
+    /// editor applies held updates from other writers.
     pub fn open(
         &self,
         path: &str,
@@ -219,7 +212,7 @@ impl Session {
         })
     }
 
-    /// Open a note that is known to exist, by its identity.
+    /// Opens a note that exists, by its id.
     pub fn open_id(&self, id: DocId) -> anyhow::Result<Note> {
         self.runtime.block_on(async {
             let note = self.client.open_id(id).await?;
@@ -232,33 +225,33 @@ impl Session {
         let _ = self.runtime.block_on(note.close());
     }
 
-    /// Delete a note. The vault keeps it in its trash.
+    /// Deletes a note. The vault keeps it in its trash.
     pub fn delete(&self, id: DocId) -> anyhow::Result<()> {
         Ok(self.runtime.block_on(self.client.delete(id))?)
     }
 
-    /// Move a folder, with everything in it, to another path. Returns how
-    /// many notes moved.
+    /// Moves a folder and its contents to another path. Returns the number of
+    /// notes moved.
     pub fn rename_folder(&self, from: &str, to: &str) -> anyhow::Result<u32> {
         Ok(self.runtime.block_on(self.client.rename_folder(from, to))?)
     }
 
-    /// The notes that have been deleted and can be brought back.
+    /// Returns the deleted notes that the user can restore.
     pub fn trash(&self) -> anyhow::Result<Vec<folio_core::Trashed>> {
         Ok(self.runtime.block_on(self.client.trash())?)
     }
 
-    /// Bring a deleted note back. Returns where it is.
+    /// Restores a deleted note. Returns its path.
     pub fn restore(&self, id: DocId) -> anyhow::Result<String> {
         Ok(self.runtime.block_on(self.client.restore(id))?)
     }
 
-    /// Move a note to another path in the vault.
+    /// Moves a note to another path in the vault.
     pub fn rename(&self, id: DocId, to: &str) -> anyhow::Result<()> {
         Ok(self.runtime.block_on(self.client.rename(id, to))?)
     }
 
-    /// Every note with its title and labels.
+    /// Returns all notes with their titles and labels.
     pub fn overview(&self) -> anyhow::Result<Vec<NoteSummary>> {
         Ok(self.runtime.block_on(self.client.overview())?)
     }
@@ -267,8 +260,8 @@ impl Session {
         Ok(self.runtime.block_on(self.client.backlinks(id))?)
     }
 
-    /// Search every note without waiting for the answer; `done` is called
-    /// with it from another thread.
+    /// Starts a search of all notes and returns immediately. Another thread
+    /// calls `done` with the hits.
     pub fn search_in_background(
         &self,
         query: String,
@@ -281,8 +274,8 @@ impl Session {
         });
     }
 
-    /// Fetch what a side panel shows about a note (who links to it, and the
-    /// vault's notes) without waiting; `done` is called from another thread.
+    /// Fetches the backlinks of `doc` and the vault notes for a side panel, and
+    /// returns immediately. Another thread calls `done`.
     pub fn surroundings_in_background(
         &self,
         doc: DocId,
@@ -296,7 +289,7 @@ impl Session {
         });
     }
 
-    /// Call `wake` whenever something arrives for `note`.
+    /// Calls `wake` on each change of `note`.
     pub fn watch(&self, note: &Note, wake: impl Fn() + Send + 'static) -> JoinHandle<()> {
         let mut changes = note.changes();
         self.runtime.spawn(async move {
@@ -306,7 +299,7 @@ impl Session {
         })
     }
 
-    /// Write pending changes to disk now.
+    /// Writes pending changes to disk now.
     pub fn flush(&self) -> anyhow::Result<()> {
         Ok(self.runtime.block_on(self.client.flush())?)
     }
@@ -327,11 +320,9 @@ impl Session {
     }
 }
 
-/// Work out which vault and which note a command line refers to.
-///
-/// A note is given as an ordinary file path; its vault is the nearest
-/// enclosing one unless `vault` says otherwise. With no note, the vault's
-/// `inbox.md` is used.
+/// Returns the vault root and the note path for command-line arguments. A note
+/// is a file path in the nearest vault, unless `vault` is given, and the
+/// default note is `inbox.md`.
 pub fn locate(note: Option<&Path>, vault: Option<&Path>) -> anyhow::Result<(PathBuf, String)> {
     let start = match note {
         Some(file) => std::path::absolute(file)?,
@@ -341,7 +332,7 @@ pub fn locate(note: Option<&Path>, vault: Option<&Path>) -> anyhow::Result<(Path
         Some(dir) => std::path::absolute(dir)?,
         None => Vault::find_root(start.parent().unwrap_or(&start)).with_context(|| {
             format!(
-                "{} is not inside a vault; run `folio init` in the folder that holds your notes",
+                "{} is not in a vault. Run `folio init` in the folder that contains your notes.",
                 start.display()
             )
         })?,

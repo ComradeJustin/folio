@@ -1,5 +1,6 @@
-//! What the compiler sees of the outside: fonts, files, packages and the
-//! date.
+//! Supplies fonts, files, packages and the date to the Typst compiler. `Shared`
+//! holds the standard library and the fonts, `Loader` serves files, and `Files`
+//! keeps them between compilations.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -21,8 +22,7 @@ use typst_layout::PagedDocument;
 
 use crate::packages::{Missing, Packages};
 
-/// The parts that are costly to make and the same for every compilation: the
-/// standard library and the fonts.
+/// State shared by all compilations: the standard library and the fonts.
 pub(crate) struct Shared {
     library: LazyHash<Library>,
     fonts: FontStore,
@@ -30,8 +30,8 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Typst's own fonts, then whatever is installed; and packages from
-    /// where they are given as being.
+    /// Creates the shared state with the Typst fonts before the installed
+    /// fonts, and the given `packages`.
     pub fn new(packages: Packages) -> Self {
         let mut fonts = FontStore::new();
         fonts.extend(typst_kit::fonts::embedded());
@@ -44,16 +44,15 @@ impl Shared {
     }
 }
 
-/// Serves one text from memory, as the main file, and everything else from
-/// disk: files of the project from a directory, packages from where the
-/// Typst command line keeps them.
+/// A file loader: the main text from memory, project files from `root`,
+/// packages from `packages`.
 pub(crate) struct Loader {
     root: Option<FsRoot>,
     main: FileId,
     pub text: String,
     packages: Packages,
-    /// The packages that were wanted, since the files were last read
-    /// afresh, and were not there because they are still being fetched.
+    /// Packages that are missing because a fetch is in progress, since the last
+    /// reset.
     fetching: Mutex<Vec<String>>,
 }
 
@@ -70,15 +69,15 @@ impl FileLoader for Loader {
             VirtualRoot::Package(spec) => match self.packages.obtain(spec) {
                 Ok(root) => root.load(id.vpath()),
                 Err(Missing::Failed(why)) => Err(FileError::Package(why)),
-                // It has been sent for. The compiler is told only that it is
-                // not there; whoever compiles is told why, apart from that.
+                // The compiler receives only a package error, and `fetching`
+                // records the cause for the caller.
                 Err(Missing::Fetching) => {
                     let name = spec.to_string();
                     let mut fetching = self.fetching.lock().unwrap_or_else(|p| p.into_inner());
                     if !fetching.contains(&name) {
                         fetching.push(name);
                     }
-                    let why = PackageError::Other(Some("it is being fetched".into()));
+                    let why = PackageError::Other(Some("folio fetches it".into()));
                     Err(FileError::Package(why))
                 }
             },
@@ -86,17 +85,16 @@ impl FileLoader for Loader {
     }
 }
 
-/// The files of one thing being compiled, kept between compilations so that
-/// a changed text is re-read as an edit of the old one.
+/// The files of one document, kept between compilations for an incremental
+/// parse of a new text.
 pub(crate) struct Files {
     store: FileStore<Loader>,
     main: FileId,
 }
 
 impl Files {
-    /// `root` is the directory that project files are read from, and `path`
-    /// where in it the main text counts as being (for relative paths in it;
-    /// nothing is read from there).
+    /// Creates the file set for `text` at `path` in project directory `root`.
+    /// `path` only resolves relative paths and is never read.
     pub fn new(
         shared: &Shared,
         root: Option<&Path>,
@@ -118,14 +116,14 @@ impl Files {
         })
     }
 
-    /// Replace the main text, and read every other file afresh next time.
+    /// Replaces the main text and marks every other file for a reload.
     pub fn set_text(&mut self, text: String) {
         self.again();
         self.store.loader_mut().text = text;
     }
 
-    /// Read every file afresh next time, the main text being as it was:
-    /// something outside it has changed, such as a package having arrived.
+    /// Marks every file for a reload after an outside change, such as a package
+    /// arrival.
     pub fn again(&mut self) {
         self.store.reset();
         let fetching = &mut self.store.loader_mut().fetching;
@@ -135,14 +133,14 @@ impl Files {
             .clear();
     }
 
-    /// The packages that the last compilation wanted and that are still
-    /// being fetched, by name.
+    /// Returns the names of packages that the last compilation needed and that
+    /// are still in transit.
     pub fn fetching(&self) -> Vec<String> {
         let fetching = &self.store.loader().fetching;
         fetching.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// The main text as the compiler parsed it.
+    /// Returns the main text as the compiler parsed it.
     pub fn source(&self) -> Option<Source> {
         self.store.source(self.main).ok()
     }
@@ -190,11 +188,9 @@ impl IdeWorld for Space<'_> {
     }
 }
 
-/// Where in the main text what is at a point of a page was written: how
-/// many bytes in. `page` counts from nothing, and the point is in points
-/// from the page's top left corner. There is no such place where nothing is
-/// at the point; where what is there came from another file, a package's
-/// say; or where it is a link, which leads somewhere else.
+/// Returns the main-text byte offset under point `x_pt`, `y_pt` on zero-based
+/// `page`, in points from the top left. Returns `None` for empty space, a link,
+/// or content from another file such as a package.
 pub(crate) fn written_at(
     shared: &Shared,
     files: &Files,
@@ -217,22 +213,21 @@ pub(crate) fn written_at(
     }
 }
 
-/// Something the compiler had to say about a text.
+/// A compiler diagnostic for a text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub message: String,
     pub hints: Vec<String>,
-    /// Zero-based line and column in the main text, if it is about a place
-    /// there.
+    /// Line and column in the main text, both zero-based, if the problem has a
+    /// place there.
     pub at: Option<(usize, usize)>,
-    /// A warning rather than an error.
+    /// True if the problem is a warning, not an error.
     pub warning: bool,
 }
 
-/// What a compilation gave: the laid-out pages, unless there were errors,
-/// and everything the compiler said. Where it wanted packages that are
-/// still being fetched, those are named, and what the compiler said for
-/// want of them is no fault of the text.
+/// The result of a compilation: the laid-out pages unless there are errors, and
+/// all problems. Errors for missing packages in `fetching` are not faults of
+/// the text.
 pub(crate) struct Compiled {
     pub document: Option<PagedDocument>,
     pub problems: Vec<Problem>,
@@ -258,7 +253,8 @@ pub(crate) fn compile(shared: &Shared, files: &Files) -> Compiled {
                     .byte_to_line_column(start)
             })
             .flatten();
-        // Say which file, when it is not the one being looked at.
+        // Prefix the file name when the problem is in a file other than the
+        // main text.
         let elsewhere = file
             .filter(|id| *id != files.main)
             .map(|id| format!("{}: ", id.vpath().get_without_slash()));
@@ -277,7 +273,7 @@ pub(crate) fn compile(shared: &Shared, files: &Files) -> Compiled {
     let document = match result.output {
         Ok(document) => Some(document),
         Err(errors) => {
-            // Errors first: they are why there is nothing to show.
+            // Errors come first: they are the reason for no document.
             problems.splice(0..0, errors.iter().map(describe));
             None
         }

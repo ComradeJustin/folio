@@ -1,6 +1,7 @@
-//! Help with writing: spelling, suggestions while typing, the reference of
-//! how things are written, pictures dropped in, and the settings that switch
-//! these on and off. Driven by keystrokes on a real vault, with no screen.
+//! Tests for help with writing: spelling, suggestions for the text that the
+//! user types, the reference of how things are written, dropped pictures, and
+//! the settings that switch these on and off. The tests send keystrokes to a
+//! `Workspace` on a real vault and use no screen.
 
 use std::{
     fs,
@@ -37,7 +38,7 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
     Workspace::open(session, note, options).unwrap()
 }
 
-/// Wait for the spelling dictionary, which is read off to one side.
+/// Waits until the spelling dictionary is loaded, for 60 seconds at most.
 fn with_dictionary(ws: &mut Workspace) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while ws.view().spelling.is_none() {
@@ -46,7 +47,7 @@ fn with_dictionary(ws: &mut Workspace) {
     }
 }
 
-/// What the suggestions showing are, by what they would put in.
+/// Returns the labels of the visible suggestions.
 fn offered(ws: &mut Workspace) -> Vec<String> {
     let view = ws.view();
     view.completion.map_or(Vec::new(), |completion| {
@@ -63,7 +64,6 @@ fn misspelled_words_can_be_found_fixed_and_accepted() {
     let mut ws = open(&dir, "note.md");
     with_dictionary(&mut ws);
 
-    // To each misspelling in turn, and round again.
     ws.feed("]s");
     assert_eq!(ws.tab().editor.line_col(), (2, 2));
     ws.feed("]s");
@@ -77,7 +77,6 @@ fn misspelled_words_can_be_found_fixed_and_accepted() {
     ws.feed("[s");
     assert_eq!(ws.tab().editor.line_col(), (4, 4));
 
-    // A word that is right for this vault is told so, and stays so.
     ws.feed("zg");
     assert_eq!(
         ws.tab().editor.message(),
@@ -86,7 +85,6 @@ fn misspelled_words_can_be_found_fixed_and_accepted() {
     ws.feed("]s");
     assert_eq!(ws.tab().editor.line_col(), (2, 2));
 
-    // Other spellings are offered; choosing one puts it in.
     ws.feed("z=");
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("no suggestions")
@@ -109,7 +107,6 @@ fn misspelled_words_can_be_found_fixed_and_accepted() {
         "one step to undo"
     );
 
-    // On a word that is fine there is nothing to offer.
     ws.feed("ggz=");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(
@@ -118,7 +115,6 @@ fn misspelled_words_can_be_found_fixed_and_accepted() {
     );
     ws.shutdown().unwrap();
 
-    // The vault's own words are there the next time.
     let mut ws = open(&dir, "note.md");
     with_dictionary(&mut ws);
     ws.feed("G]s]s]s");
@@ -155,7 +151,6 @@ fn commands_are_suggested_in_math_and_tab_takes_one() {
     assert_eq!(offered(&mut ws), ["\\frac"]);
     ws.feed("<Tab>");
     assert_eq!(ws.tab().editor.text(), "# Math\nThe ratio is $\\frac{}{}\n");
-    // The cursor is in the first pair of braces, still typing.
     assert_eq!(
         (ws.tab().editor.mode(), ws.tab().editor.line_col()),
         (Mode::Insert, (1, 20))
@@ -163,7 +158,6 @@ fn commands_are_suggested_in_math_and_tab_takes_one() {
     assert!(offered(&mut ws).is_empty());
     ws.feed("a<Right><Right>b<Right>$");
 
-    // Several to choose from: down and up move, Tab takes.
     ws.feed(" and $\\the");
     assert_eq!(offered(&mut ws), ["\\theta", "\\Theta"]);
     ws.feed("<Down><Tab>$");
@@ -176,18 +170,15 @@ fn commands_are_suggested_in_math_and_tab_takes_one() {
         ws.tab().editor.text()
     );
 
-    // Outside math a backslash is just a backslash.
     ws.feed(" not \\al");
     assert!(offered(&mut ws).is_empty());
 
-    // Escape waves the suggestions away, and still leaves Insert mode.
     ws.feed(" $\\al");
     assert!(!offered(&mut ws).is_empty());
     ws.feed("<Esc>");
     assert_eq!(ws.tab().editor.mode(), Mode::Normal);
     assert!(offered(&mut ws).is_empty());
 
-    // Switched off, nothing is suggested.
     ws.feed("<Space>taa");
     assert!(offered(&mut ws).is_empty());
     ws.feed("<Esc><Space>taa");
@@ -238,8 +229,6 @@ fn the_reference_shows_how_and_puts_it_in() {
     assert_eq!(picker.kind, PickerKind::Reference);
     assert!(picker.items.len() > 20);
 
-    // Found by typing what it is called; chosen, it is put in with the
-    // cursor where the first thing goes.
     ws.feed("frac<CR>");
     assert_eq!(ws.tab().editor.text(), "# Here\n\\frac{}{}\n");
     assert_eq!(
@@ -283,7 +272,6 @@ fn a_picture_dropped_on_a_note_is_linked_from_it() {
     assert_eq!(copies.len(), 1);
     assert_eq!(fs::read(copies[0].path()).unwrap(), b"png bytes");
 
-    // One that is in the vault already is linked where it is.
     ws.drop_file(&copies[0].path());
     assert_eq!(dir.path().join("assets").read_dir().unwrap().count(), 1);
     assert_eq!(
@@ -295,7 +283,6 @@ fn a_picture_dropped_on_a_note_is_linked_from_it() {
         2
     );
 
-    // A note of the vault is opened; anything else is refused.
     ws.drop_file(&dir.path().join("other.md"));
     assert_eq!(ws.tab().path, "other.md");
     ws.drop_file(&outside.path().join("notes.txt"));
@@ -303,7 +290,7 @@ fn a_picture_dropped_on_a_note_is_linked_from_it() {
         ws.tab()
             .editor
             .message()
-            .is_some_and(|message| message.starts_with("Only pictures"))
+            .is_some_and(|message| message.starts_with("You can drop only pictures"))
     );
     ws.shutdown().unwrap();
 }
@@ -317,8 +304,6 @@ fn what_is_suggested_is_for_where_the_cursor_was() {
     let mut ws = open(&dir, "note.md");
     ws.feed("Gisee [[pla");
     assert_eq!(offered(&mut ws), ["Project plan"]);
-    // The pointer puts the cursor somewhere else: nothing is on offer
-    // there, and Tab does not put the note's name in over what is between.
     ws.click(Some(3));
     assert!(offered(&mut ws).is_empty());
     ws.feed("<Tab>");
@@ -332,7 +317,6 @@ fn what_is_suggested_is_for_where_the_cursor_was() {
     );
     assert!(!text.contains("Project plan"), "{text}");
 
-    // The same if the cursor is moved by anything else that is not a key.
     ws.feed("<Esc>Go[[pla");
     assert_eq!(offered(&mut ws), ["Project plan"]);
     ws.tab_mut().editor.set_cursor(2);

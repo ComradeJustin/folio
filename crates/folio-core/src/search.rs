@@ -1,9 +1,6 @@
-//! Searching the text of every note.
-//!
-//! This reads the note files themselves, which is one of the things that
-//! keeping notes as plain files buys: no index to build or keep in step. It
-//! needs nothing from the vault but the list of notes, so it can run on any
-//! thread while the vault carries on.
+//! Text search across all notes. The search reads the note files directly, so
+//! no index needs updates. It needs only the note list from the vault and runs
+//! on any thread. The main type is [`SearchHit`].
 
 use std::{fs, path::Path};
 
@@ -16,20 +13,21 @@ use crate::{DocId, NoteInfo, NotePath};
 pub struct SearchHit {
     pub doc: DocId,
     pub path: NotePath,
-    /// Zero-based line.
+    /// Line of the match, zero-based.
     pub line: usize,
-    /// Zero-based character column of the match in that line.
+    /// Character column of the match in that line, zero-based.
     pub column: usize,
-    /// The matching line, trimmed, or the part of it around the match.
+    /// Text of the line with the match, trimmed, or the part of it around the
+    /// match.
     pub context: String,
 }
 
-/// Longest context returned for a hit, in characters.
+/// Maximum length of the context of a hit, in characters.
 const CONTEXT_CHARS: usize = 160;
 
-/// Find `query` as literal text in the given notes, at most one hit per line
-/// and `limit` hits in all. Letter case is ignored unless the query contains
-/// an uppercase letter.
+/// Finds `query` as literal text in `notes`, with at most one hit per line and
+/// `limit` hits in total. The search ignores letter case unless `query`
+/// contains an uppercase letter.
 pub fn search_files(root: &Path, notes: &[NoteInfo], query: &str, limit: usize) -> Vec<SearchHit> {
     let query = query.trim();
     let mut hits = Vec::new();
@@ -73,7 +71,8 @@ pub fn search_files(root: &Path, notes: &[NoteInfo], query: &str, limit: usize) 
     hits
 }
 
-/// The line, or for a long line a window of it that includes the match.
+/// Returns the trimmed line, or for a long line a part of it that contains the
+/// match.
 fn context(line: &str, column: usize) -> String {
     let trimmed = line.trim();
     let total = trimmed.chars().count();

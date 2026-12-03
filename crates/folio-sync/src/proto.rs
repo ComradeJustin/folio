@@ -1,22 +1,8 @@
-//! What a device and the relay say to each other, and what devices say to
-//! each other through it.
-//!
-//! Over TCP, each message is a frame: a length of four bytes, the most
-//! significant first, then one MessagePack value, as the daemon and its
-//! clients have it locally. A device says [`ToRelay`] and the relay
-//! [`FromRelay`].
-//!
-//! A vault is a **room**. The relay keeps, for a room:
-//!
-//! - a **log**: what the room's devices appended, in the order it took
-//!   them, each entry numbered from one. A device says after which entry it
-//!   wants to hear ([`ToRelay::Since`]) and is sent every entry after it
-//!   and then every new one as it is appended;
-//! - **blobs**: files, each under a name its sender chose.
-//!
-//! Entries and blobs are sealed by the devices ([`crate::keys`]). The relay
-//! reads neither: an entry, opened, is an [`Envelope`], which the relay
-//! never sees.
+//! The protocol between a device and the relay, and the sealed messages between
+//! devices. Each TCP frame is a four-byte big-endian length and one MessagePack
+//! value, a [`ToRelay`] or a [`FromRelay`]. For each vault room, the relay
+//! keeps a log of entries, numbered from one, and named blobs. Devices seal
+//! entries and blobs, so the relay never reads an [`Envelope`].
 
 use folio_core::DocId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -29,39 +15,38 @@ use tokio_util::{
 
 use crate::{Error, Result};
 
-/// Bumped when a device and a relay of different makes could not talk.
+/// Protocol version, which changes for each incompatible protocol change.
 pub const PROTOCOL: u32 = 1;
 
-/// The largest frame a relay takes unless it is told otherwise: room for
-/// the whole history of a long note, or a large picture.
+/// Default maximum frame size of a relay, in bytes. It fits the full history of
+/// a long note, or a large picture.
 pub const DEFAULT_MAX_FRAME: usize = 64 * 1024 * 1024;
 
-/// The largest frame taken from a peer that has not yet shown it belongs
-/// to a room: a greeting, and no more.
+/// Maximum frame size from a peer before it proves room membership, in bytes.
+/// It fits a greeting only.
 pub const GREETING_MAX_FRAME: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToRelay {
-    /// The first thing said: which room, and the token that shows the
-    /// device belongs to it. A room nobody has named before is made, and
-    /// this token becomes its token.
+    /// The first message: the room and the token that proves membership. An
+    /// unknown room is created with this token.
     Hello {
         protocol: u32,
         room: ByteBuf,
         token: ByteBuf,
     },
-    /// Send every entry after this one, and then each new one. Said once.
+    /// A request for all entries after `after` and all new entries, sent once
+    /// per connection.
     Since {
         after: u64,
     },
-    /// Add an entry to the log. Only after [`FromRelay::UpToDate`], so
-    /// that what a device hears stays in the log's order. `id` comes back
-    /// in the answer.
+    /// A request to append an entry to the log, permitted only after
+    /// [`FromRelay::UpToDate`]. This keeps received entries in log order.
     Append {
         id: u64,
         data: ByteBuf,
     },
-    /// Which of these blobs does the room have?
+    /// A request for the blobs among `blobs` that the room has.
     BlobHas {
         id: u64,
         blobs: Vec<ByteBuf>,
@@ -75,45 +60,45 @@ pub enum ToRelay {
         id: u64,
         blob: ByteBuf,
     },
-    /// Nothing to say, said so that the relay knows the device is there.
+    /// An empty message that shows the relay that the device is present.
     Ping,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum FromRelay {
-    /// The device is in the room.
+    /// Admission of the device to the room.
     Welcome {
         protocol: u32,
-        /// Made when the room was. A device that finds another here than
-        /// it knew is talking to a room that has been made anew, and has
-        /// everything to send again.
+        /// Room identifier that the relay creates with the room. A changed
+        /// value means a recreated room, and the device sends all data again.
         epoch: ByteBuf,
-        /// The number of the log's last entry.
+        /// Number of the last log entry.
         head: u64,
-        /// The largest frame this relay takes, in bytes.
+        /// Maximum frame size of this relay, in bytes.
         max_frame: u64,
-        /// How long this relay waits for a silent device, in seconds.
+        /// Maximum silence that this relay accepts from a device, in seconds.
         idle: u64,
     },
-    /// The device is not let in, or broke the protocol. The relay says
-    /// this and hangs up.
+    /// Refusal of admission, or a protocol violation. The relay sends it and
+    /// closes the connection.
     Refused(Refusal),
-    /// An entry of the log, appended by another device.
+    /// A log entry that another device appended.
     Entry {
         seq: u64,
         data: ByteBuf,
     },
-    /// Every entry there was when [`ToRelay::Since`] was said has been
-    /// sent. What follows is new.
+    /// End of the entries that existed at [`ToRelay::Since`]. Later entries are
+    /// new.
     UpToDate {
         head: u64,
     },
-    /// The entry this device appended is in the log, as this number.
+    /// Confirmation that the entry from this device is in the log as `seq`.
     Appended {
         id: u64,
         seq: u64,
     },
-    /// What was sent was not kept: the room holds as much as it may.
+    /// Notice that the relay did not store the data, because the room is at its
+    /// data limit.
     Full {
         id: u64,
     },
@@ -124,7 +109,7 @@ pub enum FromRelay {
     BlobStored {
         id: u64,
     },
-    /// The blob, or nothing if the room has none by that name.
+    /// The blob data, or `None` if the room has no blob with that name.
     Blob {
         id: u64,
         data: Option<ByteBuf>,
@@ -134,44 +119,40 @@ pub enum FromRelay {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
-    /// The device speaks another version of the protocol.
+    /// A device with another protocol version.
     Protocol,
-    /// The token is not the room's.
+    /// A token that is not the room token.
     Token,
-    /// What was said made no sense where it was said.
+    /// A message that is not valid at that point of the exchange.
     Malformed,
-    /// The relay has as many rooms as it may.
+    /// A relay at its maximum number of rooms.
     Rooms,
 }
 
-/// What a device seals into an entry of the log.
+/// The data that a device seals into a log entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
-    /// What the device that sent it is called.
+    /// Name of the device that sent the entry.
     pub device: String,
     pub body: Body,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Body {
-    /// Changes to a note: an update for its CRDT.
+    /// Changes to a note, as an update for its CRDT.
     Note {
         doc: DocId,
         update: ByteBuf,
-        /// The replicas in the update that are of the sending device: the
-        /// windows, commands and agents that wrote there.
+        /// The replicas in the update that belong to the sender: its windows,
+        /// commands and agents.
         own: Vec<u64>,
     },
-    /// Changes to which note is where: an update for the CRDT that maps
-    /// notes to paths. Notes made, moved, deleted and brought back.
+    /// Changes to note paths, as an update for the manifest CRDT. It covers
+    /// notes that writers create, move, delete and restore.
     Manifest { update: ByteBuf },
-    /// A file that notes link to is now this: the hash of its content, by
-    /// which its blob is named. Of two said of one path, the one with the
-    /// later `clock` stands; of two with the same, the one from the device
-    /// whose name sorts last. `was` is the hash of what the file was on
-    /// the sending device before: a device whose file is that has nothing
-    /// to lose by taking the new one, and one whose file is something else
-    /// keeps its own beside it.
+    /// The new state of a linked file, with its content hash as blob name and
+    /// `was` as its previous hash. Of two statements on one path, the later
+    /// `clock` stands, and on a tie, the device name that sorts last.
     File {
         path: String,
         hash: ByteBuf,
@@ -190,8 +171,8 @@ fn framing(max_frame: usize) -> LengthDelimitedCodec {
         .new_codec()
 }
 
-/// Read frames no longer than `max_frame`. A longer one ends the reading
-/// with an error, before any of it is taken in.
+/// Returns a frame reader with a limit of `max_frame` bytes. A longer frame
+/// fails the read before the frame data is accepted.
 pub fn reader<R: AsyncRead>(io: R, max_frame: usize) -> FrameReader<R> {
     FramedRead::new(io, framing(max_frame))
 }

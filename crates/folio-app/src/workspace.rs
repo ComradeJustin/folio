@@ -52,11 +52,11 @@ const PANEL_REFRESH: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Options {
-    /// Name recorded in note history for edits made here.
+    /// Writer name recorded in the note history for edits in this workspace.
     pub actor: String,
     pub keymap: Keymap,
-    /// Called from other threads when something has arrived (an edit from
-    /// another writer, search results) and [`Workspace::pump`] should run.
+    /// Callback from other threads on new data, such as a remote edit or search
+    /// results. [`Workspace::pump`] must run after each call.
     pub waker: Arc<dyn Fn() + Send + Sync>,
     pub clipboard: Option<ClipboardFactory>,
     /// User configuration directory for preferences shared across vaults.
@@ -64,7 +64,8 @@ pub struct Options {
     pub trust: Trust,
 }
 
-/// A note-scoped clipboard can save pasted images relative to the note.
+/// Factory for a note-scoped clipboard that saves pasted images relative to the
+/// note.
 pub type ClipboardFactory = Arc<dyn Fn(&Path, &str) -> Option<Box<dyn Clipboard>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +74,7 @@ pub enum Flow {
     Quit,
 }
 
-/// Something shown over the editor that takes the keys while it is up.
+/// An overlay over the editor that receives all keys while it is open.
 pub enum Overlay {
     None,
     Menu(Menu),
@@ -85,13 +86,13 @@ pub enum Overlay {
 pub struct InputBox {
     pub title: String,
     pub text: String,
-    /// How far back from the end of the text the cursor is, in characters.
+    /// Distance of the cursor from the end of the text, in characters.
     pub back: usize,
     purpose: Purpose,
 }
 
 impl InputBox {
-    /// Where in the text the cursor is, in bytes.
+    /// Returns the cursor position in the text, in bytes.
     pub fn caret(&self) -> usize {
         field::caret(&self.text, self.back)
     }
@@ -122,7 +123,7 @@ enum Purpose {
 enum Wait {
     Started(folio_sync::Config),
     Joined {
-        /// Open the newly joined vault when pairing finishes.
+        /// True if the newly joined vault opens when pairing finishes.
         open: bool,
     },
 }
@@ -130,9 +131,9 @@ enum Wait {
 struct Paired {
     root: PathBuf,
     said: Result<String, String>,
-    /// Open the joined folder on success.
+    /// True if the joined folder opens on success.
     open: bool,
-    /// How many keys had been typed in the window when it was asked for.
+    /// Number of keys typed in the window at the time of the request.
     asked: u64,
 }
 
@@ -165,7 +166,7 @@ pub struct Tab {
     /// Outputs positioned for a specific text and output revision.
     outputs: Vec<Output>,
     outputs_at: Option<(u64, u64)>,
-    /// What other writers have lately changed here, the latest last.
+    /// Recent changes from other writers, the latest last.
     others: Vec<Foreign>,
     /// Inactive pane state when both panes share this tab.
     second: Option<Second>,
@@ -179,18 +180,18 @@ struct Second {
 
 /// Two tabs shown side by side. The active tab receives input.
 struct Split {
-    /// Tab shown in the inactive pane. May equal the active tab.
+    /// Tab shown in the inactive pane. It can equal the active tab.
     other: DocId,
-    /// True when the right pane has focus.
+    /// True if the right pane has focus.
     right: bool,
 }
 
-/// Remote edit retained for highlighting and undo.
+/// Remote edit kept for the highlight and for undo.
 struct Foreign {
     who: String,
     at: Instant,
-    /// Where what they wrote starts, and where what follows it starts
-    /// (nothing, if it runs to the end of the note).
+    /// Start of the text from the writer, and start of the text after it. `end`
+    /// is `None` if the text runs to the end of the note.
     start: Anchor,
     end: Option<Anchor>,
     was: String,
@@ -199,19 +200,19 @@ struct Foreign {
 
 const MARKED_FOR: Duration = Duration::from_secs(300);
 
-/// What a block of code printed, kept here and not in the note.
+/// Output of a code block, kept in the workspace and not in the note.
 struct Shown {
-    /// Where the block's opening line is.
+    /// Position of the first line of the block.
     anchor: Anchor,
     text: String,
-    /// The pictures it made, as their paths in the vault.
+    /// Pictures that the block made, as vault paths.
     pictures: Vec<String>,
-    /// The page of what it showed that can only be shown as HTML, if it
-    /// showed any: its path in the vault.
+    /// Vault path of the HTML page from the block output, if there is one.
     page: Option<String>,
 }
 
-/// Resolve the block by line because rewriting its opening fence can move the anchor within it.
+/// Returns the line of `anchor`, as a rewrite of the first fence can move the
+/// anchor in the block.
 fn line_of(editor: &Editor, anchor: &Anchor) -> Option<usize> {
     let rope = editor.rope();
     let at = editor.resolve(anchor)?;
@@ -221,11 +222,11 @@ fn line_of(editor: &Editor, anchor: &Anchor) -> Option<usize> {
 /// Transient code output positioned beneath a source line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
-    /// The line of the note it goes under: the one that closes the block.
+    /// Line under which the output shows: the last line of the block.
     pub after: usize,
     pub text: String,
-    /// The pictures the block made, each as a link to it from the note
-    /// would be written.
+    /// Pictures that the block made, each as a link in the form that the note
+    /// uses.
     pub pictures: Vec<String>,
     /// Vault-relative HTML path and run ID. A new run can reuse a path.
     pub page: Option<(String, u64)>,
@@ -252,14 +253,14 @@ impl Output {
     }
 }
 
-/// A slip in spelling that was put right as it was typed, for as long as it
-/// can be taken back with Backspace.
+/// Automatic spelling correction that Backspace can still undo.
 struct Corrected {
     doc: DocId,
     start: usize,
     typed: String,
     meant: String,
-    /// Where the cursor was left: just past what was typed after the word.
+    /// Cursor position after the correction, just past the text typed after the
+    /// word.
     cursor: usize,
 }
 
@@ -267,8 +268,8 @@ struct Corrected {
 pub struct Completion {
     pub items: Vec<Suggestion>,
     pub selected: usize,
-    /// The line being typed on, and the column where what the suggestions
-    /// would replace starts.
+    /// Line of the input, and column where the text that the suggestions
+    /// replace starts.
     pub line: usize,
     pub start: usize,
 }
@@ -281,20 +282,19 @@ struct Known {
 }
 
 struct Running {
-    /// Which run this is, to tell its result from an earlier one's.
+    /// Run ID that distinguishes this result from the result of an earlier run.
     id: u64,
-    /// Where the block's opening line is, wherever that moves to meanwhile.
+    /// Anchor of the first line of the block, valid after the line moves.
     anchor: Anchor,
     language: String,
     handle: run::Handle,
-    /// The blocks to run after it, when a whole note is being run.
+    /// Blocks to run after this block, when the user runs a whole note.
     queue: VecDeque<Anchor>,
-    /// Run because the note was opened, to have something to show: what is
-    /// written in the note is left as it is.
+    /// True if the block ran because the user opened the note. The note text
+    /// does not change.
     opening: bool,
-    /// What it has printed so far, how much of that has been shown under
-    /// the block, and whether any of it is to be: not what a block prints
-    /// that was run only for the blocks after it to build on.
+    /// Output of the block so far, how much of it shows, and if it shows. A
+    /// block that runs only as a build step for later blocks shows no output.
     printed: run::Printed,
     seen: u64,
     silent: bool,
@@ -302,20 +302,20 @@ struct Running {
 
 type RunResult = (DocId, u64, run::Outcome);
 
-/// What the side panel shows about the vault around the current note. The
-/// note's own outline and labels come with the [`View`].
+/// Vault context of the current note for the side panel. The [`View`] holds the
+/// outline and the labels of the note.
 #[derive(Default)]
 pub struct Panel {
     pub backlinks: Vec<Backlink>,
     pub notes: Vec<NoteSummary>,
-    /// Every folder of the vault, and those of them that are shown closed.
+    /// All folders of the vault, and the folders that show as closed.
     pub folders: Vec<String>,
     pub folded: Vec<String>,
     fetched_for: Option<DocId>,
     fetched_at: Option<Instant>,
     fetching: bool,
-    /// What is being fetched was asked for before the notes there are
-    /// changed: what it brings is out of date, and is not kept.
+    /// True if the vault changed the notes after the fetch request. The
+    /// workspace discards the out-of-date result.
     superseded: bool,
 }
 
@@ -331,7 +331,7 @@ struct Location {
     pos: usize,
 }
 
-/// Borrows the visible editors and their surrounding UI for one frame.
+/// Visible editors and their UI, borrowed for one frame.
 pub struct View<'a> {
     pub tabs: Vec<String>,
     pub active: usize,
@@ -343,8 +343,8 @@ pub struct View<'a> {
     pub overlay: &'a Overlay,
     pub panel: Option<&'a Panel>,
     pub rendered: bool,
-    /// Whether math in this note is written as Typst (its front matter says
-    /// `math: typst`) rather than as LaTeX.
+    /// True if the front matter sets `math: typst`, which selects Typst math
+    /// over LaTeX.
     pub typst_math: bool,
     pub preview: bool,
     pub numbers: Numbers,
@@ -354,33 +354,30 @@ pub struct View<'a> {
     pub agent: Option<&'a Talk>,
     pub terminal: Option<&'a Terminal>,
     pub theme: &'a Colours,
-    /// The lines that other writers have lately changed: the first and last
-    /// line of each stretch.
+    /// First and last line of each range that other writers changed recently.
     pub others: Vec<(usize, usize)>,
-    /// What was found wrong with the note's code, when it is being checked;
-    /// and what is wrong where the cursor is, to say so. (An agent that is
-    /// out of sight and asking leave for something is said there too, and
-    /// before anything else: it is waiting.)
+    /// Errors in the code of the note, if code checks are on, and the error at
+    /// the cursor. A permission request from a hidden agent comes first.
     pub problems: &'a [Problem],
     pub problem: Option<&'a str>,
-    /// What code printed that is shown under it and is not in the note; and
-    /// a number that changes when any of it does.
+    /// Code output shown under the code and not in the note, with a version
+    /// that changes on each output change.
     pub outputs: &'a [Output],
     pub outputs_version: u64,
     pub in_output: bool,
-    /// The typeface to show the note in (nothing for the one that comes
-    /// with the program), and the size of its text.
+    /// Typeface of the note, empty for the built-in typeface, and the text
+    /// size.
     pub font: &'a str,
     pub font_size: f32,
     pub connected: bool,
     pub unsaved: bool,
     pub smooth: bool,
-    /// The pane beside this one, where the window is split in two. All of
-    /// the above is of the pane that has the keys.
+    /// The other pane, if the window has two panes. All other fields describe
+    /// the focused pane.
     pub other: Option<OtherPane<'a>>,
 }
 
-/// The pane that has not got the keys, as a frontend draws it.
+/// The unfocused pane, as a frontend draws it.
 pub struct OtherPane<'a> {
     pub left: bool,
     pub tab: usize,
@@ -394,26 +391,23 @@ pub struct OtherPane<'a> {
     pub outputs_version: u64,
 }
 
-/// What the pane without the keys shows.
+/// Content of the unfocused pane.
 pub enum Beside<'a> {
-    /// Another note, which has an editor of its own.
+    /// Another note, with its own editor.
     Note(&'a mut Editor),
-    /// The note the pane with the keys shows, from somewhere else in it.
-    /// To lay it out, the one editor is made to look from there
-    /// ([`Editor::swap_view`]), and then back.
+    /// The note of the focused pane, at a different position. Layout uses
+    /// [`Editor::swap_view`] to move the one editor to that view and back.
     Same(&'a mut Aside),
 }
 
-/// Search results on their way back from the daemon, tagged with the search
-/// they answer.
+/// Search results from the daemon, tagged with the ID of the search.
 type SearchResults = (u64, Vec<SearchHit>);
 
-/// What the side panel asked the daemon for, tagged with the note it was
-/// asked about.
+/// Side panel data from the daemon, tagged with the note of the request.
 type Surroundings = (DocId, Vec<Backlink>, Vec<NoteSummary>, Vec<String>);
 
-/// The application without a screen: open notes in tabs, and the menus and
-/// navigation around them.
+/// The application without a screen: open notes in tabs, the menus and the
+/// navigation.
 pub struct Workspace {
     session: Session,
     options: Options,
@@ -423,141 +417,128 @@ pub struct Workspace {
     overlay: Overlay,
     panel: Option<Panel>,
     settings: Settings,
-    /// The settings as they were last read from the vault's file, or
-    /// written to it: what has changed in the file since is someone
-    /// else's doing, and is kept.
+    /// Vault settings as last read from or written to the vault file. Later
+    /// changes in the file come from another writer and are kept.
     saved: Settings,
-    /// The settings as they were when the user's own were last read or kept:
-    /// what has changed since is what is kept of them.
+    /// User settings as last read or written, the base for the changes to save.
     saved_own: Settings,
-    /// What the vault asks to run, as it was when last looked at; and how
-    /// it stands with that. Unless it is in force, `settings` has none of
-    /// it: the commands, keys, agents and runners there are folio's own.
+    /// What the vault requests to run, as last read, and the state of that
+    /// request. Unless the request is in force, `settings` holds none of it.
     vault_asks: Asks,
     standing: Standing,
-    /// What was answered here that is kept nowhere: there is no record to
-    /// keep it in, or it could not be written.
+    /// An answer that is not stored, because no record exists or the write
+    /// failed.
     unkept: Option<Answer>,
-    /// What has been put to the user in this window, by its fingerprint,
-    /// so that it is put to them once; and whether there is something to
-    /// put to them when nothing else is up.
+    /// Fingerprint of the last question to the user in this window, to show
+    /// each question once. `trust_due` is true if a question waits for no open
+    /// overlay.
     asked_about: Option<String>,
     trust_due: bool,
     picker_columns: usize,
-    /// Whether the agent the settings name here stands in for one of the
-    /// vault's that is not in force: the vault's file keeps its own.
+    /// True if the agent in these settings replaces an inactive vault agent.
+    /// The vault file keeps its own agent.
     stands_in: bool,
     back: Vec<Location>,
     forward: Vec<Location>,
-    /// A change of view the editor asked for, until the frontend takes it.
+    /// View change that the editor requested, until the frontend takes it.
     scroll: Option<Scroll>,
     search_results: (Sender<SearchResults>, Receiver<SearchResults>),
     search_generation: u64,
     surroundings: (Sender<Surroundings>, Receiver<Surroundings>),
     runs: (Sender<RunResult>, Receiver<RunResult>),
     next_run: u64,
-    /// The spelling dictionary with this vault's own words, once read; and
-    /// whether the dictionary is in memory yet, which another thread sees to.
+    /// Spelling dictionary with the vault words, once loaded. `dictionary`
+    /// becomes true when a background thread loads the dictionary.
     speller: Option<Speller>,
     dictionary: Arc<AtomicBool>,
     completion: Option<Completion>,
-    /// Where suggestions were last waved away, so that they stay away until
-    /// something else is being typed.
+    /// Position where the user last dismissed the suggestions. They stay hidden
+    /// until the user types something else.
     dismissed: Option<(usize, usize)>,
     known: Known,
     fonts: Vec<String>,
     checker: Option<Checker>,
-    /// The last slip in spelling put right, while Backspace still takes
-    /// that back.
+    /// Last automatic spelling correction, while Backspace can still undo it.
     corrected: Option<Corrected>,
-    /// The folder that the page of all notes is showing, and whether that
-    /// page is where what is being done to a note was asked for.
+    /// Folder that the notes page shows, and true if the note action came from
+    /// that page.
     browsing: String,
     from_page: bool,
-    /// Whether the list of every label is where what is being done to a
-    /// label was asked for: it is gone back to when that is done.
+    /// True if the label action came from the list of all labels. The workspace
+    /// returns to that list when the action ends.
     from_labels: bool,
-    /// How that page was when it was left to do something: what was typed
-    /// there, and which row was chosen (what it said, and where it was).
+    /// State of that page when the user left it: the query, and the text and
+    /// position of the selected row.
     page_left: Option<(String, Option<String>, usize)>,
-    /// The note whose labels are being set from that page, and the labels
-    /// it has: nothing, when it is the note being shown.
+    /// Note whose labels the user sets from that page, and its labels. `None`
+    /// for the note on screen.
     labelling: Option<(String, Vec<String>)>,
-    /// The folder a note about to be named is to go in.
+    /// Folder for a new note that waits for a name.
     new_in: Option<String>,
-    /// When to try next to find the vault's daemon again, while it is gone.
+    /// Time of the next attempt to find the vault daemon, while it is
+    /// unreachable.
     retry: Option<Instant>,
-    /// The conversation with an agent, once one has been started: the one
-    /// that is shown, which is with the agent the settings choose.
+    /// Visible conversation with the agent that the settings select, once the
+    /// user starts one.
     talk: Option<Talk>,
-    /// The conversations with the other agents that have been chosen: each
-    /// keeps its session, and goes on with its work out of sight.
+    /// Conversations with other chosen agents. Each keeps its session and
+    /// continues its work while hidden.
     away: Vec<Talk>,
-    /// What an agent that is out of sight is asking leave for, to say so
-    /// where it will be seen.
+    /// Permission request from a hidden agent, kept for display to the user.
     asks: Option<String>,
-    /// When this window opened the vault, in seconds since the Unix epoch:
-    /// what others have changed since is what there is to show of theirs.
+    /// Time when this window opened the vault, in seconds since the Unix epoch.
+    /// Only changes from other writers after this time are marked.
     began: i64,
-    /// The terminal, once one has been opened and while its shell runs; and
-    /// how many rows and columns the frontend last said one has room for.
+    /// Open terminal while its shell runs, and the rows and columns that the
+    /// frontend last reported.
     terminal: Option<Terminal>,
     terminal_size: (u16, u16),
     colours: Colours,
     customs: (Sender<Finished>, Receiver<Finished>),
     registry: Option<Registry>,
-    /// Whether another vault has been gone to since the frontend last asked.
+    /// True if the user opened another vault after the last frontend request.
     vault_changed: bool,
-    /// Whether the list that is up was come to from the page of settings,
-    /// to go back to it.
+    /// True if the user reached the open list from the settings page. The list
+    /// returns to that page on close.
     from_settings: bool,
-    /// The setting that was last chosen in the list of them, and what has
-    /// been typed there to find one by.
+    /// Setting last selected in the settings list, and the search text typed
+    /// there.
     settings_at: Option<What>,
     settings_query: String,
     fullscreen: bool,
     fullscreen_request: Option<bool>,
-    /// The theme whose colours are being shown: the one chosen, or the one
-    /// being looked at in the list of them.
+    /// Theme whose colours show: the chosen theme, or the theme under preview
+    /// in the theme list.
     theme_shown: String,
     browsed: (Sender<PathBuf>, Receiver<PathBuf>),
-    /// The PDF that has been asked for of a Typst note, until the frontend
-    /// takes it to make it; how those that were taken came out, on their
-    /// way back; and how many have yet to come back.
+    /// Queued PDF request for a Typst note, until the frontend takes it.
+    /// `exported` carries results back, and `exporting` counts results due.
     export: Option<Export>,
     exported: (Sender<Exported>, Receiver<Exported>),
     exporting: usize,
-    /// What shows a page of output: the system's browser, unless something
-    /// else has been put in its place.
+    /// Opener for an output page: the system browser, unless a replacement is
+    /// set.
     opener: Opener,
-    /// Whether the frontend shows a page of output in the note itself, as
-    /// it has said; which run made each page, by the page's path in the
-    /// vault; and the page that has the keys, if one has, with the note it
-    /// is in and whether Ctrl-\ was the last key it was given.
+    /// True if the frontend shows output pages in the note, as it reported.
+    /// `page_runs` maps page paths to runs, `in_output` names the focused page.
     embeds: bool,
     page_runs: std::collections::HashMap<String, u64>,
     in_output: Option<(DocId, String)>,
     output_held: bool,
-    /// How the vault stands with its relay, as last heard; and whether the
-    /// relay is known to be out of reach, which is said once when it is
-    /// lost and once when it is back.
+    /// Last received sync status of the vault, and true if the relay is
+    /// unreachable. A message reports each loss and return of the relay once.
     sync: SyncStatus,
     relay_lost: bool,
-    /// What was asked of syncing and is waiting on the relay, off to one
-    /// side: how each went, on its way back; and how many of them were
-    /// asked of this vault and have yet to come back.
+    /// Channel for sync requests that wait on the relay in the background, and
+    /// their results. `pairing` counts the requests for this vault due.
     paired: (Sender<Paired>, Receiver<Paired>),
     pairing: usize,
-    /// What this machine is to be called on the others by a vault that is
-    /// started or joined from here, if that has been said: otherwise it is
-    /// what the machine calls itself.
+    /// Device name for other devices, for a vault started or joined here.
+    /// `None` uses the name of the device.
     device: Option<String>,
-    /// How many times something has been typed here: a key, or text that
-    /// arrived whole. Whoever has gone on typing since asking for a folder
-    /// to be joined has not waited for it, and is not taken there from
-    /// what they are typing when it is done.
+    /// Count of input events: keys, and text that arrives whole. A finished
+    /// join does not move the user if the user typed after the request.
     typed: u64,
-    /// Set when a close was refused over unsaved edits: `typed` then, and whether a key asked.
     close_refused: Option<(u64, bool)>,
     holds: bool,
 }
@@ -566,17 +547,17 @@ pub struct Workspace {
 pub struct Export {
     pub path: String,
     pub text: String,
-    /// The file to write: beside the note, by the note's name.
+    /// Output file, next to the note, with the name of the note.
     pub file: PathBuf,
-    /// The file as it is said, from the top of the vault.
+    /// File path as shown to the user, relative to the vault root.
     name: String,
     results: Sender<Exported>,
     waker: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Export {
-    /// Say that the file has been written; or why it could not be, which
-    /// for a text with errors is the first of them. From any thread.
+    /// Sends the write result, or the failure reason, to the workspace from any
+    /// thread.
     pub fn done(self, written: Result<(), String>) {
         if self.results.send((self.name, written)).is_ok() {
             (self.waker)();
@@ -586,17 +567,16 @@ impl Export {
 
 type Exported = (String, Result<(), String>);
 
-/// Shows a page, given the file it is in. Whether it could.
+/// Function that shows a page from its file. Returns true if it shows the page.
 pub type Opener = Arc<dyn Fn(&Path) -> bool>;
 
-/// One of the vault's own commands, run: the note it was run on, what is to
-/// be done with what it printed, where in the note what it was given was,
-/// and how it came out.
+/// A vault command after it ran: the target note, the output action, the input
+/// range and the result.
 struct Finished {
     doc: DocId,
     command: Custom,
     given: Option<(Anchor, Option<Anchor>)>,
-    /// Whether what it was given ended with the end of a line.
+    /// True if the command input ended at the end of a line.
     whole_lines: bool,
     ran: extend::Ran,
 }
@@ -683,9 +663,8 @@ impl Workspace {
         workspace.relay_lost = workspace.sync.state == SyncState::Unreached;
         let (settings, unread) = Settings::read(workspace.session.root());
         workspace.saved = settings.clone();
-        // What is the user's own is as it was last chosen, in whichever
-        // vault; and the first time, what this vault has is what has been
-        // chosen so far.
+        // User settings are shared by all vaults, and the first run copies them
+        // from this vault.
         let settings = match &workspace.options.own {
             Some(folder) => {
                 let first = !Settings::has_own(folder);
@@ -700,8 +679,8 @@ impl Workspace {
         workspace.saved_own = settings.clone();
         workspace.holds = !settings.autosave;
         workspace.settings = settings;
-        // What the vault asks to run is used only if it has been allowed:
-        // which is settled before anything is run, or looked over.
+        // Vault run requests apply only after approval, which `look_again`
+        // settles before any run.
         workspace.look_again();
         workspace.colours = theme::load(workspace.session.root(), &workspace.settings.theme);
         workspace.theme_shown = workspace.settings.theme.clone();
@@ -711,8 +690,7 @@ impl Workspace {
         if workspace.settings.spelling || workspace.settings.autocorrect {
             workspace.read_dictionary();
         }
-        // Pictures that were only shown the last time are not kept; a
-        // window that joins one already open leaves that one's alone.
+        // Only the host window removes the shown pictures of the last session.
         if workspace.session.is_host() {
             let shown = workspace.session.root().join(run::shown_folder());
             let _ = std::fs::remove_dir_all(shown);
@@ -739,7 +717,8 @@ impl Workspace {
         }
     }
 
-    /// The folder on disk that a note is in, which its code runs in.
+    /// Returns the folder on disk that contains the note at `path`, where its
+    /// code runs.
     fn folder_of(&self, path: &str) -> PathBuf {
         match path.rsplit_once('/') {
             Some((folder, _)) => self.session.root().join(folder),
@@ -775,7 +754,7 @@ impl Workspace {
         self.panel.as_ref()
     }
 
-    /// Supply the available picker label width in character cells.
+    /// Returns the view for a picker label width, in character cells.
     pub fn view_for_width(&mut self, picker_columns: usize) -> View<'_> {
         let width = picker_columns.max(4);
         if self.picker_columns != width {
@@ -791,8 +770,8 @@ impl Workspace {
     }
 
     pub fn view(&mut self) -> View<'_> {
-        // (Something the vault asks to run that was found while a list or
-        // the settings were up is asked about once they are put away.)
+        // A vault run request found while a list or the settings are open shows
+        // when they close.
         self.raise_trust();
         self.mend_split();
         let beside = self.other_tab();
@@ -816,7 +795,7 @@ impl Workspace {
         let connected = self.session.is_connected();
         let checking = self.settings.checking;
         let left = self.split.as_ref().is_some_and(|split| split.right);
-        // The two panes show two tabs, or the one tab from two places.
+        // The two panes show two tabs, or one tab at two positions.
         let (tab, apart) = match beside.filter(|index| *index != active) {
             Some(index) => match self.tabs.get_disjoint_mut([active, index]) {
                 Ok([tab, apart]) => (tab, Some((index, apart))),
@@ -862,14 +841,15 @@ impl Workspace {
             }),
             _ => None,
         };
-        // Of what is wrong on the cursor's line, what the cursor is on.
+        // Prefer the problem under the cursor among the problems on the cursor
+        // line.
         let (line, column) = tab.editor.line_col();
         let problem = problems
             .iter()
             .filter(|problem| problem.line == line)
             .min_by_key(|problem| !(problem.columns.start..=problem.columns.end).contains(&column))
             .map(|problem| problem.message.as_str());
-        // (An agent that is waiting to be answered is said first.)
+        // A permission request from an agent takes precedence over a problem.
         let problem = self.asks.as_deref().or(problem);
         View {
             tabs,
@@ -909,7 +889,7 @@ impl Workspace {
         }
     }
 
-    /// Read a note's labels and headings again if its text changed.
+    /// Recomputes the labels and headings of a tab if its text changed.
     fn refresh_derived(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
         let revision = tab.editor.revision();
@@ -925,8 +905,8 @@ impl Workspace {
                 .is_some_and(|value| value.eq_ignore_ascii_case("typst"));
             tab.derived_at = Some(revision);
         }
-        // Where what is only shown goes, in the text as it now is. What
-        // belonged to a block that is gone is gone with it.
+        // Outputs follow the current text, and the output of a removed block is
+        // dropped.
         let showing = (revision, tab.shown_version);
         if tab.outputs_at != Some(showing) {
             tab.outputs_at = Some(showing);
@@ -957,9 +937,8 @@ impl Workspace {
                 });
                 tab.outputs = outputs;
             }
-            // A page that is only shown, where pages are not shown in the
-            // note, is named as it would have been linked had it been
-            // kept: nothing else says that it is there to be opened.
+            // Without embedded pages, a link names the page, because nothing
+            // else shows that it exists.
             if !(self.embeds && self.settings.embed_output) {
                 for (output, shown) in tab.outputs.iter_mut().zip(&tab.shown) {
                     let Some(page) = &shown.page else { continue };
@@ -971,10 +950,8 @@ impl Workspace {
                     output.text.push_str(&link);
                 }
             }
-            // Where the frontend shows pages in the note, what is shown
-            // has its page with it; and a page that is linked under a
-            // block's output in the note is shown under that output, of
-            // which the rest is the note's own text.
+            // With embedded pages, each output carries its page, and a page
+            // linked under an output shows there.
             if self.embeds && self.settings.embed_output {
                 let (root, runs) = (self.session.root(), &self.page_runs);
                 let made = |page: String| {
@@ -1008,9 +985,8 @@ impl Workspace {
         }
     }
 
-    /// The keys are a page's only while its block still has it to show, in
-    /// the note that has the keys: once it is cleared, or another note is
-    /// gone to, they are the note's again.
+    /// Returns focus to the note if the focused page is gone or another note is
+    /// active.
     fn mend_output(&mut self) {
         let Some((doc, page)) = &self.in_output else {
             return;
@@ -1022,18 +998,17 @@ impl Workspace {
         }
     }
 
-    /// Say whether the frontend shows a page of output in the note itself
-    /// (a window with a web view in it does): [`Output::page`] is given
-    /// only where it does, and only there can a page have the keys. A
-    /// frontend that finds it cannot after all says so the same way.
+    /// Sets whether the frontend shows output pages in the note.
+    /// [`Output::page`] is set, and a page can take focus, only when this is
+    /// true.
     pub fn set_embedding(&mut self, embeds: bool) {
         if std::mem::replace(&mut self.embeds, embeds) != embeds {
             self.pages_changed();
         }
     }
 
-    /// Whether pages are shown in the note has changed: what each note has
-    /// to show is worked out again, and no page that is gone has the keys.
+    /// Recomputes the output of each tab after the embed setting changes.
+    /// Removes focus from a page that no longer shows.
     fn pages_changed(&mut self) {
         for tab in &mut self.tabs {
             tab.outputs_at = None;
@@ -1044,20 +1019,19 @@ impl Workspace {
         }
     }
 
-    /// The page of output that has the keys, if one has: its path in the
-    /// vault. The frontend gives the page the keys, and takes them back.
+    /// Returns the vault path of the focused output page, if any.
     pub fn in_output(&self) -> Option<&str> {
         self.in_output.as_ref().map(|(_, page)| page.as_str())
     }
 
-    /// Give the keys back to the note from a page of output: as Ctrl-\ and
-    /// then Ctrl-N does, and a click on the note.
+    /// Returns focus from an output page to the note, as Ctrl-\ Ctrl-N or a
+    /// click does.
     pub fn leave_output(&mut self) {
         (self.in_output, self.output_held) = (None, false);
     }
 
-    /// Give the keys to what the block the cursor is in showed as HTML,
-    /// where that is shown in the note as a page.
+    /// Moves focus to the HTML page of the block at the cursor, if pages show
+    /// in the note.
     fn enter_output(&mut self) {
         self.refresh_derived(self.active);
         let tab = &self.tabs[self.active];
@@ -1067,10 +1041,10 @@ impl Workspace {
             return self.message("There is no code block here");
         };
         if !(self.embeds && self.settings.embed_output) {
-            return self.message("Output is not shown in the note here");
+            return self.message("folio does not show output in the note here");
         }
-        // Its page is under the block, or under what is written of its
-        // output in the note.
+        // The page is under the block, or under the output text of the block in
+        // the note.
         let under = [Some(block.close), block.output.map(|(_, last)| last)];
         let outputs = tab.outputs.iter();
         let page = outputs
@@ -1080,15 +1054,14 @@ impl Workspace {
             return self.message("This block has no page");
         };
         let taken = (tab.note.id(), page.clone());
-        // The note is left as it is when an agent or a terminal is given
-        // the keys; and neither of those has them now.
+        // Return the note to Normal mode, and remove agent and terminal focus.
         self.leave_typing();
         self.focus_agent(false);
         (self.in_output, self.output_held) = (Some(taken), false);
     }
 
-    /// Have a note that is being shown looked over for mistakes in its
-    /// code, if its text has changed since it last was.
+    /// Requests a code check of a visible tab if its text changed since the
+    /// last request.
     fn ask_check(&mut self, index: usize) {
         if !self.settings.checking {
             return;
@@ -1099,7 +1072,7 @@ impl Workspace {
             return;
         }
         let text = tab.editor.text();
-        // Only code and math can have anything found wrong with them.
+        // Only code blocks and math can have problems.
         let nothing_to_read = tab.path.ends_with(".typ")
             || !["```", "~~~", "$$"].iter().any(|mark| text.contains(mark));
         if nothing_to_read {
@@ -1122,18 +1095,18 @@ impl Workspace {
         self.tabs[index].asked = Some(revision);
     }
 
-    /// A change of view the editor asked for (`zz`, Ctrl-E, ...), once.
+    /// Returns the queued view change from the editor, such as `zz` or Ctrl-E,
+    /// once.
     pub fn take_scroll(&mut self) -> Option<Scroll> {
         self.scroll.take()
     }
 
-    /// Ask for the PDF of the note being shown, to be written beside it by
-    /// the same name. Typesetting is the frontend's, so the frontend makes
-    /// it: what is asked for waits here until it is taken.
+    /// Queues a PDF export of the active Typst note, written next to the note.
+    /// The frontend typesets, so the request waits until the frontend takes it.
     fn export_pdf(&mut self) {
         let tab = self.tab();
         let Some(stem) = tab.path.strip_suffix(".typ") else {
-            return self.message("Only a Typst note can be exported");
+            return self.message("folio can export only a Typst note");
         };
         let name = format!("{stem}.pdf");
         let export = Export {
@@ -1144,19 +1117,19 @@ impl Workspace {
             results: self.exported.0.clone(),
             waker: self.options.waker.clone(),
         };
-        // (One that was never taken is not one that will come back.)
+        // A request that the frontend never took is not counted again.
         if self.export.replace(export).is_none() {
             self.exporting += 1;
         }
-        self.message(format!("Writing {name}\u{2026}"));
+        self.message(format!("folio writes {name}\u{2026}"));
     }
 
-    /// The PDF that was last asked for, once: for the frontend to make.
+    /// Returns the last PDF request once, for the frontend to make.
     pub fn take_export(&mut self) -> Option<Export> {
         self.export.take()
     }
 
-    /// Whether a PDF has been asked for and has yet to be written.
+    /// Returns true if a requested PDF is not yet written.
     pub fn is_exporting(&self) -> bool {
         self.exporting > 0
     }
@@ -1164,15 +1137,15 @@ impl Workspace {
     // ---- input ---------------------------------------------------------
 
     pub fn key(&mut self, press: KeyPress) -> Flow {
-        // (Counted before what has arrived is taken in: a key is never
-        // typed into a vault that was gone to under it.)
+        // Count the key before `pump`, so a key never goes into a vault that
+        // the user left.
         self.typed = self.typed.wrapping_add(1);
         // Act on the latest text, not on what it was before others edited.
         self.pump();
         if matches!(self.overlay, Overlay::None) && self.talking() {
             return self.agent_key(press);
         }
-        // A terminal that has the keys has every one of them.
+        // A focused terminal receives every key.
         if matches!(self.overlay, Overlay::None)
             && self.in_terminal()
             && let Some(terminal) = self.terminal.as_mut()
@@ -1180,9 +1153,8 @@ impl Workspace {
             terminal.key(press);
             return Flow::Continue;
         }
-        // So has a page of output that has them, which the frontend gives
-        // them to: one that comes here is not the note's. But Ctrl-\ and
-        // then Ctrl-N gives the keys back to the note, as from a terminal.
+        // A focused output page owns every key, but Ctrl-\ Ctrl-N returns focus
+        // to the note.
         if matches!(self.overlay, Overlay::None) && self.in_output.is_some() {
             let control = |c: char| press.ctrl && !press.alt && press.key == Key::Char(c);
             if std::mem::take(&mut self.output_held) && control('n') {
@@ -1211,15 +1183,14 @@ impl Workspace {
                 }
             },
         };
-        // (What a key did may have had the vault's settings read again,
-        // and found it asking to run something new.)
+        // A key can reload the vault settings and find a new run request.
         self.raise_trust();
         self.refresh_completion();
         self.refresh_panel();
         flow
     }
 
-    /// Type keys given in Vim notation; stops early if one of them quits.
+    /// Types keys in Vim notation, and stops at the first key that quits.
     pub fn feed(&mut self, notation: &str) -> Flow {
         for press in parse_keys(notation) {
             if self.key(press) == Flow::Quit {
@@ -1229,9 +1200,8 @@ impl Workspace {
         Flow::Continue
     }
 
-    /// Whether what is typed goes into a line of the window's own (the line
-    /// a list is searched by, a name that is asked for, what is said to an
-    /// agent) rather than into the note.
+    /// Returns true if input goes to a window field, such as a picker query or
+    /// agent prompt, not the note.
     pub fn in_field(&self) -> bool {
         match &self.overlay {
             Overlay::None => self.talking(),
@@ -1241,19 +1211,19 @@ impl Workspace {
         }
     }
 
-    /// Text that arrives whole: an input method's committed text, or a paste.
+    /// Inserts text that arrives whole: committed input-method text, or a
+    /// paste.
     pub fn text_input(&mut self, text: &str) {
         self.typed = self.typed.wrapping_add(1);
         self.pump();
-        // (To a terminal that has the keys it goes as it is.)
+        // A focused terminal receives the text unchanged.
         if matches!(self.overlay, Overlay::None)
             && self.in_terminal()
             && let Some(terminal) = self.terminal.as_mut()
         {
             return terminal.text_input(text);
         }
-        // (Into a line of the window's own it goes as one line, where the
-        // cursor is in it.)
+        // A window field receives the text as one line at the cursor.
         let clean = field::one_line(text);
         if matches!(self.overlay, Overlay::None)
             && self.talking()
@@ -1264,7 +1234,7 @@ impl Workspace {
             return;
         }
         match &mut self.overlay {
-            // (A question has nothing typed into it.)
+            // A confirmation picker accepts no text.
             Overlay::Picker(picker) if picker.kind == PickerKind::Confirm => {}
             Overlay::Picker(picker) => {
                 field::insert(&mut picker.query, &mut picker.back, &clean);
@@ -1285,28 +1255,28 @@ impl Workspace {
         }
     }
 
-    /// A click: on a text position, or somewhere else. It dismisses a menu
-    /// or picker if one is up, and otherwise puts the cursor at the position.
+    /// Handles a click at a text position, or elsewhere if `pos` is `None`.
+    /// Closes an open overlay, else moves the cursor to the position.
     pub fn click(&mut self, pos: Option<usize>) {
         self.pump();
         if !matches!(self.overlay, Overlay::None) {
             self.leave_overlay();
         } else if let Some(pos) = pos {
             self.tab_mut().editor.set_cursor(pos);
-            // The keys are for the note again.
+            // Focus returns to the note.
             self.focus_agent(false);
             self.focus_terminal(false);
             self.leave_output();
-            // (And what was being suggested was for somewhere else.)
+            // The suggestions belong to the old position.
             self.refresh_completion();
         }
     }
 
-    /// Put away whatever is up over the note. A list that was come to from
-    /// the page of settings goes back to that page.
+    /// Closes the open overlay. A list opened from the settings page returns to
+    /// that page.
     fn leave_overlay(&mut self) {
-        // A step of something asked for in the list of every label (what
-        // to call one, whether to take one off) goes back to that list.
+        // A step of a label action from the label list, such as rename or
+        // removal, returns to that list.
         let of_labels = match &self.overlay {
             Overlay::Picker(picker) => picker.kind == PickerKind::Confirm,
             Overlay::Input(input) => matches!(input.purpose, Purpose::RenameLabel { .. }),
@@ -1319,8 +1289,8 @@ impl Workspace {
             use PickerKind::{
                 Agents, Confirm, DefaultPreset, Fonts, Pairing, Sync, Themes, Trust, Vaults,
             };
-            // (The one question that is asked from there is whether to stop
-            // syncing.)
+            // The only confirmation from the settings page is the question to
+            // stop sync.
             matches!(
                 kind,
                 Themes | Fonts | Agents | DefaultPreset | Vaults | Pairing | Sync | Trust | Confirm
@@ -1328,8 +1298,8 @@ impl Workspace {
         };
         let back = self.from_settings
             && matches!(&self.overlay, Overlay::Picker(picker) if of_settings(picker.kind));
-        // And a step of something asked for on the page of notes goes back
-        // to that page, as it was.
+        // A step of an action from the notes page returns to that page in its
+        // old state.
         let of_page = match &self.overlay {
             Overlay::Picker(picker) => match picker.kind {
                 PickerKind::Confirm | PickerKind::Folders | PickerKind::Trash => true,
@@ -1361,7 +1331,7 @@ impl Workspace {
         }
     }
 
-    /// Ask what a note should be called: its path, to be changed.
+    /// Opens an input box for the new path of the note at `path`.
     fn ask_rename(&mut self, path: String) {
         self.overlay = Overlay::Input(InputBox {
             title: format!("Rename {path}"),
@@ -1371,12 +1341,12 @@ impl Workspace {
         });
     }
 
-    /// Ask whether a note should really be deleted.
+    /// Opens a confirmation picker for the deletion of the note at `path`.
     fn ask_delete(&mut self, path: String) {
         let ask = vec![
             Item::new(
                 format!("Delete {path}"),
-                "it is kept in the vault's trash",
+                "the vault keeps it in its trash",
                 Action::ConfirmDelete { path },
             ),
             Item::new("Keep it", "", Action::Back),
@@ -1386,9 +1356,8 @@ impl Workspace {
         self.overlay = Overlay::Picker(confirm);
     }
 
-    /// Put a label on a note, or take it off: the note being shown, or the
-    /// one whose labels are being set from the page of notes, which need
-    /// not be open here.
+    /// Adds or removes a label on the active note or the note in `labelling`,
+    /// which need not be open.
     fn toggle_label(&mut self, label: &str) -> anyhow::Result<LabelChange> {
         let path = self.labelling.as_ref().map(|(path, _)| path.clone());
         let open = match &path {
@@ -1396,8 +1365,8 @@ impl Workspace {
             Some(path) => self.tabs.iter().position(|tab| tab.path == *path),
         };
         let (change, labels) = match (open, &path) {
-            // Open here: through its editor, so that what is on screen
-            // stays true and the change can be undone.
+            // Use the editor of an open note, to keep the screen correct and
+            // the change undoable.
             (Some(index), _) => {
                 let tab = &mut self.tabs[index];
                 let change = tab.editor.toggle_label(label);
@@ -1428,8 +1397,7 @@ impl Workspace {
         Ok(change)
     }
 
-    /// The mouse, dragged with its button down from one place in the text
-    /// to another: what is between is selected.
+    /// Selects the text between `from` and `to` after a mouse drag.
     pub fn drag(&mut self, from: usize, to: usize) {
         self.pump();
         if matches!(self.overlay, Overlay::None) {
@@ -1438,8 +1406,7 @@ impl Workspace {
         }
     }
 
-    /// A second click on the same place selects the word there, and a third
-    /// the line.
+    /// Selects the word at `pos` on a second click, and the line on a third.
     pub fn click_again(&mut self, pos: usize, clicks: u32) {
         self.pump();
         if !matches!(self.overlay, Overlay::None) {
@@ -1453,7 +1420,8 @@ impl Workspace {
         self.refresh_completion();
     }
 
-    /// Go to a line of the current note, as choosing a heading does.
+    /// Moves the cursor to `line` of the current note, as a heading choice
+    /// does.
     pub fn goto_line(&mut self, line: usize) {
         self.pump();
         self.overlay = Overlay::None;
@@ -1463,12 +1431,9 @@ impl Workspace {
         self.refresh_completion();
     }
 
-    /// Put the cursor where a byte of a note's text is, and bring that into
-    /// view: as a click does on what the text became, on a page of a Typst
-    /// note's preview. Where that is, is the frontend's to find out, and it
-    /// may be a moment about it: so nothing is done if another note is
-    /// being shown by now, or something is up over the note. Returns
-    /// whether the cursor was put there.
+    /// Moves the cursor to `byte` in the note at `path`, for a click on the
+    /// Typst preview. Returns false if another note is active or an overlay is
+    /// open.
     pub fn show_written(&mut self, path: &str, byte: usize) -> bool {
         self.pump();
         if !matches!(self.overlay, Overlay::None) || self.tab().path != path {
@@ -1476,22 +1441,21 @@ impl Workspace {
         }
         let rope = self.tab().editor.rope();
         let pos = rope.byte_to_char(byte.min(rope.len_bytes()));
-        // (Somewhere to come back from, as from any other going.)
+        // Record a jump location, as for any other jump.
         self.remember_here();
         self.place_cursor(|editor| editor.set_cursor(pos));
-        // The keys are for the note again.
+        // Focus returns to the note.
         self.focus_agent(false);
         self.refresh_completion();
         true
     }
 
-    /// Show a note, as choosing it in a list does.
+    /// Opens the note at `path`, as a picker choice does.
     pub fn open_path(&mut self, path: &str, at: Option<(usize, usize)>) {
         self.pump();
         self.overlay = Overlay::None;
-        // What is listed may have gone since it was listed, moved or
-        // deleted by someone else: that is said, and no note is made by
-        // pointing at where one was.
+        // Another writer can move or delete a listed note, so show a message
+        // and create no note.
         let open = self.tabs.iter().any(|tab| tab.path == path);
         if !open && self.note_id(path).is_err() {
             self.panel_changed(path, None);
@@ -1504,9 +1468,8 @@ impl Workspace {
         self.refresh_panel();
     }
 
-    /// Tick or untick the checkbox on a line, as clicking it does. The
-    /// cursor stays where it was: ticking a box is not a reason to start
-    /// editing its line.
+    /// Toggles the checkbox on the line at `pos`, as a click does. The cursor
+    /// stays at its old position.
     pub fn toggle_checkbox_at(&mut self, pos: usize) {
         self.pump();
         let cursor = self.tab().editor.cursor();
@@ -1515,8 +1478,8 @@ impl Workspace {
         self.tab_mut().editor.set_cursor(cursor);
     }
 
-    /// The notes being shown: the one in the pane with the keys, and the
-    /// other pane's where there are two panes and it is another note.
+    /// Returns the visible tabs: the focused tab, and the tab of the other pane
+    /// if it differs.
     fn in_view(&self) -> impl Iterator<Item = &Tab> {
         let beside = self.other_tab().filter(|index| *index != self.active);
         [Some(self.active), beside]
@@ -1525,27 +1488,25 @@ impl Workspace {
             .map(|index| &self.tabs[index])
     }
 
-    /// Whether a note being shown has been sent to have its code looked
-    /// over and what was found has yet to come back.
+    /// Returns true if a code check of a visible note is not yet complete.
     pub fn is_checking(&self) -> bool {
         let waiting = |tab: &Tab| tab.asked.is_some() && tab.checked != tab.asked;
         self.settings.checking && self.in_view().any(waiting)
     }
 
-    /// Whether code is running in a note being shown.
+    /// Returns true if code runs in a visible note.
     pub fn is_running(&self) -> bool {
         self.in_view().any(|tab| tab.running.is_some())
     }
 
-    /// Run the code block at an anchor in a tab's note, and after it the
-    /// blocks in `queue`. `opening` is whether this is because the note was
-    /// opened.
+    /// Runs the code block at `anchor` in the note of a tab, followed by the
+    /// blocks in `queue`. `opening` is true if the note open starts the run.
     fn start_run(&mut self, index: usize, anchor: Anchor, queue: VecDeque<Anchor>, opening: bool) {
         if self.tabs[index].running.is_some() {
-            return self.message("Code is still running");
+            return self.message("The previous run is not complete");
         }
-        // (What the vault runs a language with is used only while what the
-        // vault asks to run is, now, what was allowed.)
+        // The vault runner for a language applies only while the vault requests
+        // are still approved.
         self.look_again();
         let tab = &self.tabs[index];
         let text = tab.editor.text();
@@ -1564,11 +1525,11 @@ impl Workspace {
         let settings = &self.settings;
         let Some(runner) = run::runner(&block.language, &settings.run, settings.kernels) else {
             return self.message(match block.language.as_str() {
-                "" => "No language on this block".to_owned(),
+                "" => "This block has no language".to_owned(),
                 language => format!("Nothing here runs {language}"),
             });
         };
-        // The block is found again by its first line when the run is over.
+        // The first line identifies the block again when the run ends.
         let Some(anchor) = tab
             .editor
             .anchor(folio_editor::line_start(tab.editor.rope(), block.open))
@@ -1607,9 +1568,8 @@ impl Workspace {
         });
     }
 
-    /// Show what the code that is running has printed so far under its
-    /// block, as what is only shown is. It is not in the note until the run
-    /// is over, if it is to be there at all.
+    /// Shows the output so far of each active run under its block, as transient
+    /// output. The note receives output only at the end of a run.
     fn show_printed(&mut self) {
         for tab in &mut self.tabs {
             let Some(running) = tab.running.as_mut().filter(|running| !running.silent) else {
@@ -1627,8 +1587,8 @@ impl Workspace {
                 .iter_mut()
                 .find(|shown| line_of(editor, &shown.anchor) == at);
             match shown {
-                // (What the block printed the last time, and the pictures
-                // it made then, give way to what it prints now.)
+                // The new output replaces the output and pictures of the last
+                // run.
                 Some(shown) => {
                     (shown.text, shown.pictures, shown.page) = (text, Vec::new(), None);
                 }
@@ -1644,10 +1604,8 @@ impl Workspace {
         }
     }
 
-    /// A note has just been opened in a tab. If code is to be run when that
-    /// happens, the blocks whose output is only shown are run, so that
-    /// there is something to show; and with them the note's other Python,
-    /// which they may build on.
+    /// Runs the blocks with transient output when a tab opens a note, if
+    /// `run_on_open` is set. Also runs the other Python blocks of the note.
     fn opened(&mut self, index: usize) {
         if !self.settings.run_on_open {
             return;
@@ -1674,8 +1632,8 @@ impl Workspace {
         }
     }
 
-    /// Write what a finished run printed under its block, and go on to the
-    /// next block if a whole note is being run.
+    /// Writes the output of a finished run under its block, and starts the next
+    /// block of a whole-note run.
     fn finish_run(&mut self, doc: DocId, id: u64, outcome: run::Outcome) {
         let found = self.tabs.iter().position(|tab| {
             tab.note.id() == doc && tab.running.as_ref().is_some_and(|running| running.id == id)
@@ -1698,13 +1656,13 @@ impl Workspace {
             outcome.text.is_empty() && outcome.pictures.is_empty() && outcome.page.is_none();
         if let Some(block) = block {
             let keep = block.keep.unwrap_or(keep_usually);
-            // Pictures go into the vault: among its own if the note is to
-            // link to them, and out of the way if they are only shown.
+            // Kept pictures go to the vault assets, and transient pictures go
+            // to the shown folder.
             let folder = match keep {
                 true => attach::ASSETS.to_owned(),
                 false => run::shown_folder(),
             };
-            // (A run made by opening the note writes nothing into it.)
+            // A run from the note open writes nothing into the note.
             let quiet = keep && running.opening;
             let mut pictures = Vec::new();
             for (extension, bytes) in outcome.pictures.iter().filter(|_| !quiet) {
@@ -1713,24 +1671,22 @@ impl Workspace {
                     Err(e) => tracing::warn!("could not save a picture a run made: {e}"),
                 }
             }
-            // What it showed that can only be shown as HTML is a page beside
-            // them, to be opened in a browser.
+            // HTML output is saved as a page next to the pictures, for a
+            // browser.
             let page = outcome.page.as_ref().filter(|_| !quiet).and_then(|page| {
                 let saved = attach::save_in(&root, &folder, "run", "html", page.as_bytes());
                 saved
                     .inspect_err(|e| tracing::warn!("could not save a page a run made: {e}"))
                     .ok()
             });
-            // Which run made it: a frontend that shows pages in the note
-            // shows one afresh that has been made again, the same or not.
-            // (Counted from one: a page from before this window is of none.)
+            // Record the run per page, counted from one, so the frontend
+            // reloads a page that a run makes again.
             if let Some(page) = &page {
                 self.page_runs.insert(page.clone(), id + 1);
                 tab.shown_version += 1;
             }
-            // What is written under the block, from the end of the line
-            // before it to the end of its last line; or, with nothing
-            // written there, the end of the block.
+            // Range of the written output under the block, or the block end if
+            // the note has none.
             let end_of = |line: usize| folio_editor::line_end(rope, line);
             let (start, end) = match block.output {
                 Some((first, last)) => (end_of(first - 1), end_of(last)),
@@ -1741,7 +1697,7 @@ impl Workspace {
                 .retain(|shown| line_of(&tab.editor, &shown.anchor) != Some(block.open));
             let mut replacement = None;
             if !keep {
-                // Shown, and what was written before taken away.
+                // Show the output, and remove the written output from the note.
                 if !nothing {
                     tab.shown.push(Shown {
                         anchor: running.anchor.clone(),
@@ -1784,9 +1740,9 @@ impl Workspace {
         };
         let language = &running.language;
         tab.editor.set_message(match (outcome.ok, nothing) {
-            (true, false) => format!("Ran {language} in {took}"),
-            (true, true) => format!("Ran {language} in {took}; it printed nothing"),
-            (false, _) => format!("{language} did not finish cleanly ({took})"),
+            (true, false) => format!("folio ran {language} in {took}"),
+            (true, true) => format!("folio ran {language} in {took}. The code printed nothing."),
+            (false, _) => format!("{language} did not finish correctly ({took})"),
         });
         // A block that failed stops a run of the whole note.
         if outcome.ok
@@ -1797,29 +1753,27 @@ impl Workspace {
         }
     }
 
-    /// End what the note's code is running in: its kernels, and the
-    /// sessions that are kept for it otherwise. Whatever its blocks had
-    /// defined is forgotten, and the next block that is run starts afresh.
+    /// Stops the kernels and sessions of the note code. Removes all
+    /// definitions, and the next block starts in a new session.
     fn restart_kernel(&mut self) {
         let tab = &mut self.tabs[self.active];
-        // (A block that is running is stopped: what it runs in is going.)
+        // Stop an active block, because its session ends.
         let running = tab.running.as_mut().is_some_and(|running| {
             running.queue.clear();
             running.handle.stop()
         });
         let started = running || tab.python.is_started();
-        // What was running is ended as it is let go of: now, or when the
-        // block that was using it has been stopped.
+        // The old session stops when it is released: now, or when its block
+        // stops.
         tab.python = run::Session::default();
         self.message(match started {
             true => "Restarted",
-            false => "Nothing to restart",
+            false => "There is nothing to restart",
         });
     }
 
-    /// Show, in the system's browser, what the block the cursor is in
-    /// showed that can only be shown as HTML: the page that was saved of it
-    /// when it ran.
+    /// Opens the saved HTML page of the block at the cursor in the system
+    /// browser.
     fn open_output(&mut self) {
         let tab = &self.tabs[self.active];
         let text = tab.editor.text();
@@ -1827,7 +1781,7 @@ impl Workspace {
         let Some(block) = run::block_at(&lines, tab.editor.line_col().0) else {
             return self.message("There is no code block here");
         };
-        // Shown under the block, or linked under it in the note.
+        // The page is shown under the block, or linked under it in the note.
         let shown = (tab.shown.iter())
             .find(|shown| line_of(&tab.editor, &shown.anchor) == Some(block.open))
             .and_then(|shown| shown.page.clone());
@@ -1835,8 +1789,8 @@ impl Workspace {
             let written = run::written_page(&lines, &block)?;
             attach::resolve(&tab.path, &written)
         });
-        // (Only a page: what is opened is handed to the system, which
-        // would run a program that a note from someone else linked there.)
+        // Open only a page, because the system runs a program that a foreign
+        // note links.
         let page = page.filter(|page| run::is_page(page));
         let file = page.map(|page| self.session.root().join(page));
         let Some(file) = file.filter(|file| file.is_file()) else {
@@ -1844,22 +1798,19 @@ impl Workspace {
         };
         let opened = (self.opener)(&file);
         self.message(match opened {
-            true => "Opened in the browser",
-            false => "Could not open the browser",
+            true => "folio opened the page in the browser",
+            false => "folio cannot open the browser",
         });
     }
 
-    /// Have pages of output shown by something other than the system's
-    /// browser: for a frontend that has its own way, and for tests, which
-    /// must not bring a browser up.
+    /// Sets the opener for output pages, for a frontend with its own viewer and
+    /// for tests. Tests must not open a browser.
     pub fn set_opener(&mut self, opener: Opener) {
         self.opener = opener;
     }
 
-    /// Take away what code printed: under the block the cursor is in, or
-    /// under every block of the note. What is written in the note is taken
-    /// out of it, which `u` puts back; what is only shown is shown no
-    /// longer. The code is left as it is, to be run again.
+    /// Removes code output under the block at the cursor, or under all blocks
+    /// if `all` is true. Written output goes as an undo step.
     fn clear_output(&mut self, all: bool) {
         let tab = &mut self.tabs[self.active];
         let text = tab.editor.text();
@@ -1873,16 +1824,16 @@ impl Workspace {
         };
         let rope = tab.editor.rope();
         let end_of = |line: usize| folio_editor::line_end(rope, line);
-        // (From the end of the note back, so that the places of what is
-        // still to be taken out stay where they are.)
+        // Work from the end of the note back, to keep the positions of the
+        // later removals valid.
         let mut written = Vec::new();
         let mut cleared = 0;
         for block in blocks.iter().rev() {
             let before = tab.shown.len();
             tab.shown
                 .retain(|shown| line_of(&tab.editor, &shown.anchor) != Some(block.open));
-            // (With the empty line between the block and what it printed,
-            // if there is one: it was only there to set them apart.)
+            // Include the empty line between the block and its output, which
+            // only separates them.
             if let Some((_, last)) = block.output {
                 written.push((end_of(block.close), end_of(last)));
             }
@@ -1897,15 +1848,14 @@ impl Workspace {
         self.after_editor(None);
         self.message(match (all, cleared) {
             (_, 0) => "There is no output to clear".to_owned(),
-            (false, _) => "Cleared this block's output".to_owned(),
-            (true, 1) => "Cleared the output of 1 block".to_owned(),
-            (true, blocks) => format!("Cleared the output of {blocks} blocks"),
+            (false, _) => "folio cleared the output of this block".to_owned(),
+            (true, 1) => "folio cleared the output of 1 block".to_owned(),
+            (true, blocks) => format!("folio cleared the output of {blocks} blocks"),
         });
     }
 
-    /// Change whether the output of the block the cursor is in is kept in
-    /// the note, and have the block say so. What it last printed goes with
-    /// the change: out of the note to be only shown, or into it.
+    /// Toggles whether the note keeps the output of the block at the cursor.
+    /// The last output moves out of the note or into it.
     fn toggle_block_output(&mut self) {
         let root = self.session.root().to_path_buf();
         let keep_usually = self.settings.keep_output;
@@ -1924,14 +1874,14 @@ impl Workspace {
         let Some(anchor) = tab.editor.anchor(opens) else {
             return;
         };
-        // What is shown for this block now, if anything is.
+        // Transient output of this block, if any.
         let had = tab
             .shown
             .iter()
             .position(|shown| line_of(&tab.editor, &shown.anchor) == Some(block.open))
             .map(|index| tab.shown.remove(index));
-        // Changes are made from the end of the note back, so that the
-        // places of those still to be made stay where they are.
+        // Edit from the end of the note back, to keep the positions of the
+        // later edits valid.
         if keep {
             let mut links = Vec::new();
             for picture in had.iter().flat_map(|shown| &shown.pictures) {
@@ -1978,13 +1928,13 @@ impl Workspace {
         tab.shown_version += 1;
         self.after_editor(None);
         self.message(match keep {
-            true => "This block's output is kept",
-            false => "This block's output is only shown",
+            true => "folio keeps the output of this block",
+            false => "folio only shows the output of this block",
         });
     }
 
-    /// Read the spelling dictionary into memory, off to one side: it takes
-    /// a moment, and nothing should wait for it.
+    /// Loads the spelling dictionary on a background thread, because the load
+    /// is slow.
     fn read_dictionary(&self) {
         let (ready, waker) = (self.dictionary.clone(), self.options.waker.clone());
         std::thread::spawn(move || {
@@ -1994,7 +1944,8 @@ impl Workspace {
         });
     }
 
-    /// What to check spelling with, if that is on and ready.
+    /// Returns the speller if spell check or autocorrect is on and the
+    /// dictionary is loaded.
     fn speller(&mut self) -> Option<&mut Speller> {
         if !self.settings.spelling && !self.settings.autocorrect {
             return None;
@@ -2005,17 +1956,17 @@ impl Workspace {
         self.speller.as_mut()
     }
 
-    /// Why spelling cannot be helped with just now.
+    /// Shows the reason that spell check is unavailable.
     fn no_speller(&mut self) {
         self.message(if self.settings.spelling {
-            "The dictionary is still being read"
+            "The dictionary is not loaded yet"
         } else {
             "Spell check is off"
         });
     }
 
-    /// The misspelled word the cursor is in: where it is in the note, in
-    /// characters, and what it is.
+    /// Returns the misspelled word at the cursor, with its start and end in
+    /// characters.
     fn misspelling_here(&mut self) -> Option<(usize, usize, String)> {
         let editor = &self.tabs[self.active].editor;
         let (line, column) = editor.line_col();
@@ -2029,7 +1980,7 @@ impl Workspace {
         Some((start + word.start, start + word.end, written))
     }
 
-    /// `z=`: other spellings of the word under the cursor, to choose from.
+    /// Opens a picker of spellings for the word at the cursor, for `z=`.
     fn suggest_spelling(&mut self) {
         if self.speller().is_none() {
             return self.no_speller();
@@ -2046,16 +1997,17 @@ impl Workspace {
             .into_iter()
             .map(|text| Item::new(text.clone(), "", Action::Replace { start, end, text }))
             .collect();
-        // Or it is right as it is, and the dictionary is what is missing it.
+        // Also offer to accept the word, for a word that the dictionary does
+        // not contain.
         items.push(Item::new(
             format!("Keep \"{word}\" as a word"),
-            "it is not marked again in this vault",
+            "folio does not mark it again in this vault",
             Action::AcceptWord(word),
         ));
         self.overlay = Overlay::Picker(Picker::new(PickerKind::Spelling, items));
     }
 
-    /// `zg`: the word under the cursor is fine, here and from now on.
+    /// Accepts the word at the cursor as correct in this vault, for `zg`.
     fn accept_word(&mut self) {
         if self.speller().is_none() {
             return self.no_speller();
@@ -2066,17 +2018,17 @@ impl Workspace {
         }
     }
 
-    /// Take a word as spelled correctly from now on, in this vault.
+    /// Adds `word` to the spelling dictionary of this vault.
     fn keep_word(&mut self, word: &str) {
         let saved = self.speller.as_mut().map(|speller| speller.accept(word));
         self.message(match saved {
-            Some(Err(e)) => format!("Could not keep \"{word}\": {e}"),
+            Some(Err(e)) => format!("folio cannot keep \"{word}\": {e}"),
             _ => format!("\"{word}\" is a word in this vault now"),
         });
     }
 
-    /// A key has been typed. If it ended a word that is misspelled, and it
-    /// is clear what the word was meant to be, that is put in its place.
+    /// Replaces a misspelled word that `press` ends, if the correction is
+    /// unambiguous.
     fn autocorrect(&mut self, press: KeyPress) {
         if !self.settings.autocorrect || press.ctrl || press.alt {
             return;
@@ -2097,8 +2049,8 @@ impl Workspace {
         if !typing || tab.path.ends_with(".typ") {
             return;
         }
-        // Where the word ended: just before what was typed, which after
-        // Enter is the end of the line above.
+        // The word ends just before the typed key, or at the end of the line
+        // above after Enter.
         let rope = editor.rope();
         let (line, column) = editor.line_col();
         let text = editor.text();
@@ -2140,8 +2092,8 @@ impl Workspace {
         });
     }
 
-    /// Backspace, straight after a word was put right for the typist: what
-    /// was typed is put back. Any other key leaves the correction be.
+    /// Restores the typed word on Backspace directly after an autocorrection.
+    /// Other keys keep the correction.
     fn take_back_correction(&mut self, press: KeyPress) -> Option<Flow> {
         let corrected = self.corrected.as_ref()?;
         let tab = &self.tabs[self.active];
@@ -2163,13 +2115,12 @@ impl Workspace {
             .editor
             .replace_range(start, start + meant.chars().count(), &typed);
         self.after_editor(None);
-        self.message(format!("Left as \"{typed}\""));
+        self.message(format!("folio left the text as \"{typed}\""));
         Some(Flow::Continue)
     }
 
-    /// The other button of the mouse, on a place in the text: other
-    /// spellings if the word there is misspelled, and otherwise the menu of
-    /// quick actions, as it is anywhere else.
+    /// Handles a secondary click: spelling suggestions on a misspelled word,
+    /// else the quick-action menu.
     pub fn context_click(&mut self, pos: Option<usize>) {
         self.pump();
         if !matches!(self.overlay, Overlay::None) {
@@ -2177,8 +2128,8 @@ impl Workspace {
             return;
         }
         self.completion = None;
-        // What is selected stays selected when it is what was pointed at:
-        // the menu has things to do to it.
+        // Keep a selection under the pointer, because the menu has actions for
+        // it.
         let selected = self.tab().editor.selection();
         let pos = pos.filter(|pos| !selected.is_some_and(|(from, to)| (from..to).contains(pos)));
         if let Some(pos) = pos {
@@ -2193,7 +2144,7 @@ impl Workspace {
         self.show_menu();
     }
 
-    /// The things found wrong with the note's code, to choose one to go to.
+    /// Returns picker items for the problems in the note code.
     fn problem_items(&self) -> Vec<Item> {
         let tab = self.tab();
         let listed = tab.problems.iter().map(|problem| {
@@ -2208,7 +2159,7 @@ impl Workspace {
         listed.collect()
     }
 
-    /// `]d` and `[d`: the next thing found wrong, or the one before.
+    /// Moves to the next problem, or the previous one, for `]d` and `[d`.
     fn go_to_problem(&mut self, forward: bool) {
         if !self.settings.checking {
             return self.message("Code checking is off");
@@ -2230,11 +2181,12 @@ impl Workspace {
                 self.after_editor(None);
                 self.message(message);
             }
-            None => self.message("Nothing was found wrong"),
+            None => self.message("folio found no problems"),
         }
     }
 
-    /// `]s` and `[s`: the next misspelled word, or the one before.
+    /// Moves to the next misspelled word, or the previous one, for `]s` and
+    /// `[s`.
     fn go_to_misspelling(&mut self, forward: bool) {
         if self.speller().is_none() {
             return self.no_speller();
@@ -2255,12 +2207,11 @@ impl Workspace {
         }
     }
 
-    /// A key while suggestions are showing: one that chooses among them is
-    /// taken here, and any other goes on to the editor as usual.
+    /// Handles a key while suggestions show, and returns `None` for a key that
+    /// goes to the editor.
     fn completion_key(&mut self, press: KeyPress) -> Option<Flow> {
-        // What is on offer is for where the cursor was when it was offered.
-        // If the cursor has been put somewhere else since (by the pointer,
-        // say), there is nothing on offer there.
+        // Suggestions apply to the cursor position of the offer, and a cursor
+        // move discards them.
         let (line, column) = self.tab().editor.line_col();
         let stale = |offered: &Completion| offered.line != line || column < offered.start;
         if self.completion.as_ref().is_some_and(stale) {
@@ -2290,8 +2241,8 @@ impl Workspace {
                 completion.selected = (completion.selected + count - 1) % count
             }
             (Key::Esc, _) => {
-                // Away until something else is being typed; the key still
-                // does what it does.
+                // Hide the suggestions until new input, and pass the key to the
+                // editor.
                 self.dismissed = Some((completion.line, completion.start));
                 self.completion = None;
                 return None;
@@ -2301,7 +2252,7 @@ impl Workspace {
         Some(Flow::Continue)
     }
 
-    /// Work out again what could be typed next, after something was.
+    /// Recomputes the suggestions after input.
     fn refresh_completion(&mut self) {
         let before = self.completion.take();
         if !self.settings.suggestions || !matches!(self.overlay, Overlay::None) {
@@ -2311,7 +2262,7 @@ impl Workspace {
         let editor = &tab.editor;
         let typing = editor.keymap() == Keymap::Plain || editor.mode() == Mode::Insert;
         if !typing || editor.prompt().is_some() {
-            // Having stopped typing, what was waved away may come back.
+            // Outside insert mode, the dismissal is cleared.
             self.dismissed = None;
             return;
         }
@@ -2319,8 +2270,8 @@ impl Workspace {
         let (line, column) = editor.line_col();
         let start = folio_editor::line_start(rope, line);
         let written: String = rope.slice(start..start + column).to_string();
-        // What the line is part of says what could be meant: a Typst note,
-        // code in some language, math, or prose.
+        // The context of the line selects the suggestion kind: Typst, code in a
+        // language, math or prose.
         let text = editor.text();
         let lines: Vec<&str> = text.lines().collect();
         let typst_note = tab.path.ends_with(".typ");
@@ -2335,7 +2286,7 @@ impl Workspace {
             Some(language) => assist::typing_code(&written, language),
             None => {
                 let in_math = written.contains('\\') && spell::block_before(&lines, line).in_math();
-                // A label in the note's header is written without its `#`.
+                // A label in the note header has no `#`.
                 assist::typing_tag(&lines, line, &written)
                     .or_else(|| assist::typing(&written, in_math))
             }
@@ -2369,7 +2320,8 @@ impl Workspace {
             }
             Typing::Typst(typed) => assist::typst(&typed),
             Typing::Code { owner, typed } => {
-                // The names already written in the note's code of the kind.
+                // Collect the names already in the note code of the same
+                // language.
                 let language = language.unwrap_or_default();
                 let alike: Vec<String> = run::blocks(&lines)
                     .into_iter()
@@ -2383,7 +2335,7 @@ impl Workspace {
         if items.is_empty() {
             return;
         }
-        // The same suggestions keep the place that had been moved to.
+        // Keep the selection if the suggestions do not change.
         let selected = before
             .filter(|before| before.items == items)
             .map_or(0, |before| before.selected);
@@ -2395,8 +2347,8 @@ impl Workspace {
         });
     }
 
-    /// Find out what notes and labels the vault has, unless that was done a
-    /// moment ago.
+    /// Reads the notes and labels of the vault, unless the last read is less
+    /// than 5 seconds old.
     fn read_known(&mut self) {
         if self
             .known
@@ -2414,7 +2366,7 @@ impl Workspace {
                 labels.push(label.clone());
             }
         }
-        // (And those the vault keeps that no note has yet.)
+        // Also add the labels that the vault keeps and that no note uses.
         for label in folio_core::labels::kept(self.session.root()) {
             if !labels
                 .iter()
@@ -2438,10 +2390,8 @@ impl Workspace {
         };
     }
 
-    /// If the vault's daemon has gone away (it was run by another window,
-    /// or by an agent, that has closed), find the one there is now or run
-    /// one here. What is typed meanwhile is kept, and reaches the vault once
-    /// there is a daemon again.
+    /// Finds or starts a vault daemon if the old daemon is gone. Input in the
+    /// gap is kept and reaches the vault through the new daemon.
     fn stay_connected(&mut self) {
         if self.session.is_connected() {
             self.retry = None;
@@ -2454,7 +2404,7 @@ impl Workspace {
             self.retry = None;
             return;
         }
-        // Not yet: look again in a moment, whether or not a key is pressed.
+        // Retry after 400 ms, and wake the workspace without a key press.
         let pause = Duration::from_millis(400);
         self.retry = Some(Instant::now() + pause);
         let waker = self.options.waker.clone();
@@ -2464,11 +2414,10 @@ impl Workspace {
         });
     }
 
-    // ---- what a vault adds ----------------------------------------------------
+    // ---- the additions of a vault ---------------------------------------------
 
-    /// The vault's own commands: those in its settings, then those of its
-    /// plugins. None of them, unless what the vault asks to run has been
-    /// allowed.
+    /// Returns the vault commands: from its settings, followed by its plugins.
+    /// Returns none unless the vault requests are in force.
     fn custom_commands(&self) -> Vec<Custom> {
         if !self.standing.in_force() {
             return Vec::new();
@@ -2477,20 +2426,19 @@ impl Workspace {
         asks.commands.iter().chain(&asks.plugins).cloned().collect()
     }
 
-    // ---- whether what a vault asks to run is allowed --------------------------
+    // ---- permission for the programs of a vault -------------------------------
 
-    /// How it stands with what the vault asks to run.
+    /// Returns the approval state of the vault run requests.
     pub fn standing(&self) -> Standing {
         self.standing
     }
 
-    /// What the vault asks to run, as it was when last looked at.
+    /// Returns the vault run requests as last read.
     pub fn vault_asks(&self) -> &Asks {
         &self.vault_asks
     }
 
-    /// How it stands with some asks of this vault's: as the user has
-    /// answered, where they are asked.
+    /// Returns the approval state of `asks` from the answers of the user.
     fn standing_of(&self, asks: &Asks) -> Standing {
         if asks.is_empty() {
             return Standing::Nothing;
@@ -2504,27 +2452,21 @@ impl Workspace {
         answer.standing(&asks.fingerprint())
     }
 
-    /// Look again at what the vault asks to run: what its settings ask, as
-    /// they were last read, and what its plugins now ask. This is done
-    /// when the vault is opened, when its settings are read again (which
-    /// is when one is changed here), and before its own commands are
-    /// listed or run, since a plugin is a folder that can be put there at
-    /// any time. What is found is in force only if it is what was allowed;
-    /// and what has had no answer is to be put to the user.
+    /// Reads the vault run requests again: the settings as last read, and the
+    /// current plugins. Requests apply only if approved.
     fn look_again(&mut self) {
         let plugins = extend::plugins(self.session.root());
         self.take_asks(Asks::of(&self.saved, plugins));
     }
 
-    /// Have these be what the vault asks, and the settings as that leaves
-    /// them: with what it asks, or with none of it.
+    /// Makes `asks` the vault requests, and applies or withholds them in the
+    /// settings.
     fn take_asks(&mut self, asks: Asks) {
         let was = self.standing.in_force();
         self.standing = self.standing_of(&asks);
         let before = std::mem::replace(&mut self.vault_asks, asks);
         let ran = std::mem::take(&mut self.settings.run);
-        // (The agent that is talked to is the vault's again, if another
-        // was only standing in for it.)
+        // Restore the vault agent if another agent only replaced it.
         if std::mem::take(&mut self.stands_in) {
             self.settings.agent = self.saved.agent.clone();
         }
@@ -2532,11 +2474,8 @@ impl Workspace {
             true => trust::grant(&mut self.settings, &self.saved),
             false => self.stands_in = trust::withhold(&mut self.settings),
         }
-        // What the vault ran code with is not what runs it now. So what was
-        // kept going with it is let go of: the Python that looks code over,
-        // which is the one that runs it, and what each note's blocks have
-        // been running in. And a block that a command of the vault's is
-        // running is stopped.
+        // The runner changed, so release the checker, each note session and any
+        // block from a vault runner.
         if self.settings.run != ran {
             self.checker = None;
             for tab in &mut self.tabs {
@@ -2549,8 +2488,7 @@ impl Workspace {
                 }
             }
         }
-        // Nor does an agent of the vault's go on running once it is not
-        // one of the agents there are.
+        // Also stop each vault agent that is no longer in the agent list.
         let agents = &self.settings.agents;
         let gone = |spec: &&crate::agent::Spec| was && !agents.contains(spec);
         let gone: Vec<&str> = (before.agents.iter().filter(gone))
@@ -2569,15 +2507,14 @@ impl Workspace {
         self.trust_due = self.standing == Standing::Unanswered && unasked;
     }
 
-    /// Put to the user what the vault asks to run, if that is waiting to
-    /// be put to them and nothing else is up.
+    /// Opens the trust question if one is due and no overlay is open.
     fn raise_trust(&mut self) {
         if self.trust_due && matches!(self.overlay, Overlay::None) {
             self.ask_trust();
         }
     }
 
-    /// List what the vault asks to run, to be allowed or left off.
+    /// Lists the vault run requests for the user to allow or refuse.
     fn ask_trust(&mut self) {
         self.trust_due = false;
         self.asked_about = Some(self.vault_asks.fingerprint());
@@ -2633,9 +2570,8 @@ impl Workspace {
         items
     }
 
-    /// Take the user's answer to what the vault asks to run: to what was
-    /// listed for them, which is what `asked` is the fingerprint of. If the
-    /// vault asks something else by now, that has not been answered.
+    /// Stores the answer of the user for the requests with fingerprint `asked`.
+    /// A newer set of requests stays unanswered.
     fn answer_trust(&mut self, allow: bool, asked: &str) {
         self.keep_answer(allow, asked);
         self.look_again();
@@ -2646,9 +2582,8 @@ impl Workspace {
         }
     }
 
-    /// Keep an answer to asks of a fingerprint: in the user's record, where
-    /// there is one. An answer that is kept nowhere holds here, for as
-    /// long as the vault is open.
+    /// Stores an answer for the fingerprint `asked` in the user record, if one
+    /// exists. Without a record, the answer holds while the vault is open.
     fn keep_answer(&mut self, allow: bool, asked: &str) {
         let kept = match &self.options.trust {
             Trust::Asked(Some(record)) => record.take(self.session.root(), allow, asked),
@@ -2665,8 +2600,7 @@ impl Workspace {
         }
     }
 
-    /// The Space menu as this vault has it: with its own commands, and the
-    /// keys it has changed.
+    /// Returns the Space menu of this vault, with its commands and key changes.
     fn menu(&self) -> Menu {
         let settings = &self.settings;
         let states = vec![
@@ -2688,10 +2622,8 @@ impl Workspace {
         Menu::with(&self.settings.keys, &self.custom_commands()).showing(states)
     }
 
-    /// Put up the Space menu. What the vault asks to run is looked at
-    /// again first; and if that is something it has not asked before, it
-    /// is put to the user in the menu's place, since what is on the menu
-    /// goes by the answer.
+    /// Opens the Space menu after a new read of the vault requests. A new
+    /// request opens the trust question first, as the menu depends on it.
     fn show_menu(&mut self) {
         self.look_again();
         match self.trust_due {
@@ -2700,11 +2632,11 @@ impl Workspace {
         }
     }
 
-    /// Run one of the vault's own commands on the note being shown. It runs
-    /// off to one side; what it prints is dealt with when it has finished.
+    /// Runs a vault command on the active note in the background. The output
+    /// applies when the command finishes.
     fn run_custom(&mut self, index: usize) {
-        // (As the vault's commands are now, and are allowed now: not as
-        // they were when the list they were chosen from was made.)
+        // Use the current, approved vault commands, not the commands of the old
+        // list.
         let listed = self.custom_commands();
         self.look_again();
         let command = self.custom_commands().into_iter().nth(index);
@@ -2715,8 +2647,8 @@ impl Workspace {
         let editor = &tab.editor;
         let rope = editor.rope();
         let line = editor.line_col().0;
-        // What it is given: what is selected, or the cursor's line; all of
-        // the note; or nothing.
+        // Input of the command: the selection or the cursor line, the whole
+        // note, or nothing.
         let stretch = match command.input.as_str() {
             "note" => Some((0, rope.len_chars())),
             "selection" => Some(editor.selection().unwrap_or((
@@ -2752,8 +2684,7 @@ impl Workspace {
         });
     }
 
-    /// Do with what one of the vault's commands printed what the command
-    /// says is to be done with it.
+    /// Applies the output of a vault command as the command specifies.
     fn finish_custom(&mut self, done: Finished) {
         let Some(index) = self.tabs.iter().position(|tab| tab.note.id() == done.doc) else {
             return;
@@ -2777,7 +2708,7 @@ impl Workspace {
             "insert" => {
                 let at = editor.cursor().min(length);
                 editor.replace_range(at, at, printed);
-                editor.set_message(format!("{name}: put in at the cursor"));
+                editor.set_message(format!("{name}: folio put the output at the cursor"));
             }
             "replace" => {
                 let place = given.as_ref().and_then(|(start, end)| {
@@ -2794,9 +2725,8 @@ impl Workspace {
                         editor.replace_range(start, end, &format!("{printed}{ending}"));
                         editor.set_message(format!("{name}: done"));
                     }
-                    None => editor.set_message(format!(
-                        "{name}: what it was given is no longer there to replace"
-                    )),
+                    None => editor
+                        .set_message(format!("{name}: the text to replace is no longer there")),
                 }
             }
             "append" => {
@@ -2807,10 +2737,13 @@ impl Workspace {
                     "\n"
                 };
                 editor.replace_range(length, length, &format!("{lead}{printed}\n"));
-                editor.set_message(format!("{name}: added to the end of the note"));
+                editor.set_message(format!(
+                    "{name}: folio added the output to the end of the note"
+                ));
             }
             _ => {
-                // Said on the status line, as much of it as fits there.
+                // Show the first output line on the status line, as far as it
+                // fits.
                 let said = printed.lines().find(|line| !line.trim().is_empty());
                 editor.set_message(match said {
                     Some(said) => format!("{name}: {}", said.trim()),
@@ -2821,7 +2754,7 @@ impl Workspace {
         self.settle(index);
     }
 
-    /// Send on what was just written in a tab's note that was not typed.
+    /// Sends the updates of a tab for text that the user did not type.
     fn settle(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
         for update in tab.editor.take_updates() {
@@ -2834,22 +2767,19 @@ impl Workspace {
 
     // ---- an agent ----------------------------------------------------------
 
-    /// The conversation with an agent, if one has been started: the one
-    /// that is shown.
+    /// Returns the visible agent conversation, if one exists.
     pub fn agent(&self) -> Option<&Talk> {
         self.talk.as_ref()
     }
 
-    /// Every conversation there is: the one that is shown, and then those
-    /// that are going on out of sight.
+    /// Returns all conversations: the visible one first, followed by the hidden
+    /// ones.
     pub fn agents(&self) -> impl Iterator<Item = &Talk> {
         self.talk.iter().chain(&self.away)
     }
 
-    /// Have the conversation with one of the agents be the one that is
-    /// shown. The one that was goes on with what it is doing, out of
-    /// sight. If that agent has not been talked to since the vault was
-    /// opened, nothing is shown until it is.
+    /// Makes the conversation with agent `name` the visible one. The old
+    /// visible conversation continues while hidden.
     fn show_agent(&mut self, name: &str) {
         if let Some(mut shown) = self.talk.take_if(|talk| talk.spec != name) {
             shown.focused = false;
@@ -2863,8 +2793,8 @@ impl Workspace {
         }
     }
 
-    /// What an agent is doing, in a word, for the list of them: nothing,
-    /// for one that is not running.
+    /// Returns the one-word status of agent `name` for the agent list, empty if
+    /// it is stopped.
     fn agent_doing(&self, name: &str) -> &'static str {
         match self.agents().find(|talk| talk.spec == name) {
             Some(talk) if talk.asking.is_some() => "asking",
@@ -2878,8 +2808,8 @@ impl Workspace {
         }
     }
 
-    /// The agents there are to talk to, the one that is chosen marked, each
-    /// with what it is doing.
+    /// Returns the agent list items with their status, and a mark on the chosen
+    /// agent.
     fn agent_items(&self) -> Vec<Item> {
         let current = &self.settings.agent;
         let row = |spec: &crate::agent::Spec| {
@@ -2894,9 +2824,8 @@ impl Workspace {
         self.settings.agents.iter().map(row).collect()
     }
 
-    /// What an agent that cannot be seen is asking leave for: one that is
-    /// not the one shown, or whose panel is out of sight. Nobody would
-    /// know it was waiting.
+    /// Returns the permission request of a hidden agent, because no panel shows
+    /// it.
     fn who_asks(&self) -> Option<String> {
         let hidden = self.talk.iter().filter(|talk| talk.hidden);
         hidden.chain(&self.away).find_map(|talk| {
@@ -2905,13 +2834,12 @@ impl Workspace {
         })
     }
 
-    /// Whether the keys are going to the agent rather than to the note.
+    /// Returns true if keys go to the agent, not to the note.
     fn talking(&self) -> bool {
         (self.talk.as_ref()).is_some_and(|talk| talk.focused && !talk.hidden)
     }
 
-    /// Have the keys go to the agent's panel, or back to the note: as a
-    /// click on one or the other does.
+    /// Moves focus to the agent panel or back to the note, as a click does.
     pub fn focus_agent(&mut self, focused: bool) {
         let mut taken = false;
         if let Some(talk) = self.talk.as_mut().filter(|talk| talk.focused != focused) {
@@ -2924,12 +2852,10 @@ impl Workspace {
         }
     }
 
-    /// Leave off typing in the note, or selecting in it, when the keys go
-    /// somewhere else: coming back to the note is then coming back to
-    /// Normal mode, whatever it was left in.
+    /// Returns the editor to Normal mode when focus moves away from the note.
     fn leave_typing(&mut self) {
         self.completion = None;
-        // (Nor has a terminal got them: whatever asked has them next.)
+        // Remove terminal focus, because the requester receives focus next.
         self.focus_terminal(false);
         let editor = &self.tab().editor;
         if editor.keymap() == Keymap::Modal && editor.mode() != Mode::Normal {
@@ -2938,8 +2864,7 @@ impl Workspace {
         }
     }
 
-    /// The keys of the Space menu that have to do with the agent's panel,
-    /// as they are said, for the panel to say them.
+    /// Returns the Space menu keys for the agent panel, as text for the panel.
     fn agent_keys(&self) -> crate::talk::Keys {
         let menu = self.menu();
         let said = |command: Command| {
@@ -2953,8 +2878,8 @@ impl Workspace {
         }
     }
 
-    /// Answer what the agent is asking leave for with one of its choices,
-    /// as a click on it does.
+    /// Answers the agent permission request with choice `choice`, as a click
+    /// does.
     pub fn agent_choice(&mut self, choice: usize) {
         if let Some(talk) = self.talk.as_mut()
             && talk
@@ -2966,8 +2891,8 @@ impl Workspace {
         }
     }
 
-    /// List the values one of the agent's settings can have (its models,
-    /// say), the one it has marked and selected.
+    /// Lists the values of the agent setting `id`, with the current value
+    /// marked and selected.
     fn choose_agent_value(&mut self, id: &str) {
         let settings = self.talk.iter().flat_map(|talk| &talk.settings);
         let Some(setting) = settings.into_iter().find(|setting| setting.id == id) else {
@@ -2991,14 +2916,14 @@ impl Workspace {
         self.overlay = Overlay::Picker(picker);
     }
 
-    /// Have one of the agent's settings be a value, now and whenever this
-    /// agent is started again.
+    /// Sets the agent setting `id` to `value`, now and on each later start of
+    /// the agent.
     fn set_agent_value(&mut self, id: String, value: String) {
         let Some(talk) = self.talk.as_ref() else {
-            return self.message("No agent running");
+            return self.message("There is no agent session");
         };
         if !(talk.link.as_ref()).is_some_and(|link| link.set(&id, &value)) {
-            return self.message("No agent running");
+            return self.message("There is no agent session");
         }
         let setting = talk.settings.iter().find(|setting| setting.id == id);
         let said = setting.map(|setting| {
@@ -3015,13 +2940,12 @@ impl Workspace {
         }
     }
 
-    /// Put back what another writer last changed in the note being shown,
-    /// if it is still as they left it. It is put back as a change of one's
-    /// own, which `u` undoes like any other.
+    /// Reverts the last change from another writer in the active note, if the
+    /// text is unchanged. The revert is a local edit that `u` undoes.
     fn undo_others(&mut self) {
         let tab = &mut self.tabs[self.active];
         let Some(change) = tab.others.pop() else {
-            return self.message("Nothing of anyone else's to undo");
+            return self.message("There is no change from another writer to undo");
         };
         let editor = &mut tab.editor;
         let length = editor.rope().len_chars();
@@ -3036,16 +2960,15 @@ impl Workspace {
             .filter(|(start, end)| start <= end && *end <= length);
         let unchanged = place.filter(|(start, end)| editor.rope().slice(*start..*end) == change.is);
         let Some((start, end)) = unchanged else {
-            return self.message(format!("{who}'s change has been edited since"));
+            return self.message(format!("The text that {who} changed is different now"));
         };
         editor.replace_range(start, end, &change.was);
         self.after_editor(None);
-        self.message(format!("Put back what {who} changed"));
+        self.message(format!("folio restored the text that {who} changed"));
     }
 
-    /// What someone else last did to a note since this window opened the
-    /// vault, if the note is still as they left it: whether or not the
-    /// note is open here.
+    /// Returns the last change from another writer since this window opened the
+    /// vault, if intact. The note need not be open.
     fn theirs_in(&self, id: DocId) -> anyhow::Result<Option<crate::theirs::Theirs>> {
         let (me, since) = (&self.options.actor, self.began);
         if let Some(tab) = self.tabs.iter().find(|tab| tab.note.id() == id) {
@@ -3057,14 +2980,10 @@ impl Workspace {
         Ok(found?)
     }
 
-    /// The notes that someone else has changed since this window opened
-    /// the vault and that are still as they left them, the last changed
-    /// first: each with who it was and how long ago, and what can be done
-    /// about it. A note of theirs that was not there before is one of
-    /// them.
+    /// Returns the notes that other writers changed since this window opened
+    /// the vault, latest first. New notes are included.
     fn changed_items(&self) -> anyhow::Result<Vec<Item>> {
-        // What has been changed has been written down by now: a note
-        // whose file is older than this window's time here is as it was.
+        // Flush first: a note file older than the window start is unchanged.
         self.session.flush()?;
         let root = self.session.root();
         let written = |path: &str| {
@@ -3077,12 +2996,12 @@ impl Workspace {
         for note in self.session.overview()? {
             let path = note.path.to_string();
             let open = self.tabs.iter().any(|tab| tab.note.id() == note.id);
-            // (To within what a clock, or a kind of disk, can be out by.)
+            // Allow 2 seconds for clock and file system skew.
             let lately = written(&path).is_some_and(|at| at + 2 >= self.began);
             if !open && !lately {
                 continue;
             }
-            // (A note that cannot be read just now is passed over.)
+            // Skip a note that is unreadable now.
             if let Ok(Some(theirs)) = self.theirs_in(note.id) {
                 found.push((path, theirs));
             }
@@ -3094,8 +3013,8 @@ impl Workspace {
             match theirs.before {
                 Some(_) => Item::new(path.clone(), format!("{}  {when}", theirs.who), open)
                     .button("undo", Action::UndoChange { path }),
-                // What was not there before is put back by deleting it,
-                // which is asked about like any deleting.
+                // Undo a new note by a deletion, which asks for confirmation as
+                // usual.
                 None => Item::new(path.clone(), format!("{}  {when}  new", theirs.who), open)
                     .button("delete", Action::DeleteNote { path }),
             }
@@ -3103,9 +3022,8 @@ impl Workspace {
         Ok(found.into_iter().map(row).collect())
     }
 
-    /// Show a note that someone else has changed, with what they changed
-    /// marked as it is when a note is changed while it is open, and the
-    /// cursor on it: `Space a u` then puts it back.
+    /// Opens a note that another writer changed, marks the change and moves the
+    /// cursor to it. `Space a u` reverts the change.
     fn show_change(&mut self, path: &str) {
         self.remember_here();
         if !self.open_note(path, None) {
@@ -3117,7 +3035,7 @@ impl Workspace {
             Ok(None) => None,
             Err(e) => return self.message(format!("{e:#}")),
         };
-        // (A note they made is all theirs: there is nothing in it to mark.)
+        // A note from another writer is all new, with nothing to mark.
         let Some((who, before)) = before else {
             return;
         };
@@ -3127,9 +3045,8 @@ impl Workspace {
         }
     }
 
-    /// Put a note back as it was before what someone else last changed in
-    /// it, without its having to be open: as one change of one's own, which
-    /// is in the note's history like any other.
+    /// Reverts the last change from another writer in the note at `path`, open
+    /// or not. The revert is a local change in the note history.
     fn undo_change(&mut self, path: &str) {
         let found = self.note_id(path).and_then(|id| {
             let theirs = self.theirs_in(id)?;
@@ -3140,29 +3057,32 @@ impl Workspace {
                 Some(before) => (id, theirs.who, before),
                 None => return self.message(format!("{} made {path}", theirs.who)),
             },
-            Ok(None) => return self.message(format!("{path} is not as anyone else left it")),
+            Ok(None) => {
+                return self.message(format!(
+                    "{path} changed after the last change from another writer"
+                ));
+            }
             Err(e) => return self.message(format!("{e:#}")),
         };
         let edits = |text: &str| crate::theirs::back_to(&before, text);
         match self.edit_note(id, edits) {
-            Ok(_) => self.message(format!("Put back what {who} changed in {path}")),
-            Err(e) => self.message(format!("Could not change {path}: {e:#}")),
+            Ok(_) => self.message(format!(
+                "folio restored the text that {who} changed in {path}"
+            )),
+            Err(e) => self.message(format!("folio cannot change {path}: {e:#}")),
         }
     }
 
-    /// Bring up the conversation with the agent, starting the agent if it
-    /// is not running.
+    /// Shows the agent conversation, and starts the agent if it is not active.
     fn open_agent(&mut self) {
         self.leave_typing();
-        // An agent of the vault's is started only while what the vault asks
-        // to run is, now, what was allowed. If it asks something it has
-        // not asked before, that is put to the user first: which agent
-        // there is to start goes by the answer.
+        // Start a vault agent only while the requests are approved, and ask
+        // about new requests first.
         self.look_again();
         if self.trust_due {
             return self.ask_trust();
         }
-        // (The agent that is chosen is the one whose conversation is shown.)
+        // The chosen agent is the agent of the visible conversation.
         let chosen = self.settings.agent.clone();
         self.show_agent(&chosen);
         let keys = self.agent_keys();
@@ -3178,10 +3098,10 @@ impl Workspace {
         let wanted = &self.settings.agent;
         let mut known = self.settings.agents.iter();
         let Some(spec) = known.find(|spec| spec.name == *wanted).cloned() else {
-            return self.message(format!("No agent called {wanted}"));
+            return self.message(format!("There is no agent with the name {wanted}"));
         };
-        // The agent is given the vault's own tools, so that what it writes
-        // goes through the vault like anyone else's writing, under its name.
+        // Give the agent the vault tools, so its writes go through the vault
+        // under its name.
         let root = self.session.root().to_path_buf();
         let tools = folio_binary().map(|command| Tools {
             name: "folio".to_owned(),
@@ -3194,9 +3114,8 @@ impl Workspace {
                 "mcp".to_owned(),
             ],
         });
-        // What was said with it before, here or another day, is where the
-        // conversation goes on from; and the agent is asked for the session
-        // it had then, so that it goes on from there as well.
+        // Continue the stored conversation, and request the old agent session
+        // to resume it.
         let mut talk = match self.talk.take() {
             Some(talk) => talk,
             None => Talk::open(&root, spec.name.clone()),
@@ -3213,8 +3132,8 @@ impl Workspace {
         self.talk = Some(talk);
     }
 
-    /// Put away what has been said with the agent that is talked to, and
-    /// start with it afresh. What was said is kept where it was put.
+    /// Stores the current agent conversation and starts a new one with the same
+    /// agent.
     fn new_conversation(&mut self) {
         let root = self.session.root().to_path_buf();
         let spec = match self.talk.take() {
@@ -3228,18 +3147,19 @@ impl Workspace {
             None => self.settings.agent.clone(),
         };
         if let Err(e) = crate::talk::put_away(&root, &spec) {
-            return self.message(format!("Could not put the conversation away: {e}"));
+            return self.message(format!("folio cannot store the conversation: {e}"));
         }
         self.open_agent();
     }
 
-    /// A key while the agent's panel has the keys.
+    /// Handles a key while the agent panel has focus.
     fn agent_key(&mut self, press: KeyPress) -> Flow {
         let Some(talk) = self.talk.as_mut() else {
             return Flow::Continue;
         };
         talk.version += 1;
-        // What the agent is asking leave for comes before anything else.
+        // A permission request from the agent takes precedence over all other
+        // keys.
         if let Some(asking) = &talk.asking {
             let offered = asking.choices.len();
             match press.key {
@@ -3264,7 +3184,7 @@ impl Workspace {
                 talk.hidden = true;
                 talk.focused = false;
             }
-            // Anything else is for the line that is typed in.
+            // Other keys go to the input line.
             _ => {
                 field::key(&mut talk.input, &mut talk.back, press);
             }
@@ -3272,8 +3192,8 @@ impl Workspace {
         Flow::Continue
     }
 
-    /// Say to the agent what has been typed to it. It is told which note is
-    /// being shown, as what "this" is.
+    /// Sends the typed input to the agent, with the active note as the referent
+    /// of "this".
     fn say_to_agent(&mut self) {
         let path = self.tab().path.clone();
         let file = self.session.root().join(&path);
@@ -3293,8 +3213,8 @@ impl Workspace {
         talk.say(text.to_owned(), blocks);
     }
 
-    /// Take in what the agents have said, done and asked since the last
-    /// look: the one that is shown, and those going on out of sight.
+    /// Processes new events from all agents: the visible one and the hidden
+    /// ones.
     fn pump_agent(&mut self) {
         let working = |all: &Workspace| {
             let at_work = |talk: &&Talk| talk.status == Status::Working;
@@ -3308,10 +3228,8 @@ impl Workspace {
         self.away = (away.into_iter())
             .map(|talk| self.pump_talk(talk))
             .collect();
-        // The list of agents, while it is up, says what each is doing now;
-        // and the list of what others have changed is made again when an
-        // agent has finished what it was at, which may have been changing
-        // notes.
+        // Refresh the agent list, and the changes list when an agent finishes,
+        // as it can edit notes.
         let finished = working(self) < before;
         let items = match &self.overlay {
             Overlay::Picker(picker) if picker.kind == PickerKind::Agents => self.agent_items(),
@@ -3328,15 +3246,15 @@ impl Workspace {
         }
     }
 
-    /// The same for one of them. (It is taken out of where it is kept
-    /// while this is done, so that the vault can answer what it asks.)
+    /// Processes new events from one agent. The caller removes `talk` from its
+    /// slot, so the vault can answer its requests.
     fn pump_talk(&mut self, mut talk: Talk) -> Talk {
-        // (One that has stopped has nothing new to say.)
+        // A stopped agent has no new events.
         let events = talk.link.as_ref().map_or(Vec::new(), Agent::take);
         let mut asked = Vec::new();
         for event in events {
-            // What was chosen for this agent before is chosen again, ahead
-            // of anything that is said to it.
+            // Apply the earlier choices for this agent before any user input
+            // reaches it.
             if matches!(event, Asked::Ready(_)) {
                 let chosen = self.settings.agent_choices.get(&talk.spec);
                 for (id, value) in chosen.into_iter().flatten() {
@@ -3351,10 +3269,9 @@ impl Workspace {
             }
             asked.extend(talk.take(event));
         }
-        // What has been said since it was last written down is written
-        // down, to be there another day.
+        // Store the conversation since the last save, for later sessions.
         talk.keep(self.session.root(), false);
-        // What it asks of the vault, the vault answers.
+        // The vault answers the requests of the agent to the vault.
         for ask in asked {
             let answer = match &ask {
                 Asked::Read {
@@ -3414,13 +3331,12 @@ impl Workspace {
         Ok(content)
     }
 
-    /// Write a file of the vault for an agent. A note is written through
-    /// the vault, as the agent's own change: it merges with what is being
-    /// typed, and is in the note's history under the agent's name.
+    /// Writes a vault file for `agent`. A note change goes through the vault as
+    /// an agent edit that merges with input and enters the history.
     fn write_for_agent(&mut self, agent: &str, path: &str, content: &str) -> anyhow::Result<()> {
         let root = self.session.root().to_path_buf();
         let inside = vault_path(&root, Path::new(path)).ok_or_else(|| {
-            anyhow::anyhow!("{path} is not in the vault, and folio writes only what is")
+            anyhow::anyhow!("{path} is not in the vault, and folio writes only in the vault")
         })?;
         if NotePath::parse(&inside).is_err() {
             // Not a note: a file like any other.
@@ -3432,8 +3348,8 @@ impl Workspace {
         }
         let holds = self.holds;
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == inside) {
-            // Open here: the change is made on a copy of the note and taken
-            // in as another writer's, so that the cursor keeps its place.
+            // Import the change to an open note through a copy, as a remote
+            // edit that keeps the cursor.
             let copy = folio_core::NoteDoc::from_bytes(&tab.note.doc().snapshot()?)?;
             let update = copy.set_text(agent, content)?;
             take_in(tab, std::slice::from_ref(&update));
@@ -3444,9 +3360,8 @@ impl Workspace {
             }
             return Ok(());
         }
-        // (A note that is not there yet is made with nothing in it, so
-        // that what is written in it is the agent's writing, in its
-        // history as elsewhere, and not this window's.)
+        // Create a new note empty, so the whole text is an agent edit in its
+        // history.
         let (note, _) = self.session.open(&inside, String::new)?;
         let update = note.doc().set_text(agent, content)?;
         note.push_update(update);
@@ -3454,12 +3369,13 @@ impl Workspace {
         self.session.flush()
     }
 
-    /// What is switched on and off.
+    /// Returns the current settings.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    /// Merge local changes with the current settings file. Preserve pending vault commands until their fingerprint is approved.
+    /// Merges local changes with the current settings file. Keeps unapproved
+    /// vault commands until the user approves their fingerprint.
     fn save_settings(&mut self) {
         let mut ours = self.settings.clone();
         if !self.standing.in_force() {
@@ -3468,27 +3384,26 @@ impl Workspace {
         if self.stands_in {
             ours.agent = self.saved.agent.clone();
         }
-        // What these settings ask, if nobody else has changed the file;
-        // and whether that is in force, which it is if it was allowed or
-        // if it was changed here, by whoever is at the window.
+        // A request from these settings is in force if approved, or if the user
+        // made it here.
         let plugins = self.vault_asks.plugins.clone();
         let here = Asks::of(&ours, plugins.clone());
         let held = self.standing.in_force();
         match ours.save_over(self.session.root(), &self.saved) {
             Ok(now) => {
-                // An allowance follows a change that was made here.
+                // A change by the user here counts as an approval.
                 let written = Asks::of(&now, plugins);
                 if held && written == here && written != self.vault_asks {
                     self.keep_answer(true, &written.fingerprint());
                 }
-                // What is the user's own is as it is here, whatever the
-                // file has come to say of it.
+                // User settings keep their values here, whatever the file now
+                // contains.
                 let mut settings = match self.options.own {
                     Some(_) => now.clone().with_own_of(&self.settings),
                     None => now.clone(),
                 };
-                // (And what the vault asks is as it is in force here,
-                // until it has been looked at again.)
+                // Vault requests keep their current state until the next
+                // `look_again`.
                 trust::grant(&mut settings, &self.settings);
                 self.settings = settings;
                 self.saved = now;
@@ -3496,14 +3411,14 @@ impl Workspace {
             }
             Err(e) => tracing::warn!("could not save settings: {e}"),
         }
-        // And what is the user's own, where every vault has it from.
+        // Also save the user settings, which every vault reads.
         if let Some(folder) = &self.options.own {
             match self.settings.save_own(folder, Some(&self.saved_own)) {
                 Ok(replaced) => {
                     self.saved_own = self.settings.clone();
                     if replaced {
                         self.message(
-                            "Your settings.json could not be read; it is kept as settings.unreadable.json",
+                            "folio cannot read your settings.json. folio keeps the file as settings.unreadable.json.",
                         );
                     }
                 }
@@ -3512,16 +3427,15 @@ impl Workspace {
         }
     }
 
-    /// A file dropped on the window: a picture is linked from the note where
-    /// the cursor is (and copied into the vault if it is not in it), a note
-    /// of this vault is opened.
+    /// Handles a dropped file: links a picture at the cursor, copied in if
+    /// outside the vault, or opens a note.
     pub fn drop_file(&mut self, file: &Path) {
         self.pump();
         self.overlay = Overlay::None;
         self.from_page = false;
         let root = self.session.root().to_path_buf();
-        // A folder is a vault to open, once it has been said that it is
-        // meant: a folder that is not one yet has folio's own put in it.
+        // Open a folder as a vault only after confirmation, because folio adds
+        // its own files to it.
         if file.is_dir() {
             let name = vaults::name(file);
             let ask = vec![
@@ -3541,7 +3455,7 @@ impl Workspace {
                     let link = attach::image_link(&self.tab().path, &target, "");
                     self.insert_line(&link);
                 }
-                Err(e) => self.message(format!("Could not bring in {}: {e}", file.display())),
+                Err(e) => self.message(format!("folio cannot import {}: {e}", file.display())),
             }
             return;
         }
@@ -3552,12 +3466,12 @@ impl Workspace {
                 self.open_note(&path, None);
                 self.refresh_panel();
             }
-            None => self.message("Only pictures and this vault's notes can be dropped"),
+            None => self.message("You can drop only pictures and the notes of this vault"),
         }
     }
 
-    /// Put text on a line of its own at the cursor: on the cursor's line if
-    /// that is empty, and otherwise on a new line below it.
+    /// Inserts `text` on the cursor line if it is empty, else on a new line
+    /// below it.
     fn insert_line(&mut self, text: &str) {
         let editor = &mut self.tab_mut().editor;
         let rope = editor.rope();
@@ -3577,33 +3491,30 @@ impl Workspace {
 
     // ---- a terminal ---------------------------------------------------------
 
-    /// The terminal, if one is open: in sight or not.
+    /// Returns the open terminal, visible or hidden.
     pub fn terminal(&self) -> Option<&Terminal> {
         self.terminal.as_ref()
     }
 
-    /// Whether the keys are going to the shell in the terminal rather than
-    /// to the note.
+    /// Returns true if keys go to the terminal shell, not to the note.
     pub fn in_terminal(&self) -> bool {
         (self.terminal.as_ref()).is_some_and(Terminal::focused)
     }
 
-    /// Close the terminal and end its shell, for a frontend with no pane
-    /// to show one in: the note has the keys again. Says whether there was
-    /// one to close.
+    /// Closes the terminal and stops its shell, for a frontend without a
+    /// terminal pane. Returns true if a terminal was open.
     pub fn close_terminal(&mut self) -> bool {
         self.terminal.take().is_some()
     }
 
-    /// Have the keys go to the terminal, or back to the note: as a click on
-    /// one or the other does.
+    /// Moves focus to the terminal or back to the note, as a click does.
     pub fn focus_terminal(&mut self, focused: bool) {
         if !(self.terminal.as_ref()).is_some_and(|terminal| terminal.focused() != focused) {
             return;
         }
         if focused {
-            // The note is left as it is when an agent is given the keys;
-            // and an agent has not got them now.
+            // Return the note to Normal mode, as for agent focus, and remove
+            // agent focus.
             self.leave_typing();
             if let Some(talk) = self.talk.as_mut().filter(|talk| talk.focused) {
                 talk.focused = false;
@@ -3615,10 +3526,8 @@ impl Workspace {
         }
     }
 
-    /// What the command for the terminal does. With none open, one is
-    /// opened: a shell started in the vault's folder, with the keys. One
-    /// that has the keys is put out of sight, its shell still running; and
-    /// one that has not, in sight or out of it, is given them.
+    /// Opens a focused terminal in the vault folder if none is open. Otherwise
+    /// hides a focused terminal, or focuses an unfocused one.
     fn open_terminal(&mut self) {
         match self.terminal.as_mut() {
             Some(terminal) if terminal.focused() => terminal.hide(),
@@ -3637,24 +3546,23 @@ impl Workspace {
         }
     }
 
-    /// Say how many rows and columns a terminal has room for, as the
-    /// frontend lays it out: the one that is open is made that size, and
-    /// one opened later starts at it. Returns whether the open one changed.
+    /// Sets the terminal size in rows and columns from the frontend layout,
+    /// also for later terminals. Returns true if the open terminal changed.
     pub fn resize_terminal(&mut self, rows: u16, columns: u16) -> bool {
         self.terminal_size = (rows.max(1), columns.max(1));
         let terminal = self.terminal.as_mut();
         terminal.is_some_and(|terminal| terminal.resize(rows, columns))
     }
 
-    /// Go back through what the terminal has printed, by so many rows: up
-    /// it for a number below nothing, as the wheel turned that way does.
+    /// Scrolls the terminal output by `rows`, upward for a negative value, as
+    /// the wheel does.
     pub fn scroll_terminal(&mut self, rows: isize) {
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.scroll(rows);
         }
     }
 
-    /// Put what has been copied into the terminal, as if it were typed.
+    /// Pastes `text` into the focused terminal as typed input.
     pub fn terminal_paste(&mut self, text: &str) {
         self.pump();
         if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.focused()) {
@@ -3662,8 +3570,8 @@ impl Workspace {
         }
     }
 
-    /// A key that only a terminal has a use for (a function key, Insert),
-    /// with whether Ctrl, Alt and Shift are held.
+    /// Sends a terminal-only key, such as a function key or Insert, with the
+    /// state of Ctrl, Alt and Shift.
     pub fn terminal_key(&mut self, key: terminal::Other, held: (bool, bool, bool)) {
         self.pump();
         if let Some(terminal) = self.terminal.as_mut().filter(|terminal| terminal.focused()) {
@@ -3671,8 +3579,8 @@ impl Workspace {
         }
     }
 
-    /// Take in what the shell has printed. A shell that has ended takes
-    /// its terminal with it, and the note has the keys.
+    /// Reads the new shell output. Closes the terminal when its shell ends, and
+    /// returns focus to the note.
     fn pump_terminal(&mut self) {
         let ended = self.terminal.as_mut().is_some_and(Terminal::take);
         if let Some(terminal) = self.terminal.take_if(|_| ended)
@@ -3682,11 +3590,10 @@ impl Workspace {
         }
     }
 
-    /// Take in what has arrived since the last call: edits from other
-    /// writers, for every open note; search results; and news of the vault
-    /// for the side panel.
+    /// Processes new input from other threads: remote edits for open notes,
+    /// search results and side panel data.
     pub fn pump(&mut self) {
-        // A folder chosen in the system's dialog is a vault to go to.
+        // A folder from the system dialog opens as a vault.
         if let Ok(folder) = self.browsed.1.try_recv() {
             self.overlay = Overlay::None;
             self.switch_vault(&folder);
@@ -3709,7 +3616,7 @@ impl Workspace {
             }
             let path = tab.note.path();
             if path != tab.path {
-                // A note that has moved pastes pictures from where it is now.
+                // A moved note pastes pictures relative to its new path.
                 tab.path = path;
                 let made = self.options.clipboard.as_ref();
                 if let Some(clipboard) = made.and_then(|make| make(self.session.root(), &tab.path))
@@ -3726,8 +3633,7 @@ impl Workspace {
             let Some(tab) = self.tabs.iter_mut().find(|tab| tab.note.id() == report.doc) else {
                 continue;
             };
-            // Code that is half typed does not parse, and so says nothing
-            // of the names in it: those known before are kept meanwhile.
+            // Partial code does not parse, so keep the old names until it does.
             let unread = report.problems.iter().any(|problem| !problem.warning);
             let Names { defined, members } = report.names;
             if unread {
@@ -3744,7 +3650,7 @@ impl Workspace {
             tab.checked = Some(report.revision);
         }
         if heard {
-            // There may be more to suggest for what is being typed.
+            // New check results can change the suggestions.
             self.refresh_completion();
         }
         while let Ok((generation, hits)) = self.search_results.1.try_recv() {
@@ -3768,7 +3674,7 @@ impl Workspace {
         while let Ok((file, written)) = self.exported.1.try_recv() {
             self.exporting = self.exporting.saturating_sub(1);
             self.message(match written {
-                Ok(()) => format!("Wrote {file}"),
+                Ok(()) => format!("folio wrote {file}"),
                 Err(why) => why,
             });
         }
@@ -3796,8 +3702,6 @@ impl Workspace {
             return;
         };
         let was = std::mem::replace(&mut self.sync, status);
-        // Whether the vault was, and is, kept in step with its machines on
-        // this network rather than through a relay.
         let (near_was, near) = (!was.nearby.is_empty(), !self.sync.nearby.is_empty());
         let has_relay = !self.sync.relay.is_empty();
         // Pairing reports its own connection errors.
@@ -3809,17 +3713,16 @@ impl Workspace {
                     self.message(format!("Sync: {}", self.sync.said()));
                 }
             }
-            // Found on this network: said once, with who.
             (SyncState::Connected, _) if near && !near_was => {
                 self.relay_lost = false;
                 if !quiet {
                     let who = self.sync.nearby.join(", ");
-                    self.message(format!("Sync: with {who} nearby"));
+                    self.message(format!("Sync: in sync with {who} nearby"));
                 }
             }
             (SyncState::Connected, lost) if !near && has_relay && (lost || near_was) => {
                 self.relay_lost = false;
-                self.message("Sync: relay reached again");
+                self.message("Sync: folio connected to the relay again");
             }
             (SyncState::Connected, _) | (SyncState::Off, _) => self.relay_lost = false,
             _ => {}
@@ -3876,7 +3779,6 @@ impl Workspace {
         }
     }
 
-    /// Refuses to close while edits cannot be saved, unless asked again straight away.
     fn may_close(&mut self, by_key: bool, only: Option<usize>) -> bool {
         let count = self.tabs.len();
         let unsaved = match only {
@@ -3904,7 +3806,7 @@ impl Workspace {
         let modal = by_key && self.options.keymap == Keymap::Modal;
         let way = match modal {
             true => " (add ! to override)",
-            false => ". Close again to leave anyway.",
+            false => ". Close again to close without a save.",
         };
         let said = match (unsaved, failed) {
             (Some(index), _) if modal && index != self.active => {
@@ -3917,7 +3819,7 @@ impl Workspace {
                 self.show(index);
                 format!("No write since last change{way}")
             }
-            (None, Some(e)) => format!("Could not save edits: {e:#}{way}"),
+            (None, Some(e)) => format!("folio cannot save the edits: {e:#}{way}"),
             (None, None) => unreachable!("something keeps the window open"),
         };
         self.message(said);
@@ -3954,8 +3856,8 @@ impl Workspace {
         };
         let message = match written {
             Ok(()) if self.holds || new => self.written_said(index, new),
-            Ok(()) => "Written to disk".to_owned(),
-            Err(e) => format!("Could not write: {e}"),
+            Ok(()) => "folio wrote the changes to disk".to_owned(),
+            Err(e) => format!("folio cannot write the note: {e}"),
         };
         self.message(message);
     }
@@ -3969,7 +3871,7 @@ impl Workspace {
             let new = self.tabs[index].note.is_draft();
             if let Err(e) = self.write_tab(index) {
                 self.show(index);
-                self.message(format!("Could not write: {e}"));
+                self.message(format!("folio cannot write the note: {e}"));
                 return false;
             }
             said = Some(self.written_said(index, new));
@@ -3999,7 +3901,8 @@ impl Workspace {
         let mut fresh = self.new_tab(note);
         fresh.editor.jump_to(line, column);
         fresh.editor.take_jump();
-        // Dropped, not closed: closing would end this window's hearing of the note.
+        // Drop the old tab, not close it: a close ends the note watch of this
+        // window.
         let was = std::mem::replace(&mut self.tabs[index], fresh);
         was.watcher.abort();
         if let Some(running) = &was.running {
@@ -4018,7 +3921,7 @@ impl Workspace {
             for index in 0..self.tabs.len() {
                 if let Err(e) = self.write_tab(index) {
                     let path = &self.tabs[index].path;
-                    failed.get_or_insert(format!("Could not write {path}: {e}"));
+                    failed.get_or_insert(format!("folio cannot write {path}: {e}"));
                 }
             }
         }
@@ -4058,12 +3961,13 @@ impl Workspace {
         }
     }
 
-    /// Frontends use this to discard state tied to the previous vault.
+    /// Returns true once after a vault switch, for a frontend to discard old
+    /// vault state.
     pub fn take_vault_changed(&mut self) -> bool {
         std::mem::take(&mut self.vault_changed)
     }
 
-    /// Open an existing vault or initialize one in the supplied directory.
+    /// Opens the vault in `root`, or initializes a new vault there.
     pub fn open_vault(&mut self, root: &Path) {
         self.pump();
         self.overlay = Overlay::None;
@@ -4080,7 +3984,7 @@ impl Workspace {
         }
         if let Err(e) = self.session.flush_edits() {
             return self.message(format!(
-                "Could not save edits: {e:#}. The vault is still open."
+                "folio cannot save the edits: {e:#}. The vault is still open."
             ));
         }
         let opened = (|| -> anyhow::Result<Workspace> {
@@ -4097,7 +4001,7 @@ impl Workspace {
         let mut next = match opened {
             Ok(next) => next,
             Err(e) => {
-                return self.message(format!("Could not open {}: {e:#}", root.display()));
+                return self.message(format!("folio cannot open {}: {e:#}", root.display()));
             }
         };
         match (self.at_untouched_starter(), &self.registry) {
@@ -4110,7 +4014,8 @@ impl Workspace {
         next.registry = self.registry.take();
         next.paired = std::mem::replace(&mut self.paired, channel());
         next.device = self.device.take();
-        // Invalidate pending auto-open requests on a manual vault switch.
+        // A manual vault switch invalidates each auto-open request that is not
+        // complete.
         next.typed = self.typed.wrapping_add(1);
         next.remember_vault();
         next.vault_changed = true;
@@ -4119,14 +4024,13 @@ impl Workspace {
         match left.shutdown() {
             Ok(()) => self.message(format!("Vault: {name}")),
             Err(e) => self.message(format!(
-                "Opened {name}, but closing the previous vault failed: {e:#}"
+                "folio opened {name}, but it cannot close the previous vault: {e:#}"
             )),
         }
     }
 
-    /// Whether this vault is the folder that was made to begin in, the
-    /// first time, and nothing has been written in it: it has the one note
-    /// it opened with, and that note is as it began.
+    /// Returns true if this vault is the first-run starter folder and its one
+    /// note is unchanged.
     fn at_untouched_starter(&self) -> bool {
         let Some(registry) = &self.registry else {
             return false;
@@ -4145,28 +4049,27 @@ impl Workspace {
         notes <= 1 && tab.editor.text().trim() == began.trim()
     }
 
-    /// Open the folder whose path was typed: one that is there, or a new
-    /// one to be made.
+    /// Opens the folder at the typed path, or creates it if `new` is true.
     fn open_typed_vault(&mut self, typed: &str, new: bool) {
         let Some(root) = vaults::typed(typed) else {
-            return self.message("A vault needs a folder");
+            return self.message("A vault must have a folder");
         };
         if !new && !root.is_dir() {
-            return self.message(format!("No folder {}", root.display()));
+            return self.message(format!("There is no folder {}", root.display()));
         }
-        // The folder all of someone's files are in is where the path that
-        // is typed starts from, not a folder of notes; nor is a whole disk.
+        // Refuse the home folder and a whole disk, because they are not folders
+        // of notes.
         if !vaults::could_hold_notes(&root, vaults::home().as_deref()) {
             return self.message(format!(
-                "{} is not a folder of notes: name one in it",
+                "{} is not a folder of notes. Give the name of a folder in it.",
                 root.display()
             ));
         }
         self.switch_vault(&root);
     }
 
-    /// The vaults there are, the one that is open first; and the ways to
-    /// have another.
+    /// Returns the known vaults, the open one first, and the actions for other
+    /// vaults.
     fn vault_items(&self) -> Vec<Item> {
         let here = self.session.root();
         let known = self.registry.as_ref().map_or(Vec::new(), Registry::list);
@@ -4204,7 +4107,7 @@ impl Workspace {
             "",
             Action::AskVault { new: true },
         ));
-        // (A vault that is on another machine, to have here too.)
+        // A vault on another device, to sync to this device.
         items.push(Item::new(
             "Join by pairing code\u{2026}",
             "",
@@ -4213,7 +4116,7 @@ impl Workspace {
         items
     }
 
-    // ---- after the editor has handled a key -------------------------------
+    // ---- after the editor handles a key -----------------------------------
 
     fn after_editor(&mut self, request: Option<Request>) -> Flow {
         let tab = &mut self.tabs[self.active];
@@ -4231,8 +4134,8 @@ impl Workspace {
             None => Flow::Continue,
             Some(Request::Quit) => self.quit(),
             Some(Request::QuitAnyway) => Flow::Quit,
-            // `:q` closes what Vim's closes, a window: the pane with the
-            // keys where there are two, and otherwise the tab.
+            // `:q` closes a window as in Vim: the focused pane if there are
+            // two, else the tab.
             Some(Request::Close) => match self.split {
                 Some(_) => self.run(Command::ClosePane),
                 None => self.run(Command::CloseTab),
@@ -4261,7 +4164,7 @@ impl Workspace {
                     (Focus::Other, Some(_))
                     | (Focus::Left, Some(true))
                     | (Focus::Right, Some(false)) => self.focus_other(),
-                    // (There is no pane that way: nothing happens, as in Vim.)
+                    // No pane in that direction: no-op, as in Vim.
                     _ => {}
                 }
                 Flow::Continue
@@ -4288,7 +4191,7 @@ impl Workspace {
                 };
                 match writes.then(|| self.write_tab(active)) {
                     Some(Err(e)) => {
-                        self.message(format!("Could not write: {e}"));
+                        self.message(format!("folio cannot write the note: {e}"));
                         Flow::Continue
                     }
                     _ => self.after_editor(Some(Request::Close)),
@@ -4348,8 +4251,8 @@ impl Workspace {
     }
 
     fn run(&mut self, command: Command) -> Flow {
-        // (A list that a command opens was not come to from the settings,
-        // nor from the page of notes.)
+        // A list that a command opens does not come from the settings or the
+        // notes page.
         self.from_settings = false;
         self.from_page = false;
         match command {
@@ -4362,10 +4265,8 @@ impl Workspace {
             Command::OtherPane => self.focus_other(),
             Command::ClosePane => match (&self.split, self.tabs.len()) {
                 (Some(_), _) => self.close_pane(),
-                // The only pane goes with its tab, as the last window of a
-                // tab page takes the page with it in Vim; but the last pane
-                // of the last tab is not closed this way, there either.
-                // (As Vim says it: a Vim key may have asked.)
+                // A lone pane closes with its tab, as in Vim, but the last tab
+                // gives E444.
                 (None, 2..) => return self.close_tab(false),
                 (None, _) => self.message("E444: Cannot close last window"),
             },
@@ -4416,7 +4317,7 @@ impl Workspace {
                 self.message(if stopped {
                     "Stopped"
                 } else {
-                    "Nothing is running"
+                    "No run is active"
                 });
             }
             Command::RestartKernel => self.restart_kernel(),
@@ -4440,12 +4341,12 @@ impl Workspace {
                     talk.version += 1;
                     let hidden = talk.hidden;
                     match hidden {
-                        // It goes on with what it is doing, out of sight.
-                        true => self.message("Agent hidden"),
+                        // The hidden agent continues its work.
+                        true => self.message("The agent panel is hidden"),
                         false => self.leave_typing(),
                     }
                 }
-                None => self.message("No agent running"),
+                None => self.message("There is no agent session"),
             },
             Command::ChooseAgent => {
                 self.open_picker(PickerKind::Agents);
@@ -4455,10 +4356,10 @@ impl Workspace {
                 match (model.map(|model| model.id.clone()), &self.talk) {
                     (Some(id), _) => self.choose_agent_value(&id),
                     (None, Some(talk)) if talk.status == Status::Starting => {
-                        self.message("The agent is still starting")
+                        self.message("The agent is not ready")
                     }
                     (None, Some(_)) => self.message("This agent offers no models"),
-                    (None, None) => self.message("No agent running"),
+                    (None, None) => self.message("There is no agent session"),
                 }
             }
             Command::AgentOptions => match &self.talk {
@@ -4466,10 +4367,10 @@ impl Workspace {
                     self.open_picker(PickerKind::AgentSettings)
                 }
                 Some(talk) if talk.status == Status::Starting => {
-                    self.message("The agent is still starting")
+                    self.message("The agent is not ready")
                 }
                 Some(_) => self.message("This agent offers nothing to choose"),
-                None => self.message("No agent running"),
+                None => self.message("There is no agent session"),
             },
             Command::Vaults => self.open_picker(PickerKind::Vaults),
             Command::SyncStart => self.ask_relay(),
@@ -4482,9 +4383,9 @@ impl Workspace {
                 self.settings.smooth_scroll = !self.settings.smooth_scroll;
                 self.save_settings();
                 self.message(if self.settings.smooth_scroll {
-                    "Smooth scrolling on"
+                    "Smooth scrolling is on"
                 } else {
-                    "Smooth scrolling off"
+                    "Smooth scrolling is off"
                 });
             }
             Command::StopAgent => match self.talk.take() {
@@ -4492,12 +4393,12 @@ impl Workspace {
                     if let Some(link) = &talk.link {
                         link.stop();
                     }
-                    // (What was said is kept, to go on from another time.)
+                    // Keep the conversation, to continue it later.
                     talk.keep(self.session.root(), true);
-                    self.message(format!("Ended the session with {}", talk.spec));
+                    self.message(format!("folio stopped the session with {}", talk.spec));
                     self.show_another();
                 }
-                None => self.message("No agent running"),
+                None => self.message("There is no agent session"),
             },
             Command::NewConversation => self.new_conversation(),
             Command::MoveNote => self.choose_folder(self.tab().path.clone()),
@@ -4506,12 +4407,13 @@ impl Workspace {
             Command::ToggleChecking => {
                 self.settings.checking = !self.settings.checking;
                 self.save_settings();
-                // What has changed meanwhile is looked over afresh.
+                // Request new checks for all tabs, because text changed while
+                // checks were off.
                 self.tabs.iter_mut().for_each(|tab| tab.asked = None);
                 self.message(if self.settings.checking {
-                    "Code checking on"
+                    "Code checking is on"
                 } else {
-                    "Code checking off"
+                    "Code checking is off"
                 });
             }
             Command::ToggleAutocorrect => {
@@ -4521,9 +4423,9 @@ impl Workspace {
                     self.read_dictionary();
                 }
                 self.message(if self.settings.autocorrect {
-                    "Autocorrect on"
+                    "Autocorrect is on"
                 } else {
-                    "Autocorrect off"
+                    "Autocorrect is off"
                 });
             }
             Command::ToggleAutosave => {
@@ -4532,26 +4434,26 @@ impl Workspace {
                 let failed = self.apply_autosave();
                 self.message(match (failed, self.settings.autosave) {
                     (Some(failed), _) => failed,
-                    (None, true) => "Autosave on".to_owned(),
-                    (None, false) => "Autosave off".to_owned(),
+                    (None, true) => "Autosave is on".to_owned(),
+                    (None, false) => "Autosave is off".to_owned(),
                 });
             }
             Command::ToggleKeepOutput => {
                 self.settings.keep_output = !self.settings.keep_output;
                 self.save_settings();
                 self.message(if self.settings.keep_output {
-                    "Output is kept in the note"
+                    "folio keeps output in the note"
                 } else {
-                    "Output is only shown"
+                    "folio only shows output"
                 });
             }
             Command::ToggleRunOnOpen => {
                 self.settings.run_on_open = !self.settings.run_on_open;
                 self.save_settings();
                 self.message(if self.settings.run_on_open {
-                    "Run on open on"
+                    "Run on open is on"
                 } else {
-                    "Run on open off"
+                    "Run on open is off"
                 });
             }
             Command::TogglePanel => {
@@ -4566,36 +4468,36 @@ impl Workspace {
                 self.settings.rendered = !self.settings.rendered;
                 self.save_settings();
                 self.message(if self.settings.rendered {
-                    "Showing Markdown rendered"
+                    "folio shows rendered Markdown"
                 } else {
-                    "Showing Markdown source"
+                    "folio shows the Markdown source"
                 });
             }
             Command::TogglePreview => {
                 self.settings.preview = !self.settings.preview;
                 self.save_settings();
                 self.message(if self.settings.preview {
-                    "Typst preview on"
+                    "Typst preview is on"
                 } else {
-                    "Typst preview off"
+                    "Typst preview is off"
                 });
             }
             Command::ToggleFetchPackages => {
                 self.settings.fetch_packages = !self.settings.fetch_packages;
                 self.save_settings();
                 self.message(if self.settings.fetch_packages {
-                    "Typst packages are fetched"
+                    "folio fetches Typst packages"
                 } else {
-                    "Typst packages are not fetched"
+                    "folio does not fetch Typst packages"
                 });
             }
             Command::ToggleSuggestions => {
                 self.settings.suggestions = !self.settings.suggestions;
                 self.save_settings();
                 self.message(if self.settings.suggestions {
-                    "Suggestions on"
+                    "Suggestions are on"
                 } else {
-                    "Suggestions off"
+                    "Suggestions are off"
                 });
             }
             Command::Reference => {
@@ -4614,9 +4516,9 @@ impl Workspace {
                     self.read_dictionary();
                 }
                 self.message(if self.settings.spelling {
-                    "Spell check on"
+                    "Spell check is on"
                 } else {
-                    "Spell check off"
+                    "Spell check is off"
                 });
             }
             Command::ToggleNumbers => {
@@ -4689,8 +4591,8 @@ impl Workspace {
         if let Some(clipboard) = made {
             editor.set_clipboard(clipboard);
         }
-        // Start on the note's own first line, below any front matter, which
-        // is shown as labels rather than as something to edit.
+        // Start below the front matter, which shows as labels and not as text
+        // to edit.
         let below = folio_core::structure::front_matter_line_count(&editor.text());
         if below > 0 {
             editor.jump_to(below, 0);
@@ -4725,9 +4627,8 @@ impl Workspace {
         }
     }
 
-    /// What a new note at `path` starts with: the preset asked for, or the
-    /// one for its kind (a day's note, or the usual one), filled in with its
-    /// name. A Typst note starts with its name as a heading.
+    /// Returns the initial text for a new note at `path`: the given preset,
+    /// else the daily or usual one. A Typst note starts with a heading.
     fn template_for(&self, path: &str, preset: Option<&str>) -> impl FnOnce() -> String + use<> {
         let root: PathBuf = self.session.root().to_path_buf();
         let parsed = NotePath::parse(path).ok();
@@ -4747,14 +4648,14 @@ impl Workspace {
         }
     }
 
-    /// Show a note, in its existing tab or a new one, optionally at a line
-    /// and column. Returns false (with a message) if it could not be opened.
+    /// Shows the note at `path` in its tab or a new tab, at `at` if given.
+    /// Returns false, with a message, if the note does not open.
     fn open_note(&mut self, path: &str, at: Option<(usize, usize)>) -> bool {
         self.open_note_from(path, at, None)
     }
 
-    /// As [`Self::open_note`]; if the note has to be made, it starts from
-    /// `preset` rather than the usual one.
+    /// Same as [`Self::open_note`], but a new note starts from `preset`, not
+    /// the usual preset.
     fn open_note_from(
         &mut self,
         path: &str,
@@ -4776,12 +4677,10 @@ impl Workspace {
                     let draft = note.is_draft();
                     let mut tab = self.new_tab(note);
                     if created {
-                        // A new note is for writing in: start below what the
-                        // template put there.
                         tab.editor.start_typing_at_end();
                         tab.editor.set_message(match draft {
                             true => format!("\"{path}\" [New]"),
-                            false => format!("Created {path}"),
+                            false => format!("folio created {path}"),
                         });
                     }
                     self.add_tab(tab);
@@ -4798,7 +4697,7 @@ impl Workspace {
         true
     }
 
-    /// Show an open or known note by identity, at a text position.
+    /// Shows an open or known note by its ID, at a text position.
     fn open_location(&mut self, location: Location) -> bool {
         match self
             .tabs
@@ -4812,7 +4711,7 @@ impl Workspace {
                     self.add_tab(tab);
                 }
                 Err(_) => {
-                    self.message("That note no longer exists");
+                    self.message("That note does not exist");
                     return false;
                 }
             },
@@ -4821,8 +4720,8 @@ impl Workspace {
         true
     }
 
-    /// Move the active editor's cursor as part of navigating, which is not
-    /// itself a jump to remember.
+    /// Moves the cursor of the active editor for navigation, and records no
+    /// jump.
     fn place_cursor(&mut self, place: impl FnOnce(&mut Editor)) {
         let editor = &mut self.tab_mut().editor;
         place(editor);
@@ -4851,8 +4750,8 @@ impl Workspace {
         Flow::Continue
     }
 
-    /// Stop showing a note: its tab goes, and with it a pane that showed
-    /// it, where there were two. There is another tab to show.
+    /// Closes the tab at `index`, and the pane that shows it if the window is
+    /// split. Requires another tab.
     fn drop_tab(&mut self, index: usize) {
         let beside = self.other_tab();
         let tab = self.tabs.remove(index);
@@ -4861,15 +4760,14 @@ impl Workspace {
             running.handle.stop();
         }
         self.session.close(tab.note);
-        // Where a tab is, now that one has gone from among them.
+        // Index of a tab after the removal of the tab at `index`.
         let now = |was: usize| if was > index { was - 1 } else { was };
         let shown = index == self.active;
         self.active = match beside {
-            // The pane with the keys showed it, and the other something
-            // else: that pane has gone with it, and the other has the keys.
+            // If the focused pane showed the tab and the other pane did not,
+            // the other pane takes focus.
             Some(beside) if shown && beside != index => now(beside),
-            // The tab that was being shown still is; or, if that was the
-            // one that went, the one that has taken its place.
+            // The active tab stays active, or its successor takes its place.
             _ => now(self.active).min(self.tabs.len() - 1),
         };
         if shown || beside == Some(index) {
@@ -4879,16 +4777,15 @@ impl Workspace {
 
     // ---- two panes -----------------------------------------------------
 
-    /// Which tab the pane that has not got the keys shows, where the window
-    /// is split in two.
+    /// Returns the index of the tab in the unfocused pane, if the window is
+    /// split.
     fn other_tab(&self) -> Option<usize> {
         let split = self.split.as_ref()?;
         (self.tabs.iter()).position(|tab| tab.note.id() == split.other)
     }
 
-    /// Keep what is known of the panes true to the tabs there are, whatever
-    /// has been done to them: a pane whose note has gone is closed, and a
-    /// note has a second view exactly while both panes show it.
+    /// Keeps the pane state in sync with the tabs after any tab change. Keeps a
+    /// second view of a note only while both panes show it.
     fn mend_split(&mut self) {
         let beside = self.other_tab();
         if beside.is_none() {
@@ -4908,9 +4805,8 @@ impl Workspace {
         }
     }
 
-    /// The pane with the keys is about to show another tab than the one it
-    /// shows. If the other pane shows that one too, the place the other
-    /// pane has in it is the tab's own from now on.
+    /// Prepares the focused pane for a different tab. If the other pane shows
+    /// this tab, its view becomes the tab view.
     fn leave_tab(&mut self) {
         if self.other_tab() != Some(self.active) {
             return;
@@ -4926,15 +4822,15 @@ impl Workspace {
         tab.scroll_top = second.scroll_top;
     }
 
-    /// Show another tab in the pane that has the keys.
+    /// Shows the tab at `index` in the focused pane.
     fn show(&mut self, index: usize) {
         if index == self.active {
             return;
         }
         self.leave_tab();
         self.active = index;
-        // The other pane may be showing this note already, and keeps its
-        // place in it: this pane starts from the same place.
+        // The other pane can already show this note, and this pane starts at
+        // the same position.
         if self.other_tab() == Some(index) {
             let tab = &mut self.tabs[index];
             tab.editor.settle();
@@ -4947,8 +4843,8 @@ impl Workspace {
         }
     }
 
-    /// Put a note that has just been opened in a tab of its own, after the
-    /// one being shown, and show it in the pane that has the keys.
+    /// Inserts a newly opened tab after the active tab and shows it in the
+    /// focused pane.
     fn add_tab(&mut self, tab: Tab) {
         self.leave_tab();
         self.active = (self.active + 1).min(self.tabs.len());
@@ -4956,11 +4852,8 @@ impl Workspace {
         self.opened(self.active);
     }
 
-    /// Split the window in two, side by side. The note being shown is then
-    /// in both panes, at the same place, and the keys are in the left-hand
-    /// one, which is the new one, as in Vim. With a path, that note is
-    /// shown there instead. There are no more than two panes: where there
-    /// are two already, the one without the keys is closed first.
+    /// Splits the window side by side, and shows `path` or the current note in
+    /// the new, focused left pane. An unfocused pane closes first.
     fn split_pane(&mut self, path: Option<&str>) {
         self.only_pane();
         let tab = &mut self.tabs[self.active];
@@ -4977,15 +4870,15 @@ impl Workspace {
         });
         if let Some(path) = path {
             self.remember_here();
-            // (A note that cannot be had is no reason for a second pane.)
+            // A note that does not open does not keep the second pane.
             if !self.open_note(path, None) {
                 self.only_pane();
             }
         }
     }
 
-    /// Give the keys to the other pane. The one they leave is left in
-    /// Normal mode, as a window is in Vim.
+    /// Moves focus to the other pane, and leaves the old pane in Normal mode,
+    /// as in Vim.
     fn focus_other(&mut self) {
         let Some(beside) = self.other_tab() else {
             return;
@@ -4994,7 +4887,7 @@ impl Workspace {
         self.after_editor(None);
         let tab = &mut self.tabs[self.active];
         if beside == self.active {
-            // The one note from its other place.
+            // Swap to the other view of the same note.
             if let Some(second) = tab.second.as_mut() {
                 tab.editor.swap_view(&mut second.aside);
                 std::mem::swap(&mut tab.scroll_top, &mut second.scroll_top);
@@ -5008,14 +4901,14 @@ impl Workspace {
         }
     }
 
-    /// Close the pane that has the keys: the other has them then, and the
-    /// room. The note the pane showed stays open in its tab.
+    /// Closes the focused pane, and the other pane takes focus and the full
+    /// width. The note stays open in its tab.
     fn close_pane(&mut self) {
         self.focus_other();
         self.only_pane();
     }
 
-    /// Close the pane that has not got the keys, if there is one.
+    /// Closes the unfocused pane, if there is one.
     fn only_pane(&mut self) {
         self.split = None;
         for tab in &mut self.tabs {
@@ -5023,17 +4916,17 @@ impl Workspace {
         }
     }
 
-    /// Whether the window is split in two.
+    /// Returns true if the window is split in two.
     pub fn is_split(&self) -> bool {
         self.split.is_some()
     }
 
-    /// Give the keys to the other pane, as a click in it does.
+    /// Moves focus to the other pane, as a click in it does.
     pub fn other_pane(&mut self) {
         self.pump();
         if matches!(self.overlay, Overlay::None) {
             self.focus_other();
-            // The keys are for the note again.
+            // Focus returns to the note.
             self.focus_agent(false);
             self.focus_terminal(false);
             self.refresh_completion();
@@ -5041,7 +4934,7 @@ impl Workspace {
         }
     }
 
-    // ---- going places ----------------------------------------------------
+    // ---- navigation ------------------------------------------------------
 
     fn here(&self) -> Location {
         let tab = self.tab();
@@ -5051,8 +4944,8 @@ impl Workspace {
         }
     }
 
-    /// Note a place worth coming back to. Going somewhere new forgets the
-    /// places "forward" of here, as a browser does.
+    /// Records a location in the back history and clears the forward history,
+    /// as a browser does. The back history holds at most 200 locations.
     fn remember(&mut self, location: Location) {
         if self.back.last() != Some(&location) {
             self.back.push(location);
@@ -5078,7 +4971,7 @@ impl Workspace {
             }
             return;
         }
-        self.message("Nowhere to go back to");
+        self.message("There is no earlier position");
     }
 
     fn go_forward(&mut self) {
@@ -5089,15 +4982,15 @@ impl Workspace {
                     self.back.push(here);
                 }
             }
-            None => self.message("Nowhere to go forward to"),
+            None => self.message("There is no later position"),
         }
     }
 
-    /// Open the note the link under the cursor points at, creating it if it
-    /// does not exist yet.
+    /// Opens the note that the link under the cursor targets, and creates it if
+    /// it does not exist.
     fn follow_link(&mut self) {
         let Some(link) = self.tab().editor.link_under_cursor() else {
-            return self.message("No link under the cursor");
+            return self.message("There is no link under the cursor");
         };
         let Ok(from) = NotePath::parse(&self.tab().path) else {
             return;
@@ -5119,19 +5012,20 @@ impl Workspace {
                     self.go_to_heading(heading);
                 }
             }
-            None => self.message(format!("Cannot follow a link to {}", link.target)),
+            None => self.message(format!("folio cannot follow a link to {}", link.target)),
         }
     }
 
-    /// Open the note for today, `daily/YYYY-MM-DD.md`, making it if this is
-    /// the first visit of the day.
+    /// Opens the note for today, `daily/YYYY-MM-DD.md`, and creates it on the
+    /// first visit of the day.
     fn daily_note(&mut self) {
         let today = chrono::Local::now().format("%Y-%m-%d");
         self.remember_here();
         self.open_note(&format!("daily/{today}.md"), None);
     }
 
-    /// Add a line to the inbox without leaving the current note.
+    /// Appends `thought` to the inbox as a list item, and the current note
+    /// stays active.
     fn capture(&mut self, thought: &str) {
         let thought = thought.trim();
         if thought.is_empty() {
@@ -5139,8 +5033,8 @@ impl Workspace {
         }
         let line = format!("- {thought}");
         match self.tabs.iter().position(|tab| tab.path == INBOX) {
-            // The inbox is open here: add to it through its editor, so that
-            // what is on screen stays true and the capture can be undone.
+            // Use the editor of the open inbox, to keep the screen correct and
+            // the capture undoable.
             Some(index) => {
                 let tab = &mut self.tabs[index];
                 tab.editor.append_line(&line);
@@ -5152,27 +5046,25 @@ impl Workspace {
                 let opened = self.session.open(INBOX, || "# Inbox\n\n".to_owned());
                 let (note, _) = match opened {
                     Ok(opened) => opened,
-                    Err(e) => return self.message(format!("Could not capture: {e:#}")),
+                    Err(e) => return self.message(format!("folio cannot capture the text: {e:#}")),
                 };
                 match note.doc().append_line(&self.options.actor, &line) {
                     Ok(update) => note.push_update(update),
                     Err(e) => {
                         self.session.close(note);
-                        return self.message(format!("Could not capture: {e}"));
+                        return self.message(format!("folio cannot capture the text: {e}"));
                     }
                 }
                 self.session.close(note);
             }
         }
-        self.message(format!("Captured to {INBOX}"));
+        self.message(format!("folio captured the text to {INBOX}"));
     }
 
     // ---- the side panel --------------------------------------------------
 
-    /// A note has moved (or, with nowhere said, gone) under the side panel:
-    /// what the panel lists is put right at once, and fetched again to be
-    /// sure of. A row for a note that is not there is a way to make an
-    /// empty one by pointing at it.
+    /// Updates the panel list immediately when a note moves, or is gone if `to`
+    /// is `None`. Also requests a new fetch to confirm the list.
     fn panel_changed(&mut self, from: &str, to: Option<&str>) {
         let Some(panel) = self.panel.as_mut() else {
             return;
@@ -5190,8 +5082,8 @@ impl Workspace {
         panel.superseded = panel.fetching;
     }
 
-    /// Ask the daemon again for what the panel shows, if the panel is up and
-    /// what it has is for another note or has gone stale.
+    /// Requests new panel data from the daemon if the open panel holds stale
+    /// data or data of another note.
     fn refresh_panel(&mut self) {
         let doc = self.tab().note.id();
         let Some(panel) = self.panel.as_mut() else {
@@ -5205,7 +5097,7 @@ impl Workspace {
             return;
         }
         if panel.fetched_for != Some(doc) {
-            // Nothing is better than another note's backlinks.
+            // Show no backlinks rather than the backlinks of another note.
             panel.backlinks.clear();
         }
         panel.fetching = true;
@@ -5226,8 +5118,8 @@ impl Workspace {
         let Overlay::Menu(mut menu) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return Flow::Continue;
         };
-        // Any key closes the menu; one of its own also runs something, or
-        // goes into a group of them, from which Backspace comes back out.
+        // Any key closes the menu, a menu key runs a command or opens a group,
+        // and Backspace exits the group.
         match press.key {
             Key::Char(digit @ '1'..='9') if !press.ctrl && menu.at_root() => {
                 self.goto_tab(digit as usize - '0' as usize)
@@ -5242,8 +5134,7 @@ impl Workspace {
         Flow::Continue
     }
 
-    /// Do what a key of the menu does: something, or going into a group, or
-    /// nothing but putting the menu away.
+    /// Applies a menu key: runs a command, opens a group, or closes the menu.
     fn menu_pressed(&mut self, mut menu: Menu, key: char) -> Flow {
         match menu.press(key) {
             Some(Pressed::Opened) => self.overlay = Overlay::Menu(menu),
@@ -5283,7 +5174,7 @@ impl Workspace {
                     Purpose::RenameLabel { label } => {
                         let to = crate::picker::label_name(&input.text);
                         self.relabel(&label, Some(&to));
-                        // (Back at the list, on the label as it is now.)
+                        // Return to the list, on the label with its new name.
                         let now = if to.is_empty() { label } else { to };
                         self.open_labels(Some(&now));
                     }
@@ -5291,7 +5182,7 @@ impl Workspace {
                     Purpose::Code { .. } => self.take_code(input),
                     Purpose::JoinFolder { .. } => self.take_join_folder(input),
                     Purpose::Device => {
-                        // (No name is the machine's own.)
+                        // An empty name selects the device name.
                         let named = folio_sync::config::device_name(&input.text);
                         self.device = Some(named).filter(|name| !name.is_empty());
                         self.open_picker(PickerKind::Sync);
@@ -5302,7 +5193,7 @@ impl Workspace {
                     }
                 }
             }
-            // A folder's path is carried on as far as the folders there are
+            // Tab completes the folder path as far as the folders on disk
             // allow.
             (Key::Tab, _)
                 if matches!(
@@ -5315,7 +5206,7 @@ impl Workspace {
                     input.back = 0;
                 }
             }
-            // Anything else is for the line that is typed in.
+            // Other keys go to the input line.
             _ => {
                 field::key(&mut input.text, &mut input.back, press);
             }
@@ -5327,7 +5218,7 @@ impl Workspace {
 
     fn open_picker(&mut self, kind: PickerKind) {
         let source = match kind {
-            // Opened with its suggestions, not from here.
+            // These pickers get their items from the caller.
             PickerKind::Search
             | PickerKind::Spelling
             | PickerKind::Reference
@@ -5338,7 +5229,8 @@ impl Workspace {
             PickerKind::Vaults => self.vault_items(),
             PickerKind::Pairing => self.pairing_items(),
             PickerKind::Sync => self.sync_items(),
-            // (The values of one are listed by what chooses it.)
+            // The values of a setting come from the code that chooses the
+            // setting.
             PickerKind::AgentValues => Vec::new(),
             PickerKind::AgentSettings => {
                 let settings = self.talk.iter().flat_map(|talk| &talk.settings);
@@ -5387,14 +5279,13 @@ impl Workspace {
             PickerKind::Fonts => self.font_items(),
             PickerKind::Trust => self.trust_items(),
             PickerKind::Commands => {
-                // (What the vault asks to run is looked at again first, as
-                // it is for the menu.)
+                // Read the vault requests again first, as for the menu.
                 self.look_again();
                 if self.trust_due {
                     return self.ask_trust();
                 }
-                // Those that come with folio, then the vault's own, each
-                // with the key it has in the Space menu.
+                // List built-in commands, followed by vault commands, each with
+                // its Space menu key.
                 let (menu, custom) = (self.menu(), self.custom_commands());
                 let key = |does: Bound| match menu.key_of(does) {
                     Some(keys) => commands::spoken(keys),
@@ -5481,7 +5372,9 @@ impl Workspace {
                 Err(e) => return self.message(format!("{e:#}")),
             },
             PickerKind::Backlinks => match self.session.backlinks(self.tab().note.id()) {
-                Ok(links) if links.is_empty() => return self.message("No other note links here"),
+                Ok(links) if links.is_empty() => {
+                    return self.message("No other note has a link to this note");
+                }
                 Ok(links) => links
                     .into_iter()
                     .map(|link| {
@@ -5504,11 +5397,8 @@ impl Workspace {
         if kind == PickerKind::Manage {
             picker.place = self.browsing.clone();
             self.from_page = true;
-            // Come back to from something done there, it is as it was left:
-            // what was typed, and the row that was chosen. If that row has
-            // gone (the note was deleted, or is somewhere else now), what
-            // was typed to find it has done its work, and the folder is
-            // shown, at the row where it was.
+            // Restore the query and row on return, else show the folder at the
+            // old row index without the query.
             if let Some((query, at, index)) = self.page_left.take() {
                 let searched = !query.is_empty();
                 picker.query = query;
@@ -5531,8 +5421,8 @@ impl Workspace {
         self.overlay = Overlay::Picker(picker);
     }
 
-    /// Every label in the vault, those on the current note first and ticked,
-    /// then the most used.
+    /// Returns all vault labels: those of the current note first and checked,
+    /// followed by the most used.
     fn label_items(&self) -> anyhow::Result<Vec<Item>> {
         let mine = match &self.labelling {
             Some((_, labels)) => labels.clone(),
@@ -5558,7 +5448,7 @@ impl Workspace {
                 None => counts.push((label.clone(), 1)),
             }
         }
-        // The daemon may be a moment behind what was just typed here.
+        // The daemon can lag behind the latest input here.
         for label in &mine {
             if !counts
                 .iter()
@@ -5567,7 +5457,7 @@ impl Workspace {
                 counts.push((label.clone(), 1));
             }
         }
-        // Those the vault keeps that no note has yet are there to give.
+        // Also list the labels that the vault keeps and that no note has.
         for label in folio_core::labels::kept(self.session.root()) {
             if !counts
                 .iter()
@@ -5598,8 +5488,8 @@ impl Workspace {
         let Overlay::Picker(picker) = &mut self.overlay else {
             return Flow::Continue;
         };
-        // The page of all notes is a place to go round as well as a list:
-        // Right goes into a folder, Left and Backspace back out of it.
+        // The notes page is also a folder browser: Right enters a folder, Left
+        // and Backspace exit it.
         if picker.kind == PickerKind::Manage && picker.query.is_empty() && !press.ctrl {
             let folder = matches!(picker.selected_action(), Some(Action::Browse(_)));
             match press.key {
@@ -5611,9 +5501,8 @@ impl Workspace {
         let Overlay::Picker(picker) = &mut self.overlay else {
             return Flow::Continue;
         };
-        // A question is answered, not searched: `y` is its first answer and
-        // `n` its last, and nothing else that is typed narrows the answers
-        // down to the one that was not meant.
+        // A question takes `y` for its first answer and `n` for its last, and
+        // typed text does not filter it.
         if picker.kind == PickerKind::Confirm {
             match (press.key, press.ctrl) {
                 (Key::Char('y' | 'Y'), false) => {
@@ -5641,27 +5530,27 @@ impl Workspace {
         match (press.key, press.ctrl) {
             (Key::Esc, _) | (Key::Char('[' | 'c'), true) => self.leave_overlay(),
             (Key::Enter, _) => return self.accept_picker(),
-            // (Delete takes a character of what is typed while there is one
-            // after the cursor to take: at the end, it is for the row.)
+            // Delete removes a query character after the cursor, and at the end
+            // it applies to the row.
             (Key::Delete, _) if picker.back > 0 && !picker.query.is_empty() => {
                 changed = field::key(&mut picker.query, &mut picker.back, press) == Did::Changed;
             }
             (Key::Delete, _) if picker.kind == PickerKind::Vaults => {
                 return self.press_button("forget");
             }
-            // What is done to a row has the letter it has in the Space menu,
-            // for the note being shown: `r`, `m`, `l`, `d`.
+            // Row actions use their Space menu letters for the current note:
+            // `r`, `m`, `l`, `d`.
             (Key::Delete, _) | (Key::Char('d'), true) => return self.press_button("delete"),
             (Key::Char('r'), true) => return self.press_button("rename"),
             (Key::Char('m' | 't'), true) => return self.press_button("move"),
             (Key::Char('l'), true) => return self.press_button("labels"),
             (Key::Char('e'), true) => return self.press_button("edit"),
-            // (And what is taken back has the letter it has everywhere.)
+            // Undo uses its usual letter.
             (Key::Char('z'), true) => return self.press_button("undo"),
             (Key::Up, _) | (Key::Char('p' | 'k'), true) => picker.move_selection(-1),
             (Key::Tab, _) if press.shift => picker.move_selection(-1),
             (Key::Down | Key::Tab, _) | (Key::Char('n' | 'j'), true) => picker.move_selection(1),
-            // Anything else is for the line that is typed in.
+            // Other keys go to the input line.
             _ => changed = field::key(&mut picker.query, &mut picker.back, press) == Did::Changed,
         }
         if changed {
@@ -5670,7 +5559,8 @@ impl Workspace {
         Flow::Continue
     }
 
-    /// The query changed: filter again, or ask the daemon again.
+    /// Filters the picker again after a query change, or sends a new search to
+    /// the daemon.
     fn picker_changed(&mut self) {
         let Overlay::Picker(picker) = &mut self.overlay else {
             return;
@@ -5707,7 +5597,7 @@ impl Workspace {
         }
     }
 
-    /// Press the button called `label` on the selected row, if it has one.
+    /// Presses the button `label` on the selected row, if the row has one.
     fn press_button(&mut self, label: &str) -> Flow {
         let Overlay::Picker(picker) = &self.overlay else {
             return Flow::Continue;
@@ -5725,8 +5615,8 @@ impl Workspace {
         self.act(action, picker)
     }
 
-    /// A row of the list was clicked: choose it, or press one of its
-    /// buttons.
+    /// Handles a click on picker row `row`: chooses the row, or presses its
+    /// button `button`.
     pub fn picker_click(&mut self, row: usize, button: Option<usize>) -> Flow {
         self.pump();
         let Overlay::Picker(picker) = &mut self.overlay else {
@@ -5751,7 +5641,7 @@ impl Workspace {
         flow
     }
 
-    /// The pointer is over a row of the list: that is the row selected.
+    /// Selects the picker row under the pointer.
     pub fn picker_point(&mut self, row: usize) {
         if let Overlay::Picker(picker) = &mut self.overlay
             && row < picker.items.len()
@@ -5760,7 +5650,7 @@ impl Workspace {
         }
     }
 
-    /// The wheel turned over the list: the selection moves.
+    /// Moves the picker selection by `rows` for a wheel turn.
     pub fn picker_scroll(&mut self, rows: isize) {
         if let Overlay::Picker(picker) = &mut self.overlay {
             let last = picker.items.len().saturating_sub(1) as isize;
@@ -5768,7 +5658,7 @@ impl Workspace {
         }
     }
 
-    /// An entry of the quick-action menu was clicked.
+    /// Handles a click on entry `index` of the quick-action menu.
     pub fn menu_click(&mut self, index: usize) -> Flow {
         self.pump();
         let Overlay::Menu(menu) = std::mem::replace(&mut self.overlay, Overlay::None) else {
@@ -5779,8 +5669,8 @@ impl Workspace {
             .get(index)
             .map_or("", |entry| entry.key.as_str())
             .chars();
-        // (An entry that is not one key, such as the digits for tabs, is
-        // not something to click.)
+        // An entry with more than one key, such as the tab digits, ignores
+        // clicks.
         let flow = match (key.next(), key.next()) {
             (Some(key), None) => self.menu_pressed(menu, key),
             _ => Flow::Continue,
@@ -5789,18 +5679,18 @@ impl Workspace {
         flow
     }
 
-    /// Put up the menu of quick actions, as Space does.
+    /// Opens the quick-action menu, as Space does.
     pub fn open_menu(&mut self) {
         self.pump();
         self.completion = None;
         self.show_menu();
     }
 
-    /// Show a tab, counting from nothing, as clicking it does.
+    /// Shows the tab at zero-based `index`, as a click on it does.
     pub fn show_tab(&mut self, index: usize) {
         self.pump();
         if index < self.tabs.len() {
-            // (From the page of settings, a tab is somewhere else to be.)
+            // A tab click leaves the settings page.
             if matches!(self.overlay, Overlay::Settings(_)) {
                 self.overlay = Overlay::None;
             }
@@ -5810,7 +5700,7 @@ impl Workspace {
         }
     }
 
-    /// Do what a command does, as its key or its menu entry would.
+    /// Runs `command`, as its key or menu entry does.
     pub fn run_command(&mut self, command: Command) -> Flow {
         self.pump();
         self.overlay = Overlay::None;
@@ -5821,7 +5711,7 @@ impl Workspace {
         flow
     }
 
-    /// List the notes that have a label, as clicking the label does.
+    /// Lists the notes with `label`, as a click on the label does.
     pub fn find_by_label(&mut self, label: &str) {
         self.pump();
         self.open_picker(PickerKind::Notes);
@@ -5831,17 +5721,16 @@ impl Workspace {
         }
     }
 
-    /// Tell the workspace which typefaces the frontend can show notes in,
-    /// for the settings to offer.
+    /// Sets the typefaces that the frontend can render, for the settings to
+    /// offer.
     pub fn set_fonts(&mut self, fonts: Vec<String>) {
         self.fonts = fonts;
     }
 
-    /// Do what choosing something in a list does. `picker` is the list it
-    /// was chosen in, which some choices put back up.
+    /// Applies a picker choice from `picker`. Some choices open `picker` again.
     fn act(&mut self, action: Action, mut picker: Picker) -> Flow {
-        // How the page of notes was, to come back to it as it was. (Going
-        // to another folder is not coming back.)
+        // Store the notes page state to restore it, except for a move to
+        // another folder.
         if picker.kind == PickerKind::Manage {
             let at = picker.items.get(picker.selected);
             let at = at.map(|item| item.label.clone());
@@ -5859,8 +5748,8 @@ impl Workspace {
             Action::Open { path, at } => {
                 self.remember_here();
                 if self.open_note(&path, at) && picker.kind == PickerKind::Search {
-                    // Carry the search into the note: matches are highlighted
-                    // and `n` goes on to the next.
+                    // Carry the search into the note: matches show, and `n`
+                    // moves to the next.
                     self.tab_mut().editor.set_search_text(picker.query.trim());
                 }
                 if picker.kind == PickerKind::Outline {
@@ -5879,14 +5768,13 @@ impl Workspace {
             Action::ToggleLabel(label) => {
                 match self.toggle_label(&label) {
                     Ok(LabelChange::WrittenInline) => {
-                        self.message(format!("#{label} is written in the text; remove it there"))
+                        self.message(format!("#{label} is in the text. Remove it there."))
                     }
                     Ok(_) => {}
                     Err(e) => self.message(format!("{e:#}")),
                 }
-                // Labels are often set several at a time: stay open, showing
-                // the note's labels as they now are, with the one that was
-                // chosen still the one chosen wherever it now is in them.
+                // Stay open, because the user often sets several labels, and
+                // keep the chosen label selected.
                 if let Ok(items) = self.label_items() {
                     picker.query.clear();
                     picker.replace_source(items);
@@ -5902,8 +5790,8 @@ impl Workspace {
                     self.back_to_page();
                     return self.say("A Typst note has no labels".to_owned());
                 }
-                // The labels it has: as its text now is, if it is open
-                // here, and otherwise as the vault last read it.
+                // Labels from the editor text if the note is open, else from
+                // the last vault read.
                 let open = self.tabs.iter().find(|tab| tab.path == path);
                 let labels = match open {
                     Some(tab) => tab.editor.labels(),
@@ -5929,8 +5817,7 @@ impl Workspace {
                     purpose: Purpose::RenameLabel { label },
                 });
             }
-            // (A label no note has is only the vault's to forget: there
-            // is nothing to ask about.)
+            // A label without notes is removed with no confirmation.
             Action::DeleteLabel { label, notes: 0 } => {
                 self.relabel(&label, None);
                 self.open_labels(None);
@@ -5939,8 +5826,8 @@ impl Workspace {
                 self.from_labels = true;
                 let ask = vec![
                     Item::new(
-                        format!("Take #{label} off {}", counted(notes)),
-                        "the notes are kept",
+                        format!("Remove #{label} from {}", counted(notes)),
+                        "the notes stay",
                         Action::ConfirmDeleteLabel(label),
                     ),
                     Item::new("Keep it", "", Action::Back),
@@ -5954,8 +5841,8 @@ impl Workspace {
                 self.open_labels(None);
             }
             Action::BrowseVault => {
-                // The dialog is the system's, and is waited for off to one
-                // side: the window goes on working meanwhile.
+                // Run the system dialog on a background thread, so the window
+                // stays responsive.
                 let (chosen, waker) = (self.browsed.0.clone(), self.options.waker.clone());
                 std::thread::spawn(move || {
                     if let Some(folder) = vaults::browse()
@@ -5968,11 +5855,11 @@ impl Workspace {
             Action::AgentSetting(id) => self.choose_agent_value(&id),
             Action::SetAgentValue { id, value } => self.set_agent_value(id, value),
             Action::OpenVault(root) => {
-                // One on the list whose folder has gone is not made again
-                // by being chosen: it is still listed, to be forgotten.
+                // A listed vault with no folder is not created again, and stays
+                // listed for removal.
                 if !root.is_dir() {
                     self.open_picker(PickerKind::Vaults);
-                    return self.say(format!("{} is not there any more", root.display()));
+                    return self.say(format!("{} does not exist", root.display()));
                 }
                 self.switch_vault(&root)
             }
@@ -5982,13 +5869,12 @@ impl Workspace {
                 }
                 self.open_picker(PickerKind::Vaults);
                 self.message(format!(
-                    "Forgot {} (its folder is untouched)",
+                    "folio removed {} from the list of vaults (its folder is unchanged)",
                     vaults::name(&root)
                 ));
             }
             Action::AskVault { new } => {
-                // Starting from the user's own folder, which is where most
-                // folders of notes are.
+                // Start at the home folder, which holds most note folders.
                 let stroke = std::path::MAIN_SEPARATOR;
                 let from = vaults::home()
                     .map_or(String::new(), |home| format!("{}{stroke}", home.display()));
@@ -6004,8 +5890,7 @@ impl Workspace {
                 });
             }
             Action::NewNote { preset } => {
-                // In the folder it was asked for in, if it was asked for
-                // in one.
+                // Prefill the folder of the request, if there is one.
                 let within = self.new_in.take().filter(|folder| !folder.is_empty());
                 self.overlay = Overlay::Input(InputBox {
                     title: format!("New note ({preset})"),
@@ -6015,8 +5900,8 @@ impl Workspace {
                 });
             }
             Action::EditPreset(name) => {
-                // A preset that comes with the program becomes one of the
-                // vault's own once it is opened to be changed.
+                // A built-in preset becomes a vault preset when the user opens
+                // it for edit.
                 let path = format!("{}/{name}.md", presets::FOLDER);
                 let text = presets::find(self.session.root(), &name).text;
                 self.remember_here();
@@ -6092,7 +5977,7 @@ impl Workspace {
                 };
                 let kept = match inside {
                     0 => "there are no notes in it",
-                    _ => "they are kept in the vault's trash",
+                    _ => "the vault keeps them in its trash",
                 };
                 let ask = vec![
                     Item::new(what, kept, Action::ConfirmDeleteFolder { path }),
@@ -6128,8 +6013,8 @@ impl Workspace {
                 }
             }
             Action::RestoreVersion { peer, counter } => self.restore_version(peer, counter),
-            // What the vault asks to run is allowed, or left off; and the
-            // settings come back, if that is where it was asked from.
+            // Apply the trust answer, and return to the settings if the
+            // question came from there.
             Action::Trust { allow, asked } => {
                 let from_settings = self.from_settings;
                 self.answer_trust(allow, &asked);
@@ -6137,12 +6022,12 @@ impl Workspace {
                     self.open_settings();
                 }
             }
-            // (A row of what it asks is there to be read.)
+            // Rows of requests are only for display.
             Action::Read | Action::TrustHeading => self.overlay = Overlay::Picker(picker),
             Action::ShowChange { path } => self.show_change(&path),
             Action::UndoChange { path } => {
-                // The list stays up, for the next of them, with the row
-                // that has taken this one's place chosen.
+                // The list stays open for the next change, and the next row
+                // takes the selection.
                 self.undo_change(&path);
                 self.open_picker(PickerKind::Changed);
                 if let Overlay::Picker(list) = &mut self.overlay {
@@ -6155,24 +6040,23 @@ impl Workspace {
                 Ok(path) => {
                     self.remember_here();
                     self.open_note(&path, None);
-                    self.message(format!("Brought back {path}"));
+                    self.message(format!("folio restored {path}"));
                 }
-                Err(e) => self.message(format!("Could not bring it back: {e:#}")),
+                Err(e) => self.message(format!("folio cannot restore it: {e:#}")),
             },
             Action::StartNear => self.start_near(),
             Action::AskRelay => self.ask_relay(),
             Action::AskCode { folder } => self.ask_code(folder),
             Action::AskDevice => {
                 self.overlay = Overlay::Input(InputBox {
-                    title: "This machine".to_owned(),
+                    title: "This device".to_owned(),
                     text: pair::device(self.device.as_deref()),
                     back: 0,
                     purpose: Purpose::Device,
                 });
             }
-            // Any row of the pairing code is the code: choosing one copies
-            // all of it, and goes back to the settings if it was asked for
-            // from there.
+            // Any row of the pairing code copies the whole code, and returns to
+            // the settings if opened there.
             Action::CopyCode => {
                 let back = self.from_settings;
                 self.copy_pairing_code();
@@ -6191,8 +6075,7 @@ impl Workspace {
         Flow::Continue
     }
 
-    /// The notes that have been deleted, the last deleted first, each with
-    /// how long ago that was.
+    /// Returns the deleted notes, the latest first, each with its age.
     fn trash_items(&self) -> anyhow::Result<Vec<Item>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6204,21 +6087,20 @@ impl Workspace {
         Ok(listed.collect())
     }
 
-    /// What the note being shown was before: a row for each stretch of
-    /// work on it, the latest first, with who did it, when, and how much it
-    /// changed. A stretch is what one writer did without stopping for long.
+    /// Returns the history of the active note: one row per writer session, the
+    /// latest first. A session has no pause longer than `PAUSE`.
     fn history_items(&self) -> anyhow::Result<Vec<Item>> {
-        /// How long a writer may stop and still be at the same work.
+        /// Maximum pause within one writer session, in seconds.
         const PAUSE: i64 = 5 * 60;
-        /// How many of the latest versions are read, to say what changed.
+        /// Number of latest versions read to compute the changes.
         const READ: usize = 40;
 
         let doc = self.tab().note.doc();
         let mut versions: Vec<folio_core::ChangeInfo> = Vec::new();
         let mut earliest = i64::MAX;
         for change in doc.history()? {
-            // (Newest first: a change goes with the one after it if the
-            // same hand made both, not long apart.)
+            // History is newest first, and a change joins the next one if one
+            // writer made both within `PAUSE`.
             let same = versions.last().is_some_and(|version| {
                 version.actor == change.actor && earliest - change.timestamp <= PAUSE
             });
@@ -6230,8 +6112,8 @@ impl Workspace {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs() as i64);
-        // What each version changed: the lines it has that the one before
-        // had not, and the other way about.
+        // Changes of each version: the lines added and the lines removed
+        // relative to the version before.
         let text = |version: &folio_core::ChangeInfo| doc.text_at(version.peer, version.counter);
         let texts: Vec<String> = versions
             .iter()
@@ -6275,9 +6157,8 @@ impl Workspace {
         Ok(rows.collect())
     }
 
-    /// Make the note what it was just after one of its changes. That is a
-    /// change of one's own, made to the part that differs, which `u`
-    /// undoes like any other.
+    /// Restores the note text to the version after change `counter` of `peer`.
+    /// The restore is a local edit of the difference, which `u` undoes.
     fn restore_version(&mut self, peer: u64, counter: i32) {
         let then = match self.tab().note.doc().text_at(peer, counter) {
             Ok(then) => then,
@@ -6287,7 +6168,7 @@ impl Workspace {
         let now: Vec<char> = editor.text().chars().collect();
         let then: Vec<char> = then.chars().collect();
         if now == then {
-            return self.message("The note is as it was then");
+            return self.message("The note is the same as it was then");
         }
         let same = |pair: &(&char, &char)| pair.0 == pair.1;
         let front = now.iter().zip(&then).take_while(same).count();
@@ -6301,11 +6182,10 @@ impl Workspace {
         self.message("Restored");
     }
 
-    /// Put the cursor on a heading of the note being shown, as a link that
-    /// names one asks.
+    /// Moves the cursor to `heading` in the active note, for a heading link.
     fn go_to_heading(&mut self, heading: &str) {
         self.refresh_derived(self.active);
-        // As it is written, or as an address would have it: `next-steps`.
+        // Compare headings as written or in address form, such as `next-steps`.
         let plain = |text: &str| -> String {
             let kept = text.chars().filter(|c| c.is_alphanumeric());
             kept.flat_map(char::to_lowercase).collect()
@@ -6321,14 +6201,14 @@ impl Workspace {
         }
     }
 
-    /// Say something on the status line, and carry on.
+    /// Shows `text` on the status line and returns `Flow::Continue`.
     fn say(&mut self, text: String) -> Flow {
         self.message(text);
         Flow::Continue
     }
 
-    /// Back to the page of all notes, if that is where what was just done
-    /// was asked for.
+    /// Reopens the label list or the notes page if the finished action came
+    /// from there.
     fn back_to_page(&mut self) {
         if self.from_labels {
             self.open_labels(None);
@@ -6339,8 +6219,7 @@ impl Workspace {
 
     // ---- the labels of a vault -----------------------------------------------
 
-    /// List every label in the vault; with the row of one of them chosen,
-    /// if it is said which.
+    /// Lists all vault labels, with the row of `chosen` selected if given.
     fn open_labels(&mut self, chosen: Option<&str>) {
         self.from_labels = false;
         self.open_picker(PickerKind::VaultLabels);
@@ -6352,23 +6231,21 @@ impl Workspace {
         }
     }
 
-    /// Keep a label in the vault that no note has yet, and show it in the
-    /// list of labels.
+    /// Stores a label without notes in the vault, and shows it in the label
+    /// list.
     fn keep_label(&mut self, label: &str) {
         match folio_core::labels::keep(self.session.root(), label) {
             Ok(_) => {
-                // (What is suggested after a `#` is out of date.)
+                // The label suggestions after `#` are out of date.
                 self.known.read = None;
                 self.open_labels(Some(label));
             }
-            Err(e) => self.message(format!("Could not keep #{label}: {e}")),
+            Err(e) => self.message(format!("folio cannot keep #{label}: {e}")),
         }
     }
 
-    /// Every label in the vault, by name, each with how many notes have it
-    /// and what can be done to it: those that notes have, and those the
-    /// vault keeps that none has yet. Labels that differ only in their
-    /// capitals are one label, called as it is written first.
+    /// Returns all vault labels by name, with note counts and actions. Labels
+    /// that differ only in case merge under the first spelling.
     fn vault_label_items(&self) -> anyhow::Result<Vec<Item>> {
         let notes = self.session.overview()?;
         let mut found: Vec<(String, usize)> = Vec::new();
@@ -6400,12 +6277,11 @@ impl Workspace {
         Ok(found.into_iter().map(row).collect())
     }
 
-    /// Give a label another name in every note that has it; or, with no
-    /// name to give it, take it off them all. Given the name of another
-    /// label, the two are one from then on.
+    /// Renames `label` in every note that has it, or removes it if `to` is
+    /// `None`. A rename to another label name merges the two.
     fn relabel(&mut self, label: &str, to: Option<&str>) {
         match to {
-            Some("") => return self.message("A label needs a name"),
+            Some("") => return self.message("A label must have a name"),
             Some(to) if to == label => return,
             _ => {}
         }
@@ -6426,17 +6302,17 @@ impl Workspace {
                 Ok(true) => changed += 1,
                 Ok(false) => {}
                 Err(e) => {
-                    return self.message(format!("Could not change {}: {e:#}", note.path));
+                    return self.message(format!("folio cannot change {}: {e:#}", note.path));
                 }
             }
         }
         self.pump();
-        // (What the side panel lists of the notes is out of date.)
+        // The note data of the side panel is out of date.
         if let Some(panel) = self.panel.as_mut() {
             panel.fetched_at = None;
             panel.superseded = panel.fetching;
         }
-        // The vault's own keeping of the label goes the same way.
+        // Apply the same change to the labels that the vault stores.
         let root = self.session.root();
         let kept = match to {
             Some(to) => folio_core::labels::rename(root, label, to),
@@ -6444,22 +6320,19 @@ impl Workspace {
         };
         self.known.read = None;
         if let Err(e) = kept {
-            return self.message(format!("Could not change the vault's labels: {e}"));
+            return self.message(format!("folio cannot change the labels of the vault: {e}"));
         }
         let notes = counted(changed);
         self.message(match (to, changed) {
             (Some(to), 0) => format!("#{label} is #{to}"),
             (Some(to), _) => format!("#{label} is #{to} in {notes}"),
-            (None, 0) => format!("Deleted #{label}"),
-            (None, _) => format!("Took #{label} off {notes}"),
+            (None, 0) => format!("folio deleted #{label}"),
+            (None, _) => format!("folio removed #{label} from {notes}"),
         });
     }
 
-    /// Make edits to a note, whether or not it is open here: each a range
-    /// of characters and what to put there, in the order to make them in.
-    /// A note that is open is changed through its editor, so that what is
-    /// on screen stays true and the change can be undone there. Returns
-    /// whether there was anything to change.
+    /// Applies character-range edits to a note, open or not, in the order
+    /// given. Returns true if there was a change.
     fn edit_note(
         &mut self,
         id: DocId,
@@ -6491,7 +6364,7 @@ impl Workspace {
         Ok(!edits.is_empty())
     }
 
-    /// Show the folder that the one being looked round is in.
+    /// Shows the parent of the current folder on the notes page.
     fn browse_up(&mut self) -> Flow {
         if !self.browsing.is_empty() {
             self.browsing = folders::parent(&self.browsing).to_owned();
@@ -6501,7 +6374,7 @@ impl Workspace {
         Flow::Continue
     }
 
-    /// List the folders there are, for a note to be put in one.
+    /// Lists the vault folders as targets for the note at `path`.
     fn choose_folder(&mut self, path: String) {
         let notes = match self.session.overview() {
             Ok(notes) => notes,
@@ -6523,7 +6396,7 @@ impl Workspace {
         self.overlay = Overlay::Picker(Picker::new(PickerKind::Folders, items));
     }
 
-    /// Make a folder, and show it.
+    /// Creates the folder at the typed path and shows it.
     fn create_folder(&mut self, typed: &str) {
         let made = folders::clean(typed).and_then(|folder| {
             let made = folders::create(self.session.root(), &folder);
@@ -6531,16 +6404,16 @@ impl Workspace {
         });
         match made {
             Ok(folder) => {
-                self.message(format!("Made the folder {folder}"));
+                self.message(format!("folio made the folder {folder}"));
                 self.browsing = folder;
                 self.page_left = None;
                 self.open_picker(PickerKind::Manage);
             }
-            Err(why) => self.message(format!("Could not make that folder: {why}")),
+            Err(why) => self.message(format!("folio cannot make that folder: {why}")),
         }
     }
 
-    /// Show a folder of the side panel opened out, or closed up.
+    /// Opens or closes a folder in the side panel.
     pub fn toggle_folder(&mut self, folder: &str) {
         let folded = &mut self.settings.folded;
         match folded.iter().position(|closed| closed == folder) {
@@ -6555,9 +6428,8 @@ impl Workspace {
         }
     }
 
-    /// The folder being looked round: the folders and the notes in it,
-    /// with what can be done to each, under ways to make more. Once
-    /// something is typed, it is every note of the vault that is searched.
+    /// Returns the folders and notes of the current folder with their actions.
+    /// A query searches all notes of the vault.
     fn manage_items(&self) -> anyhow::Result<Vec<Item>> {
         let mut notes = self.session.overview()?;
         notes.sort_by_key(|note| note.path.as_str().to_lowercase());
@@ -6567,7 +6439,7 @@ impl Workspace {
             Item::new("New note", "", Action::NewNoteHere).when(When::Browsing),
             Item::new("New folder", "", Action::NewFolder).when(When::Browsing),
         ];
-        // What has been deleted is a place to look in too, from the top.
+        // The top folder also lists the deleted notes.
         let deleted = self.session.trash().map_or(0, |notes| notes.len());
         if here.is_empty() && deleted > 0 {
             let holds = match deleted {
@@ -6623,9 +6495,8 @@ impl Workspace {
                 path: path.clone(),
                 at: None,
             };
-            // What can be done to a note, in the order it is done in the
-            // Space menu for the note being shown. (A Typst note has no
-            // labels: a `#word` in it is code.)
+            // Note actions follow the Space menu order, and a Typst note has no
+            // label action.
             let item = Item::new(name, labels.join(" "), open)
                 .when(when)
                 .button("rename", Action::RenameNote { path: path.clone() })
@@ -6636,8 +6507,7 @@ impl Workspace {
             };
             item.button("delete", Action::DeleteNote { path })
         };
-        // Those in this folder, by their names; and all of them by their
-        // paths, to be found from anywhere.
+        // List notes in this folder by name, and all notes by path for search.
         for note in notes.iter().filter(|note| note.path.parent() == here) {
             items.push(row(note, note.path.file_name(), When::Browsing));
         }
@@ -6647,7 +6517,7 @@ impl Workspace {
         Ok(items)
     }
 
-    /// What a new note can start from, the usual one marked.
+    /// Returns the presets for a new note, with the usual one marked.
     fn preset_items(&self) -> Vec<Item> {
         let usual = &self.settings.preset;
         presets::all(self.session.root())
@@ -6670,7 +6540,7 @@ impl Workspace {
 
     // ---- the page of settings ------------------------------------------------
 
-    /// Everything that can be switched and chosen, as it stands.
+    /// Returns the settings page with the current value of each setting.
     fn settings_page(&self) -> SettingsPage {
         let settings = &self.settings;
         let root = self.session.root();
@@ -6719,7 +6589,7 @@ impl Workspace {
                     switch(
                         What::Rendered,
                         "Rendered Markdown",
-                        "Markup is hidden, except on the cursor's line",
+                        "folio hides markup, except on the cursor's line",
                         settings.rendered,
                     ),
                     switch(
@@ -6755,19 +6625,19 @@ impl Workspace {
                     switch(
                         What::Autocorrect,
                         "Autocorrect",
-                        "Only a slip that could be one word alone",
+                        "Only a typing error that has one possible correction",
                         settings.autocorrect,
                     ),
                     switch(
                         What::Suggestions,
                         "Suggestions",
-                        "Notes, labels, math and code, while typing",
+                        "Notes, labels, math and code, while you type",
                         settings.suggestions,
                     ),
                     switch(
                         What::Autosave,
                         "Autosave",
-                        "Notes are written as they are typed; otherwise by :w",
+                        "folio writes notes while you type. If this is off, :w writes them.",
                         settings.autosave,
                     ),
                     switch(
@@ -6790,31 +6660,31 @@ impl Workspace {
                     switch(
                         What::Checking,
                         "Code checking",
-                        "Mistakes are marked as code is written",
+                        "folio marks mistakes while you write code",
                         settings.checking,
                     ),
                     switch(
                         What::KeepOutput,
                         "Keep code output",
-                        "Written into the note; otherwise only shown",
+                        "folio writes the output of code into the note. If this is off, folio only shows it.",
                         settings.keep_output,
                     ),
                     switch(
                         What::RunOnOpen,
                         "Run on open",
-                        "Opening a note runs the code whose output is only shown",
+                        "When a note opens, folio runs the code blocks that do not keep their output",
                         settings.run_on_open,
                     ),
                     switch(
                         What::Kernels,
                         "Jupyter kernels",
-                        "Code runs in a kernel for its language, where there is one",
+                        "Code runs in a kernel for its language, if there is one",
                         settings.kernels,
                     ),
                     switch(
                         What::EmbedOutput,
                         "Output in the note",
-                        "What code shows as HTML; otherwise a page in the browser",
+                        "folio shows the HTML output of code in the note. If this is off, the output is a page in the browser.",
                         settings.embed_output,
                     ),
                 ],
@@ -6835,21 +6705,20 @@ impl Workspace {
                     Row {
                         what: What::Sync,
                         name: "Sync",
-                        about: "With this vault's other machines: through a relay, or nearby",
+                        about: "folio syncs this vault with its other devices, through a relay or on the same network",
                         control: Control::Go(sync_said(&self.sync)),
                     },
                     Row {
                         what: What::Trust,
                         name: "Trust",
-                        about: "The programs this vault asks to run",
+                        about: "The programs that this vault asks to run",
                         control: Control::Go(self.standing.said().to_owned()),
                     },
                 ],
             },
         ];
-        // What has been typed narrows them down: to the settings whose
-        // names it finds, as it finds notes and commands by theirs, and to
-        // those of a section it names, or that say it of themselves.
+        // A query keeps the settings whose names match, and all settings of a
+        // section whose title matches.
         let mut sections = sections;
         let query = self.settings_query.trim();
         if !query.is_empty() {
@@ -6870,7 +6739,7 @@ impl Workspace {
             sections,
             selected: 0,
         };
-        // The one that was chosen still is, if it is still listed.
+        // Keep the old selection if the setting is still listed.
         let chosen = page
             .rows()
             .position(|row| Some(row.what) == self.settings_at);
@@ -6878,19 +6747,15 @@ impl Workspace {
         page
     }
 
-    /// Show the page of settings, at the row it was last left at.
+    /// Opens the settings page at the last selected row.
     fn open_settings(&mut self) {
         self.from_settings = false;
         self.completion = None;
         self.overlay = Overlay::Settings(self.settings_page());
     }
 
-    /// A key while the settings are up. They are a list like the others:
-    /// what is typed narrows them down, Up and Down (or Tab, or Ctrl-N and
-    /// Ctrl-P) go from one to the next, Enter does what the chosen one
-    /// does, and Esc puts the list away. Left and Right change the one
-    /// chosen where it stands: a switch off or on, a number down or up, a
-    /// name to the one before or after.
+    /// Handles a key on the settings page, with the keys of other lists. Left
+    /// and Right change the selected switch, number or named value.
     fn settings_key(&mut self, press: KeyPress) -> Flow {
         let Overlay::Settings(page) = &mut self.overlay else {
             return Flow::Continue;
@@ -6956,7 +6821,7 @@ impl Workspace {
             }
             _ => None,
         };
-        // What is typed finds settings afresh, the first of them chosen.
+        // A new query starts a new search with the first setting selected.
         if typed {
             if self.settings_query.len() != typed_before {
                 self.settings_at = None;
@@ -6971,9 +6836,7 @@ impl Workspace {
         }
     }
 
-    /// A row of the page of settings was clicked: anywhere on it, or on a
-    /// part of its control (one of a choice's options; the way back or on
-    /// from a value; smaller or larger for a number).
+    /// Handles a click on settings row `row`, or on part `part` of its control.
     pub fn settings_click(&mut self, row: usize, part: Option<usize>) -> Flow {
         self.pump();
         let Overlay::Settings(page) = &mut self.overlay else {
@@ -6998,7 +6861,7 @@ impl Workspace {
         }
     }
 
-    /// The pointer is over a row of the page: that is the row chosen.
+    /// Selects the settings row under the pointer.
     pub fn settings_point(&mut self, row: usize) {
         if let Overlay::Settings(page) = &mut self.overlay
             && row < page.len()
@@ -7008,7 +6871,7 @@ impl Workspace {
         }
     }
 
-    /// The wheel turned over the page: the row chosen moves.
+    /// Moves the settings selection by `rows` for a wheel turn.
     pub fn settings_scroll(&mut self, rows: isize) {
         if let Overlay::Settings(page) = &mut self.overlay {
             page.move_selection(rows);
@@ -7016,13 +6879,12 @@ impl Workspace {
         }
     }
 
-    /// Whether the window is to be over the whole screen.
+    /// Returns true if the window must cover the whole screen.
     pub fn fullscreen(&self) -> bool {
         self.fullscreen
     }
 
-    /// Say whether the window is over the whole screen, as the window
-    /// itself knows it.
+    /// Sets the full-screen state that the window reports.
     pub fn set_fullscreen(&mut self, on: bool) {
         if self.fullscreen != on {
             self.fullscreen = on;
@@ -7030,8 +6892,7 @@ impl Workspace {
         }
     }
 
-    /// Put the window over the whole screen, or back as it was, whatever
-    /// is up at the time.
+    /// Toggles full screen, also while an overlay is open.
     pub fn toggle_fullscreen(&mut self) {
         let requested = !self.fullscreen;
         self.set_fullscreen(requested);
@@ -7042,17 +6903,16 @@ impl Workspace {
         self.fullscreen_request.take()
     }
 
-    /// The page of settings, if it is up, as the settings now are.
+    /// Rebuilds the open settings page from the current settings.
     fn remake_settings(&mut self) {
         if matches!(self.overlay, Overlay::Settings(_)) {
             self.overlay = Overlay::Settings(self.settings_page());
         }
     }
 
-    /// Do what was asked of a row of the page of settings, and show the
-    /// page as the settings then are.
+    /// Applies `change` to the settings row `what`, and rebuilds the page.
     fn change_setting(&mut self, what: What, change: Change) -> Flow {
-        // Which of several is `by` on from the one it is now, going round.
+        // Return the value `by` steps from the current value, with wraparound.
         fn stepped<T: PartialEq + Clone>(all: &[T], now: &T, by: i32) -> Option<T> {
             let count = all.len() as i32;
             if count == 0 {
@@ -7112,21 +6972,20 @@ impl Workspace {
                 }
             }
             (What::Preset, _) => return self.list_for_setting(PickerKind::DefaultPreset),
-            // (Another agent is another conversation, and the list says
-            // what each is doing: it is chosen there, not gone past on the
-            // way.)
+            // Left and Right do not step the agent: each agent is a
+            // conversation, chosen from the agent list.
             (What::Agent, _) => return self.list_for_setting(PickerKind::Agents),
             (What::Vault, Change::Press) => return self.list_for_setting(PickerKind::Vaults),
             (What::Vault, _) => {}
-            // How it stands is as fresh as the asking. A vault that is
-            // synced has a code to show; one that is not has ways to be.
+            // Read the sync status on request: a synced vault shows its code,
+            // else the sync options show.
             (What::Sync, Change::Press) => {
                 self.sync = self.session.sync_status();
                 return self.list_for_setting(self.sync_list());
             }
             (What::Sync, _) => {}
-            // What the vault asks to run is listed as it is now, to be
-            // allowed or left off: the list it is asked about with.
+            // List the current vault requests for approval, in the list of the
+            // trust question.
             (What::Trust, Change::Press) => {
                 self.look_again();
                 match self.standing {
@@ -7160,8 +7019,7 @@ impl Workspace {
                     self.pages_changed();
                 }
             }
-            // A switch goes over when it is pressed. Left puts it off and
-            // Right puts it on, whichever it was.
+            // Press toggles a switch, Left turns it off and Right turns it on.
             (switch, change) => {
                 let settings = &self.settings;
                 let (on, command) = match switch {
@@ -7192,17 +7050,17 @@ impl Workspace {
         flow
     }
 
-    // ---- other machines ------------------------------------------------------
+    // ---- other devices -------------------------------------------------------
     //
-    // What `folio sync start`, `join` and `stop` do, done from here by what
-    // the command line calls ([`pair`]). Writing a vault's settings is done
-    // at once. Waiting for the relay is not: a thread off to one side does
-    // that, and says how it went when it has ([`Workspace::pump_pairing`]).
-    // Meanwhile the vault's daemon says how the vault stands, as it does
-    // of any synced vault, and the row of the settings shows it.
+    // What `folio sync start`, `join` and `stop` do, done from here by the
+    // command line ([`pair`]). Folio writes the settings of a vault
+    // immediately. It does not wait for the relay. Another thread does that,
+    // and tells how it went when it finishes ([`Workspace::pump_pairing`]). In
+    // the meantime the daemon of the vault tells the state of the vault, as it
+    // does for any synced vault. The row of the settings shows that state.
 
-    /// Which list there is for syncing: the pairing code, of a vault that
-    /// is synced; and of one that is not, the ways to sync it.
+    /// Returns the sync picker: the pairing code for a synced vault, else the
+    /// sync options.
     fn sync_list(&self) -> PickerKind {
         match self.session.pairing_code() {
             Some(_) => PickerKind::Pairing,
@@ -7210,23 +7068,20 @@ impl Workspace {
         }
     }
 
-    /// The ways to sync a vault that is not synced, and what this machine
-    /// would be called on the others.
+    /// Returns the sync options for an unsynced vault, and the device name for
+    /// other devices.
     fn sync_items(&self) -> Vec<Item> {
         let device = pair::device(self.device.as_deref());
         vec![
             Item::new("Start nearby", "", Action::StartNear),
             Item::new("Start with a relay\u{2026}", "", Action::AskRelay),
             Item::new("Join\u{2026}", "", Action::AskCode { folder: false }),
-            Item::new("This machine", device, Action::AskDevice),
+            Item::new("This device", device, Action::AskDevice),
         ]
     }
 
-    /// The code that takes the vault to another machine, as rows of a
-    /// list: four of its groups to a row, so that it can be read across
-    /// and typed. Under it, which of the vault's machines are found on
-    /// this network, while they are looked for; and the way to stop
-    /// syncing.
+    /// Returns the pairing code as picker rows of four groups each, for
+    /// legibility. A row to stop sync follows the code.
     fn pairing_items(&self) -> Vec<Item> {
         let code = self.session.pairing_code().unwrap_or_default();
         let groups: Vec<&str> = code.split('-').filter(|group| !group.is_empty()).collect();
@@ -7243,14 +7098,13 @@ impl Workspace {
         }
         items.push(Item::new(
             "Stop syncing",
-            "on this machine",
+            "on this device",
             Action::StopSync,
         ));
         items
     }
 
-    /// Put the pairing code where it can be pasted from, if this window
-    /// has anywhere to put it.
+    /// Copies the pairing code to the clipboard, if the window has one.
     fn copy_pairing_code(&mut self) {
         let Some(code) = self.session.pairing_code() else {
             return;
@@ -7259,12 +7113,12 @@ impl Workspace {
         let clipboard = made.and_then(|make| make(self.session.root(), &self.tab().path));
         if let Some(mut clipboard) = clipboard {
             clipboard.set(&code);
-            self.message("Pairing code copied");
+            self.message("folio copied the pairing code");
         }
     }
 
-    /// Whether the vault is synced already. If it is, that is said, and
-    /// its pairing code is shown: where what can be done about it is.
+    /// Returns true if the vault already syncs. Also shows a message and the
+    /// pairing code picker.
     fn synced_already(&mut self) -> bool {
         let Ok(Some(config)) = folio_sync::Config::load(self.session.root()) else {
             return false;
@@ -7275,10 +7129,6 @@ impl Workspace {
         true
     }
 
-    /// Start syncing the vault with its other machines whenever they are
-    /// on the same network, with no relay, as `folio sync start` does when
-    /// it is given none: its key is made and its settings written, and its
-    /// pairing code is shown, to be copied.
     fn start_near(&mut self) {
         if self.synced_already() {
             return;
@@ -7294,7 +7144,7 @@ impl Workspace {
         }
     }
 
-    /// Ask where the relay is, to start syncing the vault through it.
+    /// Opens an input box for the relay address, to start sync through it.
     fn ask_relay(&mut self) {
         if self.synced_already() {
             return;
@@ -7307,10 +7157,10 @@ impl Workspace {
         });
     }
 
-    /// Ask for the pairing code of a vault to join: in the vault that is
-    /// open, or in a folder, which is asked for once the code is given.
+    /// Opens an input box for the pairing code of a vault to join. If `folder`
+    /// is true, a folder input follows the code.
     fn ask_code(&mut self, folder: bool) {
-        // (A vault is one vault: this one cannot be made another as well.)
+        // A synced vault cannot join another vault.
         if !folder && self.synced_already() {
             return;
         }
@@ -7322,30 +7172,25 @@ impl Workspace {
         });
     }
 
-    /// Start syncing the vault through the relay whose address was typed,
-    /// as `folio sync start` does: its key is made and its settings
-    /// written, and its pairing code is shown, to be copied. Sending the
-    /// vault is waited for off to one side.
+    /// Starts sync through the typed relay, as `folio sync start` does, and
+    /// shows the pairing code. The upload runs in the background.
     fn start_sync(&mut self, input: InputBox) {
-        // (No address at all is not a relay's either: a vault is started
-        // without one by asking for that, not by leaving this empty.)
         if input.text.trim().is_empty() {
             self.overlay = Overlay::Input(input);
-            return self.message("That is not a relay's address: it is written host:port");
+            return self.message("That is not the address of a relay. Write it as host:port.");
         }
         let root = self.session.root().to_path_buf();
         let config = match pair::start(&root, input.text.trim(), self.device.as_deref()) {
             Ok(config) => config,
             Err(e) => {
                 let why = match e.downcast_ref::<Refused>() {
-                    // (What was typed is not said back: it may be the
-                    // pairing code, put in the wrong line.)
+                    // Do not repeat the input, as it can be the pairing code.
                     Some(Refused::Address(_)) => {
-                        "That is not a relay's address: it is written host:port".to_owned()
+                        "That is not the address of a relay. Write it as host:port.".to_owned()
                     }
                     _ => sentence(&format!("{e:#}")),
                 };
-                // The line stays, to be put right.
+                // The input box stays for a correction.
                 self.overlay = Overlay::Input(input);
                 return self.message(why);
             }
@@ -7355,20 +7200,18 @@ impl Workspace {
         self.open_picker(PickerKind::Pairing);
     }
 
-    /// A pairing code was typed, or pasted. One that was mistyped is
-    /// refused here, in the words `folio sync join` has for it, before
-    /// anything is asked or made.
+    /// Handles a typed or pasted pairing code. Rejects an invalid code with the
+    /// `folio sync join` message, before any other step.
     fn take_code(&mut self, input: InputBox) {
         if let Err(e) = folio_sync::code::decode(&input.text) {
             let why = sentence(&e.to_string());
-            // The line stays, to be put right.
+            // The input box stays for a correction.
             self.overlay = Overlay::Input(input);
             return self.message(why);
         }
         match input.purpose {
             Purpose::Code { folder: true } => {
-                // Starting from the user's own folder, as a vault's folder
-                // is asked for anywhere.
+                // Start at the home folder, as for any vault folder input.
                 let stroke = std::path::MAIN_SEPARATOR;
                 let from = vaults::home()
                     .map_or(String::new(), |home| format!("{}{stroke}", home.display()));
@@ -7386,21 +7229,21 @@ impl Workspace {
         }
     }
 
-    /// The folder to join a vault in was typed: one that is there, or a
-    /// new one to be made.
+    /// Handles the typed folder for a join: a folder that exists, or a new one
+    /// to create.
     fn take_join_folder(&mut self, input: InputBox) {
         let refused = match vaults::typed(&input.text) {
-            None => Some("A vault needs a folder".to_owned()),
+            None => Some("A vault must have a folder".to_owned()),
             Some(root) if !vaults::could_hold_notes(&root, vaults::home().as_deref()) => {
                 Some(format!(
-                    "{} is not a folder of notes: name one in it",
+                    "{} is not a folder of notes. Give the name of a folder in it.",
                     root.display()
                 ))
             }
             Some(_) => None,
         };
         if let Some(why) = refused {
-            // The line stays, and the code with it.
+            // The input box stays, with the code.
             self.overlay = Overlay::Input(input);
             return self.message(why);
         }
@@ -7412,11 +7255,8 @@ impl Workspace {
         self.join_sync(&code, &root);
     }
 
-    /// Join the vault a pairing code is of, in a folder, as `folio sync
-    /// join` does. In the vault that is open, what it has is merged with
-    /// what the others have. Another folder is made a vault if it is not
-    /// one, and is gone to when it has been fetched. Fetching is waited for
-    /// off to one side.
+    /// Joins the vault of `code` in `root`, as `folio sync join` does. The open
+    /// vault merges, and another folder opens after the fetch.
     fn join_sync(&mut self, code: &str, root: &Path) {
         let here = vaults::same(root, self.session.root());
         let (root, config) = match pair::join(code, root, self.device.as_deref()) {
@@ -7430,16 +7270,15 @@ impl Workspace {
                     self.open_settings();
                 }
             }
-            // (Another folder was asked for from the list of vaults, which
-            // is not gone back to.)
+            // A join into another folder does not return to the vault list.
             false => self.from_settings = false,
         }
         self.message(format!("Joining {}\u{2026}", vaults::name(&root)));
         self.pair_aside(root, Wait::Joined { open: !here });
     }
 
-    /// The vault has settings to sync by, which its daemon is about to be
-    /// told of: it is as good as connecting, and is said to be.
+    /// Sets the sync status to `SyncState::Connecting` with `config`, before
+    /// the daemon receives the settings.
     fn syncing_as(&mut self, config: &folio_sync::Config) {
         self.sync = SyncStatus {
             state: SyncState::Connecting,
@@ -7451,9 +7290,8 @@ impl Workspace {
         self.remake_settings();
     }
 
-    /// Wait for the relay off to one side, for a vault that was started or
-    /// joined: the window goes on working meanwhile, however long the
-    /// network takes. How it went comes back to be said.
+    /// Waits for the relay on a background thread after a start or join, and
+    /// reports the result. The window stays responsive.
     fn pair_aside(&mut self, root: PathBuf, wait: Wait) {
         if vaults::same(&root, self.session.root()) {
             self.pairing += 1;
@@ -7489,15 +7327,15 @@ impl Workspace {
         });
     }
 
-    /// Ask whether to stop syncing the vault on this machine.
+    /// Asks for confirmation to stop sync of the vault on this device.
     fn ask_stop_sync(&mut self) {
-        // (Of a vault that is not synced there is nothing to ask.)
+        // An unsynced vault needs no confirmation.
         if self.session.pairing_code().is_none() {
             return self.stop_sync();
         }
         let ask = vec![
             Item::new(
-                "Stop syncing on this machine",
+                "Stop syncing on this device",
                 "the notes stay",
                 Action::ConfirmStopSync,
             ),
@@ -7508,10 +7346,8 @@ impl Workspace {
         self.overlay = Overlay::Picker(confirm);
     }
 
-    /// Stop syncing the vault on this machine, as `folio sync stop` does:
-    /// the relay and the key are forgotten here, and the notes stay.
-    /// (Nothing in it waits on the relay: the settings are a file, and the
-    /// vault's daemon is on this machine.)
+    /// Stops sync on this device, as `folio sync stop` does, and keeps the
+    /// notes. No step waits on the relay.
     fn stop_sync(&mut self) {
         let root = self.session.root().to_path_buf();
         let who = self.options.actor.clone();
@@ -7527,28 +7363,26 @@ impl Workspace {
         });
     }
 
-    /// Put up a list of what a setting could be, with the page to come
-    /// back to when one has been chosen, or none.
+    /// Opens the value picker `kind` for a setting, with a return to the
+    /// settings page after a choice.
     fn list_for_setting(&mut self, kind: PickerKind) -> Flow {
         self.open_picker(kind);
         self.from_settings = matches!(self.overlay, Overlay::Picker(_));
         Flow::Continue
     }
 
-    /// Have another agent be the one that is talked to. Another agent is
-    /// another conversation: the one that was being talked to goes on with
-    /// what it is doing, and the other's is shown as it stands.
+    /// Makes agent `name` the chosen agent, and shows its conversation. The old
+    /// agent continues its work.
     fn set_agent(&mut self, name: String) {
         self.show_agent(&name);
         self.settings.agent = name;
-        // (Chosen here: it stands in for no other.)
+        // A choice here replaces no vault agent.
         self.stands_in = false;
         self.save_settings();
     }
 
-    /// The conversation that was shown is over: show one of those that
-    /// are going on out of sight, if there is one, the one that is asking
-    /// something before any other. Its agent is then the one talked to.
+    /// Shows a hidden active conversation after the visible one ends, one with
+    /// a permission request first. Its agent becomes the chosen agent.
     fn show_another(&mut self) {
         let going = |talk: &Talk| talk.link.is_some();
         let asking = |talk: &Talk| going(talk) && talk.asking.is_some();
@@ -7565,8 +7399,8 @@ impl Workspace {
         }
     }
 
-    /// Show the colours of the theme that is chosen; or, while the list of
-    /// themes is up, of the one that is being looked at there.
+    /// Applies the colours of the chosen theme, or of the selected theme while
+    /// the theme list is open.
     fn show_theme(&mut self) {
         let looked_at = match &self.overlay {
             Overlay::Picker(picker) if picker.kind == PickerKind::Themes => {
@@ -7584,7 +7418,7 @@ impl Workspace {
         }
     }
 
-    /// The typefaces to choose from, the one in use marked.
+    /// Returns the typeface choices, with the current one marked.
     fn font_items(&self) -> Vec<Item> {
         let current = &self.settings.font;
         let own = Item::new("Built in", "JetBrains Mono", Action::SetFont(String::new()))
@@ -7595,13 +7429,13 @@ impl Workspace {
         std::iter::once(own).chain(others).collect()
     }
 
-    /// Make a note called `name`, starting from a preset, and show it.
+    /// Creates the note `name` from `preset` and shows it.
     fn create_note(&mut self, name: &str, preset: &str) {
         if name.is_empty() {
-            return self.message("A note needs a name");
+            return self.message("A note must have a name");
         }
-        // A note of that name that is there already is the one shown, and
-        // not without a word: nothing new was made.
+        // If a note of that name exists, it opens with a message that no new
+        // note exists.
         let there = folders::note_path(name, "md")
             .ok()
             .filter(|path| self.note_id(path.as_str()).is_ok());
@@ -7613,14 +7447,14 @@ impl Workspace {
         }
     }
 
-    /// Move a note to another path. The vault writes again the links that
-    /// this would break: those to the note, and those in it.
+    /// Moves a note to `to`. The vault rewrites the links to the note and in
+    /// it.
     fn rename_note(&mut self, from: &str, to: &str) {
         if to.is_empty() {
             return;
         }
-        // A bare name means a note of the kind it was. (What cannot be a
-        // note's path goes as typed, and the vault says why it cannot.)
+        // A bare name keeps the old note kind, and the vault reports the error
+        // for an invalid path.
         let kind = from.rsplit_once('.').map_or("md", |(_, kind)| kind);
         let to =
             folders::note_path(to, kind).map_or_else(|_| to.to_owned(), |path| path.to_string());
@@ -7631,9 +7465,9 @@ impl Workspace {
             let said = match NotePath::parse(&to) {
                 Ok(_) => {
                     tab.note.move_draft(&to);
-                    format!("Moved {from} to {to}")
+                    format!("folio moved {from} to {to}")
                 }
-                Err(e) => format!("Could not move {from}: {e}"),
+                Err(e) => format!("folio cannot move {from}: {e}"),
             };
             self.pump();
             return self.message(said);
@@ -7645,13 +7479,13 @@ impl Workspace {
             Ok(()) => {
                 self.panel_changed(from, Some(&to));
                 self.pump();
-                self.message(format!("Moved {from} to {to}"));
+                self.message(format!("folio moved {from} to {to}"));
             }
-            Err(e) => self.message(format!("Could not move {from}: {e:#}")),
+            Err(e) => self.message(format!("folio cannot move {from}: {e:#}")),
         }
     }
 
-    /// Move a folder, with everything in it, to another path.
+    /// Moves a folder and all of its content to `to`.
     fn rename_folder(&mut self, from: &str, to: &str) {
         let to = match folders::clean(to) {
             Ok(to) => to,
@@ -7661,13 +7495,13 @@ impl Workspace {
             return;
         }
         if folders::is_under(&to, from) {
-            return self.message("A folder cannot be moved into itself");
+            return self.message("You cannot move a folder into itself");
         }
         let count = match self.session.rename_folder(from, &to) {
             Ok(count) => count,
-            Err(e) => return self.message(format!("Could not move {from}: {e:#}")),
+            Err(e) => return self.message(format!("folio cannot move {from}: {e:#}")),
         };
-        // The page of all notes, and the side panel, follow it.
+        // The notes page and the side panel follow the moved folder.
         if let Some(now) = folders::moved(&self.browsing, from, &to) {
             self.browsing = now;
         }
@@ -7687,11 +7521,11 @@ impl Workspace {
             1 => "1 note".to_owned(),
             count => format!("{count} notes"),
         };
-        self.message(format!("Moved {from} to {to}, with {notes}"));
+        self.message(format!("folio moved {from} to {to}, with {notes}"));
     }
 
-    /// Delete a folder and the notes in it. Anything else that is in it is
-    /// left where it is, and the folder with it.
+    /// Deletes a folder and its notes. Other files stay, and the folder stays
+    /// with them.
     fn delete_folder(&mut self, folder: &str) {
         let notes = match self.session.overview() {
             Ok(notes) => notes,
@@ -7724,27 +7558,25 @@ impl Workspace {
             count => format!(" and the {count} notes in it, which are in the vault's trash"),
         };
         self.message(match gone {
-            true => format!("Deleted {folder}{notes}"),
+            true => format!("folio deleted {folder}{notes}"),
             false => {
-                format!("Deleted the notes in {folder}")
+                format!("folio deleted the notes in {folder}")
             }
         });
     }
 
-    /// Delete a note, and stop showing it.
+    /// Deletes the note at `path` and closes its tab.
     fn delete_note(&mut self, path: &str) {
         let draft = (self.tabs.iter()).any(|tab| tab.path == path && tab.note.is_draft());
         if !draft {
             let deleted = self.note_id(path).and_then(|id| self.session.delete(id));
             if let Err(e) = deleted {
-                return self.message(format!("Could not delete {path}: {e:#}"));
+                return self.message(format!("folio cannot delete {path}: {e:#}"));
             }
             self.panel_changed(path, None);
         }
-        // A tab cannot go on showing a note that is gone; and there is
-        // always a tab, so the last one turns to the inbox. The vault is
-        // asked for that, not the tabs: the tab there is may be the inbox
-        // itself, and then it is a new inbox that is wanted.
+        // The last tab opens an inbox from the vault, because the deleted note
+        // can be the inbox.
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
             if self.tabs.len() == 1 {
                 match self.open_or_draft(INBOX, self.template_for(INBOX, None)) {
@@ -7757,7 +7589,7 @@ impl Workspace {
                     }
                     Err(e) => {
                         return self.message(format!(
-                            "Deleted {path}, but could not open another note: {e:#}"
+                            "folio deleted {path}, but it cannot open another note: {e:#}"
                         ));
                     }
                 }
@@ -7766,12 +7598,12 @@ impl Workspace {
             self.completion = None;
         }
         self.message(match draft {
-            true => format!("Deleted {path}"),
-            false => format!("Deleted {path} (kept in deleted notes)"),
+            true => format!("folio deleted {path}"),
+            false => format!("folio deleted {path} (it is in the deleted notes)"),
         });
     }
 
-    /// Which note is at a path.
+    /// Returns the ID of the note at `path`. Fails if no note is at `path`.
     fn note_id(&self, path: &str) -> anyhow::Result<DocId> {
         let notes = self.session.overview()?;
         let found = notes.into_iter().find(|note| note.path.as_str() == path);
@@ -7781,7 +7613,7 @@ impl Workspace {
     }
 }
 
-/// How many notes have a label, in words: "no notes", "1 note".
+/// Returns the note count of a label in words, such as "no notes" or "1 note".
 fn on_notes(notes: usize) -> String {
     match notes {
         0 => "no notes".to_owned(),
@@ -7789,7 +7621,7 @@ fn on_notes(notes: usize) -> String {
     }
 }
 
-/// A number of notes, in words: "1 note", "3 notes".
+/// Returns a note count in words, such as "1 note" or "3 notes".
 fn counted(notes: usize) -> String {
     match notes {
         1 => "1 note".to_owned(),
@@ -7797,7 +7629,7 @@ fn counted(notes: usize) -> String {
     }
 }
 
-/// How long ago something was, in words: "3 hours ago".
+/// Returns the age `seconds` in words, such as "3 hours ago".
 fn ago(seconds: i64) -> String {
     let count = |number: i64, unit: &str| match number {
         1 => format!("1 {unit} ago"),
@@ -7811,9 +7643,8 @@ fn ago(seconds: i64) -> String {
     }
 }
 
-/// Take what other writers have written into a note that is open here,
-/// and keep a record of what it changed: to show, and to put back if it is
-/// not wanted.
+/// Applies remote updates to an open tab, and records the change for display
+/// and undo.
 fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
     let before = tab.editor.text();
     tab.editor.apply_remote(updates);
@@ -7821,7 +7652,7 @@ fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
     if before == after {
         return;
     }
-    // The one stretch that covers everything that changed.
+    // Find the one range that covers all changes.
     let (was, is): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
     let same_start = was.iter().zip(&is).take_while(|(a, b)| a == b).count();
     let rest = (was.len() - same_start).min(is.len() - same_start);
@@ -7831,7 +7662,7 @@ fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
     let Some(anchor) = tab.editor.anchor(start) else {
         return;
     };
-    // Whoever changed the note last is who this was.
+    // The writer of the latest change is the writer of this update.
     let latest = tab
         .note
         .history()
@@ -7858,10 +7689,8 @@ fn take_in(tab: &mut Tab, updates: &[Vec<u8>]) {
     }
 }
 
-/// Mark what another writer changed in a note while it was not being
-/// shown, as what is changed in a note that is open is marked: `was` is the
-/// note as it was before they changed it. All of what they did is one
-/// change, to be put back as one. Returns the line it starts on.
+/// Marks the change from another writer since `was` as one undo unit, as for a
+/// live remote edit. Returns the first line of the change.
 fn mark_theirs(tab: &mut Tab, who: String, was: &str) -> Option<usize> {
     let is = tab.editor.text();
     let (changed, old) = crate::theirs::stretch(was, &is)?;
@@ -7870,7 +7699,8 @@ fn mark_theirs(tab: &mut Tab, who: String, was: &str) -> Option<usize> {
     let end = (changed.end < now.len())
         .then(|| tab.editor.anchor(changed.end))
         .flatten();
-    // (What was marked of it as it arrived is the same change, in pieces.)
+    // Replace the marks from the live updates, because they are parts of the
+    // same change.
     tab.others.clear();
     tab.others.push(Foreign {
         who,
@@ -7884,9 +7714,8 @@ fn mark_theirs(tab: &mut Tab, who: String, was: &str) -> Option<usize> {
     Some(rope.char_to_line(changed.start.min(rope.len_chars())))
 }
 
-/// The lines of a note that other writers have lately changed and that are
-/// still as they left them. What has been changed again since, or was
-/// changed long ago, is forgotten.
+/// Returns the line ranges that other writers changed recently and that are
+/// unchanged since. Removes older or overwritten changes.
 fn marked(tab: &mut Tab) -> Vec<(usize, usize)> {
     let editor = &tab.editor;
     let rope = editor.rope();
@@ -7904,8 +7733,8 @@ fn marked(tab: &mut Tab) -> Vec<(usize, usize)> {
         let still = place.filter(|(start, end)| rope.slice(*start..*end) == change.is);
         match still {
             Some((start, end)) if change.at.elapsed() < MARKED_FOR => {
-                // A stretch that ends with a line's end marks that line, not
-                // the one after.
+                // A range that ends at a line end marks that line, not the
+                // next.
                 let last = end.saturating_sub(1).max(start);
                 lines.push((
                     rope.char_to_line(start),
@@ -7919,13 +7748,13 @@ fn marked(tab: &mut Tab) -> Vec<(usize, usize)> {
     lines
 }
 
-/// Where in the vault a file is, as a path with `/` between its parts, if
-/// it is in the vault at all. The file need not exist yet.
+/// Returns the vault-relative path of `file` with `/` separators, if it is in
+/// the vault. The file need not exist.
 fn vault_path(root: &Path, file: &Path) -> Option<String> {
     use std::path::Component;
     let file = std::path::absolute(file).ok()?;
     let (mut of_root, mut of_file) = (root.components(), file.components());
-    // The same place may be spelled with other capitals, on Windows.
+    // On Windows, paths compare without case.
     let same = |a: Component, b: Component| match cfg!(windows) {
         true => {
             (a.as_os_str().to_string_lossy()).eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
@@ -7944,8 +7773,8 @@ fn vault_path(root: &Path, file: &Path) -> Option<String> {
             _ => return None,
         }
     }
-    // New files may have missing parents. Resolve the nearest existing ancestor,
-    // including the file itself, before allowing an agent to use this path.
+    // A new file can have no parent folders, so resolve the nearest ancestor
+    // that exists before agent use.
     let existing = file.ancestors().find(|p| {
         !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     })?;
@@ -7956,7 +7785,7 @@ fn vault_path(root: &Path, file: &Path) -> Option<String> {
     (inside && !parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// A file's address, as agents are told of files.
+/// Returns the `file://` URI of `file`, in the form that agents receive.
 fn file_uri(file: &Path) -> String {
     let path = file
         .to_string_lossy()
@@ -7968,7 +7797,7 @@ fn file_uri(file: &Path) -> String {
     }
 }
 
-/// A name for the history of notes, from what an agent is called.
+/// Returns the writer name in the note history for an agent, from its name.
 fn slug(name: &str) -> String {
     let kept = name.trim().chars().map(|c| match c {
         c if c.is_alphanumeric() => c.to_ascii_lowercase(),
@@ -7981,8 +7810,8 @@ fn slug(name: &str) -> String {
     }
 }
 
-/// The `folio` program, which serves the vault's tools to an agent: beside
-/// this program, where it is installed with it.
+/// Returns the path of the `folio` program, which serves vault tools to an
+/// agent. Looks next to this program and one folder above.
 fn folio_binary() -> Option<String> {
     let name = format!("folio{}", std::env::consts::EXE_SUFFIX);
     let here = std::env::current_exe().ok()?;
@@ -7996,9 +7825,8 @@ fn folio_binary() -> Option<String> {
 fn search_item(hit: SearchHit, query: &str) -> Item {
     let path = hit.path.to_string();
     let label = format!("{path}:{}", hit.line + 1);
-    // Where in the line what was searched for is, as the search itself
-    // finds it: letter for letter, and capitals aside unless there is one
-    // in what was searched for.
+    // Find the match as the search does: literal, and case-insensitive unless
+    // the query has a capital.
     let exact = query.chars().any(char::is_uppercase);
     let lowered = |text: &str| -> Vec<char> {
         match exact {
@@ -8022,18 +7850,17 @@ fn search_item(hit: SearchHit, query: &str) -> Item {
     }
 }
 
-/// A tab's label: the note's name without folder or extension.
+/// Returns the tab label: the note name without folder or extension.
 fn tab_label(path: &str) -> String {
     NotePath::parse(path).map_or_else(|_| path.to_owned(), |parsed| parsed.stem().to_owned())
 }
 
-/// The longest a tab's label is: a name longer than this is cut short, so
-/// that one note does not take the whole bar.
+/// Maximum length of a tab label, in characters. Longer names are cut, so one
+/// note does not fill the tab bar.
 const TAB_CHARS: usize = 28;
 
-/// What each tab is called: the note's name; and, where two notes that are
-/// open have the same name, the folder each is in as well, to tell them
-/// apart by.
+/// Returns the label of each tab: the note name, with the folder if two open
+/// notes share the name.
 fn tab_labels(paths: &[&str]) -> Vec<String> {
     let names: Vec<String> = paths.iter().map(|path| tab_label(path)).collect();
     let label = |(path, name): (&&str, &String)| {
@@ -8043,7 +7870,7 @@ fn tab_labels(paths: &[&str]) -> Vec<String> {
             _ => name.clone(),
         };
         match named.chars().count() > TAB_CHARS {
-            // (The end of it, which is the note's own name.)
+            // Keep the end, which is the note name.
             true => {
                 let skipped = named.chars().count() + 1 - TAB_CHARS;
                 let kept: String = named.chars().skip(skipped).collect();
@@ -8055,13 +7882,12 @@ fn tab_labels(paths: &[&str]) -> Vec<String> {
     paths.iter().zip(&names).map(label).collect()
 }
 
-/// How a vault stands with its relay, as a row of the settings says it.
+/// Returns the sync status of a vault as text for the settings row.
 fn sync_said(status: &SyncStatus) -> String {
     sentence(&status.said())
 }
 
-/// Something said as the command line says it, as it is said here: with a
-/// capital to begin with.
+/// Returns command-line text with a capital first letter.
 fn sentence(said: &str) -> String {
     let mut letters = said.chars();
     match letters.next() {
@@ -8116,10 +7942,6 @@ mod tests {
         ws.answer_trust(true, &asked);
         assert_eq!(ws.standing, Standing::Allowed);
 
-        // Nothing in folio changes what a vault asks to run, as yet. Were a
-        // key given away here, by whoever is at the window, the vault would
-        // be asking something else: and that is allowed, since it was they
-        // who changed it.
         ws.settings.keys.insert("f".to_owned(), "quit".to_owned());
         ws.save_settings();
         let now = ws.vault_asks.fingerprint();
@@ -8129,8 +7951,6 @@ mod tests {
         assert_eq!(ws.settings.keys.get("f").map(String::as_str), Some("quit"));
         assert!(!ws.trust_due);
 
-        // Not so what someone else changes in the file meanwhile, though a
-        // key be given away here in the same breath.
         let theirs = std::fs::read_to_string(&file).unwrap();
         let theirs = theirs.replace("\"run\": {}", "\"run\": {\"python\": \"theirs\"}");
         assert!(theirs.contains("theirs"));
@@ -8141,7 +7961,6 @@ mod tests {
         assert!(ws.settings.keys.is_empty() && ws.settings.run.is_empty());
         assert_eq!(record.answer(root).allowed.as_deref(), Some(now.as_str()));
         assert!(ws.trust_due);
-        // What both changed is in the file, to be asked about.
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.contains("theirs") && written.contains("\"g\": \"quit\""));
         ws.shutdown().unwrap();

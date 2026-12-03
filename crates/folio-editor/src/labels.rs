@@ -1,5 +1,6 @@
-//! Labels on the note being edited, and other edits a host makes on the
-//! user's behalf rather than key by key.
+//! Edits that a host makes on the note for the user, not key by key. These
+//! include labels in the front matter, appended lines, replaced ranges and
+//! selections. `LabelChange` reports the result of a label toggle.
 
 use folio_core::{
     Anchor,
@@ -12,8 +13,8 @@ use crate::{
     text::{line_end, line_of, line_start, prev_grapheme},
 };
 
-/// One Backspace back from a position in Insert mode: a character, or from
-/// the start of a line the line break before it.
+/// Returns the position one Backspace before `pos` in Insert mode. At a line
+/// start, returns the end of the previous line.
 fn prev_place_in_text(rope: &ropey::Rope, pos: usize) -> usize {
     let line = line_of(rope, pos);
     if pos > line_start(rope, line) {
@@ -25,24 +26,25 @@ fn prev_place_in_text(rope: &ropey::Rope, pos: usize) -> usize {
     }
 }
 
-/// What toggling a label did.
+/// Result of a label toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelChange {
     Added,
     Removed,
-    /// The label is written in the text as `#label`, not in the front
-    /// matter, so there was nothing here to remove.
+    /// Label found only as an inline `#label`, which the toggle does not
+    /// remove.
     WrittenInline,
 }
 
 impl Editor {
-    /// The note's labels: those in its front matter, then inline `#label`s.
+    /// Returns the labels of the note: front matter labels first, then inline
+    /// `#label` labels.
     pub fn labels(&self) -> Vec<String> {
         labels_in_text(&self.text())
     }
 
-    /// Add a label to the note's front matter, or take it off again. One
-    /// undo step; the cursor stays on the text it was on.
+    /// Adds a label to the front matter of the note, or removes it. Makes one
+    /// undo step and keeps the cursor on its text.
     pub fn toggle_label(&mut self, label: &str) -> LabelChange {
         let text = self.text();
         let same = |other: &String| {
@@ -79,8 +81,7 @@ impl Editor {
         change
     }
 
-    /// Put the cursor at the very end of the note, ready to type: what a
-    /// freshly created note wants.
+    /// Moves the cursor to the end of the note in Insert mode, for a new note.
     pub fn start_typing_at_end(&mut self) {
         let typing = self.mode == Mode::Insert;
         if self.keymap == Keymap::Modal {
@@ -93,15 +94,15 @@ impl Editor {
         self.want_col = None;
         self.clamp_cursor();
         if !typing {
-            // What is typed now is an insert of its own, to undo and to
-            // repeat: as if `a` had been pressed at the end of the note.
+            // The next text is a separate insert for undo and `.`, as after `a`
+            // at the end of the note.
             self.undo_checkpoint();
             self.begin_insert_as("a");
         }
     }
 
-    /// Add a line at the end of the note without moving the cursor, as a
-    /// quick capture does. One undo step.
+    /// Adds `line` at the end of the note and does not move the cursor. Makes
+    /// one undo step.
     pub fn append_line(&mut self, line: &str) {
         let len = self.rope.len_chars();
         let needs_break = len > 0 && self.rope.char(len - 1) != '\n';
@@ -121,12 +122,9 @@ impl Editor {
 }
 
 impl Editor {
-    /// Replace a stretch of the note (given in characters) with other text,
-    /// as a command that writes into the note does. One undo step; but
-    /// while text is being typed in Insert mode it is part of that typing,
-    /// which is undone as the one step it was before. The cursor stays on
-    /// the text it was on, or goes to the start of the stretch if it was
-    /// inside it.
+    /// Replaces characters `start` to `end` with `text`, in one undo step or in
+    /// the current insert. The cursor stays on its text, or goes to `start` if
+    /// it is inside the range.
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) {
         let len = self.rope.len_chars();
         let (start, end) = (start.min(len), end.clamp(start.min(len), len));
@@ -147,8 +145,8 @@ impl Editor {
         } else {
             self.undo_checkpoint();
         }
-        // (Undoing it brings the cursor back to it, not to wherever the
-        // cursor happened to be.)
+        // Undo puts the cursor back at the change, not at the old cursor
+        // position.
         let cursor = std::mem::replace(&mut self.cursor, start);
         self.replace(start, end, &text);
         if !typing {
@@ -157,19 +155,16 @@ impl Editor {
         self.cursor = moved(cursor);
         self.insert_start = self.insert_start.map(moved);
         self.auto_indent = false;
-        // (In Replace mode, what was typed over is no longer where
-        // Backspace would look for it.)
+        // Backspace in Replace mode cannot restore overtyped text after this
+        // change.
         self.overtyped.clear();
         self.want_col = None;
         self.clamp_cursor();
     }
 
-    /// A change the host is about to make, while keys are being typed, to
-    /// the line they are typed on and behind the cursor: a slip in spelling
-    /// put right, say. It is recorded as the keys that would make it (left
-    /// to its end, back over it, the new text, and right again), so that
-    /// `.` types the line as it came to be. A change anywhere else is the
-    /// host's own and is not repeated.
+    /// Records a host change, such as a spelling fix, behind the cursor as keys
+    /// for `.` to repeat. Ignores changes outside the cursor line or with line
+    /// breaks.
     fn record_change_behind_cursor(&mut self, start: usize, end: usize, text: &str) {
         let cursor = self.cursor;
         let line = line_of(&self.rope, cursor);
@@ -196,7 +191,7 @@ impl Editor {
         self.record_keys(keys);
     }
 
-    /// The text with the note's own line breaks.
+    /// Returns `text` with the line breaks of the note.
     fn with_line_breaks(&self, text: &str) -> String {
         if self.eol == "\n" {
             text.to_owned()
@@ -205,33 +200,29 @@ impl Editor {
         }
     }
 
-    /// True while keys are being typed into the note in Insert mode, which
-    /// Escape will end as one undo step and one change to repeat.
+    /// Returns true if the modal keymap is in Insert mode. Escape ends this as
+    /// one undo step and one change for `.`.
     fn typing_in_insert_mode(&self) -> bool {
         self.keymap == Keymap::Modal && self.mode == Mode::Insert
     }
 
-    /// A marker that stays with the character at a position while the note
-    /// changes around it, whoever changes it.
+    /// Returns a marker that stays with the character at `pos` while any writer
+    /// changes the note.
     pub fn anchor(&self, pos: usize) -> Option<Anchor> {
         self.doc.anchor(pos)
     }
 
-    /// Where a marker is now, if what it marked is still there.
+    /// Returns the current position of `anchor`, or `None` if its character no
+    /// longer exists.
     pub fn resolve(&self, anchor: &Anchor) -> Option<usize> {
         self.doc.resolve(anchor)
     }
 }
 
 impl Editor {
-    /// Put text in place of what is between `start` and the cursor, and
-    /// leave the cursor `back` characters before the end of it, in a state
-    /// to go on typing: what taking a suggestion, or something from a
-    /// reference, does. With `start` at the cursor, nothing is replaced.
-    ///
-    /// It is typing done for the user: part of the insert it is taken in
-    /// (or the start of one, from Normal mode), undone with it and repeated
-    /// with it by `.`.
+    /// Replaces the text from `start` to the cursor with `text`, and leaves the
+    /// cursor `back` characters before its end. The edit is part of the current
+    /// insert for undo and `.`, or starts one from Normal mode.
     pub fn put(&mut self, start: usize, text: &str, back: usize) {
         let cursor = self.cursor.min(self.rope.len_chars());
         let start = start.min(cursor);
@@ -247,8 +238,8 @@ impl Editor {
             self.cursor = cursor;
             self.begin_insert_as("i");
         }
-        // The keys that would have done the same: back over what is
-        // replaced, the text, and left to where the cursor is put.
+        // Record equivalent keys: Backspace over the replaced text, the text,
+        // and Left to the cursor position.
         let mut erased = 0;
         let mut pos = cursor;
         while pos > start {
@@ -265,8 +256,7 @@ impl Editor {
         if self.keymap != Keymap::Modal {
             self.undo_checkpoint();
         }
-        // Just past what was put in, wherever the mode would have had the
-        // cursor stop.
+        // The cursor goes just past the put text, clamped for the current mode.
         let end = start + text.chars().count();
         self.cursor = end.saturating_sub(back).max(start);
         self.insert_start = self.insert_start.map(|at| at.min(start));
@@ -278,9 +268,8 @@ impl Editor {
 }
 
 impl Editor {
-    /// Select the text between two positions, as dragging the mouse from the
-    /// first to the second does. With the two the same, nothing is selected
-    /// and the cursor is put there.
+    /// Selects the text from `anchor` to `head`, as a mouse drag does. If the
+    /// two are equal, moves the cursor there and selects nothing.
     pub fn select(&mut self, anchor: usize, head: usize) {
         if self.prompt.is_some() {
             return;
@@ -292,10 +281,10 @@ impl Editor {
         if anchor == head {
             return self.set_cursor(head);
         }
-        // (Text that was being typed is an insert that ends here.)
+        // A selection ends the current insert.
         self.break_insert(false);
-        // A selection takes in the character under each end; a drag is
-        // between characters. So the later end steps back one.
+        // A drag ends between characters, but a selection includes both end
+        // characters, so the later end moves back one.
         (self.visual_start, self.cursor) = if head > anchor {
             (anchor, head - 1)
         } else {
@@ -304,7 +293,7 @@ impl Editor {
         self.mode = Mode::Visual;
     }
 
-    /// Select the word at a position, as a double click on it does.
+    /// Selects the word at `pos`, as a double click does.
     pub fn select_word(&mut self, pos: usize) {
         let len = self.rope.len_chars();
         let pos = pos.min(len.saturating_sub(1));
@@ -323,7 +312,7 @@ impl Editor {
         self.select(start, end);
     }
 
-    /// Select the whole line at a position, as a triple click does.
+    /// Selects the whole line at `pos`, as a triple click does.
     pub fn select_line(&mut self, pos: usize) {
         if self.prompt.is_some() {
             return;

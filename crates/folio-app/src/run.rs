@@ -1,37 +1,9 @@
-//! Running the code in a note.
-//!
-//! A fenced code block whose language has something to run it can be run
-//! where it stands. What it prints is written into the note, in a block
-//! marked `output` right under the code, and any pictures it makes are saved
-//! in the vault and linked under that:
-//!
-//! ````markdown
-//! ```python
-//! print(6 * 7)
-//! ```
-//! ```output
-//! 42
-//! ```
-//! ````
-//!
-//! The output is ordinary text in the note. It is there the next time the
-//! note is opened, other tools and other writers see it, and running the
-//! block again replaces it.
-//!
-//! That is the usual way, and it can be turned off: for every block, in the
-//! settings, or for one, by a word after its language. A block opened with
-//! "```python nosave" has what it prints shown under it and not written
-//! down, so that the note holds only what was typed into it; "```python
-//! save" has it written down whatever the settings say.
-//!
-//! Python is run in a session that lasts as long as the note is open, so one
-//! block can use what an earlier one defined, and figures drawn with
-//! matplotlib are picked up without being saved by hand. Other languages run
-//! a block at a time, each on its own.
-//!
-//! Where the machine has a Jupyter kernel for a block's language, the block
-//! is run in that instead (see [`crate::kernel`]): every such language then
-//! keeps what its blocks define, and can show pictures.
+//! Runs the code blocks of a note and writes their output into the note in an
+//! `output` block under the code. Pictures go into the vault, with links under
+//! the output. The `save` or `nosave` word after the language, or the setting,
+//! controls whether the note keeps the output. A Python session or a Jupyter
+//! kernel keeps definitions between blocks, and other languages run each block
+//! alone.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -47,16 +19,15 @@ use std::{
 
 use crate::kernel;
 
-/// What a block's output is marked with: the language of its code block, and
-/// the alternative text of its pictures.
+/// Marker of block output: the language of its code block and the alt text of
+/// its pictures.
 pub const OUTPUT: &str = "output";
 
-/// Most lines of output kept. A block that prints more keeps its first and
-/// last lines.
+/// Maximum number of output lines kept. Longer output keeps its first and last
+/// lines.
 const MOST_LINES: usize = 200;
 
-/// What a run calls the page it leaves, in the folder it leaves pictures
-/// in, of what it showed that can only be shown as HTML.
+/// File name of the HTML output page in the picture folder of a run.
 pub(crate) const PAGE: &str = "page.html";
 
 /// A code block in a note.
@@ -64,30 +35,30 @@ pub(crate) const PAGE: &str = "page.html";
 pub struct Block {
     pub language: String,
     pub code: String,
-    /// The lines of its opening and closing fences.
+    /// Lines of the fences that open and close the block.
     pub open: usize,
     pub close: usize,
-    /// The first and last lines of what it printed the last time it ran, if
-    /// that is still under it.
+    /// First and last lines of the output of the last run, if it is still under
+    /// the block.
     pub output: Option<(usize, usize)>,
-    /// Whether the block says for itself that what it prints is kept in the
-    /// note (`save`) or only shown (`nosave`).
+    /// Output setting of the block itself: `save` keeps the output in the note,
+    /// `nosave` only shows it.
     pub keep: Option<bool>,
 }
 
-/// The folder of a vault where pictures go that code made and that are only
-/// shown, not kept: out of the way of the notes, and emptied when the vault
-/// is next opened.
+/// Returns the vault folder for pictures that code makes and that are only
+/// shown. The folder is outside the notes, and the next vault open empties it.
 pub fn shown_folder() -> String {
     format!("{}/run", folio_core::SIDECAR_DIR)
 }
 
-/// Whether a language is Python by one of its names.
+/// Returns true if `language` is a name of Python.
 pub fn is_python(language: &str) -> bool {
     matches!(language, "python" | "py" | "python3")
 }
 
-/// What a word after a block's language says about keeping its output.
+/// Returns the output setting that a word after the block language gives, if
+/// any.
 fn keep_word(word: &str) -> Option<bool> {
     match word.trim_matches(['{', '}']).to_lowercase().as_str() {
         "save" | "save=true" | "save=yes" | "save=on" => Some(true),
@@ -96,7 +67,7 @@ fn keep_word(word: &str) -> Option<bool> {
     }
 }
 
-/// Whether the line that opens a block says what to do with its output.
+/// Returns the output setting on the first line of a block, if any.
 pub fn keeps(fence: &str) -> Option<bool> {
     let info = fence.trim_start().trim_start_matches(['`', '~']);
     info.split(|c: char| c.is_whitespace() || c == ',')
@@ -105,7 +76,7 @@ pub fn keeps(fence: &str) -> Option<bool> {
         .last()
 }
 
-/// The line that opens a block, saying as well whether its output is kept.
+/// Returns the first line of a block with the output setting `keep`.
 pub fn fence_with(fence: &str, keep: bool) -> String {
     let indent = fence.len() - fence.trim_start().len();
     let marks = fence[indent..]
@@ -121,8 +92,8 @@ pub fn fence_with(fence: &str, keep: bool) -> String {
     format!("{head}{}", words.join(" "))
 }
 
-/// What a block's output in the note says: the text that was printed, and
-/// the pictures linked under it, as their paths are written there.
+/// Returns the output text of a block in the note, and the picture paths as
+/// written.
 pub fn written_output(lines: &[&str], block: &Block) -> (String, Vec<String>) {
     let Some((first, last)) = block.output else {
         return (String::new(), Vec::new());
@@ -148,8 +119,8 @@ pub fn written_output(lines: &[&str], block: &Block) -> (String, Vec<String>) {
     (text.join("\n"), pictures)
 }
 
-/// What a code block is said to hold: `python` for "```python", for
-/// "``` {python}" and for "```python title=x".
+/// Returns the language of a code block fence, for example `python` for
+/// "```python", "``` {python}" and "```python title=x".
 fn language_of(fence: &str) -> String {
     let info = fence.trim_start().trim_start_matches(['`', '~']).trim();
     let word = info
@@ -159,8 +130,7 @@ fn language_of(fence: &str) -> String {
     word.trim_matches(['{', '}', '.']).to_lowercase()
 }
 
-/// The character a line fences a code block with, and how many of them, if
-/// it is such a line.
+/// Returns the fence character of a line and its count, if the line is a fence.
 fn fence(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     let mark = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
@@ -168,8 +138,8 @@ fn fence(line: &str) -> Option<(char, usize)> {
     (length >= 3).then_some((mark, length))
 }
 
-/// The line that closes the block opened on `open`: the next fence of the
-/// same kind that is at least as long and has nothing after it.
+/// Returns the line that closes the block that opens on `open`. It is the next
+/// fence of the same character, at least as long, with nothing after it.
 fn closing(lines: &[&str], open: usize) -> Option<usize> {
     let (mark, length) = fence(lines[open])?;
     (open + 1..lines.len()).find(|&line| {
@@ -178,29 +148,27 @@ fn closing(lines: &[&str], open: usize) -> Option<usize> {
     })
 }
 
-/// Whether a line is a picture that a run put there.
+/// Returns true if a line is a picture that a run wrote.
 fn is_output_picture(line: &str) -> bool {
     line.trim_start().starts_with(&format!("![{OUTPUT}]("))
 }
 
-/// Whether a line is the link to a page that a run put there: what the
-/// block showed that can only be shown as HTML.
+/// Returns true if a line is the link to the HTML page of a run.
 fn is_output_page(line: &str) -> bool {
     let line = line.trim();
     line.starts_with(&format!("[{OUTPUT}](")) && line.ends_with(')')
 }
 
-/// What a link that a run wrote leads to, as it is written.
+/// Returns the target of a link that a run wrote, as written.
 fn linked(line: &str) -> Option<&str> {
     let (_, rest) = line.split_once("](")?;
     let path = rest.trim_end().trim_end_matches(')');
     Some(path.trim_matches(['<', '>']))
 }
 
-/// The page linked under a block, as its path is written there: what the
-/// block showed, the last time it ran, that can only be shown as HTML.
-/// Nothing, if what is linked there is not a page: a note may have come
-/// from someone else, and what such a link leads to is opened.
+/// Returns the path of the HTML page linked under a block, as written. Returns
+/// `None` for other targets, because the target opens and a note can come from
+/// another person.
 pub fn written_page(lines: &[&str], block: &Block) -> Option<String> {
     let (first, last) = block.output?;
     let mut lines = lines.iter().take(last + 1).skip(first);
@@ -208,16 +176,14 @@ pub fn written_page(lines: &[&str], block: &Block) -> Option<String> {
     linked(page).filter(|path| is_page(path)).map(str::to_owned)
 }
 
-/// Whether a path is that of a page of HTML, which is all that a run leaves
-/// as one. A page is handed to the system to be shown, and the system does
-/// with a file what is done with files of its kind: handed a program, it
-/// would run it.
+/// Returns true if `path` has an `html` or `htm` extension. The system opens a
+/// file by its type, and it runs a program file.
 pub fn is_page(path: &str) -> bool {
     let kind = Path::new(path).extension().and_then(|kind| kind.to_str());
     kind.is_some_and(|kind| kind.eq_ignore_ascii_case("html") || kind.eq_ignore_ascii_case("htm"))
 }
 
-/// The first line of a note that is past its front matter, which is not
+/// Returns the first line of a note after its front matter, which is not
 /// Markdown.
 fn past_front(lines: &[&str]) -> usize {
     match lines.first() {
@@ -232,8 +198,8 @@ fn past_front(lines: &[&str]) -> usize {
     }
 }
 
-/// What the code block that a line is inside holds, whether or not the
-/// block has been closed yet: for helping with a line as it is typed.
+/// Returns the language of the code block that contains `line`, also if the
+/// block is not closed yet.
 pub fn language_at(lines: &[&str], line: usize) -> Option<String> {
     let mut open: Option<(char, usize, String)> = None;
     for text in lines.iter().take(line).skip(past_front(lines)) {
@@ -254,8 +220,8 @@ pub fn language_at(lines: &[&str], line: usize) -> Option<String> {
     open.map(|(_, _, language)| language)
 }
 
-/// Every code block of a note, in order. Blocks that hold output are part of
-/// the block they are the output of, not blocks of their own.
+/// Returns all code blocks of a note, in order. An output block is part of its
+/// code block, not a separate block.
 pub fn blocks(lines: &[&str]) -> Vec<Block> {
     let mut found: Vec<Block> = Vec::new();
     let mut at = past_front(lines);
@@ -274,8 +240,8 @@ pub fn blocks(lines: &[&str]) -> Vec<Block> {
             continue;
         }
 
-        // What follows, as far as it is output: at most one empty line, then
-        // any run of output blocks and output pictures.
+        // Output is at most one empty line, followed by output blocks and
+        // output pictures.
         let mut next = close + 1;
         if lines.get(next).is_some_and(|line| line.trim().is_empty()) {
             next += 1;
@@ -311,7 +277,7 @@ pub fn blocks(lines: &[&str]) -> Vec<Block> {
     found
 }
 
-/// The code block that a line is in, or in the output of.
+/// Returns the code block that contains `line` in its code or its output.
 pub fn block_at(lines: &[&str], line: usize) -> Option<Block> {
     blocks(lines).into_iter().find(|block| {
         let end = block.output.map_or(block.close, |(_, last)| last);
@@ -319,12 +285,12 @@ pub fn block_at(lines: &[&str], line: usize) -> Option<Block> {
     })
 }
 
-/// What to write under a block for what it printed and the pictures it made
-/// (given as what to link to, from the note). Empty if there is nothing.
+/// Returns the text to write under a block for its output and `pictures`, the
+/// link targets. Returns an empty string if both are empty.
 pub fn output_text(text: &str, pictures: &[String]) -> String {
     let mut lines = Vec::new();
     if !text.is_empty() {
-        // Fenced with more backticks than anything in the output has.
+        // The fence has more backticks than any line of the output.
         let longest = text
             .lines()
             .map(|line| line.trim_start().chars().take_while(|&c| c == '`').count())
@@ -344,10 +310,8 @@ pub fn output_text(text: &str, pictures: &[String]) -> String {
     lines.join("\n")
 }
 
-/// What to write under a block that showed, besides, what can only be
-/// shown as HTML: its output as [`output_text`] has it, and under that a
-/// link to the page that was saved of it (given as what to link to, from
-/// the note).
+/// Returns the [`output_text`] of a block, with a link to its saved HTML page
+/// `page` below it.
 pub fn output_with_page(text: &str, pictures: &[String], page: Option<&str>) -> String {
     let written = output_text(text, pictures);
     let Some(page) = page else {
@@ -363,16 +327,13 @@ pub fn output_with_page(text: &str, pictures: &[String], page: Option<&str>) -> 
     }
 }
 
-/// Show a page in the system's browser.
+/// Opens a page in the system browser.
 pub fn open_page(file: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     let mut open = {
         use std::os::windows::process::CommandExt;
-        // `start` takes the first thing in quotation marks for a title.
-        // And the page is named in quotation marks whatever its name is,
-        // and not only where there is a space in it: a `&` in the name of
-        // a folder would otherwise be the end of this command, and the
-        // start of another.
+        // The empty title is for `start`, and the page name is always quoted,
+        // because a `&` starts another command.
         let mut open = quiet("cmd");
         open.raw_arg(format!("/C start \"\" \"{}\"", file.display()));
         open
@@ -389,7 +350,7 @@ pub fn open_page(file: &Path) -> std::io::Result<()> {
     open.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // (It is not waited for here: it is, or it starts, the browser.)
+    // Do not wait here, because the process is or starts the browser.
     let mut opening = open.spawn()?;
     std::thread::spawn(move || {
         let _ = opening.wait();
@@ -397,8 +358,8 @@ pub fn open_page(file: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Text without the escape sequences a terminal would have acted on:
-/// colours, cursor movement, window titles.
+/// Returns `text` without terminal escape sequences, for example colours,
+/// cursor moves and window titles.
 fn without_escapes(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -428,16 +389,15 @@ fn without_escapes(text: &str) -> String {
     plain
 }
 
-/// A line as it would have looked on a terminal. A carriage return goes
-/// back to the start of the line: what was there is written over, as a
-/// progress bar does.
+/// Returns a line as a terminal shows it. Text after a carriage return
+/// overwrites the line, as a progress bar does.
 fn as_seen(line: &str) -> &str {
     let line = line.strip_suffix('\r').unwrap_or(line);
     line.rsplit('\r').next().unwrap_or(line).trim_end()
 }
 
-/// Make what a program printed fit for a note: no colour codes, lines as
-/// they would have looked on a terminal, and not too many of them.
+/// Converts program output for a note: no colour codes, lines as a terminal
+/// shows them, and at most `MOST_LINES` lines.
 pub fn tidy(raw: &[u8]) -> String {
     let plain = without_escapes(&String::from_utf8_lossy(raw));
     let mut lines: Vec<&str> = plain.split('\n').map(as_seen).collect();
@@ -457,56 +417,48 @@ pub fn tidy(raw: &[u8]) -> String {
     lines.join("\n")
 }
 
-/// How often, at most, the window is woken for what a run has printed: a
-/// program that prints a great deal is shown now and then, not at every
-/// line of it.
+/// Minimum interval between two window wakes for the output of a run.
 const WAKE_EVERY: Duration = Duration::from_millis(50);
 
-/// What a run has printed so far, to show while it is still going. The
-/// thread that reads what the program prints puts it in, and the window
-/// reads it.
-///
-/// All of it is kept as it came, to be tidied as a whole when the run is
-/// over. Meanwhile it is tidied a line at a time, as the lines are
-/// finished, and no more of them are kept than a finished run keeps: showing
-/// what there is so far costs the same however much has been printed.
+/// Output of a run so far, for display during the run. The finished lines are
+/// tidied once and limited as for a finished run, so display cost does not
+/// grow.
 #[derive(Clone)]
 pub struct Printed(Arc<Printing>);
 
 struct Printing {
     so_far: Mutex<SoFar>,
-    /// A number that changes whenever more is printed.
+    /// Counter that changes on each new output.
     version: AtomicU64,
-    /// Called when there is more to show, but not too often.
+    /// Callback for new output, at most once per `WAKE_EVERY`.
     waker: Arc<dyn Fn() + Send + Sync>,
     woken: Mutex<Woken>,
 }
 
 #[derive(Default)]
 struct SoFar {
-    /// Everything, as it came.
+    /// All output, as received.
     raw: Vec<u8>,
-    /// Where in that the line that is not finished yet starts.
+    /// Start of the unfinished line in `raw`.
     line: usize,
-    /// The lines that are finished, tidied: the first of them, the last of
-    /// them, and how many between the two were let go.
+    /// Finished, tidied lines: the first lines, the last lines in `last`, and
+    /// the count of discarded lines in `cut`.
     first: Vec<String>,
     last: VecDeque<String>,
     cut: usize,
-    /// Empty lines that nothing has come after yet. They are kept once
-    /// something does: empty lines at the end of everything are not.
+    /// Number of empty lines with no text after them yet. They are kept when
+    /// text follows, and dropped at the end of output.
     blank: usize,
 }
 
-/// When the window was last woken for what a run printed, and whether it is
-/// about to be.
+/// Time of the last window wake for run output, and whether a wake is pending.
 #[derive(Default)]
 struct Woken {
     last: Option<Instant>,
     pending: bool,
 }
 
-/// Keep a line among the first and last of them, as [`tidy`] would.
+/// Keeps a line among the first and last lines, as [`tidy`] does.
 fn keep_line<Line>(line: Line, first: &mut Vec<Line>, last: &mut VecDeque<Line>, cut: &mut usize) {
     if first.len() < MOST_LINES / 2 {
         first.push(line);
@@ -521,9 +473,8 @@ fn keep_line<Line>(line: Line, first: &mut Vec<Line>, last: &mut VecDeque<Line>,
 
 impl SoFar {
     fn take(&mut self, bytes: &[u8]) {
-        // (Only what is new is looked through for the ends of lines: a
-        // program that prints a long line a character at a time does not
-        // have the whole of it read again for each.)
+        // Search only the new bytes for line ends, so output a character at a
+        // time does not rescan a long line.
         let mut from = self.raw.len();
         self.raw.extend_from_slice(bytes);
         while let Some(end) = self.raw[from..].iter().position(|&byte| byte == b'\n') {
@@ -540,9 +491,8 @@ impl SoFar {
                 keep_line(line, &mut self.first, &mut self.last, &mut self.cut);
             }
         }
-        // What a carriage return will have written over is not part of the
-        // line any more: a progress bar that never ends its line does not
-        // grow the line it is on.
+        // Drop the text before the last carriage return, so a progress bar
+        // without a line end does not grow the line.
         let from = from.saturating_sub(1).max(self.line);
         let before_last = self.raw.len().saturating_sub(1).max(from);
         let back = self.raw[from..before_last]
@@ -561,8 +511,8 @@ impl Default for Printed {
 }
 
 impl Printed {
-    /// Somewhere to put what a run prints. `waker` is called, from another
-    /// thread, when there is more to show.
+    /// Returns an empty output store. `waker` is called from another thread
+    /// when there is more output.
     pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
         Printed(Arc::new(Printing {
             so_far: Mutex::default(),
@@ -577,7 +527,7 @@ impl Printed {
         so_far.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// More has been printed.
+    /// Adds printed bytes.
     pub fn push(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -586,28 +536,27 @@ impl Printed {
         self.changed();
     }
 
-    /// What was printed is to be forgotten: the program has said to clear
-    /// its output, to print something in its place.
+    /// Removes all printed output, after a clear command from the program.
     pub fn clear(&self) {
         *self.so_far() = SoFar::default();
         self.changed();
     }
 
-    /// A number that is another whenever what has been printed is.
+    /// Returns a number that changes on each output change.
     pub fn version(&self) -> u64 {
         self.0.version.load(Ordering::Acquire)
     }
 
-    /// Everything printed so far, as it came.
+    /// Returns all output so far, as received.
     pub fn raw(&self) -> Vec<u8> {
         self.so_far().raw.clone()
     }
 
-    /// What has been printed so far, tidied as [`tidy`] would tidy it.
+    /// Returns the output so far, tidied as [`tidy`] does.
     pub fn text(&self) -> String {
         let so_far = self.so_far();
-        // The line that is being printed is shown as far as it has got; but
-        // not half a character, where it stops in the middle of one.
+        // Show the unfinished line so far, but not a partial UTF-8 character at
+        // its end.
         let rest = &so_far.raw[so_far.line..];
         let whole = match std::str::from_utf8(rest) {
             Err(e) if e.error_len().is_none() => &rest[..e.valid_up_to()],
@@ -631,9 +580,8 @@ impl Printed {
         first.join("\n")
     }
 
-    /// Note that what has been printed has changed, and have the window
-    /// woken for it: now, if it has not been woken for a while; and
-    /// otherwise once, when a while has passed.
+    /// Records an output change and wakes the window. The wake is immediate if
+    /// `WAKE_EVERY` passed since the last wake, else one wake follows later.
     fn changed(&self) {
         self.0.version.fetch_add(1, Ordering::AcqRel);
         let woken = || {
@@ -672,29 +620,28 @@ impl Printed {
     }
 }
 
-/// How a language is run.
+/// Method that runs a language.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Runner {
-    /// In a Python session; the programs to try, in order.
+    /// Python session, with the programs to try, in order.
     Python(Vec<String>),
-    /// In a session of Node, which keeps what blocks of JavaScript define.
+    /// Node session, which keeps the definitions of JavaScript blocks.
     Node(Vec<String>),
-    /// In a shell that stays running: what one block sets, the next has.
+    /// Persistent shell, which keeps the settings of one block for the next.
     Shell(Vec<String>),
-    /// By a command, given the code in a file with this extension after its
+    /// Command that receives the code in a file with `extension`, after its
     /// other arguments.
     Command {
         program: String,
         args: Vec<String>,
         extension: String,
     },
-    /// In a Jupyter kernel, which keeps what blocks define.
+    /// Jupyter kernel, which keeps the definitions of blocks.
     Kernel(kernel::Spec),
 }
 
-/// What runs a language, if anything does: the user's own command for it;
-/// or, where kernels are wanted, a Jupyter kernel for it if the machine has
-/// one; or what runs it as it comes.
+/// Returns the runner for `language`: the user command, else a Jupyter kernel
+/// if `kernels` is true, else the default runner.
 pub fn runner(
     language: &str,
     overrides: &BTreeMap<String, String>,
@@ -709,8 +656,8 @@ pub fn runner(
     runner_for(language, overrides)
 }
 
-/// What runs a language, if anything does. `overrides` are the user's own
-/// commands by language, which come first.
+/// Returns the runner for `language`, if any. A user command in `overrides`
+/// takes priority.
 pub fn runner_for(language: &str, overrides: &BTreeMap<String, String>) -> Option<Runner> {
     let command = |program: &str, args: &[&str], extension: &str| {
         Some(Runner::Command {
@@ -767,24 +714,24 @@ pub fn runner_for(language: &str, overrides: &BTreeMap<String, String>) -> Optio
     }
 }
 
-/// A way to reach the process that is running, to stop it.
+/// Handle of the process of a run, to stop it.
 #[derive(Clone, Default)]
 pub struct Handle {
     child: Arc<Mutex<Option<Child>>>,
-    /// Whether what is running can leave off what it is doing and still be
-    /// there, and whether it has been asked to.
+    /// Interrupt state: whether the process can interrupt its work and stay
+    /// alive, and whether an interrupt is requested.
     leave_off: Arc<AtomicU8>,
-    /// Whether the run has been stopped: it may be, before there is a
-    /// process to stop.
+    /// True if the user stopped the run, also before a process exists.
     stopped: Arc<AtomicBool>,
 }
 
-/// What is running can be told to leave off; and it has been.
+/// `leave_off` value for a process that accepts interrupts.
+/// `ASKED_TO_LEAVE_OFF` marks a requested interrupt.
 const CAN_LEAVE_OFF: u8 = 1;
 const ASKED_TO_LEAVE_OFF: u8 = 2;
 
 impl Handle {
-    /// A way to reach a process.
+    /// Returns a handle of `child`.
     fn holding(child: Child) -> Self {
         Handle {
             child: Arc::new(Mutex::new(Some(child))),
@@ -793,9 +740,8 @@ impl Handle {
         }
     }
 
-    /// Have this be the way to reach a process that has been started for
-    /// the run. A run that was stopped before it had anything to stop is
-    /// stopped now: the process is ended as it is taken.
+    /// Makes this the handle of a process started for the run. Kills the
+    /// process if the run is already stopped.
     pub(crate) fn hold(&self, mut child: Child) {
         let mut held = self.lock();
         if self.stopped.load(Ordering::Acquire) {
@@ -810,7 +756,7 @@ impl Handle {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Stop what is running. Returns whether anything was.
+    /// Stops the process of the run. Returns true if there was a process.
     pub fn stop(&self) -> bool {
         let mut held = self.lock();
         self.stopped.store(true, Ordering::Release);
@@ -820,10 +766,8 @@ impl Handle {
         }
     }
 
-    /// Have what is running leave off what it is doing. A kernel does, and
-    /// is still there afterwards with all it had defined; anything else is
-    /// stopped, and so is a kernel that has been asked once already.
-    /// Returns whether anything was running.
+    /// Requests an interrupt if the process accepts one and no request is
+    /// pending, else stops the process. Returns true if there was a process.
     pub fn interrupt(&self) -> bool {
         let asked = self.leave_off.compare_exchange(
             CAN_LEAVE_OFF,
@@ -834,30 +778,30 @@ impl Handle {
         asked.is_ok() || self.stop()
     }
 
-    /// What is running can from now on leave off without being stopped.
+    /// Marks the process as able to interrupt its work without a stop.
     pub(crate) fn can_leave_off(&self) {
         self.leave_off.store(CAN_LEAVE_OFF, Ordering::Release);
     }
 
-    /// Whether what is running has been asked to leave off.
+    /// Returns true if an interrupt is requested.
     pub(crate) fn asked_to_leave_off(&self) -> bool {
         self.leave_off.load(Ordering::Acquire) == ASKED_TO_LEAVE_OFF
     }
 
-    /// Whether the process that was running has ended, or there is none.
+    /// Returns true if the process ended, or if there is no process.
     pub(crate) fn exited(&self) -> bool {
         let ended = |child: &mut Child| !matches!(child.try_wait(), Ok(None));
         self.lock().as_mut().is_none_or(ended)
     }
 
-    /// Whether the run has been stopped.
+    /// Returns true if the user stopped the run.
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 }
 
-/// What stays running between a note's blocks, so that they share what
-/// they define: one of each kind of thing that can.
+/// Kind of program that stays alive between the blocks of a note, so the blocks
+/// share definitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kept {
     Python,
@@ -875,7 +819,7 @@ impl Kept {
     }
 }
 
-/// A program that stays running between blocks.
+/// A program that stays alive between blocks.
 pub struct Running {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -891,10 +835,9 @@ impl Drop for Running {
     }
 }
 
-/// What stays running for one note between its blocks. The sessions, by
-/// what they are of: each started by the first block of its kind that is
-/// run, and gone once it is stopped or dies. And its Jupyter kernels, the
-/// same way. All of it is ended when the last of this is let go of.
+/// Persistent programs of one note: sessions by kind, and Jupyter kernels. The
+/// first block of a kind starts each one, and the drop of the last clone ends
+/// all.
 #[derive(Clone, Default)]
 pub struct Session {
     kept: Arc<Mutex<Sessions>>,
@@ -908,18 +851,17 @@ impl Session {
         self.kept.lock()
     }
 
-    /// Whether anything has been started for the note and is still there.
-    /// (What is in use just now is.)
+    /// Returns true if a session or kernel of the note exists. Also returns
+    /// true while a session is in use.
     pub fn is_started(&self) -> bool {
         let sessions = self.kept.try_lock().map_or(true, |kept| !kept.is_empty());
         sessions || (self.kernels.try_lock()).map_or(true, |kernels| !kernels.is_empty())
     }
 }
 
-/// What a session of Node runs: it reads a block of code a line at a time
-/// (as JSON), runs it where the last one ran, and marks the end of what it
-/// printed as the Python session does. A name declared at the top of a
-/// block can be declared again, so that a block can be run twice.
+/// Script for Node that reads each block as a JSON line, runs it in one context
+/// and marks the output end. Top-level names accept a new declaration, so a
+/// block can run twice.
 const NODE_SESSION: &str = r#"
 const vm = require('vm'), util = require('util'), readline = require('readline');
 const out = process.stdout;
@@ -949,9 +891,9 @@ lines.on('line', (line) => { last = last.then(() => run(JSON.parse(line))); });
 lines.on('close', () => last.then(() => process.exit(0)));
 "#;
 
-/// What the session runs: it reads a block of code a line at a time (as
-/// JSON), runs it in one namespace, and marks the end of what the block
-/// printed with a record separator and whether it worked.
+/// Script for Python that reads each block as a JSON line and runs it in one
+/// namespace. It ends the output of a block with a record separator and the
+/// success state.
 const PYTHON_SESSION: &str = r#"
 import sys, os, json, ast, traceback, warnings
 os.dup2(1, 2)
@@ -994,25 +936,24 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-/// Something to run.
+/// A code block to run, with its runner.
 #[derive(Debug, Clone)]
 pub struct Job {
     pub language: String,
     pub code: String,
     pub runner: Runner,
-    /// The folder to run in: the note's.
+    /// Folder in which the job runs: the folder of the note.
     pub folder: PathBuf,
 }
 
-/// How a run came out.
+/// Result of a run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
-    /// What was printed, tidied.
+    /// Tidied output text.
     pub text: String,
-    /// The pictures made, as the bytes of their files, with what kind of
-    /// file each is.
+    /// Pictures of the run, as file bytes with the file type of each.
     pub pictures: Vec<(String, Vec<u8>)>,
-    /// A page of what was shown that can only be shown as HTML, if any was.
+    /// HTML page of the output that only HTML can show, if any.
     pub page: Option<String>,
     pub ok: bool,
     pub took: Duration,
@@ -1030,7 +971,7 @@ impl Outcome {
     }
 }
 
-/// A command that will not open a console window of its own.
+/// Returns a command for `program` that opens no console window on Windows.
 pub(crate) fn quiet(program: &str) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
@@ -1042,7 +983,7 @@ pub(crate) fn quiet(program: &str) -> Command {
     command
 }
 
-/// A fresh folder for a run to leave pictures in.
+/// Creates a new temporary folder for the pictures of a run.
 pub(crate) fn scratch() -> std::io::Result<PathBuf> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let name = format!(
@@ -1055,7 +996,7 @@ pub(crate) fn scratch() -> std::io::Result<PathBuf> {
     Ok(folder)
 }
 
-/// The pictures a run left in its folder, in name order.
+/// Returns the pictures in `folder` with their file types, sorted by name.
 fn pictures_in(folder: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
@@ -1069,18 +1010,15 @@ fn pictures_in(folder: &Path) -> Vec<(String, Vec<u8>)> {
     files.iter().filter_map(read).collect()
 }
 
-/// Run a job to its end. This waits; it is for a thread of its own.
-///
-/// `session` is the note's Python, used and kept if the job is Python.
-/// `handle` is given the process while it runs, so that it can be stopped.
-/// `printed` is given what it prints as it prints it, to be shown meanwhile.
+/// Runs a job to its end, with output to `printed` and the process in `handle`
+/// for a stop. Blocks the caller, so use a separate thread.
 pub fn execute(job: &Job, session: &Session, handle: &Handle, printed: &Printed) -> Outcome {
     let started = Instant::now();
     let out = match scratch() {
         Ok(out) => out,
         Err(e) => {
             return Outcome::failed(
-                format!("could not make a folder to run in: {e}"),
+                format!("folio cannot make a folder to run in: {e}"),
                 started.elapsed(),
             );
         }
@@ -1117,13 +1055,13 @@ pub fn execute(job: &Job, session: &Session, handle: &Handle, printed: &Printed)
 pub(crate) fn not_found(program: &str, error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => {
-            format!("{program} was not found: is it installed, and on the PATH?")
+            format!("folio cannot find {program}. Make sure that it is installed and on the PATH.")
         }
-        _ => format!("could not start {program}: {error}"),
+        _ => format!("folio cannot start {program}: {error}"),
     }
 }
 
-/// Run a block by a command: the code in a file, the command given the file.
+/// Runs a block with a command that receives the code in a file.
 fn command(
     job: &Job,
     program: &str,
@@ -1135,7 +1073,7 @@ fn command(
 ) -> Result<bool, String> {
     let file = out.join(format!("block.{extension}"));
     std::fs::write(&file, &job.code)
-        .map_err(|e| format!("could not write the code to a file: {e}"))?;
+        .map_err(|e| format!("folio cannot write the code to a file: {e}"))?;
     let mut child = quiet(program)
         .args(args)
         .arg(&file)
@@ -1149,7 +1087,7 @@ fn command(
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     handle.hold(child);
 
-    // Both streams into one, as they come.
+    // Merge stdout and stderr in arrival order.
     let collect = |stream: Option<Box<dyn Read + Send>>| {
         let printed = printed.clone();
         std::thread::spawn(move || {
@@ -1172,15 +1110,15 @@ fn command(
     Ok(status.is_some_and(|status| status.success()))
 }
 
-/// A path as a shell takes it, in single quotes: with the strokes leaning
-/// the way a shell reads them on any system.
+/// Returns `path` in single quotes for a shell, with forward slashes on all
+/// systems.
 fn quoted(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Run a block in the note's session of its kind, starting one if there is
-/// none. What the block defines is there for the next block of the kind.
+/// Runs a block in the note session of its kind, and starts the session if none
+/// exists. The next block of the kind can use its definitions.
 fn kept(
     job: &Job,
     kind: Kept,
@@ -1203,7 +1141,8 @@ fn kept(
                     .env("PYTHONIOENCODING", "utf-8")
                     .env("PYTHONUTF8", "1"),
                 Kept::Node => start.args(["-e", NODE_SESSION]),
-                // It reads what to do a line at a time, as it is sent.
+                // The `-s` flag makes the shell read commands from stdin as
+                // they arrive.
                 Kept::Shell => start.args(["--noprofile", "--norc", "-s"]),
             };
             let spawned = start
@@ -1239,7 +1178,7 @@ fn kept(
     let Some(running) = sessions.get_mut(&kind) else {
         return Err(format!("no {} to run", kind.name()));
     };
-    // Stopping the run stops the session: it is the same process.
+    // A stop of the run stops the session, because they are one process.
     let child = running.child.lock().take();
     if let Some(child) = child {
         handle.hold(child);
@@ -1247,12 +1186,12 @@ fn kept(
     let give_back = |running: &mut Running| *running.child.lock() = handle.lock().take();
 
     let request = match kind {
-        // The shell is told to read the block from a file, with nothing to
-        // read from but that, and then to say how it went.
+        // The shell reads the block from a file with stdin from `/dev/null`,
+        // and prints the result status.
         Kept::Shell => {
             let file = out.join("block.sh");
             std::fs::write(&file, &job.code)
-                .map_err(|e| format!("could not write the code to a file: {e}"))?;
+                .map_err(|e| format!("folio cannot write the code to a file: {e}"))?;
             format!(
                 "export FOLIO_OUT={}; . {} < /dev/null 2>&1; \
                  printf '\\036{{\"ok\": %s}}\\n' $([ $? -eq 0 ] && echo true || echo false)",
@@ -1268,13 +1207,13 @@ fn kept(
         && until_mark(&mut running.stdout, printed)
         && running.stdout.read_until(b'\n', &mut verdict).is_ok();
     if !ended {
-        // It died or was stopped; the next block starts another.
+        // The session died or was stopped, and the next block starts a new one.
         if let Some(child) = handle.lock().as_mut() {
             let _ = child.kill();
             let _ = child.wait();
         }
         sessions.remove(&kind);
-        printed.push(format!("\n(the {} session ended)", kind.name()).as_bytes());
+        printed.push(format!("\n(the {} session stopped)", kind.name()).as_bytes());
         return Ok(false);
     }
     give_back(running);
@@ -1285,9 +1224,8 @@ fn kept(
     Ok(ok)
 }
 
-/// Read what a session prints as far as the mark that ends what a block
-/// printed, passing it on as it comes. Whether the mark was come to: it is
-/// not if the session ends first.
+/// Reads session output up to the end-of-block mark, and forwards it to
+/// `printed`. Returns false if the session ends before the mark.
 fn until_mark(from: &mut impl BufRead, printed: &Printed) -> bool {
     loop {
         let chunk = match from.fill_buf() {
@@ -1331,14 +1269,12 @@ mod tests {
         );
         assert_eq!(found[0].code, "print(1)\nx = 2");
 
-        // A line belongs to the block it is in, or in the output of.
         assert_eq!(block_at(&lines, 5).map(|b| b.open), Some(4));
         assert_eq!(block_at(&lines, 11).map(|b| b.open), Some(4));
         assert_eq!(block_at(&lines, 20).map(|b| b.open), Some(15));
         assert_eq!(block_at(&lines, 13), None);
         assert_eq!(block_at(&lines, 3), None);
 
-        // A block left open is not one.
         assert!(blocks(&["```python", "print(1)"]).is_empty());
     }
 
@@ -1362,7 +1298,6 @@ mod tests {
         assert_eq!(language_at(&note, 5).as_deref(), Some("python"));
         assert_eq!(language_at(&note, 7).as_deref(), Some("python"));
         assert_eq!(language_at(&note, 8), None);
-        // A block that is still being written counts.
         assert_eq!(language_at(&note, 10).as_deref(), Some("js"));
         assert_eq!(language_at(&note, 99).as_deref(), Some("js"));
     }
@@ -1381,7 +1316,6 @@ mod tests {
             ("python", Some(false), None)
         );
 
-        // Saying so on the line that opens the block, once.
         assert_eq!(fence_with("```python", false), "```python nosave");
         assert_eq!(fence_with("```python nosave", true), "```python save");
         assert_eq!(
@@ -1389,7 +1323,6 @@ mod tests {
             "  ````python title=x nosave"
         );
 
-        // What is written under a block can be read back.
         let note = [
             "```python",
             "plot()",
@@ -1425,14 +1358,12 @@ mod tests {
             output_text("a\nb", &["assets/x.png".into(), "my assets/y.png".into()]),
             "```output\na\nb\n```\n![output](assets/x.png)\n![output](<my assets/y.png>)"
         );
-        // Output with a fence of its own is fenced with a longer one.
         let fenced = output_text("```\ncode\n```", &[]);
         assert!(
             fenced.starts_with("````output\n") && fenced.ends_with("\n````"),
             "{fenced}"
         );
 
-        // And put under a block, it is found as that block's output.
         let note = format!("```python\nx\n```\n{fenced}\n![output](a.png)\nend");
         let lines = lines(&note);
         assert_eq!(blocks(&lines)[0].output, Some((3, 8)));
@@ -1440,7 +1371,6 @@ mod tests {
 
     #[test]
     fn a_page_is_linked_under_the_output_and_read_back() {
-        // With no page there is nothing more than there was.
         assert_eq!(output_with_page("42", &[], None), output_text("42", &[]));
         assert_eq!(
             output_with_page("a table", &["a/x.png".into()], Some("a/run-1.html")),
@@ -1451,8 +1381,6 @@ mod tests {
             "[output](<my assets/p.html>)"
         );
 
-        // The link is part of the block's output, and says where the page
-        // is; a link further down is the note's own.
         let note = [
             "```python",
             "table",
@@ -1484,9 +1412,6 @@ mod tests {
         let plain = ["```python", "1", "```", "```output", "1", "```"];
         assert_eq!(written_page(&plain, &blocks(&plain)[0]), None);
 
-        // What is linked there is a page only if it is one: anything else
-        // (a program, in a note that came from someone else) is not what a
-        // run left, and is not to be handed to the system to open.
         for linked in [
             "tools/setup.bat",
             "a.exe",
@@ -1504,20 +1429,14 @@ mod tests {
 
     #[test]
     fn what_is_running_is_asked_to_leave_off_before_it_is_stopped() {
-        // With nothing running there is nothing to ask, and nothing to stop.
         let handle = Handle::default();
         assert!(!handle.interrupt() && !handle.stop());
         assert!(handle.exited() && !handle.asked_to_leave_off());
-        // What can leave off is asked to, and is not stopped for it.
         handle.can_leave_off();
         assert!(handle.interrupt());
         assert!(handle.asked_to_leave_off());
-        // Asked a second time, it is stopped instead: and here there is
-        // nothing to stop.
         assert!(!handle.interrupt());
 
-        // A run that is stopped before its process has been started is
-        // stopped when it is: the process is ended as it is taken.
         let (program, args): (&str, &[&str]) = match cfg!(windows) {
             true => ("ping", &["-n", "60", "127.0.0.1"]),
             false => ("sleep", &["60"]),
@@ -1541,8 +1460,6 @@ mod tests {
         early.hold(child);
         assert!(ended(&early), "it ran on, though the run had been stopped");
 
-        // Kernels are not looked for when they are not wanted, nor for a
-        // language the user has named a command for.
         let none = BTreeMap::new();
         assert_eq!(runner("python", &none, false), runner_for("python", &none));
         let own = BTreeMap::from([("python".to_owned(), "python3.12".to_owned())]);
@@ -1572,16 +1489,13 @@ mod tests {
     fn what_is_printed_can_be_read_while_more_is_coming() {
         let printed = Printed::default();
         assert_eq!((printed.version(), printed.text()), (0, String::new()));
-        // A line is shown as far as it has got.
         printed.push(b"one\ntw");
         assert_eq!(printed.text(), "one\ntw");
         assert_eq!(printed.version(), 1);
-        // Empty lines are kept once something comes after them.
         printed.push(b"o\r\n\n\n");
         assert_eq!(printed.text(), "one\ntwo");
         printed.push(b"three");
         assert_eq!(printed.text(), "one\ntwo\n\n\nthree");
-        // A progress bar is where it has got to, and colours are left out.
         printed.push(b"\n10%\r50%");
         assert!(printed.text().ends_with("three\n50%"));
         printed.push(b"\r");
@@ -1590,15 +1504,12 @@ mod tests {
         assert!(printed.text().ends_with("three\n100%\nred"));
         printed.push(b"\x1b[0m\n");
         assert!(printed.text().ends_with("three\n100%\nred"));
-        // Half a character waits for the other half.
         printed.push(b"caf\xc3");
         assert!(printed.text().ends_with("\ncaf"));
         printed.push(b"\xa9");
         assert!(printed.text().ends_with("\ncaf\u{e9}"));
         assert_eq!(printed.text(), tidy(&printed.raw()));
 
-        // In whatever pieces it comes, it is what the whole of it would be
-        // tidied to: no more lines are kept than a finished run keeps.
         let lines: String = (0..500).map(|n| format!("line {n}\r\n")).collect();
         let all = format!("{lines}\n\n\x1b[1mthe end\x1b[0m  ");
         for size in [1, 7, 4096] {
@@ -1611,7 +1522,6 @@ mod tests {
             assert_eq!(printed.raw(), all.as_bytes());
         }
 
-        // It can be cleared, to start again.
         printed.clear();
         assert_eq!((printed.text(), printed.raw()), (String::new(), Vec::new()));
         printed.push(b"again");
@@ -1632,16 +1542,13 @@ mod tests {
             lines += 1;
         }
         let during = woken.load(Ordering::Relaxed);
-        // At once for the first of it, and then every so often.
         assert!(lines > 100, "{lines}");
         assert!((2..=6).contains(&during), "woken {during} times");
-        // The last of it is woken for too, a little later.
         let (seen, before) = (printed.version(), during);
         std::thread::sleep(WAKE_EVERY * 3);
         let after = woken.load(Ordering::Relaxed);
         assert!(after <= before + 1 && after >= 2, "woken {after} times");
         assert_eq!(printed.version(), seen);
-        // After a quiet while, the next line wakes it at once.
         printed.push(b"another\n");
         assert_eq!(woken.load(Ordering::Relaxed), after + 1);
     }

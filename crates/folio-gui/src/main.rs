@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! GPU editor window.
+//! Starts the GPU editor window. The `screenshot` subcommand renders a frame to
+//! a PNG without a window.
 
 mod app;
 mod console;
@@ -30,12 +31,13 @@ use glyphon::FontSystem;
 
 #[derive(clap::Args)]
 struct Launch {
-    /// Note or vault folder. Defaults to the current or last vault.
+    /// Opens a note or a vault folder. The default is the current or last
+    /// vault.
     note: Option<PathBuf>,
-    /// Open this vault.
+    /// Opens the vault in this folder.
     #[arg(long, global = true, value_name = "DIR")]
     vault: Option<PathBuf>,
-    /// Type without Vim modes.
+    /// Edits without Vim modes.
     #[arg(long, global = true)]
     plain: bool,
     #[arg(long = "as", global = true, hide = true, default_value = "editor")]
@@ -48,7 +50,7 @@ struct Launch {
         allow_hyphen_values = true
     )]
     keys: String,
-    /// Use the operating system title bar.
+    /// Uses the title bar of the system and not the folio title bar.
     #[arg(long, global = true)]
     system_frame: bool,
     #[arg(long, global = true, hide = true)]
@@ -61,15 +63,16 @@ struct Launch {
 
 #[derive(clap::Args)]
 struct FrameOptions {
-    /// Render the real vault session. Scripted keys can edit its notes.
+    /// Renders the real vault session, where scripted keys can edit its notes.
     #[arg(long)]
     live: bool,
-    /// Frame dimensions in pixels.
+    /// Sets the width and height of the frame, in pixels. The default is
+    /// 1040x760.
     #[arg(long, default_value = "1040x760")]
     size: String,
     #[arg(long, hide = true, requires = "live")]
     settle_ms: Option<u64>,
-    /// Display scale.
+    /// Sets the display scale. The default is 1.0.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
     #[arg(long, default_value = "", hide = true)]
@@ -78,8 +81,8 @@ struct FrameOptions {
 
 #[derive(clap::Subcommand)]
 enum CommandLine {
-    /// Render a frame to a PNG.
-    #[command(after_help = "Use --keys <KEYS> to replay editor input before capture.")]
+    /// Renders a frame to a PNG file.
+    #[command(after_help = "Use --keys <KEYS> to replay editor input before the capture.")]
     Screenshot {
         out: PathBuf,
         note: Option<PathBuf>,
@@ -89,7 +92,11 @@ enum CommandLine {
 }
 
 #[derive(Parser)]
-#[command(name = "folio-gui", version, about = "The folio editor window")]
+#[command(
+    name = "folio-gui",
+    version,
+    about = "folio-gui is the folio editor window"
+)]
 struct Args {
     #[command(flatten)]
     launch: Launch,
@@ -97,7 +104,7 @@ struct Args {
     command: Option<CommandLine>,
 }
 
-// Accept previously documented capture flags, including options before the output path.
+// Accept the old capture flags, with options before the output path.
 #[derive(Parser)]
 struct LegacyCapture {
     #[command(flatten)]
@@ -138,7 +145,6 @@ impl Args {
                 }),
             });
         }
-        // A bare subcommand name that is also a note or folder there opens it.
         if let Ok(only) = LaunchOnly::try_parse_from(args)
             && only.launch.note.as_deref().is_some_and(exists)
         {
@@ -174,7 +180,7 @@ fn run() -> anyhow::Result<()> {
 
     if let Some(CommandLine::Screenshot { out, note, options }) = command {
         if note.is_some() && args.note.is_some() {
-            bail!("specify one note to render");
+            bail!("give only one note to render");
         }
         args.note = note.or(args.note);
         return screenshot(&args, &options, keymap, &out);
@@ -220,11 +226,8 @@ fn run() -> anyhow::Result<()> {
     app::run(event_loop, workspace, fonts, window)
 }
 
-/// Warnings and errors go to stderr; or, where nothing that is printed is
-/// read (the window started from a shortcut, say), to a file beside the
-/// list of vaults, so that they can be looked at afterwards. The graphics
-/// stack reports every quirk of the installed drivers as a warning, so only
-/// its errors are shown.
+/// Sends warnings and errors to stderr, or to a log file beside the vault list
+/// if nothing reads stderr.
 fn init_logging() {
     use tracing::Level;
     use tracing_subscriber::{
@@ -250,10 +253,10 @@ fn init_logging() {
         .init();
 }
 
-/// Truncate the log on open when it exceeds this size.
+/// The log is truncated on open when it exceeds 1 MiB.
 const LOG_BYTES: u64 = 1 << 20;
 
-/// The file that warnings are added to where there is no terminal.
+/// Opens the log file for warnings when there is no terminal.
 fn kept_log() -> Option<std::fs::File> {
     let folder = vaults::config_dir()?;
     std::fs::create_dir_all(&folder).ok()?;
@@ -267,8 +270,7 @@ fn kept_log() -> Option<std::fs::File> {
     how.create(true).open(file).ok()
 }
 
-/// The typefaces a note can be shown in: those installed whose characters
-/// are all one width, which is what the layout of a note counts on.
+/// Returns the installed monospace font families that a note can use.
 fn font_names(fonts: &FontSystem) -> Vec<String> {
     let faces = fonts.db().faces().filter(|face| face.monospaced);
     let mut names: Vec<String> = faces
@@ -280,8 +282,8 @@ fn font_names(fonts: &FontSystem) -> Vec<String> {
     names
 }
 
-/// System fonts for whatever the bundled face lacks, plus the bundled face
-/// in upright and italic.
+/// Loads the bundled face in upright and italic, with system fonts as fallback
+/// for characters that it lacks.
 fn load_fonts() -> FontSystem {
     let mut fonts = FontSystem::new();
     for face in betamax_fonts::ALL {
@@ -301,29 +303,30 @@ fn screenshot(
         .split_once('x')
         .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
         .filter(|(w, h)| (64..=8192).contains(w) && (64..=8192).contains(h))
-        .context("--size must look like 1040x760")?;
+        .context("--size must have the form 1040x760")?;
 
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let gpu = runtime.block_on(gfx::Gpu::new(instance, None))?;
     let mut fonts = load_fonts();
-    // (Drawn in the format that suits the theme, once that is known.)
+    // Create the painter once the theme is known, in the format for that theme.
     let painter = |ui: &view::Ui| {
         let (usual, plain) = gfx::OFFSCREEN_FORMATS;
         gfx::Painter::new(&gpu, gfx::target_format(ui.is_light(), usual, Some(plain)))
     };
-    // A frame is drawn as the window would draw it: with its own bar across
-    // the top, where the window has one.
+    // Draw the frame as the window does, with its own title bar if the window
+    // has one.
     let chrome = (cfg!(windows) && !args.system_frame).then(view::Chrome::default);
 
     if frame.live {
-        // The real thing, minus the window.
+        // Use the real session, without a window.
         let (root, path) = locate(args.note.as_deref(), args.vault.as_deref())?;
         let renderer = Renderer::new(Some(&root), || {});
         let mut ui = view::Ui::new(&mut fonts, renderer, width, height, frame.scale);
         ui.set_preedit(&frame.preedit);
         ui.set_chrome(chrome);
-        // Use persistent trust records and a vault registry only with an explicit config directory.
+        // Use persistent trust records and a vault registry only with an
+        // explicit config directory.
         let told = vaults::config_override().is_some();
         let options = Options {
             actor: args.actor.clone(),
@@ -338,8 +341,7 @@ fn screenshot(
         if told {
             workspace.set_registry(Registry::user());
         }
-        // (A terminal that the keys open is the size its pane will be, as
-        // one opened in a window is.)
+        // Size a terminal that the keys open to its pane, as the window does.
         if frame.settle_ms.is_some() {
             ui.layout(
                 &mut fonts,
@@ -350,17 +352,16 @@ fn screenshot(
             }
         }
         workspace.feed(&args.keys);
-        // (Typst packages are fetched as the settings say, and a PDF the
-        // keys asked for is made as the window would make it.)
+        // Fetch Typst packages as the settings say, and export a requested PDF
+        // as the window does.
         ui.set_fetching(workspace.settings().fetch_packages);
         if let Some(export) = workspace.take_export() {
             ui.export(export);
         }
-        // Wait for asynchronous results before capturing the frame.
+        // Wait for asynchronous results before the frame capture.
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             workspace.pump();
-            // (Looking at the note is what has its code looked over.)
             let no_dictionary =
                 workspace.settings().spelling && workspace.view().spelling.is_none();
             let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading)
@@ -379,7 +380,7 @@ fn screenshot(
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        // And what is still on its way in a terminal, for as long as asked.
+        // Also wait for terminal output for `settle_ms`.
         let settled = Instant::now() + Duration::from_millis(frame.settle_ms.unwrap_or(0));
         while Instant::now() < settled {
             workspace.pump();
@@ -420,7 +421,7 @@ fn screenshot(
             keymap,
         );
         editor.feed(&args.keys);
-        // Files a Typst note refers to are looked for beside it.
+        // Look for files that a Typst note refers to in the folder of the note.
         let folder = args.note.as_deref().and_then(Path::parent);
         let renderer = Renderer::new(folder.filter(|folder| folder.is_dir()), || {});
         let mut ui = view::Ui::new(&mut fonts, renderer, width, height, frame.scale);

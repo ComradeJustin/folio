@@ -1,4 +1,5 @@
-//! MCP over newline-delimited JSON-RPC on stdin and stdout.
+//! MCP server over newline-delimited JSON-RPC on stdin and stdout. The main
+//! type is `Server`, which serves one vault until stdin closes.
 
 use std::{path::PathBuf, sync::LazyLock, time::Duration};
 
@@ -9,10 +10,10 @@ use folio_ipc::{Client, IpcError, Note};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// The versions of the protocol this server speaks, the newest first.
+/// Supported MCP protocol versions, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Use vault-relative paths. Edits merge with other writers and are recorded under your name. Use edit_note for exact replacements and append_to_note to add a line.";
+const INSTRUCTIONS: &str = "Use paths that are relative to the vault. Edits merge with the edits of other writers, and the vault records them with your name. Use edit_note to replace exact text and append_to_note to add a line.";
 static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(tools);
 
 struct Server {
@@ -20,11 +21,11 @@ struct Server {
     actor: Option<String>,
     client: Option<Client>,
     note: Option<Note>,
-    /// Present when this process owns the daemon.
+    /// Daemon that this process owns, if any.
     daemon: Option<Daemon>,
 }
 
-/// Serve the vault at `root` until standard input closes.
+/// Serves the vault at `root` until standard input closes.
 pub async fn serve(root: PathBuf, actor: Option<String>) -> anyhow::Result<()> {
     let mut server = Server {
         root,
@@ -82,7 +83,7 @@ fn failure(id: Value, code: i64, message: &str) -> Value {
 }
 
 impl Server {
-    /// Answer one message. A notification has no answer.
+    /// Returns the reply to one message, or `None` for a notification.
     async fn handle(&mut self, message: Value) -> Option<Value> {
         let id = message.get("id").cloned();
         let method = message.get("method")?.as_str()?;
@@ -142,15 +143,15 @@ impl Server {
             match Client::connect(&self.root, &actor).await {
                 Ok(client) => break client,
                 Err(IpcError::NotRunning(_)) if tries < 40 => {
-                    // Whoever was running it may be on the way out, and not
-                    // have let go of the vault yet.
+                    // The previous daemon can still hold the vault lock while
+                    // it exits.
                     match Daemon::start(&self.root, Options::default()) {
                         Ok(daemon) => self.daemon = Some(daemon),
                         Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                     }
                     tries += 1;
                 }
-                Err(e) => return Err(e).context("could not reach the vault"),
+                Err(e) => return Err(e).context("cannot reach the vault"),
             }
         };
         self.note = None;
@@ -163,7 +164,8 @@ impl Server {
             && !note.is_removed()
             && note.path() == path
         {
-            // Confirm identity and fetch only changes since the last call.
+            // A sync confirms the note identity and fetches only the changes
+            // since the last call.
             match note.sync().await {
                 Ok(()) if !note.is_removed() && note.path() == path => return Ok(note.clone()),
                 Ok(()) => {}
@@ -203,7 +205,7 @@ impl Server {
                     listed.push(line);
                 }
                 Ok(match listed.is_empty() {
-                    true => "No notes.".to_owned(),
+                    true => "There are no notes.".to_owned(),
                     false => listed.join("\n"),
                 })
             }
@@ -238,20 +240,23 @@ impl Server {
                     .map(|hit| format!("{}:{}: {}", hit.path, hit.line + 1, hit.context))
                     .collect();
                 Ok(match found.is_empty() {
-                    true => "Nothing found.".to_owned(),
+                    true => "The search found nothing.".to_owned(),
                     false => found.join("\n"),
                 })
             }
             "create_note" => {
                 let path = note_path(text("path")?)?;
                 client.create(&path, text("text")?).await?;
-                Ok(format!("Created {path}."))
+                Ok(format!("folio created {path}."))
             }
             "append_to_note" => {
                 let note = self.open(&client, text("path")?).await?;
                 note.append_line(text("text")?).await?;
                 client.flush().await?;
-                Ok(format!("Added to the end of {}.", note.path()))
+                Ok(format!(
+                    "folio added the text to the end of {}.",
+                    note.path()
+                ))
             }
             "edit_note" => {
                 let note = self.open(&client, text("path")?).await?;
@@ -260,7 +265,7 @@ impl Server {
                 client.flush().await?;
                 Ok(match count {
                     1 => format!("Changed {}.", note.path()),
-                    count => format!("Changed {} in {count} places.", note.path()),
+                    count => format!("folio changed {} in {count} places.", note.path()),
                 })
             }
             "write_note" => {
@@ -274,21 +279,21 @@ impl Server {
                 let id = self.open(&client, from).await?.id();
                 client.rename(id, &to).await?;
                 Ok(format!(
-                    "Moved {from} to {to}. Links to it, and in it, were written again where they had to be."
+                    "folio moved {from} to {to}. It also updated the links to the note and the links in the note where that was necessary."
                 ))
             }
             "move_folder" => {
                 let (from, to) = (text("from")?, text("to")?);
                 let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
                 let notes = client.rename_folder(from, to).await?;
-                Ok(format!("Moved {from} to {to}, with {notes} notes."))
+                Ok(format!("folio moved {from} and its {notes} notes to {to}."))
             }
             "delete_note" => {
                 let path = text("path")?;
                 let id = self.open(&client, path).await?.id();
                 client.delete(id).await?;
                 Ok(format!(
-                    "Deleted {path}. It is in the trash, and can be restored."
+                    "folio deleted {path}. The note is in the trash, and you can restore it."
                 ))
             }
             "list_trash" => {
@@ -301,12 +306,13 @@ impl Server {
             }
             "restore_note" => {
                 let path = text("path")?;
-                // The one last deleted, if several were at that path.
+                // The trash lists the last deleted first, so `find` takes the
+                // most recent note at that path.
                 let deleted = client.trash().await?;
                 let found = deleted.iter().find(|note| note.path == path);
                 let found = found.ok_or_else(|| anyhow!("nothing in the trash was at {path}"))?;
                 let now = client.restore(found.id).await?;
-                Ok(format!("Restored {now}."))
+                Ok(format!("folio restored {now}."))
             }
             "backlinks" => {
                 let id = self.open(&client, text("path")?).await?.id();
@@ -316,7 +322,7 @@ impl Server {
                     .map(|link| format!("{}:{}: {}", link.path, link.line + 1, link.context))
                     .collect();
                 Ok(match found.is_empty() {
-                    true => "Nothing links to it.".to_owned(),
+                    true => "No note has a link to it.".to_owned(),
                     false => found.join("\n"),
                 })
             }
@@ -331,7 +337,7 @@ impl Server {
                     .map(|(label, count)| format!("#{label}  {count}"))
                     .collect();
                 Ok(match listed.is_empty() {
-                    true => "No labels.".to_owned(),
+                    true => "There are no labels.".to_owned(),
                     false => listed.join("\n"),
                 })
             }
@@ -354,7 +360,7 @@ impl Server {
     }
 }
 
-/// A name to record edits under, from what an agent calls itself.
+/// Returns an actor name for edits from the name that an agent gives.
 fn actor_name(given: &str) -> String {
     let kept = given.trim().chars().map(|c| match c {
         c if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') => c.to_ascii_lowercase(),
@@ -366,8 +372,8 @@ fn actor_name(given: &str) -> String {
         .to_owned()
 }
 
-/// A path for a note, as a tool was given it: a bare name is a Markdown
-/// note.
+/// Returns the note path for a tool argument, and adds `.md` to a name without
+/// an extension.
 fn note_path(given: &str) -> anyhow::Result<String> {
     let given = given.trim().trim_start_matches("./");
     let named = given.rsplit('/').next().unwrap_or(given);
@@ -380,12 +386,12 @@ fn note_path(given: &str) -> anyhow::Result<String> {
 
 async fn replace(note: &Note, old: &str, new: &str, everywhere: bool) -> anyhow::Result<usize> {
     if old.is_empty() {
-        bail!("old_text is empty: say what to replace, or use append_to_note");
+        bail!("old_text is empty: give the text to replace, or use append_to_note");
     }
     let count = note.replace_matches(old, new, everywhere).await?;
     match count {
         0 => bail!(
-            "old_text does not occur in {}: read the note again, it may have changed",
+            "old_text does not occur in {}: read the note again, because its text possibly changed",
             note.path()
         ),
         1 => {}
@@ -407,24 +413,25 @@ fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": reads },
         })
     };
-    let path = json!({ "type": "string", "description": "Vault-relative note path" });
+    let path =
+        json!({ "type": "string", "description": "The path of the note, relative to the vault" });
     vec![
         tool(
             "list_notes",
-            "List the vault's notes, each with its title and labels. Can be narrowed to a folder or to a label.",
+            "List the notes of the vault, each with its title and its labels. You can limit the list to one folder or to one label.",
             json!({
-                "folder": { "type": "string", "description": "Only notes in this folder, or below it" },
-                "label": { "type": "string", "description": "Only notes that carry this label" },
+                "folder": { "type": "string", "description": "Only the notes in this folder or in its subfolders" },
+                "label": { "type": "string", "description": "Only the notes that have this label" },
             }),
             &[],
             true,
         ),
         tool(
             "read_note",
-            "Read current note text, optionally by line range.",
+            "Read the current text of a note. You can limit the text to a range of lines.",
             json!({
                 "path": path,
-                "start_line": { "type": "integer", "minimum": 1, "description": "First line, counting from 1" },
+                "start_line": { "type": "integer", "minimum": 1, "description": "The first line (the count starts at 1)" },
                 "max_lines": { "type": "integer", "minimum": 1 },
                 "numbered": { "type": "boolean", "description": "Number the lines" },
             }),
@@ -433,24 +440,24 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "search_notes",
-            "Search the text of every note. Letter case is ignored unless the query has a capital in it. Gives path:line: text for each line found.",
+            "Search the text of all notes. The search ignores letter case unless the query has a capital letter. The tool gives path:line: text for each line found.",
             json!({
                 "query": { "type": "string" },
-                "limit": { "type": "integer", "description": "At most this many lines (50 if not given)" },
+                "limit": { "type": "integer", "description": "The maximum number of lines (50 if you give no number)" },
             }),
             &["query"],
             true,
         ),
         tool(
             "create_note",
-            "Create a new note. Fails if there is one at that path already.",
+            "Create a new note. The tool fails if a note is already at that path.",
             json!({ "path": path, "text": { "type": "string" } }),
             &["path", "text"],
             false,
         ),
         tool(
             "append_to_note",
-            "Add text to the end of a note, on a line of its own.",
+            "Add text to the end of a note, on a separate line.",
             json!({ "path": path, "text": { "type": "string" } }),
             &["path", "text"],
             false,
@@ -461,77 +468,77 @@ fn tools() -> Vec<Value> {
             json!({
                 "path": path,
                 "old_text": { "type": "string", "description": "The text to replace, exactly as it is in the note" },
-                "new_text": { "type": "string", "description": "What to put in its place" },
-                "replace_all": { "type": "boolean", "description": "Replace it wherever it occurs" },
+                "new_text": { "type": "string", "description": "The text that replaces it" },
+                "replace_all": { "type": "boolean", "description": "Replace it at each place where it occurs" },
             }),
             &["path", "old_text", "new_text"],
             false,
         ),
         tool(
             "write_note",
-            "Replace the whole text of a note. Use edit_note or append_to_note where one of them will do.",
+            "Replace the whole text of a note. If edit_note or append_to_note is sufficient, use that tool.",
             json!({ "path": path, "text": { "type": "string" } }),
             &["path", "text"],
             false,
         ),
         tool(
             "move_note",
-            "Move or rename a note and update affected links.",
+            "Move or rename a note and update the affected links.",
             json!({
-                "from": { "type": "string", "description": "Where the note is" },
-                "to": { "type": "string", "description": "Where it is to be" },
+                "from": { "type": "string", "description": "The current path of the note" },
+                "to": { "type": "string", "description": "The new path of the note" },
             }),
             &["from", "to"],
             false,
         ),
         tool(
             "move_folder",
-            "Move or rename a folder, with every note and file in it. Links are kept working.",
+            "Move or rename a folder, with all the notes and files in it. The links continue to work.",
             json!({ "from": { "type": "string" }, "to": { "type": "string" } }),
             &["from", "to"],
             false,
         ),
         tool(
             "delete_note",
-            "Delete a note. It goes to the vault's trash, from which restore_note brings it back.",
+            "Delete a note. The note goes to the trash of the vault, and restore_note can restore it.",
             json!({ "path": path }),
             &["path"],
             false,
         ),
         tool(
             "list_trash",
-            "List the deleted notes that can be restored, the last deleted first.",
+            "List the deleted notes that you can restore, with the last deleted note first.",
             json!({}),
             &[],
             true,
         ),
         tool(
             "restore_note",
-            "Bring a deleted note back, with its history, to where it was.",
-            json!({ "path": { "type": "string", "description": "Where the note was when it was deleted" } }),
+            "Restore a deleted note and its history to the path where the note was.",
+            json!({ "path": { "type": "string", "description": "The path of the note before its deletion" } }),
             &["path"],
             false,
         ),
         tool(
             "backlinks",
-            "List the notes that link to a note, with the line each link is on.",
+            "List the notes that have a link to a note, with the line of each link.",
             json!({ "path": path }),
             &["path"],
             true,
         ),
         tool(
             "list_labels",
-            "List every label in the vault, with how many notes carry it.",
+            "List each label in the vault, with the number of notes that have it.",
             json!({}),
             &[],
             true,
         ),
         tool(
             "note_history",
-            "Show who changed a note and when, the latest change first.",
+            "Show who changed a note and when, with the latest change first.",
             json!({
                 "path": path,
-                "limit": { "type": "integer", "description": "At most this many changes (20 if not given)" },
+                "limit": { "type": "integer", "description": "The maximum number of changes (20 if you give no number)" },
             }),
             &["path"],
             true,

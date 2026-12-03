@@ -1,23 +1,8 @@
-//! A vault's key, and what is made from it.
-//!
-//! One secret of 32 bytes is made on the first device and reaches the others
-//! in the pairing code. It never reaches the relay. Everything else is
-//! derived from it with HKDF-SHA256, each thing under a label of its own, so
-//! that knowing one of them says nothing of the others or of the key:
-//!
-//! - the **room**: the name the relay knows the vault by;
-//! - the **token**: what a device shows the relay to be let into the room.
-//!   The relay keeps a hash of it, never the token;
-//! - the **content key**: what everything a device sends is sealed with,
-//!   XChaCha20-Poly1305 under a nonce drawn afresh from the system each
-//!   time;
-//! - a **blob's name**: what the relay knows a file by, made from the hash
-//!   of the file, so that the relay cannot tell which file it is holding
-//!   even if it has a copy of the same file from somewhere else.
-//!
-//! What is sealed is bound to the room and to the kind of thing it is: a
-//! file served in place of a change to a note, or one room's entry in
-//! another's log, does not open.
+//! The vault key and the values derived from it. A 32-byte secret from the
+//! first device reaches other devices in the pairing code, and never the relay.
+//! HKDF-SHA256 derives the room name, the relay token, the content key and blob
+//! names, each under a separate label. Sealed data uses XChaCha20-Poly1305 and
+//! is bound to its room and kind, so data out of place does not open.
 
 use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
@@ -33,29 +18,29 @@ pub const ROOM_LEN: usize = 16;
 pub const TOKEN_LEN: usize = 32;
 pub const BLOB_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
-/// What the cipher adds to what it seals: the tag that says it is whole.
+/// Length of the cipher authentication tag, in bytes.
 const TAG_LEN: usize = 16;
 
-/// The salt of the derivation, and the start of every label in it. A change
-/// to how anything is derived or sealed changes this.
+/// Derivation salt and prefix of each label. It changes with any change to the
+/// derivation or the seal format.
 const DOMAIN: &[u8] = b"folio-sync v1";
 
-/// How much longer something is sealed than plain.
+/// Size difference between sealed and plain data, in bytes.
 pub const SEAL_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
 
-/// Bytes from the operating system's source of randomness.
+/// Returns `N` bytes from the operating system random source.
 pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
     getrandom::getrandom(&mut bytes).map_err(|e| Error::Random(e.to_string()))?;
     Ok(bytes)
 }
 
-/// A vault's one secret.
+/// The single secret key of a vault.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VaultKey([u8; KEY_LEN]);
 
 impl VaultKey {
-    /// A new key, for a vault that is to be synced for the first time.
+    /// Returns a new random key for a vault that is synced for the first time.
     pub fn generate() -> Result<VaultKey> {
         Ok(VaultKey(random()?))
     }
@@ -68,7 +53,7 @@ impl VaultKey {
         &self.0
     }
 
-    /// The key as it is kept in `sync.json`.
+    /// Returns the key in hex, as stored in `sync.json`.
     pub fn to_hex(&self) -> String {
         folio_core::to_hex(&self.0)
     }
@@ -79,28 +64,27 @@ impl VaultKey {
     }
 }
 
-/// A key is never printed by accident: not in a log, not in a panic.
+/// Debug output without the key bytes, so no log or panic shows the key.
 impl std::fmt::Debug for VaultKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("VaultKey(..)")
     }
 }
 
-/// What a sealed thing is, which is part of what it is sealed under.
+/// The kind of a sealed item, which is part of the authenticated data of the
+/// seal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// An entry in the room's log: a change to a note, to where the notes
-    /// are, or to which files they link to.
+    /// An entry in the room's log: a change to a note, to the note paths, or to
+    /// the linked files.
     Entry = 1,
-    /// A file a note links to.
+    /// A file that a note links to.
     Blob = 2,
-    /// What a device says of itself on the network it is on, to be found
-    /// by the vault's other devices there.
     Near = 3,
 }
 
-/// Everything a device needs to speak to the relay and to read what other
-/// devices sent, made from the vault's key.
+/// All keys that a device needs for the relay and for data from other devices,
+/// derived from the vault key.
 #[derive(Clone)]
 pub struct Keys {
     room: [u8; ROOM_LEN],
@@ -126,26 +110,25 @@ impl Keys {
         }
     }
 
-    /// The name the relay knows the vault by.
+    /// Returns the room name, which identifies the vault on the relay.
     pub fn room(&self) -> &[u8; ROOM_LEN] {
         &self.room
     }
 
-    /// What is shown to the relay to be let into the room.
+    /// Returns the token that admits a device to the room on the relay.
     pub fn token(&self) -> &[u8; TOKEN_LEN] {
         &self.token
     }
 
-    /// What the relay knows a file by, given the hash of the file.
+    /// Returns the relay name of the file with content hash `hash`.
     pub fn blob_name(&self, hash: &[u8; 32]) -> [u8; BLOB_LEN] {
         let mut name = [0u8; BLOB_LEN];
         expand(&self.derive, &[b" blob", hash], &mut name);
         name
     }
 
-    /// Seal something for the other devices of the vault. `bound` is
-    /// whatever else the thing must be found with to open: a blob's name,
-    /// for a blob.
+    /// Seals `plain` for the other devices of the vault. `bound` is extra data
+    /// that the open requires, such as the blob name for a blob.
     pub fn seal(&self, kind: Kind, bound: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         let nonce: [u8; NONCE_LEN] = random()?;
         let payload = Payload {
@@ -162,9 +145,8 @@ impl Keys {
         Ok(out)
     }
 
-    /// Open what another device sealed. It opens only if it is whole, was
-    /// sealed with this vault's key, and is the kind of thing, found with
-    /// the thing, that it was sealed as.
+    /// Opens data that another device sealed. Fails unless the data is intact,
+    /// sealed with this vault key, and matches `kind` and `bound`.
     pub fn open(&self, kind: Kind, bound: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
         if sealed.len() < SEAL_OVERHEAD {
             return Err(Error::Sealed);
@@ -179,8 +161,8 @@ impl Keys {
             .map_err(|_| Error::Sealed)
     }
 
-    /// What is sealed along with a thing without being part of it: this
-    /// room, the kind of thing, and what it must be found with.
+    /// Returns the associated data of a seal: the domain, this room, `kind` and
+    /// `bound`.
     fn bound_to(&self, kind: Kind, bound: &[u8]) -> Vec<u8> {
         let mut data = Vec::with_capacity(DOMAIN.len() + ROOM_LEN + 1 + bound.len());
         data.extend_from_slice(DOMAIN);
@@ -191,8 +173,8 @@ impl Keys {
     }
 }
 
-/// One thing derived from the key, under the label made of `parts` after
-/// the domain.
+/// Derives one value from the key into `out`, under the label of the domain and
+/// `parts`.
 fn expand(derive: &Hkdf<Sha256>, parts: &[&[u8]], out: &mut [u8]) {
     let mut info: Vec<&[u8]> = vec![DOMAIN];
     info.extend_from_slice(parts);
@@ -201,13 +183,14 @@ fn expand(derive: &Hkdf<Sha256>, parts: &[&[u8]], out: &mut [u8]) {
         .expect("what is asked for is far shorter than HKDF can give");
 }
 
-/// What the relay keeps of a room's token, to know it again by.
+/// Returns the hash of a room token that the relay stores to recognize the
+/// token.
 pub fn token_check(token: &[u8]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
-/// Whether two hashes are the same, taking as long to say so whichever
-/// byte they first differ in.
+/// Returns true if the two hashes are equal. The run time does not depend on
+/// the position of the first difference.
 pub fn same_bytes(one: &[u8], other: &[u8]) -> bool {
     one.len() == other.len()
         && one
@@ -233,9 +216,8 @@ mod tests {
         VaultKey::from_bytes(key)
     }
 
-    /// The expected values were worked out apart from this code, with
-    /// HKDF written out from RFC 5869 over Python's HMAC-SHA256 (and that
-    /// checked against the RFC's own first test case).
+    /// The expected values come from a separate Python HKDF per RFC 5869,
+    /// checked against the first RFC test case.
     #[test]
     fn what_is_derived_from_a_key_is_what_hkdf_gives_for_it() {
         let keys = Keys::derive(&counting());
@@ -265,9 +247,8 @@ mod tests {
         );
     }
 
-    /// The content key is never handed out, so it is checked by what it
-    /// does: something sealed here with the derived key opens with the
-    /// cipher keyed by the value worked out apart from this code.
+    /// The content key is not public, so the test checks it through a seal.
+    /// Data sealed here opens with a cipher keyed by the independent value.
     #[test]
     fn the_content_key_is_the_one_hkdf_gives() {
         let expected = folio_core::from_hex(
@@ -300,9 +281,7 @@ mod tests {
         assert_ne!(one, two, "a nonce is drawn afresh each time");
         assert_eq!(keys.open(Kind::Entry, b"", &one).unwrap(), plain);
         assert_eq!(keys.open(Kind::Entry, b"", &two).unwrap(), plain);
-        // Nothing of what was sealed can be read in it.
         assert!(!one.windows(8).any(|window| window == &plain[..8]));
-        // Nothing at all is something to seal, too.
         let empty = keys.seal(Kind::Blob, b"name", b"").unwrap();
         assert_eq!(keys.open(Kind::Blob, b"name", &empty).unwrap(), b"");
     }
@@ -312,7 +291,6 @@ mod tests {
         let keys = Keys::derive(&VaultKey::generate().unwrap());
         let sealed = keys.seal(Kind::Entry, b"", b"the text of a note").unwrap();
 
-        // Any one bit, anywhere: in the nonce, the text or the tag.
         for at in 0..sealed.len() {
             let mut changed = sealed.clone();
             changed[at] ^= 0x01;
@@ -321,7 +299,6 @@ mod tests {
                 "a change to byte {at} went unnoticed"
             );
         }
-        // Cut short, or with something added.
         assert!(
             keys.open(Kind::Entry, b"", &sealed[..sealed.len() - 1])
                 .is_err()
@@ -341,8 +318,6 @@ mod tests {
         let sealed = keys.seal(Kind::Blob, &name, b"a picture").unwrap();
 
         assert_eq!(keys.open(Kind::Blob, &name, &sealed).unwrap(), b"a picture");
-        // Not as an entry of the log, not under another blob's name, and
-        // not with another vault's key.
         assert!(keys.open(Kind::Entry, &name, &sealed).is_err());
         assert!(keys.open(Kind::Entry, b"", &sealed).is_err());
         let other_name = keys.blob_name(&[8; 32]);
@@ -350,8 +325,8 @@ mod tests {
         assert!(others.open(Kind::Blob, &name, &sealed).is_err());
     }
 
-    /// Two vaults' rooms differ, and a room is part of what is sealed: so
-    /// even one content key used in two rooms would not open across them.
+    /// The room is part of the sealed data, so data does not open in another
+    /// room, even with the same content key.
     #[test]
     fn the_room_is_part_of_what_is_sealed() {
         let keys = Keys::derive(&counting());

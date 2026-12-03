@@ -1,8 +1,6 @@
-//! What a frame consists of, independent of how it is drawn.
-//!
-//! A frame is a stack of layers. Each layer is filled rectangles, then
-//! pictures, then text on top of them, and a later layer covers the ones
-//! before it, which is how a picker sits over the note it was opened from.
+//! Describes a frame independent of the renderer. A frame is a stack of layers,
+//! bottom first. Each layer draws rectangles, images and text in that order,
+//! and covers earlier layers. A picker is a layer above the note.
 
 use std::sync::Arc;
 
@@ -28,32 +26,32 @@ pub struct Quad {
     pub color: Rgba,
 }
 
-/// A picture and where to put it. It is drawn at its own size, one of its
-/// pixels to one of the screen's, so `x` and `y` are whole numbers.
+/// A picture and its position. It draws at one picture pixel per screen pixel,
+/// so `x` and `y` are whole numbers.
 #[derive(Debug, Clone)]
 pub struct Image {
     pub picture: Arc<Picture>,
     pub x: f32,
     pub y: f32,
-    /// Left, top, right, bottom of the area it may draw into.
+    /// Left, top, right and bottom of the clip area.
     pub clip: [f32; 4],
 }
 
-/// A laid-out text buffer and where to put it.
+/// A laid-out text buffer and its position.
 pub struct TextBlock<'a> {
     pub buffer: &'a glyphon::Buffer,
     pub x: f32,
     pub y: f32,
-    /// Left, top, right, bottom of the area the text may draw into.
+    /// Left, top, right and bottom of the text clip area.
     pub clip: [f32; 4],
-    /// Colour for text that does not carry its own.
+    /// Colour for text without its own colour.
     pub color: Rgba,
 }
 
 pub struct Layer<'a> {
     pub quads: &'a [Quad],
-    /// Which of the rectangles have their corners rounded, and by how
-    /// much: where each is among them, in order, and the radius in pixels.
+    /// Rectangles with round corners: index among `quads`, in order, and radius
+    /// in pixels.
     pub rounds: &'a [(usize, f32)],
     pub images: &'a [Image],
     pub texts: Vec<TextBlock<'a>>,
@@ -61,6 +59,6 @@ pub struct Layer<'a> {
 
 pub struct Scene<'a> {
     pub background: Rgba,
-    /// Bottom first.
+    /// Layers, bottom first.
     pub layers: Vec<Layer<'a>>,
 }

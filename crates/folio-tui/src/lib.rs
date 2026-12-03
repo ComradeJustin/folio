@@ -1,18 +1,8 @@
-//! folio in a terminal.
-//!
-//! The same workspace as the window shows (`folio-app`), laid out in cells
-//! instead of pixels: a [`screen::Screen`] turns what the workspace has to
-//! draw into a [`grid::Grid`], and a [`paint::Painter`] writes to the
-//! terminal the cells of it that differ from the frame before. Keys, the
-//! mouse and what is pasted come from the terminal ([`keys`], [`run`]) and
-//! go to the workspace as they do from a window.
-//!
-//! Typeset math and the pictures in a note are shown by the best means the
-//! terminal has ([`pictures`]): the kitty graphics protocol, sixels, or
-//! half blocks, two pixels to a cell.
-//!
-//! Laying a frame out needs no terminal, so all of it can be checked from
-//! tests, and looked at with `folio-tui --dump` ([`dump`]).
+//! Runs the folio workspace in a terminal. A [`screen::Screen`] lays out the
+//! workspace into a [`grid::Grid`], and a [`paint::Painter`] writes the changed
+//! cells. [`pictures`] shows math and pictures with kitty graphics, sixels or
+//! half blocks. Layout needs no terminal, so tests and `folio-tui --dump` check
+//! it.
 
 pub mod colour;
 pub mod dump;

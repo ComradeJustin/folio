@@ -1,5 +1,6 @@
-//! What is around the note: the row of tabs, the status line, the side
-//! panel, and the panel of the conversation with an agent.
+//! Lays out the areas around the note: the tab row, the status line, the side
+//! panel and the agent conversation panel. [`Run`] is text with a style for
+//! each character.
 
 use folio_app::{
     Command, Panel, folders,
@@ -18,16 +19,16 @@ use crate::{
     palette::Theme,
 };
 
-/// Text with how each character of it is drawn.
+/// Text with a style for each character.
 pub(super) type Run = Vec<(char, Style)>;
 
-/// A stretch of text all drawn one way.
+/// Returns `text` as a run with one style.
 pub(super) fn run(text: &str, style: Style) -> Run {
     text.chars().map(|c| (c, style)).collect()
 }
 
-/// Write a run along a row from `x`, no further than `limit`. Returns the
-/// cell after what was written.
+/// Writes a run along row `y` from `x` up to `limit`, and returns the next
+/// cell.
 pub(super) fn draw(
     grid: &mut Grid,
     x: usize,
@@ -43,8 +44,8 @@ pub(super) fn draw(
     at
 }
 
-/// A run broken into rows of no more than `width` cells, as the lines of a
-/// note are.
+/// Breaks a run into rows of at most `width` cells, with the line breaks of
+/// note text.
 fn flow(text: &Run, width: usize) -> Vec<Run> {
     let plain: String = text.iter().map(|(c, _)| *c).collect();
     let (_, rows) = set_out(&plain, width.max(1), true);
@@ -54,22 +55,22 @@ fn flow(text: &Run, width: usize) -> Vec<Run> {
 
 /// A row of the side panel.
 enum SideRow {
-    /// The name of a section, and how many things are in it.
+    /// Section name and item count.
     Header(&'static str, usize),
     Item {
         text: String,
         color: Rgb,
         target: Option<Target>,
-        /// The one that is where the reader is now: the note being shown,
-        /// the heading the cursor is under.
+        /// True if the row is the current location: the open note, or the
+        /// heading of the cursor section.
         current: bool,
-        /// A colour to back the text with, as a label has.
+        /// Background colour behind the text, as on a label.
         chip: Option<Rgb>,
     },
     Gap,
 }
 
-/// What is drawn behind a row of a conversation.
+/// Background decoration of a conversation row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     None,
@@ -89,15 +90,15 @@ impl Screen {
         let theme = self.theme.clone();
         let bar = Style::new(theme.dim, theme.status_background);
         self.grid.fill((0, 0), (self.cols, 1), bar);
-        // All tabs are one strip of text; each tab is a stretch of it.
+        // All tabs form one strip of text, and each tab is a range of it.
         let mut strip: Run = Vec::new();
         let mut stretches = Vec::with_capacity(tabs.len());
         let mut cells = 0;
         for (index, name) in tabs.iter().enumerate() {
             let style = match (index == active, beside == Some(index)) {
                 (true, _) => Style::new(theme.text, theme.background).bold(),
-                // The other pane's: cut out of the bar too, without saying
-                // that the keys are there.
+                // The tab of the other pane is cut out of the bar, without the
+                // focus style.
                 (false, true) => Style::new(theme.dim, theme.background),
                 (false, false) => bar,
             };
@@ -106,8 +107,8 @@ impl Screen {
             cells += wide(&label);
             strip.extend(run(&label, style));
         }
-        // Where there are more than fit, they move along until the one
-        // shown is in view.
+        // When the tabs overflow, shift the strip until the active tab is in
+        // view.
         let end = stretches.get(active).map_or(0, |stretch| stretch.end);
         let along = (end + 2).saturating_sub(self.cols);
         let mut at = 0;
@@ -141,7 +142,7 @@ impl Screen {
         };
         let theme = self.theme.clone();
         let (top, foot) = (self.body_top, self.body_top + self.body_rows);
-        // (Its last cell across is its edge.)
+        // The last column is the panel edge.
         let width = self.side_width - 1;
         let ground = Style::new(theme.text, theme.status_background);
         self.grid.fill((0, top), (self.side_width, foot), ground);
@@ -150,8 +151,8 @@ impl Screen {
             self.grid.set(width, y, '\u{2502}', edge);
         }
 
-        // Along the top, what is done most: one click each. What does not
-        // fit is left out rather than run over.
+        // Common actions go along the top, and a button that does not fit is
+        // omitted.
         let tools = [
             ("+ New", Command::NewNote),
             ("Notes", Command::ManageNotes),
@@ -170,7 +171,6 @@ impl Screen {
             across = end + 1;
         }
 
-        // The rows under them, a section at a time.
         let mut rows: Vec<SideRow> = Vec::new();
         let item = |text: String, color: Rgb, target: Option<Target>| SideRow::Item {
             text,
@@ -184,7 +184,7 @@ impl Screen {
             .rposition(|heading| heading.line <= cursor_line);
         rows.push(SideRow::Header("IN THIS NOTE", outline.len()));
         if outline.is_empty() {
-            rows.push(item("no headings".to_owned(), theme.dim, None));
+            rows.push(item("There are no headings".to_owned(), theme.dim, None));
         }
         for (index, heading) in outline.iter().enumerate() {
             let indent = "  ".repeat((heading.level as usize).saturating_sub(1));
@@ -210,7 +210,7 @@ impl Screen {
                 });
             }
         }
-        // One row per note that links here, however many links it has.
+        // One row per note that links here, whatever its link count.
         let mut linking: Vec<&folio_core::NotePath> = Vec::new();
         for link in &panel.backlinks {
             if !linking.contains(&&link.path) {
@@ -245,7 +245,7 @@ impl Screen {
             });
         });
 
-        // One column of rows that scrolls under the buttons.
+        // The rows form one column that scrolls under the buttons.
         let list_top = (top + 2).min(foot);
         let visible = foot - list_top;
         self.side_scroll = self.side_scroll.min(rows.len().saturating_sub(visible));
@@ -255,7 +255,6 @@ impl Screen {
             match side_row {
                 SideRow::Gap => {}
                 SideRow::Header(title, count) => {
-                    // A band across the panel, with how many are under it.
                     let band = Style::new(theme.status_text, theme.panel);
                     self.grid.fill((0, y), (width, y + 1), band);
                     let end = self.grid.put(1, y, title, band.bold(), width);
@@ -297,7 +296,7 @@ impl Screen {
         }
     }
 
-    /// How many words the note has.
+    /// Returns the word count of the note, cached by path and revision.
     fn word_count(&mut self, editor: &Editor, path: &str) -> usize {
         let revision = editor.revision();
         if let Some((counted, at, words)) = &self.counted
@@ -316,9 +315,9 @@ impl Screen {
         words
     }
 
-    /// The status line: the mode and where the note is, or what there is
-    /// to be told, or the command being typed; and at its other end the
-    /// keys typed so far, how long the note is, and where the cursor is.
+    /// Lays out the status line: mode and path, a message or the command line
+    /// on the left. The right side shows the keys typed so far, note length and
+    /// cursor position.
     pub(super) fn layout_status(
         &mut self,
         editor: &Editor,
@@ -330,20 +329,20 @@ impl Screen {
         let words = self.word_count(editor, path);
         let lines = written_lines(editor.rope());
         let running = self.running.clone();
-        // A Typst package that is on its way, for whatever wanted it.
+        // The renderer reports the Typst package that it fetches now, if any.
         let fetched = self.renderer.fetching();
         let theme = self.theme.clone();
         let y = self.rows - 1;
         let bar = Style::new(theme.status_text, theme.status_background);
         self.grid.fill((0, y), (self.cols, y + 1), bar);
 
-        // Right: keys typed so far, cursor position, connection; and how
-        // long the note is, where there is room to say so.
+        // Right side: keys typed so far, cursor position and connection, plus
+        // the note length where there is room.
         let (line, col) = editor.line_col();
         let count = |number: usize, one: &str| {
             format!("{number} {one}{}", if number == 1 { "" } else { "s" })
         };
-        // At the far end, the way into everything for a pointer.
+        // The menu button at the far end gives pointer access to all commands.
         let menu = "   \u{2261} Menu";
         let right_side = |counted: bool, button: bool| {
             let mut right: Run = Vec::new();
@@ -373,9 +372,9 @@ impl Screen {
             right
         };
 
-        // Left: the prompt being typed, or a message, or mode and path.
+        // Left side: the command line, a message, or the mode and path.
         let (label, label_color) = match (talking, editor.keymap(), editor.mode()) {
-            // The keys are an agent's: the note is not what is typed in.
+            // An agent has focus, so the note receives no keys.
             (true, ..) => (" AGENT ", theme.accent),
             (_, Keymap::Plain, _) => ("", theme.mode_insert),
             (_, _, Mode::Normal) => (" NORMAL ", theme.mode_normal),
@@ -386,11 +385,10 @@ impl Screen {
             (_, _, Mode::VisualLine) => (" V-LINE ", theme.mode_visual),
         };
         let prompt = editor.prompt().map(|(kind, text)| format!("{kind}{text}"));
-        // What is said after the mode: something to be told, or where the
-        // note is.
+        // After the mode: a message, or the note path.
         let (said, said_ink, is_path) = match (editor.message(), problem) {
             (Some(message), _) => (message.to_owned(), theme.warning, false),
-            // What is wrong where the cursor is.
+            // A problem at the cursor shows when there is no message.
             (None, Some(problem)) => (problem.to_owned(), theme.warning, false),
             (None, None) if unsaved => (format!("{path} [+]"), theme.status_text, true),
             (None, None) => (path.to_owned(), theme.status_text, true),
@@ -403,9 +401,8 @@ impl Screen {
             Some(prompt) => wide(prompt) + 1,
             None => lead + wide(&said),
         };
-        // The right-hand side gives way to it: how long the note is can be
-        // done without while something is being said, and on a narrow
-        // screen so can the button.
+        // The right side yields to the left text: first the note length, and on
+        // a narrow screen also the menu button.
         let mut right = Vec::new();
         let mut room = 0;
         for (counted, button) in [(true, true), (false, true), (false, false)] {
@@ -415,8 +412,8 @@ impl Screen {
                 break;
             }
         }
-        // (And where there is not room even for the mode beside it, the
-        // mode is what is said.)
+        // If the mode does not fit beside the right side, the right side is
+        // removed.
         if lead > room {
             right.clear();
         }
@@ -443,7 +440,8 @@ impl Screen {
             });
             return;
         }
-        // Keep the filename when truncating a path, and the beginning when truncating a message.
+        // Cut a path at its start to keep the filename, and a message at its
+        // end.
         let fit = room.saturating_sub(lead);
         let said = match is_path {
             true => cut_start(&said, fit),
@@ -451,7 +449,6 @@ impl Screen {
         };
         let mut at = 1;
         if !label.is_empty() && lead <= room {
-            // The mode sits on a block of its colour.
             let badge = Style::new(theme.status_background, label_color).bold();
             at = self.grid.put(at, y, label, badge, self.cols) + 2;
         }
@@ -473,15 +470,14 @@ impl Screen {
         }
         let whole = Rect::new(left + 1, top, right, foot);
         self.targets.push((whole, Target::Agent));
-        // The text of it: a cell in from the edge on either side.
+        // The text area is one cell in from each edge.
         let (from, to) = (left + 2, right.saturating_sub(1).max(left + 3));
         let width = to - from;
         let (ink, dim, accent, warning) = (theme.text, theme.dim, theme.accent, theme.warning);
         let good = theme.code;
 
-        // Along the top: what it is, and whether it is busy. And at the
-        // far end of that line, what puts the panel out of sight and what
-        // ends the session: each to be clicked.
+        // Top row: the agent name and status, with Hide and End buttons at the
+        // far end.
         let (state, state_ink) = match talk.status {
             Status::Starting => ("starting\u{2026}", dim),
             Status::Ready => ("ready", dim),
@@ -501,9 +497,8 @@ impl Screen {
             }
             named_to = at;
         }
-        // (By the name it has in the settings, which is what it is chosen
-        // by: two of them may be the same program, calling itself the
-        // same.) The name and the model are each a way to choose another.
+        // Show the settings name: two agents can be the same program with the
+        // same name.
         let model = talk.setting("model").map_or("", |model| model.value_name());
         let end = self
             .grid
@@ -522,7 +517,7 @@ impl Screen {
             .put(at + 3, top, state, ground.ink(state_ink), named_to);
         let mut above = (top + 2).min(foot);
 
-        // Under that: what it means to do, a step at a time.
+        // Under the top row: up to eight steps of the agent plan.
         if !talk.plan.is_empty() {
             for (step, status) in talk.plan.iter().take(8) {
                 if above >= foot {
@@ -541,14 +536,13 @@ impl Screen {
             above = (above + 1).min(foot);
         }
 
-        // Along the bottom: what is being typed to it.
-        // (With nothing typed: the one key that matters here.)
+        // Bottom rows: the input, or a key hint when the input is empty.
         let away = match talk.keys.talk.as_str() {
             "" => "Click to talk".to_owned(),
-            keys => format!("{keys} to talk"),
+            keys => format!("Press {keys} to talk"),
         };
         let (typed, typed_ink) = match (talk.input.is_empty(), talk.focused) {
-            (true, true) => ("Enter to send", dim),
+            (true, true) => ("Press Enter to send", dim),
             (true, false) => (away.as_str(), dim),
             (false, _) => (talk.input.as_str(), ink),
         };
@@ -558,8 +552,8 @@ impl Screen {
         };
         let line = format!("> {typed}");
         let (places, typed_rows) = set_out(&line, width.max(1), true);
-        // (No more of it than leaves room to see what is answered: the end
-        // of it, where the typing is.)
+        // Show at most half the free rows of the input, up to six, from its
+        // end.
         let most = (foot.saturating_sub(above) / 2).clamp(1, 6);
         let hidden = typed_rows.len().saturating_sub(most);
         let mut below = foot.saturating_sub(typed_rows.len() - hidden).max(above);
@@ -580,8 +574,8 @@ impl Screen {
             }
         }
         if talk.focused && talk.asking.is_none() {
-            // The cursor: where it is in what is typed, or at the start of
-            // the hint.
+            // The cursor goes at the caret in the input, or at the start of the
+            // hint.
             let before = match talk.input.is_empty() {
                 true => 2,
                 false => {
@@ -604,8 +598,7 @@ impl Screen {
             }
         }
 
-        // Above that, when it asks leave for something: what for, and the
-        // answers there are, each of which can be clicked.
+        // Above the input: a permission question and its clickable answers.
         if let Some(asking) = &talk.asking {
             let question = cut(&format!("{}?", asking.title), width);
             let mut asked: Vec<(Run, Option<usize>)> = Vec::new();
@@ -637,10 +630,8 @@ impl Screen {
         }
         below = below.saturating_sub(1).max(above);
 
-        // Between: what was said and done, the latest at the bottom.
-        // (Another conversation than the one laid out last is shown from
-        // its end, not from as far back as that one was scrolled. Each
-        // counts up from a number of its own, far from any other.)
+        // Reset the scroll for a different conversation: the top 32 bits of
+        // `version` identify it.
         let which = talk.version >> 32;
         if self
             .agent_shown
@@ -651,7 +642,7 @@ impl Screen {
         }
         let said = Self::said_rows(&theme, talk, width.max(1));
         let room = below - above;
-        // Scrolled back by no more than there is to scroll back through.
+        // Limit the scroll to the rows that exist above the view.
         self.agent_scroll = self.agent_scroll.min(said.len().saturating_sub(room));
         let last = said.len() - self.agent_scroll;
         let first = last.saturating_sub(room);
@@ -662,8 +653,8 @@ impl Screen {
         for (index, (row, mark)) in said[first..last].iter().enumerate() {
             let y = start + index;
             match mark {
-                // Behind code, a panel of its own; and a rule where one is
-                // drawn.
+                // Code rows get the panel colour behind them, and rule rows a
+                // horizontal line.
                 Mark::Code => {
                     let code = Style::new(ink, theme.panel);
                     self.grid.fill((from - 1, y), (to + 1, y + 1), code);
@@ -680,11 +671,8 @@ impl Screen {
         }
     }
 
-    /// The rows of a conversation, each with what is drawn behind it. What
-    /// the agent said is Markdown, and is shown as Markdown is in a note:
-    /// headings, emphasis, lists, quotations, tables in columns, code in
-    /// its colours. What was said to it, and what it thought, are as
-    /// written.
+    /// Returns the conversation rows, each with its background mark. Agent
+    /// replies render as Markdown, and other entries show as written.
     fn said_rows(theme: &Theme, talk: &Talk, width: usize) -> Vec<(Run, Mark)> {
         let ground = theme.status_background;
         let (ink, dim, accent, warning) = (theme.text, theme.dim, theme.accent, theme.warning);
@@ -719,9 +707,8 @@ impl Screen {
                         lines: 0..source.len(),
                         block: Block::default(),
                         rendered: true,
-                        // (Nobody is editing it: nothing is shown as
-                        // written. And math in it is, a terminal's panel
-                        // having no room to set it in.)
+                        // No line is under edit, and math stays as text: the
+                        // panel has no room for pictures.
                         editing: (usize::MAX, usize::MAX),
                         cursor: (usize::MAX, 0),
                         pictures: &|_| None,
@@ -733,8 +720,8 @@ impl Screen {
                             LineKind::Rule => (Mark::Rule, ground),
                             _ => (Mark::None, ground),
                         };
-                        // The lines that open and close a block of code
-                        // are its edges, not something to read.
+                        // Fence and rule lines become empty rows that carry
+                        // only their mark.
                         if shown.kind == LineKind::Fence || shown.kind == LineKind::Rule {
                             rows.push((Vec::new(), mark));
                             continue;
@@ -756,7 +743,7 @@ impl Screen {
                             {
                                 style.bg = theme.label(*color).1;
                             }
-                            // (The room a task's box has, with the box.)
+                            // Replace the checkbox text with a box character.
                             let boxed = shown
                                 .checkbox
                                 .as_ref()
@@ -768,8 +755,7 @@ impl Screen {
                             };
                             styled.push((c, style));
                         }
-                        // (A row of a table is not broken: what does not
-                        // fit of it is not seen.)
+                        // Table rows do not wrap, so a wide row is clipped.
                         match shown.kind {
                             LineKind::Table => rows.push((styled, mark)),
                             _ => {

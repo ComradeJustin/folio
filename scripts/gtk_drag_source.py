@@ -1,4 +1,4 @@
-"""A GTK application offering its command-line files as a desktop drag."""
+"""A GTK application that offers its command-line files as a desktop drag."""
 from pathlib import Path
 import sys
 

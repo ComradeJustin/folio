@@ -1,40 +1,33 @@
-//! Search patterns, written the way Vim writes them.
-//!
-//! A pattern is translated from Vim's default ("magic") syntax into a regular
-//! expression: `.`, `*` and `[...]` are special as they stand; `^` is special
-//! at the start of a pattern and `$` at its end, and ordinary characters
-//! anywhere else; grouping, alternation and counts need a backslash (`\(`,
-//! `\|`, `\+`, `\?`, `\{n,m}`); `\<` and `\>` are word boundaries. A pattern
-//! starting with `\v` is taken as a regular expression already.
-//!
-//! Letter case is ignored unless the pattern contains an uppercase letter
-//! (Vim's `smartcase`); `\c` and `\C` force it either way.
+//! Converts Vim search patterns to regular expressions. The default magic
+//! syntax applies, and a `\v` prefix marks a regular expression. Case is
+//! ignored unless the pattern contains an uppercase letter, as with
+//! `smartcase`, and `\c` and `\C` override it.
 
 use regex::{Captures, Regex};
 use ropey::Rope;
 
 use crate::text::{line_of, line_start, line_string, next_place, prev_place};
 
-/// Where a search leaves the cursor in relation to what it found: what is
-/// written after the pattern, as in `/word/e` or `/word/+1`.
+/// The cursor position relative to a match, from the text after the pattern, as
+/// in `/word/e` or `/word/+1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Offset {
     /// On the first character of the match.
     #[default]
     None,
-    /// This many lines below the match (above, if negative), at the start of
-    /// the line. An operator then takes whole lines.
+    /// Number of lines below the match, negative for above, at the line start.
+    /// An operator on it is linewise.
     Lines(isize),
     /// This many characters right of the start of the match.
     Start(isize),
-    /// This many characters right of the end of the match. An operator then
-    /// takes the character it lands on too.
+    /// Number of characters right of the match end. An operator also includes
+    /// the character at the cursor.
     End(isize),
 }
 
 impl Offset {
-    /// Read what follows the pattern's closing delimiter: the offset, and
-    /// what comes after it. Anything that is not an offset is no offset.
+    /// Parses the text after the closing delimiter and returns the offset and
+    /// the rest. Text that is not an offset gives `Offset::None`.
     pub fn parse(text: &str) -> (Offset, &str) {
         let (kind, number) = match text.chars().next() {
             Some(kind @ ('e' | 's' | 'b')) => (kind, &text[1..]),
@@ -49,7 +42,7 @@ impl Offset {
         let end = digits
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(digits.len());
-        // A sign by itself is one; no number at all is none.
+        // A sign alone counts as one, and an absent number counts as zero.
         let amount = match (digits[..end].parse::<isize>(), sign) {
             (Ok(amount), -1) => -amount,
             (Ok(amount), _) => amount,
@@ -83,19 +76,15 @@ impl Search {
         }
     }
 
-    /// The start of the nearest match strictly after `from` (or strictly
-    /// before it, going backward), and whether the search wrapped around the
-    /// end of the text to find it.
+    /// Returns the start of the nearest match strictly after `from`, or before
+    /// it backward, and true on a wrap.
     pub fn find(&self, rope: &Rope, from: usize, forward: bool) -> Option<(usize, bool)> {
         self.find_match(rope, from as isize, forward, false)
             .map(|(start, _, wrapped)| (start, wrapped))
     }
 
-    /// The nearest match after `from` (before it, going backward) and whether
-    /// the search wrapped to find it. A match is after `from` if it starts
-    /// after it, or with `by_end` if its last character is after it. `from`
-    /// may be before the text or past it, which takes in a match at the very
-    /// edge.
+    /// Returns the nearest match after `from`, or before it backward, and true
+    /// on a wrap. With `by_end`, the last character of a match sets its side.
     fn find_match(
         &self,
         rope: &Rope,
@@ -147,9 +136,8 @@ impl Search {
         None
     }
 
-    /// Where the search takes a cursor that is at `cursor`, its offset
-    /// applied, and whether it wrapped around the end of the text.
-    /// `last_line` is the last line a cursor can be on.
+    /// Returns the cursor position after the search and its offset from
+    /// `cursor`, and true on a wrap. `last_line` is the last cursor line.
     pub fn land(
         &self,
         rope: &Rope,
@@ -162,9 +150,8 @@ impl Search {
             Offset::Start(chars) => (false, chars),
             Offset::None | Offset::Lines(_) => (false, 0),
         };
-        // Look from where the cursor would be had the last search had no
-        // offset, or a search that lands beside its match finds that match
-        // again and again.
+        // Search from the position without the offset, or a search that lands
+        // beside its match finds the same match again.
         let mut from = cursor as isize;
         for _ in 0..chars.unsigned_abs() {
             let stepped = if chars > 0 {
@@ -203,8 +190,8 @@ impl Search {
         Some((place, wrapped))
     }
 
-    /// Every match on a line, as half-open ranges of text positions.
-    /// Matches of nothing (as `^` alone would give) count once per place.
+    /// Returns every match on a line as half-open ranges of text positions.
+    /// Each empty match counts once per position.
     pub fn matches_in_line(&self, rope: &Rope, line: usize) -> Vec<(usize, usize)> {
         let text = line_string(rope, line);
         let base = line_start(rope, line);
@@ -224,7 +211,8 @@ impl Search {
         out
     }
 
-    /// The visible parts of matches on the given lines, for highlighting.
+    /// Returns the visible parts of matches on the given lines, for the
+    /// highlight.
     pub fn highlights(
         &self,
         rope: &Rope,
@@ -238,8 +226,8 @@ impl Search {
             .collect()
     }
 
-    /// How many matches there are in `text`: all of them, or no more than
-    /// the one that `:s` without `g` would replace.
+    /// Returns the number of matches in `text`: all, or at most one, as `:s`
+    /// without `g` replaces.
     pub fn count(&self, text: &str, all: bool) -> usize {
         if all {
             self.regex.find_iter(text).count()
@@ -248,8 +236,8 @@ impl Search {
         }
     }
 
-    /// Replace matches in `text`: the first one, or all of them. Returns the
-    /// new text and how many were replaced.
+    /// Replaces the first match in `text`, or all matches. Returns the new text
+    /// and the number of replacements.
     pub fn substitute(&self, text: &str, with: &Replacement, all: bool) -> (String, usize) {
         let mut out = String::new();
         let (mut done, mut count) = (0, 0);
@@ -270,12 +258,12 @@ impl Search {
     }
 }
 
-/// The last character of a match, or the place of a match of nothing.
+/// Returns the last character of a match, or the position of an empty match.
 fn last_of(start: usize, end: usize) -> usize {
     end.max(start + 1) - 1
 }
 
-/// A pattern that matches exactly `text`, whatever characters it contains.
+/// Returns a pattern that matches exactly `text`, for any characters.
 pub(crate) fn literal(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
@@ -288,7 +276,7 @@ pub(crate) fn literal(text: &str) -> String {
         .collect()
 }
 
-/// A pattern that matches `word` as a whole word, for `*` and `#`.
+/// Returns a pattern that matches `word` as a whole word, for `*` and `#`.
 pub(crate) fn whole_word(word: &str) -> String {
     let word_like = |c: char| c.is_alphanumeric() || c == '_';
     let escaped = literal(word);
@@ -301,14 +289,13 @@ pub(crate) fn whole_word(word: &str) -> String {
     }
 }
 
-/// How `\u`, `\U`, `\l`, `\L` and `\e` in a replacement change the letters
-/// that follow them.
+/// A case change from `\u`, `\U`, `\l`, `\L` or `\e` in a replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Recase {
     /// The next character only.
     UpperNext,
     LowerNext,
-    /// Every character from here, until `\e` or `\E`.
+    /// All characters from here until `\e` or `\E`.
     UpperOn,
     LowerOn,
     Off,
@@ -317,15 +304,13 @@ enum Recase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Piece {
     Text(String),
-    /// What a group of the pattern matched; group 0 is the whole match.
+    /// Text that a pattern group matched. Group 0 is the whole match.
     Group(usize),
     Recase(Recase),
 }
 
-/// What `:s` puts in place of a match: Vim's replacement string, taken
-/// apart. `&` and `\0` are the whole match, `\1` to `\9` its groups, `\r` a
-/// line break, `\t` a tab, and `\u`, `\U`, `\l`, `\L` change the case of
-/// what follows (one character, or all up to `\e`).
+/// The parsed Vim replacement string of `:s`. `&` and `\0` give the whole
+/// match, `\1` to `\9` its groups, `\r` a line break and `\t` a tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Replacement(Vec<Piece>);
 
@@ -367,10 +352,10 @@ impl Replacement {
         Replacement(pieces)
     }
 
-    /// Write out what replaces one match.
+    /// Writes the replacement for one match to `out`.
     fn write(&self, found: &Captures, out: &mut String) {
-        // The case every character is being put in, and the case the next
-        // one alone is to have, which comes first.
+        // Track the case for all characters and for the next character, which
+        // has priority.
         let (mut all, mut next) = (None, None);
         let mut put = |text: &str, all: Option<bool>, next: &mut Option<bool>| {
             for c in text.chars() {
@@ -403,13 +388,13 @@ fn compile(pattern: &str) -> Regex {
     let ignore_case = forced_case.unwrap_or_else(|| !has_uppercase(pattern));
     let flags = if ignore_case { "(?i)" } else { "" };
     Regex::new(&format!("{flags}{body}"))
-        // Not a valid pattern: search for the text as typed instead.
+        // For an invalid pattern, search for the typed text literally.
         .or_else(|_| Regex::new(&format!("{flags}{}", regex::escape(pattern))))
         .unwrap_or_else(|_| Regex::new("$^").expect("a pattern that never matches"))
 }
 
-/// True if the pattern has an uppercase letter that is not part of an escape
-/// such as `\S`.
+/// Returns true if the pattern has an uppercase letter outside an escape such
+/// as `\S`.
 fn has_uppercase(pattern: &str) -> bool {
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -422,9 +407,8 @@ fn has_uppercase(pattern: &str) -> bool {
     false
 }
 
-/// True if a `$` followed by `rest` is the end of a line rather than a
-/// dollar sign: when the pattern ends there, or an alternative or a group
-/// does. (Case flags after it do not count as more pattern.)
+/// Returns true if a `$` before `rest` is a line end, not a dollar sign. This
+/// holds at the end of a pattern, an alternative or a group.
 fn ends_a_branch(mut rest: &[char], very_magic: bool) -> bool {
     while let [first, second, after @ ..] = rest
         && *first == '\\'
@@ -435,7 +419,8 @@ fn ends_a_branch(mut rest: &[char], very_magic: bool) -> bool {
     very_magic || matches!(rest, [] | ['\\', '|' | ')' | '&' | 'n', ..])
 }
 
-/// Vim "magic" syntax to regex syntax, and any case flag found on the way.
+/// Converts Vim magic syntax to regex syntax, and returns any case flag in the
+/// pattern.
 fn translate(pattern: &str) -> (String, Option<bool>) {
     let mut ignore_case = None;
     let (very_magic, pattern) = match pattern.strip_prefix("\\v") {
@@ -444,8 +429,8 @@ fn translate(pattern: &str) -> (String, Option<bool>) {
     };
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::new();
-    // True where a pattern, an alternative or a group starts: there `^` is
-    // the start of a line and `*` has nothing to repeat, so is a star.
+    // True at the start of a pattern, alternative or group, where `^` is a line
+    // start and `*` is literal.
     let mut at_start = true;
     let mut i = 0;
     while i < chars.len() {
@@ -466,8 +451,8 @@ fn translate(pattern: &str) -> (String, Option<bool>) {
                         starts = at_start;
                     }
                     Some('<') | Some('>') => out.push_str("\\b"),
-                    // A count, `\{n,m}`: everything up to its closing brace
-                    // (which may or may not have a backslash of its own).
+                    // Copy a `\{n,m}` count up to its closing brace, with or
+                    // without a backslash.
                     Some('{') if !very_magic => {
                         out.push('{');
                         while let Some(&inner) = chars.get(i) {
@@ -495,12 +480,12 @@ fn translate(pattern: &str) -> (String, Option<bool>) {
                         out.push('\\');
                         out.push(c);
                     }
-                    // Anything else escaped is that character itself.
+                    // Any other escaped character is literal.
                     Some(other) => out.push_str(&regex::escape(&other.to_string())),
                     None => out.push_str("\\\\"),
                 }
             }
-            // A bracket expression passes through whole.
+            // Copy a bracket expression without change.
             '[' => {
                 out.push('[');
                 if chars.get(i) == Some(&'^') {
@@ -525,7 +510,7 @@ fn translate(pattern: &str) -> (String, Option<bool>) {
                     }
                 }
                 if !closed {
-                    // No closing bracket: it was a literal `[` after all.
+                    // Without a closing bracket, the `[` is literal.
                     return (regex::escape(pattern), ignore_case);
                 }
             }
@@ -543,7 +528,7 @@ fn translate(pattern: &str) -> (String, Option<bool>) {
                 out.push(c);
                 starts = true;
             }
-            // Without a backslash these are ordinary characters in Vim.
+            // These characters are literal without a backslash, as in Vim.
             '(' | ')' | '|' | '+' | '?' | '{' | '}' if !very_magic => {
                 out.push('\\');
                 out.push(c);
@@ -579,25 +564,20 @@ mod tests {
 
     #[test]
     fn vim_syntax() {
-        // Special without a backslash.
         assert_eq!(starts("a.c", "abc a.c"), [0, 4]);
         assert_eq!(starts("ab*", "a ab abb"), [0, 2, 5]);
         assert_eq!(starts("^b", "ab\nba"), [3]);
         assert_eq!(starts("[0-9]$", "a1\nb2x"), [1]);
-        // Ordinary without a backslash.
         assert_eq!(starts("c++", "c++ c"), [0]);
         assert_eq!(starts("f(x)", "f(x) fx"), [0]);
         assert_eq!(starts("a|b", "a|b a b"), [0]);
-        // Special with one.
         assert_eq!(starts("\\(ab\\)\\+", "abab ab"), [0, 5]);
         assert_eq!(starts("cat\\|dog", "cat dog"), [0, 4]);
         assert_eq!(starts("\\<the\\>", "the other the"), [0, 10]);
         assert_eq!(starts("colou\\?r", "color colour"), [0, 6]);
         assert_eq!(starts("\\d\\{2}", "1 22 333"), [2, 5]);
         assert_eq!(starts("a\\.c", "abc a.c"), [4]);
-        // Very magic.
         assert_eq!(starts("\\v(ab)+|<x>", "abab x ax"), [0, 5]);
-        // Broken patterns search for themselves.
         assert_eq!(starts("a[b", "a[b"), [0]);
         assert_eq!(starts("\\(a", "\\(a"), [0]);
     }
@@ -608,15 +588,12 @@ mod tests {
         assert_eq!(starts("a^b", "a^b ab"), [0]);
         assert_eq!(starts("^ab", "x ab\nab"), [5]);
         assert_eq!(starts("ab$", "ab x\nx ab"), [7]);
-        // At the end of an alternative or a group, and before a case flag.
         assert_eq!(starts("a$\\|b", "a$ b\na"), [3, 5]);
         assert_eq!(starts("\\(a$\\)", "xa$ a\nxa"), [4, 7]);
         assert_eq!(starts("x$\\c", "x$ y\nX"), [5]);
         assert_eq!(starts("b\\|^a", "a ab"), [0, 3]);
-        // With a backslash they are themselves; very magic, always special.
         assert_eq!(starts("b\\$", "a b$"), [2]);
         assert_eq!(starts("\\va$", "x a$b\nxa"), [7]);
-        // A star with nothing before it to repeat is a star.
         assert_eq!(starts("*a", "x *a"), [2]);
     }
 
@@ -634,7 +611,6 @@ mod tests {
         assert_eq!(search.find(&rope, 18, true), Some((0, true)));
         assert_eq!(search.find(&rope, 18, false), Some((14, false)));
         assert_eq!(search.find(&rope, 0, false), Some((18, true)));
-        // The only match is where we already are.
         let rope = Rope::from_str("x one");
         assert_eq!(search.find(&rope, 2, true), Some((2, true)));
         assert_eq!(search.find(&rope, 2, false), Some((2, true)));
@@ -653,7 +629,6 @@ mod tests {
         assert_eq!(Offset::parse("-"), (Offset::Lines(-1), ""));
         assert_eq!(Offset::parse("2"), (Offset::Lines(2), ""));
         assert_eq!(Offset::parse("x"), (Offset::None, "x"));
-        // What follows it is another search, if it starts with `;`.
         assert_eq!(Offset::parse("e;/b"), (Offset::End(0), ";/b"));
         assert_eq!(Offset::parse(";?b?e"), (Offset::None, ";?b?e"));
         assert_eq!(Offset::parse("+2 ;/b"), (Offset::Lines(2), " ;/b"));
@@ -670,7 +645,6 @@ mod tests {
         assert_eq!(with("<\\1>", true), ("<bob> <amy>".to_owned(), 2));
         assert_eq!(with("<\\1>", false), ("<bob> amy@".to_owned(), 1));
         assert_eq!(with("[&] \\& $1\\t", false).0, "[bob@] & $1\t amy@");
-        // Changing the case of what is put in.
         assert_eq!(with("\\u\\1", true).0, "Bob Amy");
         assert_eq!(with("\\U\\1\\ex", true).0, "BOBx AMYx");
         assert_eq!(with("\\u\\L\\1X", false).0, "Bobx amy@");

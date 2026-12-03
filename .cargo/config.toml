@@ -1,7 +1,2 @@
-# What cargo runs (the tests, and `cargo run`) does not look for a vault's
-# devices on the network this machine is on: a test that says something
-# there would be heard by whatever else is on it, and on Windows would have
-# the firewall ask about every test program. The tests that are of finding
-# devices say exactly where they speak, on this machine alone.
 [env]
 FOLIO_NEARBY = "off"

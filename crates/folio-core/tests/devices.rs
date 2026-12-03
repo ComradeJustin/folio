@@ -1,8 +1,3 @@
-//! Two copies of a vault, on two devices, kept in step by exchanging
-//! updates: of each note, and of the map that says which note is where.
-//! Nothing here travels over anything; what one vault exports is handed
-//! straight to the other, as whatever carries it between machines would.
-
 use std::{fs, thread::sleep, time::Duration};
 
 use folio_core::{DocId, NoteDoc, NotePath, Taken, Vault, VaultEvent};
@@ -27,7 +22,8 @@ fn note(path: &str) -> NotePath {
 
 impl Device {
     fn make(&mut self, path: &str, text: &str) -> DocId {
-        // (Ids are in the order notes were made in, to the millisecond.)
+        // Ids sort by creation time to the millisecond, so the pause makes each
+        // new id later.
         sleep(Duration::from_millis(3));
         self.vault.create(note(path), text, "editor").unwrap()
     }
@@ -42,7 +38,6 @@ impl Device {
         fs::read_to_string(self.dir.path().join(path)).ok()
     }
 
-    /// Write in a note as a window on this device would.
     fn append(&mut self, id: DocId, text: &str) {
         let all = self.vault.export_since(id, &[]).unwrap();
         let replica = NoteDoc::from_bytes(&all).unwrap();
@@ -51,7 +46,6 @@ impl Device {
         self.vault.flush().unwrap();
     }
 
-    /// Every note with its path and what its file holds.
     fn notes(&self) -> Vec<(DocId, String, Option<String>)> {
         let listed = self.vault.list().into_iter();
         listed
@@ -66,7 +60,6 @@ impl Device {
         self.notes().into_iter().map(|(_, path, _)| path).collect()
     }
 
-    /// Every note file in the folder, whether the vault knows of it or not.
     fn files(&self) -> Vec<String> {
         fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
             for entry in fs::read_dir(dir).unwrap().flatten() {
@@ -89,9 +82,6 @@ impl Device {
     }
 }
 
-/// Send everything one device has to another: its notes, and then its map
-/// of them, as a device sends them. All of it, every time: taking in what
-/// is already there changes nothing.
 fn send(from: &mut Device, to: &mut Device) {
     for (id, _) in from.vault.versions() {
         let update = from.vault.export_since(id, &[]).unwrap();
@@ -104,8 +94,6 @@ fn send(from: &mut Device, to: &mut Device) {
     to.vault.flush().unwrap();
 }
 
-/// Exchange until neither has anything the other lacks, and check that
-/// they then agree on every note and every file.
 fn meet(one: &mut Device, other: &mut Device) {
     for _ in 0..3 {
         send(one, other);
@@ -113,7 +101,6 @@ fn meet(one: &mut Device, other: &mut Device) {
     }
     assert_eq!(one.notes(), other.notes(), "the devices do not agree");
     assert_eq!(one.files(), other.files());
-    // And what each vault says is there, is there.
     for (_, path, text) in one.notes() {
         assert!(text.is_some(), "{path} has no file");
     }
@@ -130,15 +117,12 @@ fn a_note_made_on_one_device_appears_on_the_other() {
         desk.read("plans/trip.md").unwrap(),
         "# Trip\n\nPack the tent.\n"
     );
-    // It is the same note, not one like it; and whoever is listening on
-    // the desk is told there is one.
     assert_eq!(desk.vault.resolve(&note("plans/trip.md")), Some(id));
     let created = VaultEvent::Created {
         id,
         path: note("plans/trip.md"),
     };
     assert!(desk.vault.take_events().contains(&created));
-    // Its history came with it.
     let history = desk.vault.history(id).unwrap();
     assert_eq!(history[0].actor.as_deref(), Some("editor"));
 }
@@ -234,11 +218,9 @@ fn a_note_deleted_on_one_device_goes_to_the_others_trash_and_comes_back_from_eit
         path: note("gone.md"),
     };
     assert!(desk.vault.take_events().contains(&removed));
-    // It is in the trash of the device that did not delete it, too.
     let trashed: Vec<_> = desk.vault.trashed().into_iter().map(|t| t.path).collect();
     assert_eq!(trashed, ["gone.md"]);
 
-    // Brought back there, it is back on the device that deleted it.
     desk.vault.restore_trashed(id).unwrap();
     meet(&mut laptop, &mut desk);
     assert_eq!(laptop.paths(), ["gone.md", "kept.md"]);
@@ -256,8 +238,6 @@ fn what_was_written_in_a_note_while_another_device_deleted_it_comes_back_with_it
 
     laptop.vault.delete(id).unwrap();
     desk.append(id, "two, written before the desk heard\n");
-    // The desk's writing reaches the laptop, where the note is deleted: it
-    // is put by.
     let update = desk.vault.export_since(id, &[]).unwrap();
     assert_eq!(
         laptop.vault.import_remote(id, &update).unwrap(),
@@ -281,8 +261,6 @@ fn two_notes_made_apart_at_one_path_are_both_kept() {
     desk.vault.take_events();
 
     meet(&mut laptop, &mut desk);
-    // The one made first keeps the name. The other is beside it, named
-    // for the device it was made on: on both devices alike.
     assert_eq!(laptop.paths(), ["inbox (from desk).md", "inbox.md"]);
     assert_eq!(laptop.read("inbox.md").unwrap(), "from the laptop\n");
     assert_eq!(
@@ -294,8 +272,6 @@ fn two_notes_made_apart_at_one_path_are_both_kept() {
         desk.vault.resolve(&note("inbox (from desk).md")),
         Some(second)
     );
-    // Where the note that lost the name was open, it is said to have
-    // moved, not to have gone.
     let moved = VaultEvent::Renamed {
         id: second,
         from: note("inbox.md"),
@@ -304,7 +280,6 @@ fn two_notes_made_apart_at_one_path_are_both_kept() {
     let events = desk.vault.take_events();
     assert!(events.contains(&moved), "{events:?}");
 
-    // Both go on being the notes they were.
     desk.append(first, "more, written at the desk\n");
     laptop.append(second, "more, written on the laptop\n");
     meet(&mut laptop, &mut desk);
@@ -320,8 +295,6 @@ fn two_notes_made_apart_at_one_path_are_both_kept() {
 
 #[test]
 fn it_is_the_note_made_first_that_keeps_the_name_whichever_device_hears_first() {
-    // The same as above, with the device that made the later note being
-    // the one that hears of the other's first.
     let (mut laptop, mut desk) = (device("laptop"), device("desk"));
     let first = laptop.make("inbox.md", "from the laptop\n");
     desk.make("inbox.md", "from the desk\n");
@@ -336,7 +309,6 @@ fn it_is_the_note_made_first_that_keeps_the_name_whichever_device_hears_first() 
     meet(&mut desk, &mut laptop);
     assert_eq!(laptop.vault.resolve(&note("inbox.md")), Some(first));
 
-    // A third device, hearing of both at once, has them the same way.
     let mut phone = device("phone");
     meet(&mut laptop, &mut phone);
     assert_eq!(phone.paths(), ["inbox (from desk).md", "inbox.md"]);
@@ -345,7 +317,6 @@ fn it_is_the_note_made_first_that_keeps_the_name_whichever_device_hears_first() 
 
 #[test]
 fn two_files_of_one_path_that_say_the_same_are_one_note() {
-    // The folder was copied to the other machine before either synced.
     let (mut laptop, mut desk) = (device("laptop"), device("desk"));
     for device in [&mut laptop, &mut desk] {
         sleep(Duration::from_millis(3));
@@ -353,7 +324,6 @@ fn two_files_of_one_path_that_say_the_same_are_one_note() {
         device.write("todo.md", "- call Ana\n");
         device.vault.reconcile_all().unwrap();
     }
-    // (One was saved with the other system's line ends.)
     desk.write("todo.md", "- call Ana\r\n");
     desk.vault.reconcile_all().unwrap();
     let firsts: Vec<DocId> = laptop.notes().into_iter().map(|(id, ..)| id).collect();
@@ -361,13 +331,10 @@ fn two_files_of_one_path_that_say_the_same_are_one_note() {
     meet(&mut laptop, &mut desk);
     assert_eq!(desk.paths(), ["recipes/bread.md", "todo.md"]);
     assert_eq!(desk.files(), ["recipes/bread.md", "todo.md"]);
-    // They are the notes that were made first, on both.
     let now: Vec<DocId> = desk.notes().into_iter().map(|(id, ..)| id).collect();
     assert_eq!(now, firsts);
-    // The other of each pair is not lost either: it is in the trash.
     assert_eq!(desk.vault.trashed().len(), 2);
 
-    // And they are one note from here on.
     desk.append(firsts[0], "Yeast.\n");
     meet(&mut laptop, &mut desk);
     assert_eq!(
@@ -380,8 +347,8 @@ fn two_files_of_one_path_that_say_the_same_are_one_note() {
 fn a_file_nobody_knew_of_is_not_written_over_by_a_note_that_arrives_at_its_path() {
     let (mut laptop, mut desk) = (device("laptop"), device("desk"));
     laptop.make("ideas.md", "the laptop's ideas\n");
-    // Saved by some other program a moment ago; the desk's vault has not
-    // looked yet.
+    // The desk vault has no reconcile before the exchange, so the file is
+    // unknown to it.
     desk.write("ideas.md", "the desk's ideas, not yet seen by folio\n");
 
     meet(&mut laptop, &mut desk);
@@ -432,8 +399,6 @@ fn paths_that_differ_only_in_case_are_one_path() {
     desk.make("ideas.md", "small\n");
     meet(&mut laptop, &mut desk);
 
-    // On most systems they would be one file. They are kept as two notes
-    // whose names no system confuses.
     assert_eq!(laptop.paths(), ["Ideas.md", "ideas (from desk).md"]);
     assert_eq!(desk.read("Ideas.md").unwrap(), "capital\n");
     assert_eq!(desk.read("ideas (from desk).md").unwrap(), "small\n");
@@ -466,7 +431,6 @@ fn what_builds_on_changes_that_never_came_is_held_back_and_said_to_be() {
     laptop.vault.rename(id, note("b.md"), "editor").unwrap();
     laptop.append(id, "two\n");
 
-    // Only the later part of each reaches the desk.
     let moved = laptop.vault.manifest_export_since(&first).unwrap();
     let outcome = desk.vault.import_manifest(&[moved], "laptop", "desk");
     assert!(outcome.unwrap().pending);
@@ -474,7 +438,6 @@ fn what_builds_on_changes_that_never_came_is_held_back_and_said_to_be() {
     let later = laptop.vault.export_since(id, &before).unwrap();
     assert_eq!(desk.vault.import_remote(id, &later).unwrap(), Taken::Kept);
 
-    // With all of it, the desk has what the laptop has.
     meet(&mut laptop, &mut desk);
     assert_eq!(desk.read("b.md").unwrap(), "one\ntwo\n");
 }
@@ -487,8 +450,6 @@ fn the_notes_another_device_may_lack_are_those_that_were_touched() {
     assert_eq!(laptop.vault.take_touched(), [a, b]);
     assert!(laptop.vault.take_touched().is_empty());
 
-    // Written by a window, by another program, or made again from a file:
-    // each is something to send.
     laptop.append(a, "more\n");
     laptop.write("b.md", "b, rewritten\n");
     laptop.write("c.md", "new\n");
@@ -496,8 +457,6 @@ fn the_notes_another_device_may_lack_are_those_that_were_touched() {
     let c = laptop.vault.resolve(&note("c.md")).unwrap();
     assert_eq!(laptop.vault.take_touched(), [a, b, c]);
 
-    // The versions kept say how far each has got, without loading it: a
-    // vault opened afresh knows them from what was saved.
     laptop.vault.flush().unwrap();
     let before = laptop.vault.versions();
     let Device { dir, vault, .. } = laptop;
@@ -512,8 +471,6 @@ fn the_notes_another_device_may_lack_are_those_that_were_touched() {
     }
     assert_eq!(before.len(), 3);
 
-    // What arrives from another device is touched too, there: whoever
-    // keeps count works out that there is nothing of it to send back.
     let mut laptop = Device {
         name: "laptop",
         dir,
@@ -548,7 +505,6 @@ fn the_files_notes_link_to_are_listed_as_paths_in_the_vault() {
         ]
     );
 
-    // The list follows the notes: as they change, and as they move.
     let changed = laptop.vault.links_changed();
     let id = laptop.vault.resolve(&note("paper.typ")).unwrap();
     laptop.vault.delete(id).unwrap();

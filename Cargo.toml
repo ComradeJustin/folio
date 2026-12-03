@@ -30,8 +30,6 @@ glyphon = "0.12"
 harper-core = { version = "3", default-features = false }
 hkdf = "0.12"
 hmac = "0.12"
-# The networks a machine is on: a vault's devices look for each other on
-# every one of them.
 if-addrs = "0.13"
 interprocess = { version = "2.4", features = ["tokio"] }
 loro = "1.19"
@@ -45,8 +43,6 @@ serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1"
 sha2 = "0.10"
-# Sockets with what the standard library leaves out: one port shared by the
-# vaults open on a machine, and which network a thing is said on.
 socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 thiserror = "2"

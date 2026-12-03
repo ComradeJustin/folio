@@ -1,28 +1,28 @@
-//! Colours, and how many of them a terminal can show.
-//!
-//! A theme says its colours in full. A terminal that takes them so is given
-//! them so; one that has 256 gets the nearest of those, and one that has
-//! sixteen the nearest of those.
+//! Terminal colours and colour depth. A theme gives colours in full. A
+//! true-colour terminal receives them unchanged, and other terminals receive
+//! the nearest colour of their palette. The main types are [`Rgb`] and
+//! [`Depth`].
 
 /// A colour: red, green and blue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
-    /// A colour part of the way from this one to another: none of the way
-    /// is this one, all of the way the other.
+    /// Returns the colour at fraction `way` from `self` to `to`: 0 gives
+    /// `self`, 1 gives `to`.
     pub fn mixed(self, to: Rgb, way: f32) -> Rgb {
         let part = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * way).round() as u8;
         Rgb(part(self.0, to.0), part(self.1, to.1), part(self.2, to.2))
     }
 
-    /// A colour as it is written in a theme: `#rrggbb`, or `#rgb`.
+    /// Returns the colour written as `#rrggbb` or `#rgb`, or `None` for another
+    /// form.
     pub fn written(written: &str) -> Option<Rgb> {
         let digits = written.trim().strip_prefix('#')?;
         let part = |from: usize, len: usize| {
             let part = digits.get(from..from + len)?;
             let value = u8::from_str_radix(part, 16).ok()?;
-            // One digit stands for itself twice: `c` is `cc`.
+            // A single digit doubles: `c` is `cc`.
             Some(if len == 1 { value * 17 } else { value })
         };
         match digits.len() {
@@ -32,9 +32,8 @@ impl Rgb {
         }
     }
 
-    /// How unlike another colour this one looks: more for a difference in
-    /// green than in red or blue, and of those two the one there is more
-    /// light of. (Plain distance takes a light blue for a grey.)
+    /// Returns the weighted colour distance to `other`: green counts most, and
+    /// red or blue by the mean red.
     fn far_from(self, other: Rgb) -> u32 {
         let part = |one: u8, other: u8| (one as i32 - other as i32).pow(2) as u32;
         let red = (self.0 as u32 + other.0 as u32) / 2;
@@ -45,24 +44,23 @@ impl Rgb {
     }
 }
 
-/// How many colours a terminal can show.
+/// Number of colours that a terminal can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Depth {
-    /// Any colour, as it is said.
+    /// Any RGB colour, unchanged.
     #[default]
     True,
-    /// The 256 that xterm made usual: sixteen of the terminal's own, a cube
-    /// of six by six by six, and twenty-four greys.
+    /// The 256 xterm colours: 16 terminal colours, a 6x6x6 cube and 24 greys.
     Indexed,
-    /// The eight of old, each dull or bright.
+    /// The eight original colours, each dull or bright.
     Sixteen,
 }
 
-/// The steps of each of red, green and blue in the cube of 256.
+/// Component steps of the 6x6x6 cube of the 256 colours.
 const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
-/// The sixteen as xterm shows them. A terminal's own may differ, each
-/// having a theme of its own, but they are these in kind.
+/// The 16 colours as xterm shows them. Other terminals use their own themes,
+/// with colours of the same kind.
 const SIXTEEN: [Rgb; 16] = [
     Rgb(0, 0, 0),
     Rgb(205, 0, 0),
@@ -82,7 +80,7 @@ const SIXTEEN: [Rgb; 16] = [
     Rgb(255, 255, 255),
 ];
 
-/// The colour of a number among the 256, from the sixteenth on.
+/// Returns the RGB colour of index `index` in the 256-colour palette.
 pub fn indexed_colour(index: u8) -> Rgb {
     match index {
         0..=15 => SIXTEEN[index as usize],
@@ -101,8 +99,8 @@ pub fn indexed_colour(index: u8) -> Rgb {
     }
 }
 
-/// The nearest of the 256 to a colour. The first sixteen are passed over:
-/// what they are is the terminal's to say, and is not known here.
+/// Returns the index of the nearest of the 256 colours, from 16 up. Indexes 0
+/// to 15 are skipped: the terminal defines them.
 pub fn nearest_indexed(colour: Rgb) -> u8 {
     let step = |part: u8| {
         let nearest = |one: &usize, other: &usize| {
@@ -122,7 +120,7 @@ pub fn nearest_indexed(colour: Rgb) -> u8 {
     }
 }
 
-/// The nearest of the sixteen to a colour.
+/// Returns the index of the nearest of the 16 colours.
 pub fn nearest_sixteen(colour: Rgb) -> u8 {
     let nearest = |one: &usize, other: &usize| {
         let far = |at: &usize| colour.far_from(SIXTEEN[*at]);
@@ -132,17 +130,16 @@ pub fn nearest_sixteen(colour: Rgb) -> u8 {
 }
 
 impl Depth {
-    /// What the terminal says of itself, in what it has put in the
-    /// environment: `COLORTERM` where it takes any colour, a `TERM` that
-    /// ends in `256color` where it has those. `said` reads a variable.
+    /// Returns the depth that the environment reports, from `COLORTERM` and
+    /// `TERM`. `said` reads an environment variable.
     pub fn detect(said: impl Fn(&str) -> Option<String>, windows: bool) -> Depth {
         let colours = said("COLORTERM").unwrap_or_default().to_lowercase();
         let term = said("TERM").unwrap_or_default().to_lowercase();
         if colours.contains("truecolor") || colours.contains("24bit") || term.contains("direct") {
             return Depth::True;
         }
-        // A console of Windows that takes escape sequences at all takes any
-        // colour, and says nothing of it: there is no `TERM` there.
+        // A Windows console with escape sequences supports true colour but sets
+        // no `TERM`.
         if said("WT_SESSION").is_some() || (windows && term.is_empty()) {
             return Depth::True;
         }
@@ -152,7 +149,8 @@ impl Depth {
         }
     }
 
-    /// One named outright: `true`, `256` or `16`.
+    /// Returns the depth named `true`, `256` or `16`, or `None` for another
+    /// name.
     pub fn named(name: &str) -> Option<Depth> {
         match name.to_lowercase().as_str() {
             "true" | "truecolor" | "24bit" => Some(Depth::True),
@@ -162,8 +160,7 @@ impl Depth {
         }
     }
 
-    /// The parameters that choose a colour for text, as they go in the
-    /// sequence that sets how what follows is drawn.
+    /// Returns the SGR parameters that set the text colour to `colour`.
     pub fn ink(self, colour: Rgb) -> String {
         match self {
             Depth::True => format!("38;2;{};{};{}", colour.0, colour.1, colour.2),
@@ -175,7 +172,7 @@ impl Depth {
         }
     }
 
-    /// The same for what is behind the text.
+    /// Returns the SGR parameters that set the background colour to `colour`.
     pub fn ground(self, colour: Rgb) -> String {
         match self {
             Depth::True => format!("48;2;{};{};{}", colour.0, colour.1, colour.2),
@@ -187,8 +184,8 @@ impl Depth {
         }
     }
 
-    /// The colour a terminal of this depth shows for one that was asked
-    /// for: for a picture of a frame that no terminal draws.
+    /// Returns the colour that a terminal of this depth shows for `colour`, for
+    /// a frame picture.
     pub fn shown(self, colour: Rgb) -> Rgb {
         match self {
             Depth::True => colour,
@@ -204,30 +201,24 @@ mod tests {
 
     #[test]
     fn a_theme_colour_is_said_in_full_or_as_the_nearest_there_is() {
-        // The accent of the dark theme: a light blue.
         let accent = Rgb(126, 178, 250);
         assert_eq!(Depth::True.ink(accent), "38;2;126;178;250");
         assert_eq!(Depth::True.ground(accent), "48;2;126;178;250");
-        // Of the 256: the step of the cube nearest each part.
         assert_eq!(nearest_indexed(accent), 16 + 36 * 2 + 6 * 3 + 5);
         assert_eq!(indexed_colour(nearest_indexed(accent)), Rgb(135, 175, 255));
         assert_eq!(Depth::Indexed.ink(accent), "38;5;111");
         assert_eq!(Depth::Indexed.ground(accent), "48;5;111");
-        // Of the sixteen: the bright blue.
         assert_eq!(nearest_sixteen(accent), 12);
         assert_eq!(Depth::Sixteen.ink(accent), "94");
         assert_eq!(Depth::Sixteen.ground(accent), "104");
 
-        // A grey is one of the greys, not a corner of the cube.
         let ground = Rgb(24, 25, 28);
         assert_eq!(nearest_indexed(ground), 234);
         assert_eq!(indexed_colour(234), Rgb(28, 28, 28));
         assert_eq!(Depth::Sixteen.ground(ground), "40");
-        // Black and white are the ends of the cube.
         assert_eq!(nearest_indexed(Rgb(0, 0, 0)), 16);
         assert_eq!(nearest_indexed(Rgb(255, 255, 255)), 231);
         assert_eq!(Depth::Sixteen.ink(Rgb(250, 249, 246)), "97");
-        // A dull colour is one of the first eight.
         assert_eq!(Depth::Sixteen.ink(Rgb(190, 20, 20)), "31");
     }
 
@@ -254,7 +245,6 @@ mod tests {
             Depth::Sixteen
         );
         assert_eq!(Depth::detect(env(&[]), false), Depth::Sixteen);
-        // Windows says nothing, and has them all.
         assert_eq!(Depth::detect(env(&[]), true), Depth::True);
         assert_eq!(
             Depth::detect(env(&[("WT_SESSION", "x"), ("TERM", "xterm")]), false),

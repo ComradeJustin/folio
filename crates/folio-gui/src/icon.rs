@@ -1,23 +1,20 @@
-//! The program's picture: drawn here, at whatever size it is wanted, so
-//! that there is no file of it to keep or to lose.
-//!
-//! It is a dark tile with an `f` on it and, after the `f`, the block of a
-//! cursor. The window shows it in its corner and on the taskbar; the build
-//! writes it out as an `.ico` to put in the executable (this file is read
-//! by `build.rs` as well, and so uses nothing but the standard library).
+//! Draws the program icon at any size, so no image file exists. The icon is a
+//! dark tile with an `f` and a cursor block after it. The window shows it in
+//! its corner and on the taskbar, and the build writes it as an `.ico`.
+//! `build.rs` also includes this file, so it uses only the standard library.
 
-/// The tile, the letter, and the cursor.
+/// Colours of the tile, the letter and the cursor.
 const GROUND: [u8; 3] = [32, 35, 42];
 const LETTER: [u8; 3] = [236, 224, 196];
 const CURSOR: [u8; 3] = [126, 178, 250];
 
-/// How round the tile's corners are, as a part of its width.
+/// Corner radius of the tile, as a fraction of its width.
 const ROUND: f32 = 0.22;
 
-/// The colour at a point of the picture, which is one unit each way; or
-/// nothing, outside the tile's rounded corners.
+/// Returns the colour at a point of the icon, in unit coordinates, or `None`
+/// outside the round corners.
 fn at(x: f32, y: f32) -> Option<[u8; 3]> {
-    // How far past the middle of the nearest corner's curve, each way.
+    // `past` is the distance beyond the corner curve centre, on each axis.
     let past = |v: f32| (ROUND - v).max(v - (1.0 - ROUND)).max(0.0);
     let (dx, dy) = (past(x), past(y));
     if dx * dx + dy * dy > ROUND * ROUND {
@@ -25,7 +22,7 @@ fn at(x: f32, y: f32) -> Option<[u8; 3]> {
     }
     let within =
         |[left, top, right, bottom]: [f32; 4]| x >= left && x < right && y >= top && y < bottom;
-    // The `f`: its stem, the arm at its top, and the bar across it.
+    // The `f` is a stem, an arm at its top and a bar across it.
     let letter = [
         [0.31, 0.24, 0.44, 0.80],
         [0.31, 0.20, 0.62, 0.33],
@@ -40,10 +37,10 @@ fn at(x: f32, y: f32) -> Option<[u8; 3]> {
     Some(GROUND)
 }
 
-/// The picture, `size` pixels each way: four bytes a pixel (red, green,
-/// blue, and how opaque), from the top row down.
+/// Returns the icon as `size` by `size` RGBA pixels, four bytes each, from the
+/// top row down.
 pub fn rgba(size: u32) -> Vec<u8> {
-    // Each pixel is the mean of a few points in it, which smooths edges.
+    // Each pixel is the mean of 4 by 4 sample points, to smooth edges.
     const SAMPLES: u32 = 4;
     let mut pixels = Vec::with_capacity((size * size * 4) as usize);
     for row in 0..size {
@@ -69,19 +66,18 @@ pub fn rgba(size: u32) -> Vec<u8> {
     pixels
 }
 
-/// The picture as an `.ico` file, at the sizes Windows asks for.
+/// Returns the icon as an `.ico` file at the sizes that Windows uses.
 #[allow(dead_code)]
 pub fn ico() -> Vec<u8> {
     const SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
-    // Each size is a bitmap: a header, the pixels from the bottom row up
-    // (blue first), and a mask of which pixels show, which with opacity in
-    // the pixels themselves is all noughts.
+    // Each bitmap has a header, BGRA pixels from the bottom row up, and a zero
+    // mask, since pixels carry alpha.
     let bitmap = |size: u32| {
         let pixels = rgba(size);
         let mut data = Vec::with_capacity(40 + pixels.len());
         data.extend(40u32.to_le_bytes());
         data.extend((size as i32).to_le_bytes());
-        // (The height counts the mask too.)
+        // The height includes the mask.
         data.extend((size as i32 * 2).to_le_bytes());
         data.extend(1u16.to_le_bytes());
         data.extend(32u16.to_le_bytes());
@@ -102,7 +98,7 @@ pub fn ico() -> Vec<u8> {
     file.extend((SIZES.len() as u16).to_le_bytes());
     let mut offset = 6 + 16 * SIZES.len() as u32;
     for (size, data) in SIZES.iter().zip(&bitmaps) {
-        // (A size of 256 is written as nought.)
+        // The directory stores a size of 256 as 0.
         let side = (*size % 256) as u8;
         file.extend([side, side, 0, 0]);
         file.extend(1u16.to_le_bytes());

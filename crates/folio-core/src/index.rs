@@ -1,9 +1,6 @@
-//! What the vault knows about each note without opening it: where it links,
-//! how it is labelled, what it is called.
-//!
-//! One entry per note, built from its text. Links are kept as written.
-//! Nothing here is saved; the index is rebuilt from the note files when a
-//! vault is opened, which reads them anyway to see what changed.
+//! Index of the links, labels and title of each note, built from the note text.
+//! Links stay as written. The index is not saved: the vault rebuilds it from
+//! the note files when it opens. The main type is `LinkIndex`.
 
 use std::collections::HashMap;
 
@@ -14,10 +11,10 @@ use crate::{
 };
 
 struct Entry {
-    /// Hash of the text this entry was built from.
+    /// Hash of the text that the entry comes from.
     hash: Hash,
     links: Vec<IndexedLink>,
-    /// The files it names that are not notes, as it writes them.
+    /// Non-note files that the note names, as written in the note.
     files: Vec<String>,
     labels: Vec<String>,
     title: Option<String>,
@@ -33,12 +30,12 @@ struct IndexedLink {
 #[derive(Default)]
 pub(crate) struct LinkIndex {
     entries: HashMap<DocId, Entry>,
-    /// Counts the times anything in the index changed.
+    /// Change counter, incremented on each change to the index.
     changes: u64,
 }
 
 impl LinkIndex {
-    /// Record a note's links, unless the text is the one already indexed.
+    /// Records the links of a note, unless the index already holds this text.
     pub fn update(&mut self, id: DocId, hash: Hash, text: &str) {
         if self
             .entries
@@ -59,7 +56,8 @@ impl LinkIndex {
                     .map_or_else(String::new, |text| text.trim().to_owned()),
             })
             .collect();
-        // A note's title is its first heading, in whichever syntax it uses.
+        // The title is the first heading, in Markdown syntax first, else in
+        // Typst syntax.
         let title = [false, true]
             .into_iter()
             .find_map(|typst| headings(text, typst).into_iter().next())
@@ -79,18 +77,18 @@ impl LinkIndex {
         );
     }
 
-    /// The files a note names that are not notes, as it writes them.
+    /// Returns the non-note files that a note names, as written in the note.
     pub fn files(&self, id: DocId) -> &[String] {
         self.entries.get(&id).map_or(&[], |entry| &entry.files)
     }
 
-    /// A number that is another whenever the index has changed.
+    /// Returns a number that changes on each change to the index.
     pub fn changes(&self) -> u64 {
         self.changes
     }
 
-    /// The notes with a link in them of which `asked` says yes. Each link
-    /// is asked about as it is written, without its note being opened.
+    /// Returns the notes with a link for which `asked` returns true. The index
+    /// passes each link as written and does not open the note.
     pub fn with_links(&self, mut asked: impl FnMut(DocId, LinkKind, &str) -> bool) -> Vec<DocId> {
         let mut found = Vec::new();
         for (id, entry) in &self.entries {
@@ -104,7 +102,7 @@ impl LinkIndex {
 
     pub fn summary(&self, id: DocId, path: &NotePath, label: Option<&str>) -> Option<NoteSummary> {
         let entry = self.entries.get(&id);
-        // In a Typst note a `#word` is code.
+        // In a Typst note, a `#word` is code, not a label.
         let labels = entry
             .filter(|_| !path.as_str().ends_with(".typ"))
             .map_or(&[][..], |entry| entry.labels.as_slice());
@@ -119,7 +117,7 @@ impl LinkIndex {
         })
     }
 
-    /// True if `text` (by its hash) is what is indexed for this note.
+    /// Returns true if the index holds the text with this hash for the note.
     pub fn is_current(&self, id: DocId, hash: Hash) -> bool {
         self.entries
             .get(&id)
@@ -132,7 +130,7 @@ impl LinkIndex {
         }
     }
 
-    /// Every link that resolves to `target`, given the notes that exist now.
+    /// Returns each link that resolves to `target` among the notes in `notes`.
     pub fn backlinks(&self, target: DocId, notes: &[(DocId, NotePath)]) -> Vec<Backlink> {
         let Some((_, target_path)) = notes.iter().find(|(id, _)| *id == target) else {
             return Vec::new();

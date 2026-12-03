@@ -1,13 +1,8 @@
-//! Syncing a vault with other machines, from a window: starting, joining
-//! (the vault that is open, or a folder that becomes one), the pairing code,
-//! stopping; a row of the settings that says how the vault stands; a word
-//! on the status line when the relay is lost and when it is back; and what
-//! another machine wrote marked as that machine's.
-//!
-//! The window is a workspace on a real vault, which runs the vault's
-//! daemon itself; the relay is a real one on a port of this machine; and
-//! the other machine is a second vault, with a window or a daemon of its
-//! own.
+//! Tests of sync from a window: start, join, pairing code and stop. They also
+//! cover the Sync settings row, the relay status messages and marks on text
+//! from another device. The window is a workspace on a real vault and runs the
+//! daemon of that vault. The relay is real and uses a local port, and the other
+//! device is a second vault.
 
 use std::{
     fs,
@@ -26,7 +21,7 @@ use folio_editor::{Clipboard, Keymap};
 use folio_sync::{Config, Limits, Relay, VaultKey, code};
 use tempfile::TempDir;
 
-/// What was last copied in the window under test.
+/// The last text copied in the window under test.
 #[derive(Clone, Default)]
 struct Copied(Arc<Mutex<String>>);
 
@@ -82,7 +77,8 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// What the row of the settings called Sync says.
+/// Returns the text of the `Sync` row of the settings. Panics if the settings
+/// are not open.
 fn sync_row(ws: &Workspace) -> String {
     let Overlay::Settings(page) = ws.overlay() else {
         panic!("the settings are not up");
@@ -98,7 +94,7 @@ fn message(ws: &Workspace) -> String {
     ws.tab().editor.message().unwrap_or_default().to_owned()
 }
 
-/// Which list is up, if one is.
+/// Returns the kind of the open list, or `None` if no list is open.
 fn kind(ws: &Workspace) -> Option<PickerKind> {
     match ws.overlay() {
         Overlay::Picker(picker) => Some(picker.kind),
@@ -106,7 +102,8 @@ fn kind(ws: &Workspace) -> Option<PickerKind> {
     }
 }
 
-/// The rows of the list that is up: what each is, and what is said of it.
+/// Returns the label and the detail text of each row of the open list. Panics
+/// if no list is open.
 fn rows(ws: &Workspace) -> Vec<(String, String)> {
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("no list is up");
@@ -115,8 +112,8 @@ fn rows(ws: &Workspace) -> Vec<(String, String)> {
     picker.items.iter().map(row).collect()
 }
 
-/// The line that is asked for: what it is called, what is typed in it, and
-/// what is said under it.
+/// Returns the title, the typed text and the hint of the open input line.
+/// Panics if there is none.
 fn asked(ws: &Workspace) -> (String, String, &'static str) {
     let Overlay::Input(input) = ws.overlay() else {
         panic!("nothing is asked");
@@ -124,22 +121,23 @@ fn asked(ws: &Workspace) -> (String, String, &'static str) {
     (input.title.clone(), input.text.clone(), input.hint())
 }
 
-/// The pairing code as the list of it shows it: every row but the last,
-/// which stops syncing.
+/// Returns the pairing code from the rows of the pairing list, without the last
+/// row, which stops syncing.
 fn code_shown(ws: &Workspace) -> String {
     assert_eq!(kind(ws), Some(PickerKind::Pairing));
     let mut rows = rows(ws);
     let last = rows.pop().expect("a row to stop by");
     assert_eq!(
         last,
-        ("Stop syncing".to_owned(), "on this machine".to_owned())
+        ("Stop syncing".to_owned(), "on this device".to_owned())
     );
     assert!(rows.iter().all(|(row, _)| row.len() <= 23), "{rows:?}");
     let groups: Vec<String> = rows.into_iter().map(|(row, _)| row).collect();
     groups.join("-")
 }
 
-/// Let the window take in what arrives until `check` holds of it.
+/// Waits until `check` returns true, and calls `pump` on each pass. Fails after
+/// 30 seconds.
 fn until(ws: &mut Workspace, what: &str, check: impl Fn(&Workspace) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -157,13 +155,14 @@ fn until(ws: &mut Workspace, what: &str, check: impl Fn(&Workspace) -> bool) {
     }
 }
 
-/// Whether a row of the settings says the vault is on its way to being in
-/// step: reaching its relay, or with something still to send or fetch.
+/// Returns true if the row says that the vault is connecting or has updates
+/// waiting.
 fn on_its_way(row: &str) -> bool {
     row == "Connecting" || row.ends_with(" waiting")
 }
 
-/// The same for something that is not a window's to say.
+/// Waits until `check` returns true and does not pump a window. Fails after 30
+/// seconds.
 fn eventually(what: &str, check: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !check() {
@@ -176,15 +175,15 @@ fn read(dir: &Path, note: &str) -> String {
     fs::read_to_string(dir.join(note)).unwrap_or_default()
 }
 
-/// A pairing code with one character of it typed wrong.
+/// Returns `code` with the byte at index 7 replaced by a different digit.
 fn mistyped(code: &str) -> String {
     let mut letters = code.to_owned().into_bytes();
     letters[7] = if letters[7] == b'7' { b'8' } else { b'7' };
     String::from_utf8(letters).unwrap()
 }
 
-/// An address on this machine where something takes a connection and then
-/// says nothing: a relay that is slow beyond all patience.
+/// Returns a local address that accepts connections and never replies, like a
+/// relay that is too slow.
 fn silent_relay() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -205,8 +204,6 @@ fn a_vault_that_is_not_synced_offers_to_start_or_to_join() {
     ws.feed("<Space>,sync");
     assert_eq!(sync_row(&ws), "Off");
 
-    // Chosen, the row lists the ways to sync it, and what this machine
-    // would be called on the others. Esc goes back to the settings.
     ws.feed("<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Sync));
     let Overlay::Picker(picker) = ws.overlay() else {
@@ -220,20 +217,18 @@ fn a_vault_that_is_not_synced_offers_to_start_or_to_join() {
             ("Start nearby".to_owned(), String::new()),
             ("Start with a relay\u{2026}".to_owned(), String::new()),
             ("Join\u{2026}".to_owned(), String::new()),
-            ("This machine".to_owned(), machine.clone()),
+            ("This device".to_owned(), machine.clone()),
         ]
     );
     ws.feed("<Esc>");
     assert_eq!(sync_row(&ws), "Off");
 
-    // The machine can be called something else: the list is come back to,
-    // saying so. No name at all is its own name again.
-    ws.feed("<CR>machine<CR>");
-    assert_eq!(asked(&ws), ("This machine".to_owned(), machine.clone(), ""));
+    ws.feed("<CR>device<CR>");
+    assert_eq!(asked(&ws), ("This device".to_owned(), machine.clone(), ""));
     ws.feed("<C-u>lap/top<CR>");
     assert_eq!(
         rows(&ws)[3],
-        ("This machine".to_owned(), "laptop".to_owned())
+        ("This device".to_owned(), "laptop".to_owned())
     );
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("no list is up");
@@ -241,13 +236,10 @@ fn a_vault_that_is_not_synced_offers_to_start_or_to_join() {
     assert_eq!(picker.selected, 3, "on the row that was changed");
     ws.feed("<CR><C-u><CR>");
     assert_eq!(rows(&ws)[3].1, machine);
-    // (Still a list of the settings: Esc goes back to them.)
     ws.feed("<Esc>");
     assert_eq!(sync_row(&ws), "Off");
     ws.feed("<Esc>");
 
-    // Each of the lines that are asked for, and what Esc does to one:
-    // nothing is started and nothing is joined.
     ws.feed("<Space>ys");
     assert_eq!(asked(&ws), ("Relay".to_owned(), String::new(), "host:port"));
     ws.feed("<Esc>");
@@ -259,15 +251,13 @@ fn a_vault_that_is_not_synced_offers_to_start_or_to_join() {
     ws.feed("<Esc>");
     assert!(!Config::file(dir.path()).exists());
 
-    // From the menu, the code of a vault that has none is the same list;
-    // and there is nothing to stop.
     ws.feed("<Space>yc");
     assert_eq!(kind(&ws), Some(PickerKind::Sync));
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None), "not to the settings");
     ws.feed("<Space>yx");
     assert!(matches!(ws.overlay(), Overlay::None));
-    assert_eq!(message(&ws), "This vault was not synced.");
+    assert_eq!(message(&ws), "Syncing was off for this vault.");
     ws.shutdown().unwrap();
 }
 
@@ -276,7 +266,6 @@ fn syncing_is_in_the_menu_and_in_the_list_of_commands() {
     let dir = vault(&[("index.md", "# Index\n")]);
     let mut ws = open(&dir, "index.md", &Copied::default());
 
-    // A group of its own on the Space menu.
     ws.feed("<Space>");
     let Overlay::Menu(menu) = ws.overlay() else {
         panic!("no menu");
@@ -307,7 +296,6 @@ fn syncing_is_in_the_menu_and_in_the_list_of_commands() {
     );
     ws.feed("<Esc>");
 
-    // And each is in the list of every command, with its keys.
     ws.feed("<Space>psync:");
     let mut listed = rows(&ws);
     listed.sort();
@@ -323,11 +311,9 @@ fn syncing_is_in_the_menu_and_in_the_list_of_commands() {
         ]
         .map(|(name, keys)| (name.to_owned(), keys.to_owned()))
     );
-    // Chosen there, one does what its key does.
     ws.feed("<C-u>sync: start with<CR>");
     assert_eq!(asked(&ws).0, "Relay");
     ws.feed("<Esc>");
-    // By name, as a frontend's own menus and a vault's settings say them.
     assert_eq!(Command::named("sync-start"), Some(Command::SyncStart));
     assert_eq!(Command::SyncJoinFolder.id(), "sync-join-folder");
     ws.run_command(Command::SyncJoin);
@@ -343,27 +329,21 @@ fn a_vault_is_started_from_the_settings_and_joined_by_the_code_it_shows() {
     let relay = runtime.block_on(relay).unwrap();
     let address = relay.local_addr().to_string();
 
-    // The machine that has the notes.
     let desk = vault(&[("index.md", "# Index\n"), ("plan.md", "the plan\n")]);
     let copied = Copied::default();
     let mut ws = open(&desk, "index.md", &copied);
-    ws.feed("<Space>,sync<CR>machine<CR><C-u>desk<CR>");
+    ws.feed("<Space>,sync<CR>device<CR><C-u>desk<CR>");
 
-    // Starting with a relay asks where the relay is. What is no address is
-    // refused where it is typed: the line stays to be put right, nothing
-    // is written, and what was typed is not said back.
     ws.feed("relay<CR>");
     assert_eq!(asked(&ws), ("Relay".to_owned(), String::new(), "host:port"));
     ws.feed("relay.example.org<CR>");
     assert_eq!(asked(&ws).1, "relay.example.org");
     assert_eq!(
         message(&ws),
-        "That is not a relay's address: it is written host:port"
+        "That is not the address of a relay. Write it as host:port."
     );
     assert!(!Config::file(desk.path()).exists());
 
-    // With an address, the vault has a key from then on, and its pairing
-    // code is shown, to be copied.
     ws.feed("<C-u>");
     ws.text_input(&format!(" {address}\n"));
     ws.feed("<CR>");
@@ -379,28 +359,23 @@ fn a_vault_is_started_from_the_settings_and_joined_by_the_code_it_shows() {
         (config.key.clone(), address.clone())
     );
 
-    // How starting went is said when the relay has answered; and Esc goes
-    // back to the settings, where the row says how the vault stands.
-    let went = format!("In step with {address} as desk.");
+    let went = format!("This vault is in sync with {address} as desk.");
     until(&mut ws, "starting says how it went", |ws| {
         message(ws) == went
     });
     assert_eq!(code_shown(&ws), shown, "the code is still shown");
     ws.feed("<Esc>");
-    until(&mut ws, "the row says the vault is in step", |ws| {
-        sync_row(ws) == "In step"
+    until(&mut ws, "the row says the vault is in sync", |ws| {
+        sync_row(ws) == "In sync"
     });
 
-    // The row now lists the code. Enter there copies it, and goes back.
     ws.feed("<CR>");
     assert_eq!(code_shown(&ws), shown);
     ws.feed("<Down><CR>");
-    assert_eq!(sync_row(&ws), "In step");
+    assert_eq!(sync_row(&ws), "In sync");
     assert_eq!(*copied.0.lock().unwrap(), shown);
-    assert_eq!(message(&ws), "Pairing code copied");
+    assert_eq!(message(&ws), "folio copied the pairing code");
     ws.feed("<Esc>");
-    // A vault that is synced is not started again, or made another: the
-    // code it has is shown instead.
     for keys in ["<Space>ys", "<Space>yj"] {
         ws.feed(keys);
         assert_eq!(code_shown(&ws), shown, "{keys}");
@@ -412,9 +387,6 @@ fn a_vault_is_started_from_the_settings_and_joined_by_the_code_it_shows() {
         assert!(matches!(ws.overlay(), Overlay::None));
     }
 
-    // Another machine, which has a note of its own: its window joins the
-    // vault that is open in it, by the code as it might be pasted, with
-    // nothing between its groups but spaces and the lines it was read from.
     let laptop = vault(&[("own.md", "written on the laptop\n")]);
     let mut other = open(&laptop, "own.md", &Copied::default());
     other.feed("<Space>,sync<CR>join<CR>");
@@ -425,33 +397,27 @@ fn a_vault_is_started_from_the_settings_and_joined_by_the_code_it_shows() {
     let pasted = shown.to_lowercase().replace('0', "o").replace('-', " ");
     other.text_input(&format!("  {pasted}\r\n"));
     other.feed("<CR>");
-    // Back at the settings, where the row is no longer off.
     assert_ne!(sync_row(&other), "Off");
     until(&mut other, "the laptop says it has joined", |ws| {
-        message(ws).starts_with("Joined as ")
+        message(ws).starts_with("folio joined the vault as ")
     });
     let joined = Config::load(laptop.path()).unwrap().expect("settings");
     assert_eq!((&joined.key, &joined.relay), (&config.key, &address));
     assert_eq!(joined.device, folio_sync::config::machine_name());
-    until(&mut other, "the laptop's row says it is in step", |ws| {
-        sync_row(ws) == "In step"
+    until(&mut other, "the laptop's row says it is in sync", |ws| {
+        sync_row(ws) == "In sync"
     });
     other.feed("<Esc>");
-    // It has the desk's notes, and has kept its own, which the desk now
-    // has too.
     assert_eq!(read(laptop.path(), "plan.md"), "the plan\n");
     assert_eq!(read(laptop.path(), "index.md"), "# Index\n");
     assert_eq!(read(laptop.path(), "own.md"), "written on the laptop\n");
     eventually("the desk has the laptop's note", || {
         read(desk.path(), "own.md") == "written on the laptop\n"
     });
-    // Neither line that asked kept what was typed in it: asked again, each
-    // is empty.
     other.feed("<Space>yf");
     assert_eq!(asked(&other).1, "");
     other.feed("<Esc>");
 
-    // What is written in one window from then on is in the other.
     other.feed(":e plan<CR>Goand more<Esc>");
     until(&mut ws, "the desk has what the laptop wrote", |_| {
         read(desk.path(), "plan.md") == "the plan\nand more\n"
@@ -473,14 +439,11 @@ fn a_vault_is_joined_in_a_new_folder_from_the_list_of_vaults() {
     let key = VaultKey::generate().unwrap();
     let pairing = code::encode(&key, &address);
 
-    // The machine that has the notes, with a daemon of its own.
     let desk = vault(&[("index.md", "# Index\n"), ("plan.md", "the plan\n")]);
     pair(&desk, &address, &key, "desk");
     let desk_daemon = runtime
         .block_on(async { folio_daemon::Daemon::start(desk.path(), Default::default()).unwrap() });
 
-    // The machine that has none of them yet: a window on the folder it
-    // began in, which keeps a list of vaults.
     let began = vault(&[("inbox.md", "\n")]);
     let registry = Registry::at(dirs.path().join("config/vaults.json"));
     let mut ws = open(&began, "inbox.md", &Copied::default());
@@ -488,24 +451,18 @@ fn a_vault_is_joined_in_a_new_folder_from_the_list_of_vaults() {
     assert!(!ws.take_vault_changed());
     let second = dirs.path().join("notes").join("second");
 
-    // The list of vaults has a way to join one. It asks for the code, and
-    // a code that was mistyped is refused in the words `folio sync join`
-    // has for it, the line staying to be put right.
     ws.feed("<Space>vjoin<CR>");
     assert_eq!(asked(&ws).0, "Pairing code");
     ws.text_input(&mistyped(&pairing));
     ws.feed("<CR>");
     assert_eq!(
         message(&ws),
-        "That is not a pairing code: it does not check out: a character of it was mistyped or \
-         left out"
+        "That is not a pairing code: it is not correct: a character in it is wrong or missing"
     );
     assert_eq!(
         asked(&ws),
         ("Pairing code".to_owned(), mistyped(&pairing), "")
     );
-    // Then for the folder, as a vault's folder is asked for anywhere:
-    // starting from the user's own, and carried on by Tab.
     ws.feed("<C-u>");
     ws.text_input(&pairing);
     ws.feed("<CR>");
@@ -524,16 +481,13 @@ fn a_vault_is_joined_in_a_new_folder_from_the_list_of_vaults() {
     let stroke = std::path::MAIN_SEPARATOR;
     let completed = format!("{}{stroke}", dirs.path().join("notes").display());
     assert_eq!(asked(&ws).1, completed);
-    // (No folder at all is refused, and the code is not lost with it.)
     ws.feed("<C-u><CR>");
-    assert_eq!(message(&ws), "A vault needs a folder");
+    assert_eq!(message(&ws), "A vault must have a folder");
     assert_eq!(asked(&ws).0, "Join: its folder");
     ws.text_input(&second.to_string_lossy());
     assert!(!second.exists());
     ws.feed("<CR>");
 
-    // The window goes on as it was while the vault is fetched, and then
-    // goes to it: the folder was made, and is a vault with the notes in it.
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(message(&ws), "Joining second\u{2026}");
     assert!(vaults::same(ws.session().root(), began.path()));
@@ -546,36 +500,31 @@ fn a_vault_is_joined_in_a_new_folder_from_the_list_of_vaults() {
     let device = folio_sync::config::machine_name();
     assert_eq!(
         message(&ws),
-        format!("Joined as {device}: {}", ws.session().root().display())
+        format!(
+            "folio joined the vault as {device}: {}",
+            ws.session().root().display()
+        )
     );
     assert_eq!(read(&second, "index.md"), "# Index\n");
     assert_eq!(read(&second, "plan.md"), "the plan\n");
-    // It opens at a note that was fetched: nothing was made to stand in
-    // for one, to be sent to the others.
     assert!(["index.md", "plan.md"].contains(&ws.tab().path.as_str()));
     assert!(!second.join("inbox.md").exists());
     let joined = Config::load(&second).unwrap().expect("settings");
     assert_eq!((&joined.key, &joined.relay), (&key, &address));
-    // It is on the list of vaults, and its row of the settings says how
-    // it stands.
     assert!(registry.find(&second).is_some());
     ws.feed("<Space>,sync");
-    until(&mut ws, "the row says the vault is in step", |ws| {
-        sync_row(ws) == "In step"
+    until(&mut ws, "the row says the vault is in sync", |ws| {
+        sync_row(ws) == "In sync"
     });
     ws.feed("<CR>");
     assert_eq!(code_shown(&ws), pairing);
     ws.feed("<Esc><Esc>");
 
-    // What is written there is on the first machine.
     ws.feed(":e plan<CR>Gofrom the second<Esc>");
     until(&mut ws, "the desk has what was written", |_| {
         read(desk.path(), "plan.md") == "the plan\nfrom the second\n"
     });
 
-    // A window that is typed in meanwhile is not taken from what is being
-    // typed. The folder is joined all the same, and is on the list of
-    // vaults, after this one, to be gone to from there.
     let third = dirs.path().join("notes").join("third");
     ws.feed("<Space>yf");
     ws.text_input(&pairing);
@@ -607,13 +556,11 @@ fn a_relay_that_is_not_there_is_said_and_only_starting_keeps_its_settings() {
     let dirs = TempDir::new().unwrap();
     let dir = vault(&[("index.md", "# Index\n")]);
     let mut ws = open(&dir, "index.md", &Copied::default());
-    // (Nothing listens there.)
+    // Nothing listens on port 1.
     let nowhere = "127.0.0.1:1";
-    let not_reached = format!("The relay at {nowhere} was not reached (");
+    let not_reached = format!("folio cannot reach the relay at {nowhere} (");
+    let not_joined = format!("Cannot reach the relay at {nowhere} (");
 
-    // Started through a relay that is not there, the vault keeps its key
-    // and its code: it will be sent when the relay is reached. That is
-    // said once, by what was asked.
     ws.feed("<Space>ys");
     ws.text_input(nowhere);
     ws.feed("<CR>");
@@ -622,7 +569,7 @@ fn a_relay_that_is_not_there_is_said_and_only_starting_keeps_its_settings() {
         message(ws).starts_with(&not_reached)
     });
     assert!(
-        message(&ws).ends_with("). The vault will be sent when it is."),
+        message(&ws).ends_with("). It will send the vault when it can reach the relay."),
         "{}",
         message(&ws)
     );
@@ -640,8 +587,6 @@ fn a_relay_that_is_not_there_is_said_and_only_starting_keeps_its_settings() {
     ws.feed("<Esc><Space>yxy");
     assert!(!Config::file(dir.path()).exists());
 
-    // Joined by a code whose relay is not there, the vault that is open is
-    // left as it was: nothing was joined, and no key is kept.
     let key = VaultKey::generate().unwrap();
     let pairing = code::encode(&key, nowhere);
     ws.feed("<Space>yj");
@@ -650,10 +595,10 @@ fn a_relay_that_is_not_there_is_said_and_only_starting_keeps_its_settings() {
     assert!(matches!(ws.overlay(), Overlay::None));
     assert!(message(&ws).starts_with("Joining "), "{}", message(&ws));
     until(&mut ws, "joining says the relay was not reached", |ws| {
-        message(ws).starts_with(&not_reached)
+        message(ws).starts_with(&not_joined)
     });
     assert!(
-        message(&ws).ends_with("); nothing was joined"),
+        message(&ws).ends_with("): folio did not join the vault"),
         "{}",
         message(&ws)
     );
@@ -666,7 +611,6 @@ fn a_relay_that_is_not_there_is_said_and_only_starting_keeps_its_settings() {
     ws.feed("<Esc>");
     assert_eq!(read(dir.path(), "index.md"), "# Index\n");
 
-    // The same in a folder: it is not gone to, and it has no key.
     let third = dirs.path().join("third");
     ws.feed("<Space>yf");
     ws.text_input(&pairing);
@@ -675,10 +619,10 @@ fn a_relay_that_is_not_there_is_said_and_only_starting_keeps_its_settings() {
     ws.feed("<CR>");
     assert_eq!(message(&ws), "Joining third\u{2026}");
     until(&mut ws, "joining says the relay was not reached", |ws| {
-        message(ws).starts_with(&not_reached)
+        message(ws).starts_with(&not_joined)
     });
     assert!(
-        message(&ws).ends_with("); nothing was joined"),
+        message(&ws).ends_with("): folio did not join the vault"),
         "{}",
         message(&ws)
     );
@@ -696,8 +640,6 @@ fn stopping_asks_first_and_the_notes_stay() {
     let relay = runtime.block_on(relay).unwrap();
     let address = relay.local_addr().to_string();
 
-    // Started by the keys of the menu, which leave no settings to go back
-    // to: the code is shown over the note.
     let dir = vault(&[("index.md", "# Index\n")]);
     let copied = Copied::default();
     let mut ws = open(&dir, "index.md", &copied);
@@ -706,56 +648,48 @@ fn stopping_asks_first_and_the_notes_stay() {
     ws.feed("<CR>");
     let shown = code_shown(&ws);
     until(&mut ws, "starting says how it went", |ws| {
-        message(ws).starts_with(&format!("In step with {address} as "))
+        message(ws).starts_with(&format!("This vault is in sync with {address} as "))
     });
     ws.feed("<CR>");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(*copied.0.lock().unwrap(), shown);
-    assert_eq!(message(&ws), "Pairing code copied");
+    assert_eq!(message(&ws), "folio copied the pairing code");
 
-    // The list of the code has a row that stops syncing. It asks first,
-    // and a stray Enter keeps syncing.
     let question = [
-        ("Stop syncing on this machine", "the notes stay"),
+        ("Stop syncing on this device", "the notes stay"),
         ("Keep syncing", ""),
     ]
     .map(|(label, detail)| (label.to_owned(), detail.to_owned()));
     ws.feed("<Space>,sync");
-    until(&mut ws, "the row says the vault is in step", |ws| {
-        sync_row(ws) == "In step"
+    until(&mut ws, "the row says the vault is in sync", |ws| {
+        sync_row(ws) == "In sync"
     });
     ws.feed("<CR>stop<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Confirm));
     assert_eq!(rows(&ws), question);
     ws.feed("<CR>");
-    assert_eq!(sync_row(&ws), "In step", "back at the settings, as it was");
+    assert_eq!(sync_row(&ws), "In sync", "back at the settings, as it was");
     assert!(Config::file(dir.path()).exists());
-    // So do Esc and `n`.
     ws.feed("<CR>stop<CR><Esc>");
-    assert_eq!(sync_row(&ws), "In step");
+    assert_eq!(sync_row(&ws), "In sync");
     ws.feed("<CR>stop<CR>n");
-    assert_eq!(sync_row(&ws), "In step");
+    assert_eq!(sync_row(&ws), "In sync");
     assert!(Config::file(dir.path()).exists());
 
-    // Answered yes, it stops: the row says so, the key is forgotten here,
-    // and the notes are as they were.
     ws.feed("<CR>stop<CR>y");
     assert_eq!(sync_row(&ws), "Off");
     assert_eq!(
         message(&ws),
-        "Stopped syncing on this machine. The notes are as they were."
+        "folio stopped syncing on this device. The notes are as they were."
     );
     assert!(!Config::file(dir.path()).exists());
     assert!(!Config::state_dir(dir.path()).exists());
     assert_eq!(read(dir.path(), "index.md"), "# Index\n");
     assert_eq!(ws.tab().editor.text(), "# Index\n");
-    // The row offers to start again.
     ws.feed("<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Sync));
     ws.feed("<Esc><Esc>");
 
-    // Started again, it has another key; and the menu's key for stopping
-    // asks the same question, over the note.
     ws.feed("<Space>ys");
     ws.text_input(&address);
     ws.feed("<CR>");
@@ -770,7 +704,7 @@ fn stopping_asks_first_and_the_notes_stay() {
     assert!(!Config::file(dir.path()).exists());
     assert_eq!(
         message(&ws),
-        "Stopped syncing on this machine. The notes are as they were."
+        "folio stopped syncing on this device. The notes are as they were."
     );
 
     ws.shutdown().unwrap();
@@ -781,9 +715,8 @@ fn stopping_asks_first_and_the_notes_stay() {
 fn the_window_goes_on_working_while_the_relay_does_not_answer() {
     let dir = vault(&[("index.md", "# Index\n")]);
     let mut ws = open(&dir, "index.md", &Copied::default());
-    // A relay that takes the connection and says nothing is waited for by
-    // the vault's daemon for ten seconds, and by the command line for as
-    // long. The window does not wait at all.
+    // The daemon and the command line wait ten seconds for a relay that accepts
+    // a connection and sends nothing. The window does not wait.
     let silent = silent_relay();
     let began = Instant::now();
 
@@ -792,7 +725,6 @@ fn the_window_goes_on_working_while_the_relay_does_not_answer() {
     ws.feed("<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Pairing), "the code, at once");
     ws.feed("<Esc>");
-    // It goes on taking keys: into the note, and round its lists.
     ws.feed("Gowritten meanwhile<Esc>");
     assert_eq!(ws.tab().editor.text(), "# Index\nwritten meanwhile\n");
     ws.feed("<Space>,sync");
@@ -804,14 +736,12 @@ fn the_window_goes_on_working_while_the_relay_does_not_answer() {
         ws.pump();
         ws.feed("Goand more<Esc>u");
     }
-    // Stopping does not wait on the relay either.
     ws.feed("<Space>yxy");
     assert_eq!(
         message(&ws),
-        "Stopped syncing on this machine. The notes are as they were."
+        "folio stopped syncing on this device. The notes are as they were."
     );
 
-    // Nor does joining: the vault that is open, by a code for that relay.
     let pairing = code::encode(&VaultKey::generate().unwrap(), &silent);
     ws.feed("<Space>yj");
     ws.text_input(&pairing);
@@ -842,8 +772,6 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
     let address = relay.local_addr().to_string();
     let key = VaultKey::generate().unwrap();
 
-    // The other machine: a vault with a daemon of its own, and someone
-    // writing there.
     let desk = vault(&[]);
     pair(&desk, &address, &key, "desk");
     let (desk_daemon, desk_client) = runtime.block_on(async {
@@ -852,19 +780,16 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
         (daemon, client.unwrap())
     });
 
-    // This machine: a window, which runs its vault's daemon itself.
     let dir = vault(&[("index.md", "# Index\n")]);
     pair(&dir, &address, &key, "laptop");
     let copied = Copied::default();
     let mut ws = open(&dir, "index.md", &copied);
     ws.feed("<Space>,sync");
-    until(&mut ws, "the row says the vault is in step", |ws| {
-        sync_row(ws) == "In step"
+    until(&mut ws, "the row says the vault is in sync", |ws| {
+        sync_row(ws) == "In sync"
     });
     assert_eq!(message(&ws), "", "nothing is said while all is well");
 
-    // Chosen, the row shows the code: all of it, a few groups to a row,
-    // in a list like the others.
     ws.feed("<CR>");
     let pairing = code::encode(&key, &address);
     let Overlay::Picker(picker) = ws.overlay() else {
@@ -876,23 +801,18 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
     );
     assert_eq!(picker.count(), Some(0), "a code is not so many things");
     assert_eq!(code_shown(&ws), pairing);
-    // Esc goes back to the settings; Enter does too, with the code where
-    // it can be pasted from.
     ws.feed("<Esc>");
-    assert_eq!(sync_row(&ws), "In step");
+    assert_eq!(sync_row(&ws), "In sync");
     ws.feed("<CR><Down><CR>");
-    assert_eq!(sync_row(&ws), "In step");
+    assert_eq!(sync_row(&ws), "In sync");
     assert_eq!(*copied.0.lock().unwrap(), pairing);
-    assert_eq!(message(&ws), "Pairing code copied");
+    assert_eq!(message(&ws), "folio copied the pairing code");
     ws.feed("<Esc>");
-    // The menu's key lists it too, over the note.
     ws.feed("<Space>yc");
     assert_eq!(code_shown(&ws), pairing);
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None));
 
-    // What the other machine writes in the note that is open here is
-    // marked as that machine's, as any other writer's is.
     until(&mut ws, "the desk has the note", |_| {
         desk.path().join("index.md").exists()
     });
@@ -904,8 +824,6 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
         ws.tab().editor.text() == "# Index\nwritten at the desk\n"
     });
     assert_eq!(message(&ws), "desk changed 2 lines");
-    // And in the note's history it is the desk's, where what was written
-    // here is this window's.
     ws.feed("<Space>nh");
     let Overlay::Picker(history) = ws.overlay() else {
         panic!("no history is up");
@@ -915,8 +833,6 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
     assert!(said.contains("desk"), "{said}");
     ws.feed("<Esc>");
 
-    // The relay is lost: said once, on the status line, and the row says
-    // so for as long as it is so.
     runtime.block_on(relay.shutdown());
     until(&mut ws, "the window says the relay is lost", |ws| {
         message(ws) == "Sync: relay not reached"
@@ -932,14 +848,13 @@ fn a_window_says_how_its_vault_stands_with_the_relay_and_shows_the_code() {
     }
     assert_ne!(message(&ws), "Sync: relay not reached", "and not again");
 
-    // It is back: said once, and what was written meanwhile goes.
     let relay = start(&address);
     until(&mut ws, "the window says the relay is back", |ws| {
-        message(ws) == "Sync: relay reached again"
+        message(ws) == "Sync: folio connected to the relay again"
     });
     ws.feed("<Space>,sync");
-    until(&mut ws, "the row says the vault is in step again", |ws| {
-        sync_row(ws) == "In step"
+    until(&mut ws, "the row says the vault is in sync again", |ws| {
+        sync_row(ws) == "In sync"
     });
     ws.feed("<Esc>");
     until(&mut ws, "the desk has what was typed meanwhile", |_| {
@@ -960,19 +875,15 @@ fn a_vault_is_started_with_no_relay_when_that_is_asked_for() {
     let dir = vault(&[("index.md", "# Index\n")]);
     let mut ws = open(&dir, "index.md", &Copied::default());
 
-    // An empty line is no relay's address, and starts nothing: a vault is
-    // not started without a relay by leaving the address out.
     ws.feed("<Space>ys<CR>");
     assert_eq!(
         message(&ws),
-        "That is not a relay's address: it is written host:port"
+        "That is not the address of a relay. Write it as host:port."
     );
     assert_eq!(asked(&ws).0, "Relay");
     assert_eq!(Config::load(dir.path()).unwrap(), None);
     ws.feed("<Esc>");
 
-    // Asked for, it is: the first of the ways to sync a vault. Its key is
-    // made, and its code is shown, which carries the key and no address.
     ws.feed("<Space>,sync<CR>");
     assert_eq!(rows(&ws)[0], ("Start nearby".to_owned(), String::new()));
     ws.feed("<CR>");
@@ -981,27 +892,23 @@ fn a_vault_is_started_with_no_relay_when_that_is_asked_for() {
     let (key, relay) = folio_sync::code::decode(&code_shown(&ws)).unwrap();
     assert_eq!((key, relay.as_str()), (config.key.clone(), ""));
     until(&mut ws, "starting says how the vault is synced", |ws| {
-        message(ws).starts_with("Syncing as ")
+        message(ws).starts_with("This vault syncs as ")
     });
     assert!(
-        message(&ws).contains("other machines on the same network"),
+        message(&ws).contains("other devices on the same network"),
         "{}",
         message(&ws)
     );
-    // The row says how it stands. (As the tests are run nothing is looked
-    // for on the network, so nobody is found.)
     ws.feed("<Esc>");
     until(&mut ws, "the row says nobody is near", |ws| {
         sync_row(ws) == "No device nearby"
     });
 
-    // It is not started twice, by the menu's key either: the code is
-    // shown, and it is said how the vault syncs already.
     ws.feed("<Esc><Space>yn");
     assert_eq!(kind(&ws), Some(PickerKind::Pairing));
     assert_eq!(
         message(&ws),
-        "This vault already syncs with its other machines on the same network"
+        "This vault already syncs with its other devices on the same network"
     );
     assert_eq!(Config::load(dir.path()).unwrap(), Some(config));
     ws.shutdown().unwrap();

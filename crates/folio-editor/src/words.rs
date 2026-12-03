@@ -1,17 +1,12 @@
-//! `iw` and `aw`: a word, or the blanks between two; with a count, the words
-//! and blanks after it as well, on this line and the lines below.
-//!
-//! Vim works these out by walking a cursor over the text one character at a
-//! time, onto the end of each line and over it. Where the walk stops depends
-//! on small things: whether a line is empty, whether a word ends its line,
-//! whether the count runs out on a word or on blanks. So this is the same
-//! walk, step for step, and comes out where Vim's does.
+//! Computes the `iw` and `aw` text objects, with a count across lines. `Walk`
+//! moves a cursor one character at a time, as Vim does, so the result matches
+//! Vim exactly. `Words` holds the result.
 
 use ropey::Rope;
 
 use crate::text::{Class, class, line_end, line_of, line_start};
 
-/// What a step of the walk did.
+/// The result of one walk step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moved {
     /// Onto a character of the same line.
@@ -20,22 +15,22 @@ enum Moved {
     ToLineEnd,
     /// Onto another line.
     OverBreak,
-    /// Not at all: the text ends here.
+    /// No move: the text ends here.
     Nowhere,
 }
 
 impl Moved {
-    /// True if the step left the characters of the line it started on.
+    /// Returns true if the step left the characters of its start line.
     fn off_the_line(self) -> bool {
         matches!(self, Moved::ToLineEnd | Moved::OverBreak)
     }
 }
 
-/// A cursor that can stand on a character or on the end of a line (which is
-/// all there is of an empty line to stand on), as Vim's can.
+/// A cursor on a character or on a line end, as in Vim. An empty line has only
+/// its end.
 struct Walk<'a> {
     rope: &'a Rope,
-    /// The last line there is to walk onto.
+    /// The last line for the walk.
     last_line: usize,
     big: bool,
     pos: usize,
@@ -58,7 +53,7 @@ impl Walk<'_> {
         self.column() == 0 && self.at_line_end()
     }
 
-    /// The class of what the cursor is on. The end of a line is a blank.
+    /// Returns the class under the cursor. A line end is a blank.
     fn class(&self) -> Class {
         if self.at_line_end() {
             Class::Space
@@ -67,8 +62,8 @@ impl Walk<'_> {
         }
     }
 
-    /// One place on: the next character, the end of the line after its
-    /// last character, or from there the start of the next line.
+    /// Moves one place forward: the next character, the line end after the last
+    /// character, or the next line start.
     fn forward(&mut self) -> Moved {
         let line = self.line();
         let end = line_end(self.rope, line);
@@ -87,8 +82,8 @@ impl Walk<'_> {
         }
     }
 
-    /// One place back: the character before, or from the start of a line
-    /// the end of the line above.
+    /// Moves one place back: the previous character, or the end of the line
+    /// above from a line start.
     fn back(&mut self) -> Moved {
         let line = self.line();
         if self.pos > line_start(self.rope, line) {
@@ -102,9 +97,8 @@ impl Walk<'_> {
         }
     }
 
-    /// Forward, and on again from the end of a line that has characters:
-    /// from character to character, stopping at a line's end only where the
-    /// line is empty.
+    /// Moves forward to the next character, and stops at a line end only on an
+    /// empty line.
     fn forward_to_character(&mut self) -> Moved {
         let moved = self.forward();
         if moved.off_the_line() && self.column() > 0 {
@@ -113,7 +107,8 @@ impl Walk<'_> {
         moved
     }
 
-    /// The same going back.
+    /// Moves back to the previous character, and stops at a line end only on an
+    /// empty line.
     fn back_to_character(&mut self) -> Moved {
         let moved = self.back();
         if moved == Moved::OverBreak && self.column() > 0 {
@@ -122,7 +117,7 @@ impl Walk<'_> {
         moved
     }
 
-    /// One character left, if there is one on the line.
+    /// Moves one character left on the line. Returns false at the line start.
     fn left(&mut self) -> bool {
         let on_line = self.column() > 0;
         if on_line {
@@ -131,8 +126,8 @@ impl Walk<'_> {
         on_line
     }
 
-    /// Over a run of one class, forward or back. True if the edge of the
-    /// text stopped it.
+    /// Moves over a run of `class`, forward or back. Returns true if the text
+    /// edge stops it.
     fn skip(&mut self, class: Class, forward: bool) -> bool {
         while self.class() == class {
             let moved = if forward { self.forward() } else { self.back() };
@@ -143,8 +138,8 @@ impl Walk<'_> {
         false
     }
 
-    /// Back to the start of the word the cursor is in, or of the blanks,
-    /// without leaving the line.
+    /// Moves back to the start of the current word or blank run, within the
+    /// line.
     fn start_on_line(&mut self) {
         let class = self.class();
         while self.column() > 0 {
@@ -156,10 +151,8 @@ impl Walk<'_> {
         }
     }
 
-    /// To the start of the next word, but no further than the end of the
-    /// line: from the last word of a line, or the blanks after it, that is
-    /// as far as it goes. From the end of a line it goes to the start of
-    /// the next. False if there is nowhere to go.
+    /// Moves to the start of the next word, at most to the line end. Returns
+    /// false if there is no move.
     fn next_word(&mut self) -> bool {
         let class = self.class();
         let on_last_line = self.line() == self.last_line;
@@ -177,7 +170,7 @@ impl Walk<'_> {
         true
     }
 
-    /// Forward over a run of one class. True if the end of the line stopped
+    /// Moves forward over a run of `class`. Returns true if the line end stops
     /// it.
     fn skip_on_line(&mut self, class: Class) -> bool {
         while self.class() == class {
@@ -188,9 +181,8 @@ impl Walk<'_> {
         false
     }
 
-    /// To the end of the word the cursor is in; from blanks, to the end of
-    /// the next word, or to an empty line if one comes first. From the end
-    /// of a word it stays. False if the text ends first.
+    /// Moves to the end of the current word, or from blanks to the next word
+    /// end or empty line. Returns false if the text ends first.
     fn word_end(&mut self) -> bool {
         let class = self.class();
         if self.forward() == Moved::Nowhere {
@@ -213,14 +205,13 @@ impl Walk<'_> {
                 return false;
             }
         }
-        // One too far.
+        // The loop overshoots by one place.
         self.back();
         true
     }
 
-    /// To the start of the word the cursor is in; from blanks, or from the
-    /// start of a word, to the start of the word before, or to an empty
-    /// line if one comes first. False at the start of the text.
+    /// Moves to the current word start, or from blanks or a word start to the
+    /// previous word start or empty line. Returns false at the text start.
     fn word_start(&mut self) -> bool {
         let class = self.class();
         if self.back() == Moved::Nowhere {
@@ -236,13 +227,13 @@ impl Walk<'_> {
                 return true;
             }
         }
-        // One too far.
+        // The loop overshoots by one place.
         self.forward();
         true
     }
 
-    /// Back to the end of the word before, but no further than the end of
-    /// the line above. False at the start of the text.
+    /// Moves back to the end of the previous word, at most to the end of the
+    /// line above. Returns false at the text start.
     fn previous_word_end(&mut self) -> bool {
         let class = self.class();
         match self.back() {
@@ -269,26 +260,23 @@ impl Walk<'_> {
     }
 }
 
-/// What `iw` or `aw` came to.
+/// The result of `iw` or `aw`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Words {
-    /// Where it starts; for a selection being added to, its other end.
+    /// Object start, or the other end of an extended selection.
     pub start: usize,
-    /// Where the walk ended: on the last character of it, or on the end of
-    /// a line.
+    /// End of the walk: the last character of the object, or a line end.
     pub end: usize,
-    /// False if the character at `end` is not part of it.
+    /// False if the character at `end` is not part of the object.
     pub inclusive: bool,
-    /// False if the text ran out before the count did. The cursor is then
-    /// left where the walk stopped, as Vim leaves it, and nothing is done.
+    /// False if the text ends before the count. In that case the cursor stays
+    /// at the walk end and nothing changes, as in Vim.
     pub found: bool,
 }
 
-/// `count` word objects from the cursor: with `around` each is a word and
-/// the blanks after it (or blanks and the word after them), without it a
-/// word or blanks alone. With something selected, `anchor` is the end of the
-/// selection that is not the cursor, and the objects are added to the
-/// selection at the cursor's end, back or forward.
+/// Returns `count` word objects from the cursor: with `around`, a word and its
+/// adjacent blanks, else a word or blanks alone. With `anchor`, extends the
+/// selection at the cursor end.
 pub(crate) fn word_objects(
     rope: &Rope,
     last_line: usize,
@@ -312,20 +300,20 @@ pub(crate) fn word_objects(
         inclusive: true,
         found: false,
     };
-    // Where the first object started, if blanks before it may yet be taken.
+    // Track the first object start, for blanks before it.
     let mut blanks_before = None;
 
-    // Nothing selected, or one character: the object under the cursor.
+    // With no selection or one character, take the object under the cursor.
     if anchor.is_none_or(|anchor| anchor == cursor) {
         walk.start_on_line();
         let first = walk.pos;
         if (walk.class() == Class::Space) == around {
-            // Blanks and the word after them; or a word alone.
+            // Take blanks and the word after them, or a word alone.
             if !walk.word_end() {
                 return failed(&walk, start);
             }
         } else {
-            // A word and the blanks after it; or blanks alone.
+            // Take a word and the blanks after it, or blanks alone.
             walk.next_word();
             if walk.column() == 0 {
                 walk.back_to_character();
@@ -340,11 +328,11 @@ pub(crate) fn word_objects(
         count -= 1;
     }
 
-    // And as many more as the count says.
+    // Add more objects up to the count.
     while count > 0 {
         inclusive = true;
         if anchor.is_some() && walk.pos < start {
-            // The cursor is the start of the selection: add in front.
+            // The cursor is the selection start: add the object in front.
             if walk.back_to_character() == Moved::Nowhere {
                 return failed(&walk, start);
             }
@@ -366,8 +354,8 @@ pub(crate) fn word_objects(
                 if !walk.next_word() && count > 1 {
                     return failed(&walk, start);
                 }
-                // At the start of a line there is no character before to
-                // end on: the object ends short of where the walk is.
+                // At a line start no character precedes, so the object excludes
+                // the walk position.
                 if !walk.left() {
                     inclusive = false;
                 }
@@ -378,8 +366,8 @@ pub(crate) fn word_objects(
         count -= 1;
     }
 
-    // A word with no blanks after it takes the blanks before it instead,
-    // but not a line's indentation.
+    // A word without trailing blanks takes the blanks before it, except
+    // indentation.
     if let Some(first) = blanks_before
         && (walk.class() != Class::Space || (walk.column() == 0 && !inclusive))
     {

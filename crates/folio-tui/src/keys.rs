@@ -1,26 +1,25 @@
-//! Keys, as a terminal says them, turned into the key presses the editor
-//! takes.
+//! Converts terminal key events into editor key presses. The main type is
+//! [`Keyboard`], the key input mode of the terminal.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use folio_editor::{Key, KeyPress};
 
-/// How keys reach the program.
+/// The input mode of keys from the terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keyboard {
-    /// As bytes, the way terminals have always sent them: Ctrl with a
-    /// letter is a control character, Alt is an Esc before the key, and
-    /// some keys cannot be told from others (Ctrl-I is Tab, Ctrl-[ is Esc).
+    /// Legacy byte input: Ctrl with a letter is a control character, and Alt is
+    /// an Esc prefix. Some keys are ambiguous: Ctrl-I is Tab, Ctrl-[ is Esc.
     Bytes,
-    /// By the kitty keyboard protocol, where the terminal has it: every
-    /// key is said with what is held down.
+    /// The kitty keyboard protocol, where the terminal supports it. Each key
+    /// arrives with its held modifiers.
     Kitty,
-    /// As the console of Windows hands them over: a record for each key,
-    /// with what is held down.
+    /// Windows console input: one record per key, with its held modifiers.
     Console,
 }
 
 impl Keyboard {
-    /// What a system's terminals do unless they say they do better.
+    /// Returns the default mode of the system terminals: `Console` on Windows,
+    /// else `Bytes`.
     pub fn usual() -> Keyboard {
         match cfg!(windows) {
             true => Keyboard::Console,
@@ -29,10 +28,10 @@ impl Keyboard {
     }
 }
 
-/// The key press that an event is, if it is one the editor has a name for.
+/// Returns the key press of `event`, or `None` if the editor has no name for
+/// the key.
 pub fn press(event: &KeyEvent, keyboard: Keyboard) -> Option<KeyPress> {
-    // (A key coming up is not a key pressed; one held down is pressed
-    // again and again.)
+    // A release is not a press, and a held key repeats its press.
     if event.kind == KeyEventKind::Release {
         return None;
     }
@@ -61,7 +60,7 @@ pub fn press(event: &KeyEvent, keyboard: Keyboard) -> Option<KeyPress> {
         KeyCode::Backspace => named(Key::Backspace),
         KeyCode::Delete => named(Key::Delete),
         KeyCode::Tab => named(Key::Tab),
-        // Shift with Tab has a name of its own in a terminal.
+        // A terminal reports Shift-Tab as its own key, `BackTab`.
         KeyCode::BackTab => KeyPress {
             shift: true,
             ..named(Key::Tab)
@@ -74,27 +73,24 @@ pub fn press(event: &KeyEvent, keyboard: Keyboard) -> Option<KeyPress> {
         KeyCode::End => named(Key::End),
         KeyCode::PageUp => named(Key::PageUp),
         KeyCode::PageDown => named(Key::PageDown),
-        // Ctrl and Alt together is how AltGr arrives on Windows, and that
-        // produces ordinary text.
+        // Windows sends AltGr as Ctrl and Alt, and AltGr types ordinary text.
         KeyCode::Char(c) if ctrl && alt && keyboard == Keyboard::Console => typed(c, false, false),
-        // Ctrl with a letter is a command. A capital is the same command
-        // as its small letter: Caps Lock is no reason for Ctrl-W to stop
-        // working.
+        // Ctrl with a capital is the same command as with the small letter, so
+        // Ctrl-W works with Caps Lock.
         KeyCode::Char(c) if ctrl => typed(command_char(c, keyboard), true, alt),
-        // Alt with a key is a key of its own, and not the character that
-        // the key types without it. (Shift is part of which character it
-        // is, here as there.)
+        // Alt with a key is its own key, not the character without Alt, and
+        // Shift is part of the character.
         KeyCode::Char(c) => typed(c, false, alt),
         _ => return None,
     })
 }
 
-/// The character that Ctrl makes a command of.
+/// Returns the command character for Ctrl with `c`: lower case, or the Vim
+/// meaning of a control byte.
 fn command_char(c: char, keyboard: Keyboard) -> char {
     match (keyboard, c) {
-        // Sent as bytes, Ctrl with `\`, `]`, `^` and `_` are the four
-        // control characters after Esc, which are also what Ctrl with 4,
-        // 5, 6 and 7 send; they are read as the first, as Vim reads them.
+        // As bytes, Ctrl with 4, 5, 6 and 7 equals Ctrl with `\`, `]`, `^` and
+        // `_`, as in Vim.
         (Keyboard::Bytes, '4') => '\\',
         (Keyboard::Bytes, '5') => ']',
         (Keyboard::Bytes, '6') => '^',
@@ -124,7 +120,6 @@ mod tests {
                 press(&event(KeyCode::Char('w'), NONE), keyboard),
                 plain('w')
             );
-            // Shift is part of which character it is.
             assert_eq!(
                 press(&event(KeyCode::Char('W'), SHIFT), keyboard),
                 plain('W')
@@ -133,19 +128,16 @@ mod tests {
                 press(&event(KeyCode::Char('\u{4e2d}'), NONE), keyboard),
                 plain('\u{4e2d}')
             );
-            // Ctrl with it is one command, whichever of them it is.
             let ctrl_w = Some(KeyPress::ctrl('w'));
             assert_eq!(press(&event(KeyCode::Char('w'), CTRL), keyboard), ctrl_w);
             assert_eq!(
                 press(&event(KeyCode::Char('W'), CTRL | SHIFT), keyboard),
                 ctrl_w
             );
-            // Ctrl-Space is a key of its own.
             assert_eq!(
                 press(&event(KeyCode::Char(' '), CTRL), keyboard),
                 Some(KeyPress::ctrl(' '))
             );
-            // Alt with a letter is not the letter typed.
             let with_alt = press(&event(KeyCode::Char('x'), ALT), keyboard).unwrap();
             assert_eq!(
                 (with_alt.key, with_alt.alt, with_alt.ctrl),
@@ -183,12 +175,10 @@ mod tests {
                     (key, true, false, true)
                 );
             }
-            // Shift-Tab is said as a key of its own, with or without Shift.
             for held in [NONE, SHIFT] {
                 let back = press(&event(KeyCode::BackTab, held), keyboard).unwrap();
                 assert_eq!((back.key, back.shift), (Key::Tab, true));
             }
-            // A key that is not one of the editor's is nothing.
             assert_eq!(press(&event(KeyCode::F(5), NONE), keyboard), None);
             assert_eq!(press(&event(KeyCode::Insert, NONE), keyboard), None);
         }
@@ -196,7 +186,6 @@ mod tests {
 
     #[test]
     fn each_way_of_sending_keys_is_read_for_what_it_is() {
-        // As bytes, Ctrl-\ and Ctrl-4 are one byte, read as the first.
         assert_eq!(
             press(&event(KeyCode::Char('4'), CTRL), Keyboard::Bytes),
             Some(KeyPress::ctrl('\\'))
@@ -205,26 +194,22 @@ mod tests {
             press(&event(KeyCode::Char('5'), CTRL), Keyboard::Bytes),
             Some(KeyPress::ctrl(']'))
         );
-        // Said in full, Ctrl-4 is Ctrl-4.
         for keyboard in [Keyboard::Kitty, Keyboard::Console] {
             assert_eq!(
                 press(&event(KeyCode::Char('4'), CTRL), keyboard),
                 Some(KeyPress::ctrl('4'))
             );
         }
-        // AltGr on Windows is Ctrl and Alt, and types what it types.
         assert_eq!(
             press(&event(KeyCode::Char('@'), CTRL | ALT), Keyboard::Console),
             Some(KeyPress::plain(Key::Char('@')))
         );
-        // Elsewhere Ctrl and Alt with a letter is that chord.
         let chord = press(&event(KeyCode::Char('d'), CTRL | ALT), Keyboard::Kitty).unwrap();
         assert_eq!(
             (chord.key, chord.ctrl, chord.alt),
             (Key::Char('d'), true, true)
         );
 
-        // A key coming up is not a press; one held down is.
         let up = KeyEvent::new_with_kind(KeyCode::Char('a'), NONE, KeyEventKind::Release);
         assert_eq!(press(&up, Keyboard::Kitty), None);
         assert_eq!(press(&up, Keyboard::Console), None);
@@ -233,8 +218,6 @@ mod tests {
             press(&again, Keyboard::Kitty),
             Some(KeyPress::plain(Key::Char('a')))
         );
-        // With the kitty protocol Esc alone and Ctrl-[ are two keys, and so
-        // are Tab and Ctrl-I.
         assert_eq!(
             press(&event(KeyCode::Esc, NONE), Keyboard::Kitty),
             Some(KeyPress::plain(Key::Esc))

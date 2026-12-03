@@ -1,4 +1,5 @@
-//! A real daemon on a real directory, real clients over the real socket.
+//! End-to-end tests of the daemon. Each test runs a real daemon on a temporary
+//! directory, with real clients over the local socket.
 
 use std::{fs, future::Future, path::Path, time::Duration};
 
@@ -7,8 +8,8 @@ use folio_daemon::{Daemon, Options};
 use folio_ipc::{Client, ErrorKind, IpcError};
 use tempfile::TempDir;
 
-/// Short filesystem waits, but a long flush delay: tests decide when the
-/// daemon writes to disk by calling `flush`, so nothing depends on timing.
+/// Returns options with short filesystem waits and a long flush delay. Tests
+/// call `flush` to control disk writes, so no result depends on delays.
 fn options() -> Options {
     Options {
         flush_delay: Duration::from_secs(30),
@@ -38,7 +39,8 @@ async fn connect(root: &Path, name: &str) -> Client {
     Client::connect(root, name).await.unwrap()
 }
 
-/// Poll until `check` holds; panic with `what` if it does not within 10s.
+/// Polls `check` until it returns true, and panics with `what` after 10
+/// seconds.
 async fn eventually<F, Fut>(what: &str, mut check: F)
 where
     F: FnMut() -> Fut,
@@ -114,12 +116,8 @@ async fn two_clients_and_an_outside_editor_all_keep_their_edits() {
     let b = bob.open("notes/a.md").await.unwrap();
     assert_eq!(a.text(), "line one\nline two\n");
 
-    // Three writers at once. Alice and Bob edit their replicas; the daemon
-    // has both edits in memory, not yet on disk...
     a.insert(0, "# Title\n").await.unwrap();
     b.append("from bob\n").await.unwrap();
-    // ...when a program that knows nothing about any of this rewrites the
-    // file from the content it read earlier.
     write(&dir, "notes/a.md", "line one\nline TWO\n");
 
     let expected = "# Title\nline one\nline TWO\nfrom bob\n";
@@ -213,7 +211,6 @@ async fn renames_and_deletes_reach_clients_that_have_the_note_open() {
     let id = alice.create("draft.md", "text").await.unwrap();
     let note = alice.open("draft.md").await.unwrap();
 
-    // Bob renames it through the daemon.
     bob.rename(id, "final.md").await.unwrap();
     eventually("alice sees the new path", || async {
         note.path() == "final.md"
@@ -222,7 +219,6 @@ async fn renames_and_deletes_reach_clients_that_have_the_note_open() {
     assert_eq!(read(&dir, "final.md"), "text");
     assert!(!dir.path().join("draft.md").exists());
 
-    // Something outside moves the file; the note keeps its identity.
     fs::rename(dir.path().join("final.md"), dir.path().join("moved.md")).unwrap();
     eventually("alice sees the outside move", || async {
         note.path() == "moved.md"
@@ -230,7 +226,6 @@ async fn renames_and_deletes_reach_clients_that_have_the_note_open() {
     .await;
     assert_eq!(bob.list().await.unwrap()[0].id, id);
 
-    // Something outside deletes the file.
     fs::remove_file(dir.path().join("moved.md")).unwrap();
     eventually("alice sees the note is gone", || async {
         note.is_removed()
@@ -343,7 +338,6 @@ async fn an_editor_can_own_its_replica_and_apply_remote_edits_when_it_chooses() 
     let ui_note = ui.open("a.md").await.unwrap();
     let other_note = other.open("a.md").await.unwrap();
 
-    // The UI takes over its replica: nothing changes it but the UI itself.
     let doc = ui_note.doc();
     ui_note.hold_remote_updates();
     let mut changes = ui_note.changes();
@@ -360,7 +354,6 @@ async fn an_editor_can_own_its_replica_and_apply_remote_edits_when_it_chooses() 
         "held updates must not touch the replica"
     );
 
-    // The UI edits first, then applies what it was holding.
     ui_note.push_update(doc.insert("ui", 0, "from ui\n").unwrap());
     for update in ui_note.take_remote_updates() {
         doc.import(&update).unwrap();
@@ -396,7 +389,7 @@ async fn backlinks_and_search_see_what_clients_just_typed() {
     assert_eq!(linking, [("index.md".to_owned(), 2)]);
     assert!(client.backlinks(index.id()).await.unwrap().is_empty());
 
-    // Typed a moment ago and not yet written to disk by the usual timer.
+    // The flush timer does not write this edit to disk before the request.
     plan.append("Back to [[index]], past the Okapi.\n")
         .await
         .unwrap();

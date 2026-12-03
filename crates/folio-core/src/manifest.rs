@@ -8,11 +8,8 @@ use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, VersionVector};
 
 use crate::{DocId, Error, NotePath, Result, error::IoContext, fsutil::atomic_write};
 
-/// Which document lives at which path.
-///
-/// The mapping is itself a CRDT (a map from document id to path) so that, once
-/// devices sync, a rename on one device and an edit on another merge instead
-/// of producing two files.
+/// Map of document ids to paths. The map is a CRDT, so a rename and an edit on
+/// different devices merge into one file.
 pub(crate) struct Manifest {
     doc: LoroDoc,
     notes: LoroMap,
@@ -47,8 +44,8 @@ impl Manifest {
     fn rebuild_index(&mut self) {
         self.by_id = read(&self.notes);
         self.by_path.clear();
-        // If two documents claim one path (possible after a merge between
-        // devices), the oldest id keeps it; the other stays reachable by id.
+        // After a merge, two documents can claim one path: the oldest id keeps
+        // it, the other stays reachable by id.
         for (id, path) in &self.by_id {
             self.by_path.entry(path.clone()).or_insert(*id);
         }
@@ -81,7 +78,7 @@ impl Manifest {
         self.by_id.len()
     }
 
-    /// Add a document or move an existing one.
+    /// Adds a document or moves a known one to `path`.
     pub fn set(&mut self, id: DocId, path: NotePath) -> Result<()> {
         self.notes
             .insert(&id.to_string(), path.as_str())
@@ -98,14 +95,15 @@ impl Manifest {
 
     // ---- for other devices ---------------------------------------------
 
-    /// Encoded version vector of the map: everything this replica of it
-    /// has seen.
+    /// Returns the encoded version vector of all operations in this replica of
+    /// the map.
     pub fn version(&self) -> Vec<u8> {
         self.doc.commit();
         self.doc.oplog_vv().encode()
     }
 
-    /// Everything this replica of the map has that one at `version` lacks.
+    /// Returns all data in this replica of the map that a replica at `version`
+    /// lacks.
     pub fn export_since(&self, version: &[u8]) -> Result<Vec<u8>> {
         let vv = if version.is_empty() {
             VersionVector::default()
@@ -118,13 +116,13 @@ impl Manifest {
             .map_err(Error::crdt)
     }
 
-    /// Every note with where it is.
+    /// Returns each note with its path.
     pub fn all(&self) -> BTreeMap<DocId, NotePath> {
         self.by_id.clone()
     }
 
-    /// What the map would be with updates from another replica taken in,
-    /// without taking them in.
+    /// Returns the map after an import of `updates` from another replica,
+    /// without the import.
     pub fn preview(&self, updates: &[Vec<u8>]) -> Result<BTreeMap<DocId, NotePath>> {
         self.doc.commit();
         let fork = self.doc.fork();
@@ -132,10 +130,8 @@ impl Manifest {
         Ok(read(&fork.get_map("notes")))
     }
 
-    /// Take in updates from another replica of the map. Two replicas that
-    /// said different things of one note end up agreeing on one of them.
-    /// Says whether all of it could be taken in: not, if some of it builds
-    /// on changes this replica has not seen, which is then held back until
+    /// Imports updates from another replica of the map. Returns false if some
+    /// updates depend on changes that this replica lacks, which it holds until
     /// they arrive.
     pub fn import(&mut self, updates: &[Vec<u8>]) -> Result<bool> {
         self.doc.commit();
@@ -158,10 +154,8 @@ impl Manifest {
     }
 }
 
-/// The notes a map names, each with its path. What is in the map but could
-/// not be a note here (a name that is not an id, a path that is not a
-/// note's) is passed over: another device, or a later folio, may have put
-/// it there.
+/// Returns the notes in a map with their paths. The function skips invalid
+/// entries, which another device or a later folio version can write.
 fn read(notes: &LoroMap) -> BTreeMap<DocId, NotePath> {
     let mut by_id = BTreeMap::new();
     let LoroValue::Map(entries) = notes.get_deep_value() else {
@@ -169,11 +163,11 @@ fn read(notes: &LoroMap) -> BTreeMap<DocId, NotePath> {
     };
     for (key, value) in entries.iter() {
         let (Ok(id), LoroValue::String(path)) = (key.parse::<DocId>(), value) else {
-            tracing::warn!(key, "ignoring malformed manifest entry");
+            tracing::warn!(key, "ignores a malformed manifest entry");
             continue;
         };
         let Ok(path) = NotePath::parse(path) else {
-            tracing::warn!(key, "ignoring manifest entry with an invalid path");
+            tracing::warn!(key, "ignores a manifest entry with an invalid path");
             continue;
         };
         by_id.insert(id, path);

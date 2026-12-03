@@ -1,9 +1,7 @@
-//! Bringing pictures into a vault.
-//!
-//! A picture that is pasted, dropped on the window or produced by running
-//! code is saved under `assets/` at the top of the vault and linked from the
-//! note with an ordinary Markdown image, `![](../assets/name.png)`, so that
-//! any other tool shows it too.
+//! Imports pictures into a vault. A pasted, dropped or code-generated picture
+//! goes under `assets/` at the top of the vault. The note links it with a plain
+//! Markdown image, such as `![](../assets/name.png)`, which other tools also
+//! show.
 
 use std::{
     io,
@@ -15,10 +13,10 @@ use folio_core::hash_bytes;
 /// The folder, at the top of a vault, that pictures are saved in.
 pub const ASSETS: &str = "assets";
 
-/// Files that are pictures a note can show.
+/// File extensions of pictures that a note can show.
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
-/// Whether a file is a picture, by its name.
+/// Returns true if the file name of `path` has a picture extension.
 pub fn is_image(path: &Path) -> bool {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     IMAGE_EXTENSIONS
@@ -26,25 +24,25 @@ pub fn is_image(path: &Path) -> bool {
         .any(|known| known.eq_ignore_ascii_case(extension))
 }
 
-/// How to get from a note to a file, both given as paths in the vault:
-/// `projects/plan.md` and `assets/a.png` give `../assets/a.png`.
+/// Returns the relative path from `note` to `target`, both vault paths. For
+/// example, `projects/plan.md` and `assets/a.png` give `../assets/a.png`.
 pub fn relative(note: &str, target: &str) -> String {
     let folder: Vec<&str> = note.split('/').filter(|part| !part.is_empty()).collect();
     let folder = &folder[..folder.len().saturating_sub(1)];
     let to: Vec<&str> = target.split('/').filter(|part| !part.is_empty()).collect();
     let shared = folder.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    // Not past the file's own name, which a note in the same folder shares
-    // nothing of.
+    // The shared prefix excludes the file name of the target.
     let shared = shared.min(to.len().saturating_sub(1));
     let mut parts = vec![".."; folder.len() - shared];
     parts.extend(&to[shared..]);
     parts.join("/")
 }
 
-/// The Markdown that shows the picture at `target` in a note at `note`.
+/// Returns the Markdown image for the picture at `target` in the note at
+/// `note`.
 pub fn image_link(note: &str, target: &str, alt: &str) -> String {
     let path = relative(note, target);
-    // A path with a space in it has to be bracketed to stay one path.
+    // A path with a space needs angle brackets to stay one path.
     if path.contains(' ') {
         format!("![{alt}](<{path}>)")
     } else {
@@ -52,8 +50,8 @@ pub fn image_link(note: &str, target: &str, alt: &str) -> String {
     }
 }
 
-/// A short name for some bytes that is the same whenever they are: the same
-/// picture saved twice is one file.
+/// Returns a 10-digit hex hash of `bytes`, so the same picture saved twice is
+/// one file.
 fn stamp(bytes: &[u8]) -> String {
     hash_bytes(bytes)[..5]
         .iter()
@@ -61,13 +59,14 @@ fn stamp(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Save bytes as `assets/{prefix}-{stamp}.{extension}` and return that path.
+/// Saves `bytes` as `assets/{prefix}-{stamp}.{extension}` and returns that
+/// path.
 pub fn save_asset(root: &Path, prefix: &str, extension: &str, bytes: &[u8]) -> io::Result<String> {
     save_in(root, ASSETS, prefix, extension, bytes)
 }
 
-/// Save bytes in a folder of the vault, as `{prefix}-{stamp}.{extension}`,
-/// and return the path of the file in the vault.
+/// Saves `bytes` in the vault folder `folder` as
+/// `{prefix}-{stamp}.{extension}`, and returns the vault path.
 pub fn save_in(
     root: &Path,
     folder: &str,
@@ -86,9 +85,8 @@ pub fn save_in(
     Ok(format!("{folder}/{name}"))
 }
 
-/// Where in the vault a path written in a note leads: `../assets/a.png`
-/// written in `projects/plan.md` is `assets/a.png`. Nothing if it leads out
-/// of the vault, or is not the path of a file at all (an address, say).
+/// Returns the vault path that a path in `note` points to. Returns `None` for a
+/// path outside the vault or a non-file path, such as a URL.
 pub fn resolve(note: &str, written: &str) -> Option<String> {
     let elsewhere = written.is_empty()
         || written.contains("://")
@@ -112,8 +110,8 @@ pub fn resolve(note: &str, written: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Save pixels (four bytes each: red, green, blue, opacity) as a PNG in the
-/// vault's assets, and return its path in the vault.
+/// Saves RGBA pixels, four bytes each, as a PNG in the vault assets, and
+/// returns its vault path. Fails if the size does not match the dimensions.
 pub fn save_pixels(root: &Path, width: u32, height: u32, rgba: &[u8]) -> io::Result<String> {
     if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a picture"));
@@ -128,7 +126,7 @@ pub fn save_pixels(root: &Path, width: u32, height: u32, rgba: &[u8]) -> io::Res
     save_asset(root, "pasted", "png", &bytes)
 }
 
-/// Where in the vault a file is, if it is in it.
+/// Returns the vault path of `file`, if it is in the vault.
 pub fn import_path(root: &Path, file: &Path) -> Option<String> {
     let (root, file) = (root.canonicalize().ok()?, file.canonicalize().ok()?);
     let within = file.strip_prefix(root).ok()?;
@@ -142,9 +140,8 @@ pub fn import_path(root: &Path, file: &Path) -> Option<String> {
     Some(parts?.join("/"))
 }
 
-/// Make a file part of the vault: one that is in it already stays where it
-/// is, and any other is copied into the assets. Returns its path in the
-/// vault.
+/// Returns the vault path of `file`, and copies it into the assets if it is
+/// outside the vault.
 pub fn import_file(root: &Path, file: &Path) -> io::Result<String> {
     if let Some(path) = import_path(root, file) {
         return Ok(path);
@@ -154,7 +151,8 @@ pub fn import_file(root: &Path, file: &Path) -> io::Result<String> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("picture");
-    // A name that is safe in a link: no spaces, nothing a path would trip on.
+    // Make the name safe for a link: replace each character other than letters,
+    // digits, `-` and `_`.
     let safe = |c: char| {
         if c.is_alphanumeric() || c == '-' || c == '_' {
             c
@@ -207,7 +205,6 @@ mod tests {
             Some("pics/a.png")
         );
         assert_eq!(resolve("a/b/n.md", "x.png").as_deref(), Some("a/b/x.png"));
-        // Out of the vault, or not a file of it.
         assert_eq!(resolve("n.md", "../a.png"), None);
         assert_eq!(resolve("n.md", "https://example.com/a.png"), None);
         assert_eq!(resolve("n.md", "/etc/a.png"), None);
@@ -232,7 +229,6 @@ mod tests {
         );
         assert!(save_pixels(vault.path(), 3, 1, &pixels).is_err());
 
-        // A file from elsewhere is copied in; one already in the vault is not.
         let elsewhere = tempfile::tempdir().unwrap();
         let outside = elsewhere.path().join("My Plot (1).PNG");
         std::fs::write(&outside, b"not really a png").unwrap();
