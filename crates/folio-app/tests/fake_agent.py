@@ -17,6 +17,9 @@ standard input and output, and does a few fixed things when told to.
 It keeps what it was told in each session in the folder it works in, and
 takes a session up again when asked to (`session/load`), saying it over as
 the protocol has it. Given `forgetful`, it says it cannot do that.
+
+Given `held`, it does not say it is there until the file `.folio/let-go` is
+in the folder it was started in, so that it can be seen starting.
 """
 import json
 import os
@@ -31,6 +34,7 @@ import uuid
 # the way the protocol had it before: the models apart, and nothing else.
 OLDER = "older" in sys.argv[1:]
 FORGETFUL = "forgetful" in sys.argv[1:]
+HELD = "held" in sys.argv[1:]
 MODELS = [("small", "Small"), ("big", "Big")]
 EFFORTS = [("low", "Low"), ("high", "High")]
 chosen = {"model": "small", "effort": "low"}
@@ -205,6 +209,8 @@ for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
     if method == "initialize":
+        while HELD and not os.path.exists(".folio/let-go"):
+            time.sleep(0.01)
         info = {"name": "fake", "title": "Fake Agent", "version": "1"}
         can = {"loadSession": not FORGETFUL}
         result = {"protocolVersion": 1, "agentCapabilities": can, "agentInfo": info, "authMethods": []}

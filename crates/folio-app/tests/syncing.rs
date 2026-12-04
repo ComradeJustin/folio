@@ -822,8 +822,12 @@ fn the_window_goes_on_working_while_the_relay_does_not_answer() {
         ws.tab().editor.text(),
         "# Index\nwritten meanwhile\nand after\n"
     );
+    // (The row may say for a moment how the vault stood when it was
+    // stopped: the daemon has not been told of the joining yet.)
     ws.feed("<Space>,sync");
-    assert!(on_its_way(&sync_row(&ws)), "{}", sync_row(&ws));
+    until(&mut ws, "the row says the vault is on its way", |ws| {
+        on_its_way(&sync_row(ws))
+    });
     ws.feed("<Esc>");
     let took = began.elapsed();
     assert!(took < Duration::from_secs(5), "the window waited: {took:?}");
