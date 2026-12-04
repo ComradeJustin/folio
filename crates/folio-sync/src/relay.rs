@@ -56,6 +56,11 @@ pub struct Limits {
     pub room_bytes: u64,
     /// How many rooms there may be.
     pub max_rooms: usize,
+    /// The one room there may be, and what its token hashes to
+    /// ([`keys::token_check`]): for a relay that one of a vault's devices
+    /// runs, for that vault alone. No other room is let in, and nobody who
+    /// names this one before the vault's devices do can make it theirs.
+    pub only: Option<([u8; ROOM_LEN], [u8; 32])>,
 }
 
 impl Default for Limits {
@@ -65,6 +70,7 @@ impl Default for Limits {
             idle: Duration::from_secs(120),
             room_bytes: 1024 * 1024 * 1024,
             max_rooms: 256,
+            only: None,
         }
     }
 }
@@ -175,6 +181,14 @@ impl Shared {
             return Err(Refusal::Malformed);
         };
         let check = keys::token_check(token);
+        if let Some((only, its_check)) = &self.limits.only {
+            if room != *only {
+                return Err(Refusal::Rooms);
+            }
+            if !keys::same_bytes(its_check, &check) {
+                return Err(Refusal::Token);
+            }
+        }
         let mut rooms = self.rooms.lock().unwrap();
         if let Some(live) = rooms.get(&room) {
             let known = *live.room.lock().unwrap().check();

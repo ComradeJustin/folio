@@ -94,6 +94,9 @@ pub enum Kind {
     Entry = 1,
     /// A file a note links to.
     Blob = 2,
+    /// What a device says of itself on the network it is on, to be found
+    /// by the vault's other devices there.
+    Near = 3,
 }
 
 /// Everything a device needs to speak to the relay and to read what other

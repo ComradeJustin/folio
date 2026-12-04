@@ -860,3 +860,43 @@ async fn what_was_not_sealed_with_the_vaults_key_is_passed_over() {
     );
     relay.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_for_one_vault_lets_in_no_other_and_cannot_be_taken_first() {
+    let data = TempDir::new().unwrap();
+    let keys = keys();
+    let limits = Limits {
+        only: Some((*keys.room(), folio_sync::keys::token_check(keys.token()))),
+        ..Limits::default()
+    };
+    let relay = relay(data.path(), limits).await;
+
+    // Another vault is not let in, though there is no room here yet.
+    let mut other = Peer::connect(&relay).await;
+    assert!(matches!(
+        other.hello(&self::keys()).await,
+        Some(FromRelay::Refused(Refusal::Rooms))
+    ));
+    // Someone who names the vault's room before any of its devices has,
+    // with a token of their own, does not make the room theirs.
+    let mut stranger = Peer::connect(&relay).await;
+    stranger
+        .say(ToRelay::Hello {
+            protocol: PROTOCOL,
+            room: ByteBuf::from(keys.room().to_vec()),
+            token: ByteBuf::from(vec![9; 32]),
+        })
+        .await;
+    assert!(matches!(
+        stranger.hear().await,
+        Some(FromRelay::Refused(Refusal::Token))
+    ));
+
+    // The vault's own devices are let in, and it is their room.
+    let (mut member, entries) = Peer::enter(&relay, &keys).await;
+    assert!(entries.is_empty());
+    member.append(1, b"sealed").await.unwrap();
+    let (_, entries) = Peer::enter(&relay, &keys).await;
+    assert_eq!(entries, [(1, b"sealed".to_vec())]);
+    relay.shutdown().await;
+}

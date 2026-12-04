@@ -119,7 +119,8 @@ enum Cmd {
     /// Run a relay: what the machines of a vault reach each other through.
     /// It keeps what they send it and can read none of it.
     Relay(sync::RelayArgs),
-    /// Keep this vault in step with its other machines, through a relay.
+    /// Keep this vault in step with its other machines: through a relay,
+    /// or whenever they are on the same network.
     Sync {
         #[command(subcommand)]
         command: sync::SyncCmd,

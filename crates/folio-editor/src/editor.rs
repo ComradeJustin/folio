@@ -44,8 +44,12 @@ pub enum Keymap {
 pub enum Request {
     /// Close the whole window.
     Quit,
+    /// `:qa!`: close the whole window even if edits could not be saved.
+    QuitAnyway,
     /// Close this note's tab.
     Close,
+    /// `:q!`, `ZQ`: close it even if edits could not be saved.
+    CloseAnyway,
     /// Write pending changes to disk now.
     Save,
     /// Open another note, by vault-relative path.
@@ -92,6 +96,8 @@ pub enum Request {
     OnlyPane,
     /// `:bdelete`: close the note's tab, and with it any pane showing it.
     CloseTab,
+    /// `:bdelete!`: the same, even if edits could not be saved.
+    CloseTabAnyway,
 }
 
 /// Which pane the keys are to go to.

@@ -140,6 +140,9 @@ pub(crate) enum Action {
     UndoChange {
         path: String,
     },
+    /// Start syncing the vault with its other machines whenever they are
+    /// on the same network, with no relay.
+    StartNear,
     AskRelay,
     /// Ask for the pairing code of a vault to join: in the vault that is
     /// open, or in a folder, which is asked for next.
@@ -251,7 +254,7 @@ impl Item {
             Action::SetAgentValue { .. } => Icon::Model,
             Action::ShowChange { .. } => Icon::Note,
             Action::UndoChange { .. } => Icon::Undo,
-            Action::AskRelay => Icon::Sync,
+            Action::StartNear | Action::AskRelay => Icon::Sync,
             Action::AskCode { .. } => Icon::Link,
             Action::AskDevice => Icon::Rename,
             Action::CopyCode => Icon::Key,
@@ -394,7 +397,8 @@ impl Picker {
             | Action::Back => false,
             // (Nor the rows of a code, which is one thing; nor what is done
             // about syncing.)
-            Action::AskRelay
+            Action::StartNear
+            | Action::AskRelay
             | Action::AskCode { .. }
             | Action::AskDevice
             | Action::CopyCode

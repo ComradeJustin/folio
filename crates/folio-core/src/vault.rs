@@ -119,6 +119,7 @@ struct Sidecar {
     trash: PathBuf,
     manifest: PathBuf,
     lock: PathBuf,
+    unwritten: PathBuf,
 }
 
 impl Sidecar {
@@ -130,6 +131,7 @@ impl Sidecar {
             trash: dir.join("trash"),
             manifest: dir.join("manifest.loro"),
             lock: dir.join("lock"),
+            unwritten: dir.join("unwritten"),
         }
     }
 
@@ -160,6 +162,8 @@ pub struct Vault {
     loaded: HashMap<DocId, Loaded>,
     /// Loaded notes whose snapshot, file or meta is behind the CRDT.
     dirty: BTreeSet<DocId>,
+    /// The notes recorded on disk as not yet written, to be written when the vault is next opened.
+    unwritten: BTreeSet<DocId>,
     /// Notes whose history may have grown since [`Vault::take_touched`]
     /// was last called: what another device may not have yet.
     touched: BTreeSet<DocId>,
@@ -221,18 +225,47 @@ impl Vault {
         }
 
         let manifest = Manifest::load(&sidecar.manifest)?;
-        Ok(Vault {
+        let unwritten: BTreeSet<DocId> = fs::read_to_string(&sidecar.unwritten)
+            .map(|list| list.lines().filter_map(|id| id.parse().ok()).collect())
+            .unwrap_or_default();
+        let mut vault = Vault {
             root,
             sidecar,
             _lock: lock,
             manifest,
             loaded: HashMap::new(),
             dirty: BTreeSet::new(),
+            unwritten,
             touched: BTreeSet::new(),
             trash: None,
             index: LinkIndex::default(),
             events: Vec::new(),
-        })
+        };
+        // Loading a note whose file is behind marks it to be written.
+        for id in vault.unwritten.clone() {
+            if vault.manifest.path_of(id).is_some() {
+                let _ = vault.load(id);
+            }
+        }
+        vault.record_unwritten();
+        Ok(vault)
+    }
+
+    fn record_unwritten(&mut self) {
+        if self.dirty == self.unwritten {
+            return;
+        }
+        let file = &self.sidecar.unwritten;
+        let recorded = match self.dirty.is_empty() {
+            true => remove_if_present(file).is_ok(),
+            false => {
+                let list: String = self.dirty.iter().map(|id| format!("{id}\n")).collect();
+                atomic_write(&self.sidecar.tmp, file, list.as_bytes()).is_ok()
+            }
+        };
+        if recorded {
+            self.unwritten = self.dirty.clone();
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -355,7 +388,7 @@ impl Vault {
         if from == to {
             return Ok(());
         }
-        self.flush()?;
+        let _ = self.flush();
         let before = self.everywhere();
         self.move_note(id, &from, &to)?;
         self.save_manifest()?;
@@ -393,7 +426,7 @@ impl Vault {
             }
         }
         check_folder_move(&old, &new)?;
-        self.flush()?;
+        let _ = self.flush();
         let before = self.everywhere();
         let moved = |path: &str| {
             path.strip_prefix(from)
@@ -412,13 +445,46 @@ impl Vault {
             }
             inside.push((*id, was.clone(), now));
         }
-        for (id, was, now) in &inside {
-            self.move_note(*id, was, now)?;
+        let mut stayed: Vec<String> = Vec::new();
+        let mut failed = None;
+        for (index, (id, was, now)) in inside.iter().enumerate() {
+            if let Err(e) = self.move_note(*id, was, now) {
+                stayed.extend(inside[index..].iter().map(|(_, was, _)| was.to_string()));
+                failed = Some(e);
+                break;
+            }
         }
-        self.save_manifest()?;
-        carry(&old, &new).at(&old)?;
-        self.follow_moves(&before, &moved, actor);
-        Ok(inside.len())
+        if let Err(e) = self.save_manifest() {
+            failed.get_or_insert(e);
+        }
+        if failed.is_none() {
+            let mut left = Vec::new();
+            carry(&old, &new, &mut left);
+            for (path, e) in left {
+                let within = path.strip_prefix(&self.root).ok();
+                let parts = within.and_then(|path| {
+                    let parts = path.iter().map(|part| part.to_str());
+                    parts.collect::<Option<Vec<_>>>()
+                });
+                stayed.extend(parts.map(|parts| parts.join("/")));
+                failed.get_or_insert(Error::io(path.display().to_string(), e));
+            }
+        }
+        let went = |path: &str| {
+            let under = |folder: &String| {
+                (path.strip_prefix(folder.as_str()))
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+            };
+            match stayed.iter().any(under) {
+                true => None,
+                false => moved(path),
+            }
+        };
+        self.follow_moves(&before, &went, actor);
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(inside.len()),
+        }
     }
 
     /// Move a note's file, and say where the note is now. Links are not
@@ -1095,6 +1161,7 @@ impl Vault {
                 }
             }
         }
+        self.record_unwritten();
         self.save_manifest()?;
         first_error.map_or(Ok(()), Err)
     }
@@ -1117,28 +1184,28 @@ impl Vault {
 
         // Look before overwriting: if the file is not what we last saw,
         // something else wrote it and that edit has to be merged in first.
-        match fs::read(&abs) {
+        let looked = match fs::read(&abs) {
             Ok(bytes) => {
                 let hash = hash_bytes(&bytes);
-                if let Some(update) = self.absorb(id, bytes, hash)? {
-                    self.events.push(VaultEvent::Updated { id, update });
-                }
+                self.absorb(id, bytes, hash).map(|update| {
+                    self.events
+                        .extend(update.map(|update| VaultEvent::Updated { id, update }));
+                })
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if is_gone(&e) => {
                 if self.loaded[&id].disk.is_some() {
                     return Ok(Flushed::FileVanished);
                 }
+                Ok(())
             }
-            Err(e) => return Err(e).at(&abs),
-        }
+            Err(e) => Err(e).at(&abs),
+        };
+        // The edits are kept in the sidecar even when the file is out of reach.
+        let kept = self.keep_snapshot(id);
+        looked?;
+        kept?;
 
         let loaded = self.loaded.get_mut(&id).expect("checked above");
-        if loaded.snapshot_stale {
-            let file = self.sidecar.snapshot(id);
-            atomic_write(&self.sidecar.tmp, &file, &loaded.doc.snapshot()?).at(&file)?;
-            loaded.snapshot_stale = false;
-        }
-
         let text = loaded.doc.text();
         let hash = hash_bytes(text.as_bytes());
         self.index.update(id, hash, &text);
@@ -1158,6 +1225,18 @@ impl Vault {
             self.loaded.get_mut(&id).expect("checked above").meta_stale = false;
         }
         Ok(Flushed::Done)
+    }
+
+    fn keep_snapshot(&mut self, id: DocId) -> Result<()> {
+        let Some(loaded) = self.loaded.get_mut(&id) else {
+            return Ok(());
+        };
+        if loaded.snapshot_stale {
+            let file = self.sidecar.snapshot(id);
+            atomic_write(&self.sidecar.tmp, &file, &loaded.doc.snapshot()?).at(&file)?;
+            loaded.snapshot_stale = false;
+        }
+        Ok(())
     }
 
     // ---- disk -> CRDT --------------------------------------------------
@@ -1204,7 +1283,7 @@ impl Vault {
             } else {
                 match fs::symlink_metadata(&abs) {
                     Ok(meta) => meta.is_file(),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) if is_gone(&e) => false,
                     Err(e) => {
                         tracing::warn!(%path, error = %e, "could not check note; skipping");
                         continue;
@@ -1289,7 +1368,7 @@ impl Vault {
         let abs = path.to_fs(&self.root);
         let bytes = match fs::read(&abs) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_gone(&e) => return Ok(None),
             Err(e) => return Err(e).at(&abs),
         };
         let hash = hash_bytes(&bytes);
@@ -1421,7 +1500,7 @@ impl Vault {
                     });
                     meta_stale = true;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if is_gone(&e) => {}
                 Err(e) => return Err(e).at(&abs),
             }
         }
@@ -1616,6 +1695,7 @@ fn check_folder_move(from: &Path, to: &Path) -> Result<()> {
             Ok(meta) if meta.is_dir() && entry.file_type().at(from)?.is_dir() => {
                 check_folder_move(&entry.path(), &target)?;
             }
+            Ok(_) if is_clutter(&entry.file_name()) => {}
             Ok(_) => return Err(Error::AlreadyExists(target.display().to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).at(&target),
@@ -1624,24 +1704,55 @@ fn check_folder_move(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn carry(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            carry(&entry.path(), &target)?;
-        } else {
-            if target.try_exists()? {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    target.display().to_string(),
-                ));
+/// Files the system keeps in folders it has shown: no reason to refuse a move.
+fn is_clutter(name: &std::ffi::OsStr) -> bool {
+    let known = |name: &str| {
+        name == ".DS_Store"
+            || name.eq_ignore_ascii_case("desktop.ini")
+            || name.eq_ignore_ascii_case("Thumbs.db")
+    };
+    name.to_str().is_some_and(known)
+}
+
+/// Moves what it can; `left` is given whatever stayed, with why.
+fn carry(from: &Path, to: &Path, left: &mut Vec<(PathBuf, io::Error)>) {
+    let entries = match fs::create_dir_all(to).and_then(|()| fs::read_dir(from)) {
+        Ok(entries) => entries,
+        Err(e) => return left.push((from.to_owned(), e)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return left.push((from.to_owned(), e)),
+        };
+        let (path, target) = (entry.path(), to.join(entry.file_name()));
+        let went = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                carry(&path, &target, left);
+                continue;
             }
-            fs::rename(entry.path(), target)?;
+            Ok(_) => match target.try_exists() {
+                Ok(false) => fs::rename(&path, &target),
+                Ok(true) if is_clutter(&entry.file_name()) => fs::remove_file(&path),
+                Ok(true) => Err(io::ErrorKind::AlreadyExists.into()),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = went {
+            left.push((path, e));
         }
     }
-    fs::remove_dir(from)
+    // A folder still in use stays: what was in it has moved.
+    let _ = fs::remove_dir(from);
+}
+
+/// A file is as missing when a folder on the way to it has become a file.
+fn is_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 fn remove_if_present(file: &Path) -> Result<()> {

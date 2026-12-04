@@ -54,6 +54,36 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_note_that_cannot_be_written_leaves_the_rest_of_the_vault_usable() {
+    let dir = vault_dir();
+    write(&dir, "stuck.md", "one");
+    write(&dir, "other.md", "see [[stuck]]");
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "writer").await;
+    let stuck = client.open("stuck.md").await.unwrap();
+    fs::write(dir.path().join("stuck.md"), [0xff, 0xfe, 0x00]).unwrap();
+    stuck.append(" two").await.unwrap();
+    assert!(client.flush().await.is_err());
+
+    let listed: Vec<String> = (client.overview().await.unwrap().into_iter())
+        .map(|note| note.path.to_string())
+        .collect();
+    assert_eq!(listed, ["other.md", "stuck.md"]);
+    assert_eq!(client.backlinks(stuck.id()).await.unwrap().len(), 1);
+    drop(stuck);
+    drop(client);
+    assert!(daemon.shutdown().await.is_err());
+
+    fs::write(dir.path().join("stuck.md"), "one").unwrap();
+    let daemon = Daemon::start(dir.path(), options()).unwrap();
+    let client = connect(dir.path(), "writer").await;
+    client.flush().await.unwrap();
+    assert_eq!(read(&dir, "stuck.md"), "one two");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shutdown_returns_the_final_write_error() {
     let dir = vault_dir();
     write(&dir, "note.md", "original");

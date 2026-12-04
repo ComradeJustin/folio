@@ -10,7 +10,7 @@ use std::{
 };
 
 use folio_core::Vault;
-use folio_daemon::{Daemon, LinkOptions, Options};
+use folio_daemon::{Daemon, LinkOptions, Nearby, Options};
 use folio_ipc::{Client, SyncState};
 use folio_sync::{Config, Limits, Relay, VaultKey};
 use tempfile::TempDir;
@@ -25,6 +25,8 @@ fn options() -> Options {
             retry_max: Duration::from_millis(300),
             connect: Duration::from_secs(5),
         },
+        // (Nothing here is to be said on the network this machine is on.)
+        nearby: Nearby::as_told(Some("off")),
     }
 }
 

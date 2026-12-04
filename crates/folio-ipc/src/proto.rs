@@ -184,18 +184,22 @@ pub enum Event {
     Sync(SyncStatus),
 }
 
-/// Whether a vault is connected to its relay.
+/// Whether a vault is connected to its relay: the one its settings name,
+/// or a device of the vault on the same network that carries it for the
+/// others there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncState {
     /// The vault is not synced.
     Off,
     /// The relay is being reached, or has been and is still saying what
-    /// happened while this device was away.
+    /// happened while this device was away; or the vault's devices are
+    /// being looked for on this network.
     Connecting,
     /// The relay is reached and everything it had has been heard.
     Connected,
-    /// The relay could not be reached, or the connection to it was lost.
-    /// It is tried again by itself.
+    /// The relay could not be reached, or the connection to it was lost,
+    /// and none of the vault's devices was found on this network. Both are
+    /// tried again by themselves.
     Unreached,
 }
 
@@ -210,13 +214,23 @@ pub struct SyncStatus {
     /// When this vault and its relay last had nothing to tell each other,
     /// in seconds since the Unix epoch.
     pub in_step_at: Option<i64>,
-    /// Where the relay is. Empty when the vault is not synced.
+    /// Where the relay is. Empty when the vault is not synced, and when it
+    /// has no relay: it is then synced with its devices on the same
+    /// network.
     pub relay: String,
     /// What this device is called on the others.
     pub device: String,
     /// Why the relay is not reached, or is not taking what it is sent,
     /// when there is something to say of it.
     pub trouble: Option<String>,
+    /// The vault's other devices on this network that it is kept in step
+    /// with, by name, while it is kept in step that way.
+    #[serde(default)]
+    pub nearby: Vec<String>,
+    /// Whether the vault's devices are being looked for on this network:
+    /// it has no relay, or its relay is not reached.
+    #[serde(default)]
+    pub looking: bool,
 }
 
 impl SyncStatus {
@@ -229,6 +243,8 @@ impl SyncStatus {
             relay: String::new(),
             device: String::new(),
             trouble: None,
+            nearby: Vec::new(),
+            looking: false,
         }
     }
 
@@ -239,10 +255,14 @@ impl SyncStatus {
 
     /// The status in a few words, as it is said wherever it is said.
     pub fn said(&self) -> String {
+        let no_relay = self.relay.is_empty();
         match (self.state, self.waiting) {
             (SyncState::Off, _) => "off".to_owned(),
+            (SyncState::Unreached, _) if no_relay => "no device nearby".to_owned(),
             (SyncState::Unreached, _) => "relay not reached".to_owned(),
+            (SyncState::Connected, 0) if !self.nearby.is_empty() => "in step nearby".to_owned(),
             (SyncState::Connected, 0) => "in step".to_owned(),
+            (SyncState::Connecting, 0) if no_relay => "looking nearby".to_owned(),
             (SyncState::Connecting, 0) => "connecting".to_owned(),
             (_, 1) => "1 change waiting".to_owned(),
             (_, waiting) => format!("{waiting} changes waiting"),

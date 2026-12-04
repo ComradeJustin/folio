@@ -251,9 +251,12 @@ impl Editor {
             (Wait::Mark { exact }, Key::Char(name)) => {
                 self.run_motion(Motion::Mark { name, exact })
             }
-            (Wait::CapitalZ, Key::Char('Z' | 'Q')) => {
+            (Wait::CapitalZ, Key::Char(key @ ('Z' | 'Q'))) => {
                 self.pending = Pending::default();
-                return Some(Request::Close);
+                return Some(match key {
+                    'Z' => Request::Close,
+                    _ => Request::CloseAnyway,
+                });
             }
             (Wait::Window, key) => return self.window_command(key),
             _ => self.pending = Pending::default(),
@@ -366,11 +369,7 @@ impl Editor {
             Key::Char('i') => Some(Request::Forward),
             Key::Char('p') => Some(Request::FindNote),
             Key::Char('v') => {
-                self.register_name = Some('+');
-                let (text, linewise) = self.paste_source();
-                if !text.is_empty() {
-                    self.paste_contents(text, linewise, false, 1);
-                }
+                self.message = Some("Block selection is not supported yet".into());
                 None
             }
             // The key that follows says what is wanted of the window. (A

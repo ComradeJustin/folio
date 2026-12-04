@@ -627,6 +627,41 @@ fn folder_move_checks_attachments_before_moving_notes() {
 }
 
 #[test]
+fn folders_merge_past_the_files_a_system_leaves_in_them() {
+    let (dir, mut vault) = new_vault();
+    let report = vault.create(note("work/report.md"), "report", "test");
+    vault.create(note("archive/old.md"), "old", "test").unwrap();
+    for name in [".DS_Store", "desktop.ini", "Thumbs.db"] {
+        write(&dir, &format!("work/{name}"), "work");
+        write(&dir, &format!("archive/{name}"), "archive");
+    }
+    assert_eq!(vault.rename_folder("work", "archive", "test").unwrap(), 1);
+    assert_eq!(
+        vault.resolve(&note("archive/report.md")),
+        Some(report.unwrap())
+    );
+    assert_eq!(read(&dir, "archive/desktop.ini"), "archive");
+    assert!(!dir.path().join("work").exists());
+}
+
+#[test]
+fn a_note_whose_folder_became_a_file_is_put_in_the_trash() {
+    let (dir, mut vault) = new_vault();
+    let path = note("docs/guide.md");
+    let id = vault.create(path.clone(), "guide", "test").unwrap();
+    vault.create(note("other.md"), "other", "test").unwrap();
+    drop(vault);
+    fs::remove_dir_all(dir.path().join("docs")).unwrap();
+    write(&dir, "docs", "now a file");
+
+    let mut vault = reopen(dir.path());
+    assert_eq!(vault.resolve(&path), None);
+    let trashed: Vec<_> = vault.trashed().iter().map(|note| note.id).collect();
+    assert_eq!(trashed, [id]);
+    vault.flush().unwrap();
+}
+
+#[test]
 fn folder_moves_validate_both_paths() {
     let (_dir, mut vault) = new_vault();
     for (from, to) in [
@@ -640,6 +675,130 @@ fn folder_moves_validate_both_paths() {
             Err(Error::InvalidPath { .. })
         ));
     }
+}
+
+#[cfg(windows)]
+fn hold(file: &Path) -> Option<Box<dyn std::any::Any>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let open = fs::OpenOptions::new().read(true).share_mode(0).open(file);
+    Some(Box::new(open.unwrap()))
+}
+
+#[cfg(unix)]
+fn hold(file: &Path) -> Option<Box<dyn std::any::Any>> {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(std::path::PathBuf, fs::Permissions);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+    let folder = file.parent().unwrap().to_owned();
+    let restore = Restore(folder.clone(), folder.metadata().unwrap().permissions());
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = folder.join("probe");
+    if fs::write(&probe, "").is_ok() {
+        fs::remove_file(probe).unwrap();
+        return None;
+    }
+    Some(Box::new(restore))
+}
+
+#[test]
+fn what_cannot_go_with_a_folder_stays_and_the_rest_is_linked_where_it_went() {
+    let (dir, mut vault) = new_vault();
+    let plan = vault.create(note("work/Plan.md"), "plan\n", "ana").unwrap();
+    let index = "[[Plan]] [p](work/Plan.md) ![c](work/pics/chart.png) ![t](work/held/table.png)\n";
+    vault.create(note("Index.md"), index, "ana").unwrap();
+    write(&dir, "work/pics/chart.png", "png");
+    write(&dir, "work/held/table.png", "held");
+    let Some(held) = hold(&dir.path().join("work/held/table.png")) else {
+        return;
+    };
+    let moved = vault.rename_folder("work", "archive", "ben");
+    drop(held);
+
+    assert!(matches!(moved, Err(Error::Io { .. })), "{moved:?}");
+    assert_eq!(vault.resolve(&note("archive/Plan.md")), Some(plan));
+    assert_eq!(read(&dir, "archive/pics/chart.png"), "png");
+    assert_eq!(read(&dir, "work/held/table.png"), "held");
+    assert_eq!(
+        read(&dir, "Index.md"),
+        "[[Plan]] [p](archive/Plan.md) ![c](archive/pics/chart.png) ![t](work/held/table.png)\n"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_in_use_is_left_empty_when_what_is_in_it_moves() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (dir, mut vault) = new_vault();
+    let plan = vault.create(note("work/Plan.md"), "plan\n", "ana").unwrap();
+    vault
+        .create(note("Index.md"), "[p](work/Plan.md)\n", "ana")
+        .unwrap();
+    write(&dir, "work/chart.png", "png");
+    let (shared, backup_semantics) = (0x1 | 0x2, 0x0200_0000);
+    let in_use = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(shared)
+        .custom_flags(backup_semantics)
+        .open(dir.path().join("work"))
+        .unwrap();
+    let moved = vault.rename_folder("work", "archive", "ben");
+    drop(in_use);
+
+    assert_eq!(moved.unwrap(), 1);
+    assert_eq!(vault.resolve(&note("archive/Plan.md")), Some(plan));
+    assert_eq!(read(&dir, "archive/chart.png"), "png");
+    assert_eq!(read(&dir, "Index.md"), "[p](archive/Plan.md)\n");
+    let left: Vec<_> = fs::read_dir(dir.path().join("work")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn what_could_not_be_written_is_written_when_the_vault_is_next_opened() {
+    let (dir, mut vault) = new_vault();
+    let id = vault.create(note("held/a.md"), "one\n", "ana").unwrap();
+    let client = replica(&mut vault, id);
+    let Some(held) = hold(&dir.path().join("held/a.md")) else {
+        return;
+    };
+    vault
+        .import(id, &client.append("client", "two\n").unwrap())
+        .unwrap();
+    assert!(vault.flush().is_err());
+    drop(vault);
+    drop(held);
+    assert_eq!(read(&dir, "held/a.md"), "one\n");
+
+    let mut vault = Vault::open(dir.path()).unwrap();
+    assert!(vault.has_unflushed());
+    vault.flush().unwrap();
+    assert_eq!(read(&dir, "held/a.md"), "one\ntwo\n");
+    drop(vault);
+    assert!(!Vault::open(dir.path()).unwrap().has_unflushed());
+}
+
+#[test]
+fn a_note_that_cannot_be_written_does_not_keep_others_from_moving() {
+    let (dir, mut vault) = new_vault();
+    let stuck = vault.create(note("stuck.md"), "one\n", "ana").unwrap();
+    let other = vault.create(note("other.md"), "other\n", "ana").unwrap();
+    vault.create(note("work/plan.md"), "plan\n", "ana").unwrap();
+    let client = replica(&mut vault, stuck);
+    fs::write(dir.path().join("stuck.md"), [0xff, 0xfe, 0x00]).unwrap();
+    vault
+        .import(stuck, &client.append("client", "two\n").unwrap())
+        .unwrap();
+    assert!(vault.flush().is_err() && vault.has_unflushed());
+
+    vault.rename(other, note("moved/other.md"), "ben").unwrap();
+    assert_eq!(vault.rename_folder("work", "archive", "ben").unwrap(), 1);
+    assert_eq!(read(&dir, "moved/other.md"), "other\n");
+    assert_eq!(read(&dir, "archive/plan.md"), "plan\n");
+    assert!(vault.rename(stuck, note("moved/stuck.md"), "ben").is_err());
+    assert_eq!(vault.resolve(&note("stuck.md")), Some(stuck));
 }
 
 #[cfg(unix)]

@@ -80,6 +80,9 @@ impl Kept {
         maximized: false,
     };
 
+    /// Below this a restored window is hard to find again, so the usual size is used.
+    const LEAST: (f64, f64) = (120.0, 80.0);
+
     /// The size written in a file, if one is, and is a size a window
     /// could be.
     fn read(file: &Path) -> Option<Kept> {
@@ -88,7 +91,8 @@ impl Kept {
         let width: f64 = parts.next()?.parse().ok()?;
         let height: f64 = parts.next()?.parse().ok()?;
         let maximized = parts.next() == Some("maximized");
-        let fits = (1.0..=16384.0).contains(&width) && (1.0..=16384.0).contains(&height);
+        let fits = (Self::LEAST.0..=16384.0).contains(&width)
+            && (Self::LEAST.1..=16384.0).contains(&height);
         fits.then_some(Kept {
             width,
             height,
@@ -1472,6 +1476,21 @@ mod tests {
         // A press that has hardly moved has not moved.
         assert!(!far((100.0, 50.0), (102.0, 52.0), 4.0));
         assert!(far((100.0, 50.0), (104.0, 53.0), 4.0));
+    }
+
+    #[test]
+    fn a_small_window_is_restored_and_a_speck_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("window");
+        let read = |written: &str| {
+            std::fs::write(&file, written).unwrap();
+            Kept::read(&file).map(|kept| (kept.width, kept.height, kept.maximized))
+        };
+        assert_eq!(read("210 150 normal\n"), Some((210.0, 150.0, false)));
+        assert_eq!(read("120 80 maximized\n"), Some((120.0, 80.0, true)));
+        assert_eq!(read("1 1 normal\n"), None);
+        assert_eq!(read("400 40 normal\n"), None);
+        assert_eq!(read("20000 600 normal\n"), None);
     }
 
     #[test]

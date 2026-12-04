@@ -108,21 +108,46 @@ struct LegacyCapture {
     options: FrameOptions,
 }
 
+#[derive(Parser)]
+struct LaunchOnly {
+    #[command(flatten)]
+    launch: Launch,
+}
+
 impl Args {
     fn read() -> Self {
-        Self::try_parse().unwrap_or_else(|err| {
-            if let Ok(old) = LegacyCapture::try_parse() {
-                return Self {
-                    launch: old.launch,
-                    command: Some(CommandLine::Screenshot {
-                        out: old.out,
-                        note: None,
-                        options: old.options,
-                    }),
-                };
-            }
-            err.exit()
-        })
+        let args: Vec<_> = std::env::args_os().collect();
+        Self::from_args(&args, |path| path.exists()).unwrap_or_else(|err| err.exit())
+    }
+
+    fn from_args(
+        args: &[std::ffi::OsString],
+        exists: impl Fn(&std::path::Path) -> bool,
+    ) -> Result<Self, clap::Error> {
+        let err = match Self::try_parse_from(args) {
+            Ok(args) => return Ok(args),
+            Err(err) => err,
+        };
+        if let Ok(old) = LegacyCapture::try_parse_from(args) {
+            return Ok(Self {
+                launch: old.launch,
+                command: Some(CommandLine::Screenshot {
+                    out: old.out,
+                    note: None,
+                    options: old.options,
+                }),
+            });
+        }
+        // A bare subcommand name that is also a note or folder there opens it.
+        if let Ok(only) = LaunchOnly::try_parse_from(args)
+            && only.launch.note.as_deref().is_some_and(exists)
+        {
+            return Ok(Self {
+                launch: only.launch,
+                command: None,
+            });
+        }
+        Err(err)
     }
 }
 
@@ -452,4 +477,32 @@ fn screenshot(
     }
     println!("wrote {}", file.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str], exists: bool) -> Result<Args, clap::Error> {
+        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+        Args::from_args(&args, |_| exists)
+    }
+
+    #[test]
+    fn a_note_named_as_the_subcommand_is_can_still_be_opened() {
+        let opened = parsed(&["folio-gui", "screenshot"], true).unwrap();
+        assert!(opened.command.is_none());
+        assert_eq!(opened.launch.note, Some("screenshot".into()));
+        assert!(parsed(&["folio-gui", "screenshot"], false).is_err());
+        let captured = parsed(&["folio-gui", "screenshot", "out"], true).unwrap();
+        assert!(captured.command.is_some());
+        let old = parsed(&["folio-gui", "--screenshot", "out"], false).unwrap();
+        assert!(old.command.is_some());
+        assert!(
+            parsed(&["folio-gui", "notes"], false)
+                .unwrap()
+                .command
+                .is_none()
+        );
+    }
 }

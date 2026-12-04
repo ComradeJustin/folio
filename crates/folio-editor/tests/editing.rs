@@ -234,6 +234,14 @@ fn the_command_line() {
     let mut e = editor("a");
     assert_eq!(e.feed(":q<CR>"), [Request::Close]);
     assert_eq!(e.feed(":qa<CR>"), [Request::Quit]);
+    assert_eq!(e.feed(":q!<CR>:quit!<CR>"), vec![Request::CloseAnyway; 2]);
+    assert_eq!(e.feed(":qa!<CR>:qall!<CR>"), vec![Request::QuitAnyway; 2]);
+    assert_eq!(
+        e.feed(":bd!<CR>:tabc!<CR>"),
+        vec![Request::CloseTabAnyway; 2]
+    );
+    assert_eq!(e.feed(":wq!<CR>:x!<CR>"), vec![Request::Close; 2]);
+    assert_eq!(e.feed(":wqa!<CR>:xa!<CR>"), vec![Request::Quit; 2]);
     assert_eq!(e.feed(":w<CR>"), [Request::Save]);
     assert_eq!(
         e.feed(":e ideas/next.md<CR>"),
@@ -370,7 +378,7 @@ fn the_system_clipboard_is_the_register() {
 
 #[test]
 fn clipboard_paste_replaces_a_selection_only_when_content_is_available() {
-    for keymap in [Keymap::Modal, Keymap::Plain] {
+    let selected = |keymap| {
         let mut e = Editor::new(
             Arc::new(NoteDoc::with_text("a word", "setup")),
             "me",
@@ -379,20 +387,48 @@ fn clipboard_paste_replaces_a_selection_only_when_content_is_available() {
         let clipboard = FakeClipboard::default();
         e.set_clipboard(Box::new(clipboard.clone()));
         e.select(2, 6);
-        e.feed("<C-v>");
-        assert_eq!(e.selection(), Some((2, 6)));
-        assert_eq!(e.text(), "a word");
+        (e, clipboard)
+    };
 
-        *clipboard.0.borrow_mut() = Some("picture".into());
-        e.feed("<C-v>");
-        assert_eq!(e.text(), "a picture");
-        e.feed(if keymap == Keymap::Modal {
-            "u"
-        } else {
-            "<C-z>"
-        });
-        assert_eq!(e.text(), "a word");
-    }
+    let (mut e, clipboard) = selected(Keymap::Plain);
+    e.feed("<C-v>");
+    assert_eq!(e.selection(), Some((2, 6)));
+    assert_eq!(e.text(), "a word");
+    *clipboard.0.borrow_mut() = Some("picture".into());
+    e.feed("<C-v>");
+    assert_eq!(e.text(), "a picture");
+    e.feed("<C-z>");
+    assert_eq!(e.text(), "a word");
+
+    let (mut e, clipboard) = selected(Keymap::Modal);
+    *clipboard.0.borrow_mut() = Some("picture".into());
+    e.feed("p");
+    assert_eq!(e.text(), "a picture");
+    e.feed("u");
+    assert_eq!(e.text(), "a word");
+    e.select(2, 6);
+    e.feed("\"+p");
+    assert_eq!(e.text(), "a picture");
+}
+
+#[test]
+fn ctrl_v_is_not_a_paste_where_the_keys_are_vims() {
+    let mut e = editor("a word\nanother");
+    let clipboard = FakeClipboard::default();
+    e.set_clipboard(Box::new(clipboard.clone()));
+    *clipboard.0.borrow_mut() = Some("picture".into());
+
+    e.feed("<C-v>");
+    assert_eq!(e.text(), "a word\nanother");
+    assert_eq!(e.message(), Some("Block selection is not supported yet"));
+    e.feed("wve<C-v>");
+    assert_eq!(
+        (e.text(), e.mode()),
+        ("a word\nanother".into(), Mode::Visual)
+    );
+    assert_eq!(e.selection(), Some((2, 6)));
+    e.feed("<Esc>d<C-v>j");
+    assert_eq!(e.text(), "a word\nanother");
 }
 
 // ---- more than one writer ---------------------------------------------------

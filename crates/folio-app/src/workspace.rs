@@ -555,6 +555,8 @@ pub struct Workspace {
     /// to be joined has not waited for it, and is not taken there from
     /// what they are typing when it is done.
     typed: u64,
+    /// Set when a close was refused over unsaved edits: `typed` then, and whether a key asked.
+    close_refused: Option<(u64, bool)>,
 }
 
 /// A Typst PDF export requested from the frontend renderer.
@@ -670,6 +672,7 @@ impl Workspace {
             pairing: 0,
             device: None,
             typed: 0,
+            close_refused: None,
         };
         let waker = workspace.options.waker.clone();
         workspace.sync = workspace.session.watch_sync(move || waker());
@@ -3481,7 +3484,14 @@ impl Workspace {
         // And what is the user's own, where every vault has it from.
         if let Some(folder) = &self.options.own {
             match self.settings.save_own(folder, Some(&self.saved_own)) {
-                Ok(()) => self.saved_own = self.settings.clone(),
+                Ok(replaced) => {
+                    self.saved_own = self.settings.clone();
+                    if replaced {
+                        self.message(
+                            "Your settings.json could not be read; it is kept as settings.unreadable.json",
+                        );
+                    }
+                }
                 Err(e) => tracing::warn!("could not keep your own settings: {e}"),
             }
         }
@@ -3770,20 +3780,33 @@ impl Workspace {
         let Some(status) = self.session.take_sync_news() else {
             return;
         };
-        self.sync = status;
+        let was = std::mem::replace(&mut self.sync, status);
+        // Whether the vault was, and is, kept in step with its machines on
+        // this network rather than through a relay.
+        let (near_was, near) = (!was.nearby.is_empty(), !self.sync.nearby.is_empty());
+        let has_relay = !self.sync.relay.is_empty();
+        // Pairing reports its own connection errors.
+        let quiet = self.pairing != 0;
         match (self.sync.state, self.relay_lost) {
             (SyncState::Unreached, false) => {
                 self.relay_lost = true;
-                // Pairing reports its own connection errors.
-                if self.pairing == 0 {
-                    self.message("Sync: relay not reached");
+                if !quiet {
+                    self.message(format!("Sync: {}", self.sync.said()));
                 }
             }
-            (SyncState::Connected, true) => {
+            // Found on this network: said once, with who.
+            (SyncState::Connected, _) if near && !near_was => {
+                self.relay_lost = false;
+                if !quiet {
+                    let who = self.sync.nearby.join(", ");
+                    self.message(format!("Sync: with {who} nearby"));
+                }
+            }
+            (SyncState::Connected, lost) if !near && has_relay && (lost || near_was) => {
                 self.relay_lost = false;
                 self.message("Sync: relay reached again");
             }
-            (SyncState::Off, _) => self.relay_lost = false,
+            (SyncState::Connected, _) | (SyncState::Off, _) => self.relay_lost = false,
             _ => {}
         }
         self.remake_settings();
@@ -3825,23 +3848,39 @@ impl Workspace {
     }
 
     pub fn request_quit(&mut self) -> Flow {
-        if self.save_before_close() {
-            Flow::Quit
-        } else {
-            Flow::Continue
+        match self.may_close(false) {
+            true => Flow::Quit,
+            false => Flow::Continue,
         }
     }
 
-    fn save_before_close(&mut self) -> bool {
-        match self.session.flush_edits() {
-            Ok(()) => true,
-            Err(e) => {
-                self.message(format!(
-                    "Could not save edits: {e:#}. The vault is still open."
-                ));
-                false
-            }
+    fn quit(&mut self) -> Flow {
+        match self.may_close(true) {
+            true => Flow::Quit,
+            false => Flow::Continue,
         }
+    }
+
+    /// Refuses to close while edits cannot be saved, unless asked again straight away.
+    fn may_close(&mut self, by_key: bool) -> bool {
+        let Err(e) = self.session.flush_edits() else {
+            self.close_refused = None;
+            return true;
+        };
+        let again = |(at, key): (u64, bool)| {
+            key == by_key && self.typed.wrapping_sub(at) == u64::from(by_key)
+        };
+        if self.close_refused.is_some_and(again) {
+            self.close_refused = None;
+            return true;
+        }
+        self.close_refused = Some((self.typed, by_key));
+        let way = match (by_key, self.options.keymap) {
+            (true, Keymap::Modal) => " (add ! to override)",
+            _ => ". Close again to leave anyway.",
+        };
+        self.message(format!("Could not save edits: {e:#}{way}"));
+        false
     }
 
     pub fn shutdown(mut self) -> anyhow::Result<()> {
@@ -3886,8 +3925,10 @@ impl Workspace {
         if vaults::same(root, self.session.root()) {
             return self.message(format!("{} is already open", vaults::name(root)));
         }
-        if !self.save_before_close() {
-            return;
+        if let Err(e) = self.session.flush_edits() {
+            return self.message(format!(
+                "Could not save edits: {e:#}. The vault is still open."
+            ));
         }
         let opened = (|| -> anyhow::Result<Workspace> {
             let root = vaults::prepare(root)?;
@@ -4035,14 +4076,20 @@ impl Workspace {
         }
         match request {
             None => Flow::Continue,
-            Some(Request::Quit) => self.request_quit(),
+            Some(Request::Quit) => self.quit(),
+            Some(Request::QuitAnyway) => Flow::Quit,
             // `:q` closes what Vim's closes, a window: the pane with the
             // keys where there are two, and otherwise the tab.
             Some(Request::Close) => match self.split {
                 Some(_) => self.run(Command::ClosePane),
                 None => self.run(Command::CloseTab),
             },
+            Some(Request::CloseAnyway) => match self.split {
+                Some(_) => self.run(Command::ClosePane),
+                None => self.close_tab(true),
+            },
             Some(Request::CloseTab) => self.run(Command::CloseTab),
+            Some(Request::CloseTabAnyway) => self.close_tab(true),
             Some(Request::ClosePane) => self.run(Command::ClosePane),
             Some(Request::OnlyPane) => {
                 match self.split {
@@ -4118,8 +4165,8 @@ impl Workspace {
         self.from_settings = false;
         self.from_page = false;
         match command {
-            Command::Quit => return self.request_quit(),
-            Command::CloseTab => return self.close_tab(),
+            Command::Quit => return self.quit(),
+            Command::CloseTab => return self.close_tab(false),
             Command::Save => {
                 let message = match self.session.flush_edits() {
                     Ok(()) => "Written to disk".to_owned(),
@@ -4137,7 +4184,7 @@ impl Workspace {
                 // tab page takes the page with it in Vim; but the last pane
                 // of the last tab is not closed this way, there either.
                 // (As Vim says it: a Vim key may have asked.)
-                (None, 2..) => return self.close_tab(),
+                (None, 2..) => return self.close_tab(false),
                 (None, _) => self.message("E444: Cannot close last window"),
             },
             Command::FollowLink => self.follow_link(),
@@ -4244,6 +4291,7 @@ impl Workspace {
             },
             Command::Vaults => self.open_picker(PickerKind::Vaults),
             Command::SyncStart => self.ask_relay(),
+            Command::SyncStartNear => self.start_near(),
             Command::SyncJoin => self.ask_code(false),
             Command::SyncJoinFolder => self.ask_code(true),
             Command::SyncCode => self.open_picker(self.sync_list()),
@@ -4584,8 +4632,10 @@ impl Workspace {
         }
     }
 
-    fn close_tab(&mut self) -> Flow {
-        if !self.save_before_close() {
+    fn close_tab(&mut self, anyway: bool) -> Flow {
+        if anyway {
+            let _ = self.session.flush_edits();
+        } else if !self.may_close(true) {
             return Flow::Continue;
         }
         if self.tabs.len() == 1 {
@@ -5903,6 +5953,7 @@ impl Workspace {
                 }
                 Err(e) => self.message(format!("Could not bring it back: {e:#}")),
             },
+            Action::StartNear => self.start_near(),
             Action::AskRelay => self.ask_relay(),
             Action::AskCode { folder } => self.ask_code(folder),
             Action::AskDevice => {
@@ -6572,7 +6623,7 @@ impl Workspace {
                     Row {
                         what: What::Sync,
                         name: "Sync",
-                        about: "With this vault's other machines, through its relay",
+                        about: "With this vault's other machines: through a relay, or nearby",
                         control: Control::Go(sync_said(&self.sync)),
                     },
                     Row {
@@ -6951,7 +7002,8 @@ impl Workspace {
     fn sync_items(&self) -> Vec<Item> {
         let device = pair::device(self.device.as_deref());
         vec![
-            Item::new("Start\u{2026}", "", Action::AskRelay),
+            Item::new("Start nearby", "", Action::StartNear),
+            Item::new("Start with a relay\u{2026}", "", Action::AskRelay),
             Item::new("Join\u{2026}", "", Action::AskCode { folder: false }),
             Item::new("This machine", device, Action::AskDevice),
         ]
@@ -6959,7 +7011,9 @@ impl Workspace {
 
     /// The code that takes the vault to another machine, as rows of a
     /// list: four of its groups to a row, so that it can be read across
-    /// and typed. Under it, the way to stop syncing.
+    /// and typed. Under it, which of the vault's machines are found on
+    /// this network, while they are looked for; and the way to stop
+    /// syncing.
     fn pairing_items(&self) -> Vec<Item> {
         let code = self.session.pairing_code().unwrap_or_default();
         let groups: Vec<&str> = code.split('-').filter(|group| !group.is_empty()).collect();
@@ -6967,6 +7021,13 @@ impl Workspace {
         let mut items: Vec<Item> = rows
             .map(|row| Item::new(row.join("-"), "", Action::CopyCode))
             .collect();
+        if self.sync.looking {
+            let found = match self.sync.nearby.is_empty() {
+                true => "nobody".to_owned(),
+                false => self.sync.nearby.join(", "),
+            };
+            items.push(Item::new("Nearby", found, Action::Read));
+        }
         items.push(Item::new(
             "Stop syncing",
             "on this machine",
@@ -6996,8 +7057,28 @@ impl Workspace {
             return false;
         };
         self.open_picker(PickerKind::Pairing);
-        self.message(format!("This vault already syncs through {}", config.relay));
+        let how = pair::through(&config.relay);
+        self.message(format!("This vault already syncs {how}"));
         true
+    }
+
+    /// Start syncing the vault with its other machines whenever they are
+    /// on the same network, with no relay, as `folio sync start` does when
+    /// it is given none: its key is made and its settings written, and its
+    /// pairing code is shown, to be copied.
+    fn start_near(&mut self) {
+        if self.synced_already() {
+            return;
+        }
+        let root = self.session.root().to_path_buf();
+        match pair::start(&root, "", self.device.as_deref()) {
+            Ok(config) => {
+                self.syncing_as(&config);
+                self.pair_aside(root, Wait::Started(config));
+                self.open_picker(PickerKind::Pairing);
+            }
+            Err(e) => self.message(sentence(&format!("{e:#}"))),
+        }
     }
 
     /// Ask where the relay is, to start syncing the vault through it.
@@ -7033,6 +7114,12 @@ impl Workspace {
     /// written, and its pairing code is shown, to be copied. Sending the
     /// vault is waited for off to one side.
     fn start_sync(&mut self, input: InputBox) {
+        // (No address at all is not a relay's either: a vault is started
+        // without one by asking for that, not by leaving this empty.)
+        if input.text.trim().is_empty() {
+            self.overlay = Overlay::Input(input);
+            return self.message("That is not a relay's address: it is written host:port");
+        }
         let root = self.session.root().to_path_buf();
         let config = match pair::start(&root, input.text.trim(), self.device.as_deref()) {
             Ok(config) => config,

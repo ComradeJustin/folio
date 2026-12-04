@@ -2,7 +2,9 @@
 //!
 //! The relay is a program of its own, run wherever the machines can all
 //! reach. `folio sync` pairs a vault with it and with the vault's other
-//! machines; the syncing itself is done by the vault's daemon, so these
+//! machines, or with those machines alone: a vault started without a relay
+//! is synced whenever its machines are on the same network, where they
+//! find each other. The syncing itself is done by the vault's daemon, so these
 //! commands write the vault's settings for it, tell the daemon they have
 //! changed, and say how things stand. Starting, joining and stopping are
 //! done as a window does them, by what both call ([`folio_daemon::pair`]):
@@ -48,12 +50,14 @@ pub struct RelayArgs {
 
 #[derive(Subcommand)]
 pub enum SyncCmd {
-    /// Start syncing this vault through a relay: make its key, and print
-    /// the pairing code that takes it to another machine.
+    /// Start syncing this vault: make its key, and print the pairing code
+    /// that takes it to another machine. Through a relay, or without one:
+    /// its machines then sync whenever they are on the same network.
     Start {
-        /// Where the relay is.
+        /// Where the relay is. Without one, the vault's machines find each
+        /// other when they are on the same network.
         #[arg(long, value_name = "HOST:PORT")]
-        relay: String,
+        relay: Option<String>,
         /// What this machine is called on the others. Its own name, if
         /// nothing is said.
         #[arg(long, value_name = "NAME")]
@@ -70,7 +74,8 @@ pub enum SyncCmd {
     },
     /// Print the vault's pairing code again. Whoever has it has the vault.
     Code,
-    /// Say how the vault stands with its relay.
+    /// Say how the vault stands with its relay, or with its machines on
+    /// this network.
     Status,
     /// Forget the relay and the key on this machine. The notes stay.
     Stop,
@@ -92,6 +97,7 @@ pub async fn relay(args: RelayArgs, verbose: bool) -> anyhow::Result<()> {
         idle: Duration::from_secs(args.idle_timeout.max(1)),
         room_bytes: args.room_limit,
         max_rooms: args.max_rooms,
+        only: None,
     };
     let relay = Relay::start(&args.listen, &args.data, limits)
         .await
@@ -117,6 +123,12 @@ pub async fn run(
     match command {
         SyncCmd::Start { relay, name } => {
             let root = crate::vault_root(vault)?;
+            // (An address that was given and is empty is a mistake, a
+            // variable that was never set: not a way of asking for none.)
+            if let Some(empty) = relay.as_ref().filter(|relay| relay.trim().is_empty()) {
+                return Err(pair::Refused::Address(empty.clone()).into());
+            }
+            let relay = relay.unwrap_or_default();
             let config = pair::start(&root, &relay, asked(&name).as_deref())?;
             println!("{}", config.code());
             let mut waiting = Waiting::new();
@@ -195,10 +207,22 @@ impl Waiting {
 
 fn print_status(said: &str, status: &SyncStatus) {
     println!("Sync: {said}");
-    if status.relay.is_empty() {
+    // (A vault that is not synced has no name for this machine.)
+    if status.device.is_empty() {
         return;
     }
-    println!("  relay    {}", status.relay);
+    if !status.relay.is_empty() {
+        println!("  relay    {}", status.relay);
+    }
+    // Whom it is in step with on this network, while its machines are
+    // looked for there.
+    if status.looking {
+        let nearby = match status.nearby.is_empty() {
+            true => "nobody".to_owned(),
+            false => status.nearby.join(", "),
+        };
+        println!("  nearby   {nearby}");
+    }
     println!("  device   {}", status.device);
     if status.waiting > 0 && !said.contains("waiting") {
         let changes = match status.waiting {

@@ -11,7 +11,7 @@ In Normal mode, Space opens the command menu. In the plain keymap, use Ctrl-Spac
 | All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-M), label (Ctrl-L) or delete (Del); Right goes into a folder, Left back out; typing finds a note anywhere |
 | This note | `Space n`, then `r` rename, `m` move, `l` labels, `d` delete: the letters that, with Ctrl, do the same to any note in the list above |
 | Another vault | `Space v`: the vaults there are; open another, make one, or join one that is on another machine by its pairing code |
-| Other machines | `Space y`, then `s` start syncing this vault through a relay, `j` join it to a vault by a pairing code, `f` join one in a folder, `c` this vault's pairing code, `x` stop. The Sync row of the settings says how the vault stands with its relay, and Enter there lists the same. See [Sync](sync.md) |
+| Other machines | `Space y`, then `n` start syncing this vault with its machines on the same network, `s` start syncing it through a relay, `j` join it to a vault by a pairing code, `f` join one in a folder, `c` this vault's pairing code, `x` stop. The Sync row of the settings says how the vault stands, and Enter there lists the same. See [Sync](sync.md) |
 | What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
 | Settings | `Space ,`, or the gear: a list of everything that can be switched or chosen. Type to find one, Up and Down choose, Enter changes it, Left and Right go to what is before or after, Esc leaves |
 | Full screen | F11, or `Space w f` |
@@ -72,14 +72,15 @@ The modal keymap follows Neovim.
 | Registers | `"a`-`"z`, `"A` appends, `"0` last yank, `"_` discards, `"+` clipboard |
 | Undo | `u`, Ctrl-R. Undoes only your own edits, never another writer's |
 | Search | `/` and `?` with live preview and highlighting, where to land (`/word/e`, `/word/+1`), and one search after another (`/a/;/b`); `n N`; `*` `#`, on a word or on what is selected; `:noh` |
-| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:s/a//gn` to count, and the last one again (`&`, `g&`, `:s`, `:&&`); `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>`; cut short as in Neovim (`:nohl`, `:del`) |
+| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:s/a//gn` to count, and the last one again (`&`, `g&`, `:s`, `:&&`); `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>`; `:q!`, `:qa!` and `ZQ` leave even when what was written could not be saved; cut short as in Neovim (`:nohl`, `:del`) |
 | Windows | `Ctrl-W v` and `:vs` split, `:vs name` with another note; `Ctrl-W w`, `Ctrl-W Ctrl-W`, `Ctrl-W p` and `Ctrl-W W` go to the other pane, `Ctrl-W h` `l` (or the arrows, or `t` `b`) to the left and right one, `1 Ctrl-W w` to the first; `Ctrl-W c` and `:clo` close the pane, `Ctrl-W q` is `:q`, `Ctrl-W o` and `:on` close the other; `:bd` closes the note's tab |
 
 Where it differs from Neovim on purpose:
 
 - Space opens the quick-action menu instead of moving right.
 - Enter on a link follows it.
-- Yanks and deletes go to the system clipboard. Use Ctrl-V to paste, or `p` in Normal mode. Pasting a copied image or image file saves it in the vault and inserts a Markdown image link.
+- Notes are saved as you type, about a quarter of a second after each edit, so there is no unsaved buffer. `:w` writes at once. `:q` only objects when a save has failed, and `:q!` leaves anyway.
+- Yanks and deletes go to the system clipboard. Use Ctrl-V to paste in Insert mode, or `p` in Normal mode. Pasting a copied image file, or an image copied with no text beside it, saves it in the vault and inserts a Markdown image link. Text copied together with a picture of it, as from a spreadsheet, is pasted as the text.
 - `p` over a selection keeps the register, as Neovim's `P` does: what was
   pasted can be pasted again.
 - Marks and the last selection (`gv`, `'<`, `'>`) stay on the text they were
