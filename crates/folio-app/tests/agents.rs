@@ -801,13 +801,15 @@ fn models_said_the_older_way_are_chosen_the_same() {
 }
 
 /// Have a vault know two agents, both the stand-in: `One`, which is the
-/// one talked to, and `Other`.
-fn with_two_agents(dir: &TempDir, python: &str) {
+/// one talked to and is given `one_is` as well, and `Other`.
+fn with_two_agents(dir: &TempDir, python: &str, one_is: &[&str]) {
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let mut one = vec![agent];
+    one.extend(one_is);
     let settings = serde_json::json!({
         "agent": "One",
         "agents": [
-            { "name": "One", "command": python, "args": [agent] },
+            { "name": "One", "command": python, "args": one },
             { "name": "Other", "command": python, "args": [agent, "older"] },
         ],
     });
@@ -838,12 +840,14 @@ fn another_agent_is_another_conversation_and_both_go_on() {
         return;
     };
     let dir = vault(&[("note.md", "# Note\n")]);
-    with_two_agents(&dir, python);
+    with_two_agents(&dir, python, &["held"]);
     let mut ws = open(&dir, "note.md");
     // The list of agents says what each is doing, and goes on saying it
-    // as that changes.
+    // as that changes. (The agent is held back until it has been seen
+    // starting: left to itself it may be ready before the list is up.)
     ws.feed("<Space>aa<Esc><Space>ac");
     assert_eq!(agents_listed(&ws)[0].1, "starting");
+    fs::write(dir.path().join(".folio/let-go"), "").unwrap();
     wait(&mut ws, "it is ready", |ws| {
         agents_listed(ws)[0].1 == "idle"
     });
@@ -959,7 +963,7 @@ fn an_agent_that_is_out_of_sight_has_the_vault_and_is_not_missed_when_it_asks() 
         return;
     };
     let dir = vault(&[("note.md", "# Note\n")]);
-    with_two_agents(&dir, python);
+    with_two_agents(&dir, python, &[]);
     let mut ws = open(&dir, "note.md");
 
     // One agent is told to do something to the note in a while, and the
