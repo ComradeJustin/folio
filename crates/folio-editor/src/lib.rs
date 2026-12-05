@@ -1,19 +1,10 @@
-//! The editor core.
-//!
-//! An [`Editor`] edits one note replica ([`folio_core::NoteDoc`]) and knows
-//! nothing about windows, fonts or sockets. A frontend feeds it key presses,
-//! draws what it exposes, forwards the update blobs it produces
-//! ([`Editor::take_updates`]) and hands it the ones that arrive from elsewhere
-//! ([`Editor::apply_remote`]).
-//!
-//! The editor is the only thing that changes its replica, and it does so on
-//! one thread, so the text it shows and the text it edits are always the same
-//! text. Undo reverts only this editor's own changes.
-//!
-//! The modal keymap follows Neovim. Where it differs on purpose: Space opens
-//! the host's menu of quick actions, Enter on a link follows it, yanks go to
-//! the system clipboard, and searches ignore case unless the pattern has an
-//! uppercase letter.
+//! An [`Editor`] edits one note replica, [`folio_core::NoteDoc`], and has no
+//! windows, fonts or sockets. A frontend moves updates with
+//! [`Editor::take_updates`] and [`Editor::apply_remote`], and undo reverts only
+//! local changes. Only the editor changes its replica, on one thread, so the
+//! shown text always equals the edited text. The modal keymap follows Neovim,
+//! except Space for the host menu, Enter on links, clipboard yanks and
+//! smart-case search.
 
 mod editor;
 mod insert;

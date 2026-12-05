@@ -1,6 +1,3 @@
-//! `folio relay` and `folio sync`, as they are typed: the real program,
-//! run as separate processes, as on separate machines.
-
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -11,7 +8,6 @@ use std::{
 
 use tempfile::TempDir;
 
-/// A process that is ended when the test is.
 struct Running(Child);
 
 impl Drop for Running {
@@ -21,7 +17,6 @@ impl Drop for Running {
     }
 }
 
-/// Start a relay on a port of its choosing. Returns it and where it is.
 fn relay(data: &Path) -> (Running, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_folio"))
         .args(["relay", "--listen", "127.0.0.1:0", "--data"])
@@ -38,8 +33,6 @@ fn relay(data: &Path) -> (Running, String) {
     (Running(child), address.trim().to_owned())
 }
 
-/// Run a command to its end: whether it succeeded, what it printed, and
-/// what it said beside.
 fn folio(args: &[&str]) -> (bool, String, String) {
     let ran = Command::new(env!("CARGO_BIN_EXE_folio"))
         .args(args)
@@ -50,8 +43,6 @@ fn folio(args: &[&str]) -> (bool, String, String) {
     (ran.status.success(), text(&ran.stdout), text(&ran.stderr))
 }
 
-/// Run a vault's daemon, as a machine that is switched on has one, and
-/// wait until it answers.
 fn daemon(vault: &str) -> Running {
     let child = Command::new(env!("CARGO_BIN_EXE_folio"))
         .args(["--vault", vault, "daemon"])
@@ -94,13 +85,12 @@ fn a_vault_is_started_joined_and_stopped_from_the_command_line() {
     let (_, said, _) = folio(&["--vault", &first, "sync", "status"]);
     assert_eq!(said, "Sync: off\n");
     let (ok, _, why) = folio(&["--vault", &first, "sync", "code"]);
-    assert!(!ok && why.contains("not synced"), "{why}");
+    assert!(!ok && why.contains("syncing is off"), "{why}");
 
-    // Started: the code is printed, alone, and the vault is sent.
     let started = ["--vault", &first, "sync", "start", "--relay", &address];
     let (ok, code, said) = folio(&[&started[..], &["--name", "first"]].concat());
     assert!(ok, "{said}");
-    assert!(said.contains("In step"), "{said}");
+    assert!(said.contains("This vault is in sync"), "{said}");
     let code = code.trim().to_owned();
     assert!(
         code.len() > 60
@@ -111,13 +101,9 @@ fn a_vault_is_started_joined_and_stopped_from_the_command_line() {
     );
     let (key, relay) = folio_sync::code::decode(&code).unwrap();
     assert_eq!(relay, address);
-    // The code is the one it prints again when asked, and is not made
-    // anew by starting twice.
     assert_eq!(folio(&["--vault", &first, "sync", "code"]).1.trim(), code);
     let (ok, _, why) = folio(&started);
     assert!(!ok && why.contains("already syncs"), "{why}");
-    // What is kept is the key, for the user alone where the system has a
-    // way to say so.
     let kept = fs::read_to_string(Path::new(&first).join(".folio/sync.json")).unwrap();
     assert!(kept.contains(&key.to_hex()) && kept.contains("\"first\""));
     #[cfg(unix)]
@@ -127,10 +113,8 @@ fn a_vault_is_started_joined_and_stopped_from_the_command_line() {
         let mode = fs::metadata(file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    // Nothing that is started says the key, or the code, beside the code.
     assert!(!said.contains(&key.to_hex()) && !said.contains(&code));
 
-    // A code that was mistyped is caught before anything is made.
     let mut mistyped = code.clone().into_bytes();
     mistyped[7] = if mistyped[7] == b'7' { b'8' } else { b'7' };
     let mistyped = String::from_utf8(mistyped).unwrap();
@@ -138,19 +122,15 @@ fn a_vault_is_started_joined_and_stopped_from_the_command_line() {
     let (ok, _, why) = folio(&["sync", "join", &mistyped, &third]);
     assert!(!ok && why.contains("not a pairing code"), "{why}");
     assert!(!Path::new(&third).exists());
-    // A code for a relay that is not there joins nothing, and leaves no
-    // key behind.
     let nowhere = folio_sync::code::encode(&key, "127.0.0.1:1");
     let (ok, _, why) = folio(&["sync", "join", &nowhere, &third]);
-    assert!(!ok && why.contains("was not reached"), "{why}");
+    assert!(!ok && why.contains("cannot reach"), "{why}");
     assert!(!Path::new(&third).join(".folio/sync.json").exists());
 
-    // Joined, in a folder that is made for it: typed loosely, as a code
-    // read off a screen might be.
     let loosely = code.to_lowercase().replace('0', "o");
     let (ok, _, said) = folio(&["sync", "join", &loosely, &second, "--name", "second"]);
     assert!(ok, "{said}");
-    assert!(said.contains("Joined as second"), "{said}");
+    assert!(said.contains("folio joined the vault as second"), "{said}");
     assert_eq!(
         fs::read_to_string(Path::new(&second).join("hello.md")).unwrap(),
         "hello from the first machine\n\n![](assets/dot.png)\n"
@@ -161,17 +141,15 @@ fn a_vault_is_started_joined_and_stopped_from_the_command_line() {
     );
     let (_, said, _) = folio(&["--vault", &second, "sync", "status"]);
     assert!(
-        said.starts_with("Sync: the vault's daemon is not running\n"),
+        said.starts_with("Sync: the vault's daemon is not active\n"),
         "{said}"
     );
     assert!(said.contains(&format!("relay    {address}\n")), "{said}");
     assert!(
-        said.contains("device   second\n") && said.contains("in step  20"),
+        said.contains("device   second\n") && said.contains("in sync  20"),
         "{said}"
     );
 
-    // With both machines switched on, what is written on one is on the
-    // other, and its history there says which machine wrote it.
     {
         let (_one, _two) = (daemon(&first), daemon(&second));
         let append = ["--vault", &first, "--as", "ana", "append", "hello.md"];
@@ -184,13 +162,12 @@ fn a_vault_is_started_joined_and_stopped_from_the_command_line() {
         assert!(log.lines().next().unwrap().contains(" first "), "{log}");
         let (_, log, _) = folio(&["--vault", &first, "log", "hello.md"]);
         assert!(log.lines().next().unwrap().contains(" ana "), "{log}");
-        eventually("the second says it is in step", || {
+        eventually("the second says it is in sync", || {
             folio(&["--vault", &second, "sync", "status"])
                 .1
-                .starts_with("Sync: in step\n")
+                .starts_with("Sync: in sync\n")
         });
 
-        // Stopped while its daemon runs: the daemon is told.
         let (ok, said, _) = folio(&["--vault", &second, "sync", "stop"]);
         assert!(ok && said.contains("The notes are as they were"), "{said}");
         assert_eq!(
@@ -201,10 +178,9 @@ fn a_vault_is_started_joined_and_stopped_from_the_command_line() {
         assert!(!Path::new(&second).join(".folio/sync").exists());
         assert!(Path::new(&second).join("hello.md").exists());
         let (_, said, _) = folio(&["--vault", &second, "sync", "stop"]);
-        assert_eq!(said, "This vault was not synced.\n");
+        assert_eq!(said, "Syncing was off for this vault.\n");
     }
 
-    // The relay kept none of it readable.
     for entry in walk(&dirs.path().join("relay")) {
         let bytes = fs::read(&entry).unwrap();
         for plain in ["hello", "first machine", "added on", "dot.png", "ana"] {
@@ -240,22 +216,17 @@ fn a_relays_address_is_checked_where_it_is_typed() {
         assert!(!ok && why.contains("HOST:PORT"), "{wrong:?}: {why}");
         assert!(!dir.path().join(".folio/sync.json").exists());
     }
-    // With none given at all the vault is started without a relay: its
-    // code is printed, and it is said how it is synced.
     let (ok, code, said) = folio(&["--vault", &vault, "sync", "start", "--name", "desk"]);
     assert!(ok, "{said}");
     assert!(
-        said.contains("Syncing as desk with this vault's other machines on the same network"),
+        said.contains("This vault syncs as desk with its other devices on the same network"),
         "{said}"
     );
     let (_, relay) = folio_sync::code::decode(code.trim()).unwrap();
     assert_eq!(relay, "");
-    // How it stands is said without a relay to name. (As the tests are
-    // run, nothing is looked for on the network.)
     let (ok, status, _) = folio(&["--vault", &vault, "sync", "status"]);
     assert!(ok && status.contains("device   desk"), "{status}");
     assert!(!status.contains("relay"), "{status}");
-    // And a folder that is no vault is not made one by starting.
     let other = TempDir::new().unwrap();
     let folder = other.path().to_string_lossy().into_owned();
     let (ok, _, why) = folio(&["--vault", &folder, "sync", "start", "--relay", "host:1"]);

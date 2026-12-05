@@ -1,10 +1,7 @@
-//! Lists that look after themselves.
-//!
-//! Pressing Enter in a list item starts the next one, with the next number or
-//! an empty checkbox as the list calls for; Enter on an empty item ends the
-//! list. Tab and Shift-Tab move an item in and out. Numbered lists renumber
-//! when an item is added. Checkboxes can be ticked without editing them by
-//! hand.
+//! Enter in a list item starts the next item, with the next number or an empty
+//! checkbox. Enter on an empty item ends the list. Tab and Shift-Tab indent and
+//! dedent an item, and numbered lists renumber when an item is added.
+//! `toggle_checkbox` ticks or unticks the checkbox on the cursor line.
 
 use crate::{
     editor::{Editor, INDENT, Mode},
@@ -15,11 +12,11 @@ use crate::{
 enum Marker {
     /// `-`, `*` or `+`.
     Bullet(char),
-    /// A number and what follows it: `.` or `)`.
+    /// A number and its delimiter, `.` or `)`.
     Number(u64, char),
 }
 
-/// A line that is a list item, taken apart.
+/// A list item line, split into its parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
     /// The leading whitespace.
@@ -27,9 +24,9 @@ struct Item {
     marker: Marker,
     /// `Some(true)` for `[x]`, `Some(false)` for `[ ]`.
     checked: Option<bool>,
-    /// Where the checkbox's `[` is, in characters from the start of the line.
+    /// Position of the checkbox `[`, in characters from the line start.
     checkbox_at: usize,
-    /// Characters before the item's own text: indent, marker, checkbox.
+    /// Number of characters before the item text: indent, marker and checkbox.
     prefix_chars: usize,
 }
 
@@ -53,8 +50,8 @@ impl Item {
             }
             _ => return None,
         };
-        // A marker counts only when a space follows it (or nothing at all, for
-        // an item that has just been started).
+        // A marker counts only before a space, or at the line end for a new
+        // item.
         let rest = &trimmed[marker_len..];
         let after_space = match rest.strip_prefix(' ') {
             Some(after) => after,
@@ -78,7 +75,7 @@ impl Item {
         })
     }
 
-    /// The start of the item that follows this one in the list.
+    /// Returns the prefix of the next item in the list.
     fn next_prefix(&self) -> String {
         let marker = match self.marker {
             Marker::Bullet(c) => c.to_string(),
@@ -88,7 +85,7 @@ impl Item {
         format!("{}{marker} {checkbox}", self.indent)
     }
 
-    /// The start of an item like this one, for one placed above it.
+    /// Returns the prefix of a new item above this one, with the same marker.
     fn same_prefix(&self) -> String {
         let marker = match self.marker {
             Marker::Bullet(c) => c.to_string(),
@@ -104,8 +101,8 @@ impl Editor {
         Item::parse(&line_string(&self.rope, line))
     }
 
-    /// Enter in Insert mode, if the cursor is in a list item's text. Returns
-    /// false if this is not a list and Enter should do what it usually does.
+    /// Continues or ends a list for Enter in Insert mode. Returns false if the
+    /// cursor is not in the text of a list item.
     pub(crate) fn list_newline(&mut self) -> bool {
         let line = self.line();
         let start = line_start(&self.rope, line);
@@ -116,7 +113,7 @@ impl Editor {
             return false;
         }
         if line_end(&self.rope, line) - start == item.prefix_chars {
-            // An empty item: Enter ends the list instead of adding to it.
+            // On an empty item, Enter ends the list and adds no item.
             self.replace(start, line_end(&self.rope, line), "");
             self.cursor = start;
         } else {
@@ -126,8 +123,8 @@ impl Editor {
         true
     }
 
-    /// `o` on a list item: a new item below it. Returns false if the line is
-    /// not a list item.
+    /// Opens a new list item below the cursor line, for `o`. Returns false if
+    /// the line is not a list item.
     pub(crate) fn list_open_below(&mut self) -> bool {
         let line = self.line();
         let Some(item) = self.item_at(line) else {
@@ -142,7 +139,8 @@ impl Editor {
         true
     }
 
-    /// `O` on a list item: a new item above it.
+    /// Opens a new list item above the cursor line, for `O`. Returns false if
+    /// the line is not a list item.
     pub(crate) fn list_open_above(&mut self) -> bool {
         let line = self.line();
         let Some(item) = self.item_at(line) else {
@@ -157,8 +155,8 @@ impl Editor {
         true
     }
 
-    /// Tab or Shift-Tab in Insert mode on a list item: move the item in or
-    /// out a level. Returns false if the line is not a list item.
+    /// Indents or dedents the list item on the cursor line by one level, for
+    /// Tab and Shift-Tab. Returns false if the line is not a list item.
     pub(crate) fn list_shift(&mut self, inward: bool) -> bool {
         let line = self.line();
         if self.item_at(line).is_none() {
@@ -176,7 +174,7 @@ impl Editor {
         true
     }
 
-    /// Make the numbered items that follow `line` in its list count up from
+    /// Renumbers the numbered items after `line` in its list to count up from
     /// it.
     fn renumber_after(&mut self, line: usize) {
         let Some(first) = self.item_at(line) else {
@@ -211,8 +209,8 @@ impl Editor {
         }
     }
 
-    /// Tick or untick the checkbox on the cursor's line. A list item without
-    /// a checkbox gets one, and so does a plain line.
+    /// Ticks or unticks the checkbox on the cursor line. Adds a checkbox to a
+    /// list item or a plain line that has none.
     pub fn toggle_checkbox(&mut self) {
         self.undo_checkpoint();
         let edits = self.local_edits;

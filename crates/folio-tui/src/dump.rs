@@ -1,12 +1,8 @@
-//! A frame without a terminal: laid out once and written down three ways,
-//! to be looked at, as `folio-gui --screenshot` draws a frame of the
-//! window to a picture.
-//!
-//! `OUT.txt` is the characters of the grid, a line to a row. `OUT.ansi` is
-//! what would have been written to a terminal to show the frame. `OUT.png`
-//! is a picture of the grid: each cell its background colour, with its
-//! character drawn in the typeface the window comes with, and the frame's
-//! pictures where a terminal would draw them.
+//! Lays out one frame without a terminal and writes it in three forms, as
+//! `folio-gui --screenshot` does for the window. `OUT.txt` holds the grid
+//! characters, one line per row. `OUT.ansi` holds the terminal output for the
+//! frame. `OUT.png` is a picture of the grid with cell colours, characters and
+//! frame pictures.
 
 use std::{
     collections::HashMap,
@@ -32,9 +28,10 @@ use crate::{
     screen::{Cursor, Screen, Shape},
 };
 
-/// What to lay out, and how.
+/// The options of a frame dump.
 pub struct Dump {
-    /// Where to write: `.txt`, `.ansi` and `.png` are put after it.
+    /// Output path, without extension. The dump appends `.txt`, `.ansi` and
+    /// `.png`.
     pub out: PathBuf,
     pub note: Option<PathBuf>,
     pub vault: Option<PathBuf>,
@@ -42,27 +39,27 @@ pub struct Dump {
     pub keymap: Keymap,
     /// Keys to type first, in Vim notation.
     pub keys: String,
-    /// Use the real vault instead of a copy of the note.
+    /// True if the dump uses the real vault instead of a copy of the note.
     pub live: bool,
-    /// Go on taking in what arrives for this long after the keys.
+    /// Time for further updates after the keys.
     pub settle: Option<Duration>,
     pub cols: usize,
     pub rows: usize,
     pub graphics: Graphics,
-    /// How many pixels a cell is.
+    /// Cell size, in pixels.
     pub cell: (usize, usize),
     pub depth: Depth,
 }
 
-/// A frame that was laid out, as it is written down.
+/// A laid-out frame in its written forms.
 pub struct Frame {
     pub text: String,
     pub ansi: String,
-    /// The picture of it: how wide, how tall, and four bytes a pixel.
+    /// Frame picture: width, height and RGBA bytes, four per pixel.
     pub picture: (u32, u32, Vec<u8>),
 }
 
-/// Lay a frame out and write it down.
+/// Lays out a frame and writes its three files.
 pub fn dump(dump: &Dump) -> anyhow::Result<()> {
     let frame = match dump.live {
         true => live(dump)?,
@@ -84,14 +81,15 @@ pub fn dump(dump: &Dump) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A frame of the real vault: tabs, lists and the menu can be drawn too,
-/// and the keys are really typed into the vault.
+/// Returns a frame of the real vault. Tabs, lists and the menu appear, and the
+/// keys change the vault.
 fn live(dump: &Dump) -> anyhow::Result<Frame> {
     let (root, path) = locate(dump.note.as_deref(), dump.vault.as_deref())?;
     let renderer = Renderer::new(Some(&root), || {});
     let mut screen = Screen::new(renderer, dump.cols, dump.rows, dump.graphics, dump.cell);
     screen.set_depth(dump.depth);
-    // Use persistent trust records and a vault registry only with an explicit config directory.
+    // Use persistent trust records and a vault registry only with an explicit
+    // config directory.
     let told = folio_app::vaults::config_override().is_some();
     let options = Options {
         actor: dump.actor.clone(),
@@ -107,17 +105,17 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
     }
     workspace.feed(&dump.keys);
     crate::run::no_terminal_pane(&mut workspace);
-    // (Typst packages are fetched as the settings say, and a PDF the keys
-    // asked for is made as it would be.)
+    // Typst packages follow `fetch_packages`, and a PDF export from the keys
+    // runs as usual.
     screen.set_fetching(workspace.settings().fetch_packages);
     if let Some(export) = workspace.take_export() {
         screen.export(export);
     }
-    // Wait for asynchronous results before capturing the frame.
+    // Wait for asynchronous results before the frame capture.
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         workspace.pump();
-        // (Looking at the note is what has its code looked over.)
+        // The code check starts when the note is shown.
         let no_dictionary = workspace.settings().spelling && workspace.view().spelling.is_none();
         let waiting = matches!(workspace.overlay(), Overlay::Picker(picker) if picker.loading)
             || workspace.panel().is_some_and(|panel| panel.is_loading())
@@ -135,7 +133,6 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    // And what is still on its way, for as long as asked.
     let settled = Instant::now() + dump.settle.unwrap_or_default();
     while Instant::now() < settled {
         workspace.pump();
@@ -150,8 +147,8 @@ fn live(dump: &Dump) -> anyhow::Result<Frame> {
     Ok(frame)
 }
 
-/// A frame of a copy of the note held in memory: no vault is needed, and
-/// nothing is changed.
+/// Returns a frame of an in-memory copy of the note. No vault is needed, and no
+/// file changes.
 fn copy(dump: &Dump) -> anyhow::Result<Frame> {
     static NO_OVERLAY: Overlay = Overlay::None;
     let (text, path) = match &dump.note {
@@ -166,7 +163,7 @@ fn copy(dump: &Dump) -> anyhow::Result<Frame> {
     let doc = Arc::new(NoteDoc::with_text(&text, "file"));
     let mut editor = Editor::new(doc, &dump.actor, dump.keymap);
     editor.feed(&dump.keys);
-    // Pictures a note refers to are looked for beside it.
+    // Pictures that the note refers to resolve relative to its folder.
     let folder = dump.note.as_deref().and_then(Path::parent);
     let renderer = Renderer::new(folder.filter(|folder| folder.is_dir()), || {});
     let mut screen = Screen::new(renderer, dump.cols, dump.rows, dump.graphics, dump.cell);
@@ -206,6 +203,7 @@ fn copy(dump: &Dump) -> anyhow::Result<Frame> {
         font: "",
         font_size: 15.0,
         connected: true,
+        unsaved: false,
         smooth: false,
         other: None,
     };
@@ -213,7 +211,7 @@ fn copy(dump: &Dump) -> anyhow::Result<Frame> {
     Ok(written(&mut screen, dump))
 }
 
-/// Write down the frame a screen has laid out.
+/// Returns the frame that `screen` laid out, in its written forms.
 fn written(screen: &mut Screen, dump: &Dump) -> Frame {
     let text = screen.grid().text();
     let ansi = Painter::new(dump.depth).frame(screen);
@@ -232,8 +230,8 @@ fn written(screen: &mut Screen, dump: &Dump) -> Frame {
 }
 
 fn write_png(file: &Path, width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<()> {
-    let out = std::fs::File::create(file)
-        .with_context(|| format!("could not write {}", file.display()))?;
+    let out =
+        std::fs::File::create(file).with_context(|| format!("cannot write {}", file.display()))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(out), width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -242,12 +240,12 @@ fn write_png(file: &Path, width: u32, height: u32, rgba: &[u8]) -> anyhow::Resul
     Ok(())
 }
 
-/// The parts of its cell that a block, or a line that boxes are drawn
-/// with, fills: each as left, top, right and bottom, in twentieths of the
-/// cell. Nothing, for a character that is drawn as a typeface has it.
+/// Returns the rectangles that a block or box line character fills, in
+/// twentieths of the cell. Returns `None` for a character that the typeface
+/// draws.
 fn ruled(ch: char) -> Option<Vec<[usize; 4]>> {
-    // A line along the middle of the cell, or down it: all of the way, or
-    // from the middle to one edge.
+    // Lines run along or down the cell middle, across the full cell or from the
+    // middle to one edge.
     let (thin, heavy) = (1, 3);
     let across = |from: usize, to: usize, thick: usize| [from, 10 - thick, to, 10 + thick.max(1)];
     let down = |from: usize, to: usize| [9, from, 11, to];
@@ -268,14 +266,13 @@ fn ruled(ch: char) -> Option<Vec<[usize; 4]>> {
     })
 }
 
-/// What a character looks like, drawn to fit its cell or its two cells:
-/// how much of each pixel it covers.
+/// A character rendered to fit one or two cells, as pixel coverage.
 struct Drawn {
     wide: usize,
     cover: Vec<u8>,
 }
 
-/// Draws the characters of a grid, each of them once.
+/// A renderer that draws each grid character once and stores the result.
 struct Scribe {
     fonts: FontSystem,
     cache: SwashCache,
@@ -285,8 +282,8 @@ struct Scribe {
 
 impl Scribe {
     fn new(cell: (usize, usize)) -> Scribe {
-        // System fonts for whatever the bundled face lacks, plus the
-        // bundled face in upright and italic.
+        // The bundled face supplies upright and italic, and system fonts supply
+        // the other characters.
         let mut fonts = FontSystem::new();
         for face in betamax_fonts::ALL {
             fonts.db_mut().load_font_data(face.to_vec());
@@ -299,9 +296,8 @@ impl Scribe {
         }
     }
 
-    /// A character (with the marks on it) as it is drawn in a cell: in a
-    /// typeface whose characters are six tenths as wide as they are tall,
-    /// at the size at which that is the cell's width.
+    /// Returns `text` and its marks as drawn in `cells` cells. The size makes a
+    /// 0.6 width-to-height character as wide as the cell.
     fn draw(&mut self, text: &str, bold: bool, italic: bool, cells: usize) -> &Drawn {
         let key = (text.to_owned(), bold, italic);
         let (cell, fonts, cache) = (self.cell, &mut self.fonts, &mut self.cache);
@@ -336,9 +332,8 @@ impl Scribe {
     }
 }
 
-/// A picture of a frame: each cell a block of its background colour with
-/// its character drawn in it, the frame's pictures where a terminal would
-/// draw them, and the cursor in the shape it has.
+/// Returns a picture of a frame: cell backgrounds, characters, frame pictures
+/// and the cursor in its shape.
 pub fn picture(
     grid: &Grid,
     placements: &[Placement],
@@ -361,8 +356,8 @@ pub fn picture(
         rgba[at + 1] = mix(rgba[at + 1], colour.1);
         rgba[at + 2] = mix(rgba[at + 2], colour.2);
     };
-    // What is behind every cell first: a character two cells wide is drawn
-    // over both of them, and is not to be painted over by the second.
+    // Paint all backgrounds first: a wide character covers two cells, and the
+    // second background must not paint over it.
     for row in 0..grid.rows() {
         for column in 0..grid.cols() {
             let Some(shown) = grid.cell(column, row) else {
@@ -385,11 +380,10 @@ pub fn picture(
             let (left, top) = (column * cell.0, row * cell.1);
             let ink = depth.shown(shown.style.fg);
             match shown.ch {
-                // (Drawn with its first cell.)
+                // The first cell of a wide character draws it.
                 Cell::REST | ' ' => {}
-                // Blocks and the lines that boxes are drawn with are
-                // drawn as a terminal draws them, to the edges of the
-                // cell: a typeface's own may stop short of them.
+                // Draw blocks and box lines to the cell edges, as a terminal
+                // does: typeface glyphs can stop short.
                 ch if ruled(ch).is_some() => {
                     for [x0, y0, x1, y1] in ruled(ch).unwrap_or_default() {
                         let part = |of: usize, tenths: usize| of * tenths / 20;
@@ -419,7 +413,6 @@ pub fn picture(
                     }
                 }
             }
-            // What is under the character, and through it.
             let line = depth.shown(shown.style.under.unwrap_or(shown.style.fg));
             let thick = (cell.1 / 16).max(1);
             let under = top + cell.1 - 2 * thick;
@@ -430,7 +423,7 @@ pub fn picture(
                         (under..under + thick).for_each(|y| dot(x, y, line, 255));
                     }
                 }
-                // (A wavy line, as dots.)
+                // Draw the wavy underline as a row of dots.
                 Underline::Curly => {
                     for x in (left..left + cell.0).filter(|x| (x / thick).is_multiple_of(2)) {
                         (under..under + thick).for_each(|y| dot(x, y, line, 255));
@@ -445,9 +438,8 @@ pub fn picture(
             }
         }
     }
-    // The pictures a terminal is sent apart from its cells. (A canvas may
-    // have been made for cells of another size than these: it is drawn to
-    // fit the cells it has.)
+    // Draw each canvas scaled to its cells: it can be made for another cell
+    // size.
     for placement in placements {
         let canvas = &placement.canvas;
         let (wide, tall) = (canvas.cols * cell.0, placement.rows.len() * cell.1);
@@ -468,8 +460,8 @@ pub fn picture(
             }
         }
     }
-    // The cursor: a block over its cell that what is under shows through,
-    // a bar before it, or a line under it.
+    // Cursor shapes: a translucent block over the cell, a bar before it, or a
+    // line under it.
     if let Some(Cursor { x, y, shape }) = cursor
         && let Some(under) = grid.cell(x, y)
     {

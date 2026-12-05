@@ -1,4 +1,5 @@
-//! Insert mode, and the plain keymap built on it.
+//! Key handling for Insert mode, Replace mode and the plain keymap. The plain
+//! keymap uses the Insert mode functions on `Editor`.
 
 use std::time::{Duration, Instant};
 
@@ -12,13 +13,13 @@ use crate::{
     },
 };
 
-/// In the plain keymap, a pause this long starts a new undo step.
+/// Key pause that starts a new undo step in the plain keymap.
 const TYPING_PAUSE: Duration = Duration::from_millis(800);
 
 impl Editor {
     pub(crate) fn insert_key(&mut self, press: KeyPress) -> Option<Request> {
         if std::mem::take(&mut self.insert_register) {
-            // Ctrl-R, then the name of a register to paste.
+            // The key after Ctrl-R names the register to paste.
             if let Key::Char(name) = press.key {
                 self.register_name = Some(name);
                 let (text, _) = self.paste_source();
@@ -30,8 +31,7 @@ impl Editor {
         match (press.key, press.ctrl) {
             (Key::Esc, _) => {
                 self.repeat_insert();
-                // (A table that was being typed in is left with its
-                // columns in line.)
+                // Escape aligns the columns of a table that the user edits.
                 self.table_tidy();
                 self.leave_insert();
             }
@@ -45,12 +45,12 @@ impl Editor {
             (Key::Char('v'), true) => self.paste_from_clipboard(),
             (Key::Char(c), false) if !press.alt => self.type_in(c.encode_utf8(&mut [0; 4])),
             (Key::Enter, _) => self.enter(),
-            // In a table, Tab and Shift-Tab go from cell to cell; in a
-            // list, they move the item in and out.
+            // Tab and Shift-Tab move between table cells, or indent and dedent
+            // a list item.
             (Key::Tab, _) => {
                 if self.table_tab(!press.shift) || self.list_shift(!press.shift) {
-                    // (What was typed over is not where Backspace would
-                    // look for it.)
+                    // Backspace cannot restore overtyped text after this
+                    // change.
                     self.overtyped.clear();
                 } else if self.replacing {
                     self.type_over(INDENT);
@@ -65,14 +65,13 @@ impl Editor {
         None
     }
 
-    /// Escape after an insert that was started with a count: what was typed
-    /// is typed that many times in all (`3ix` is `xxx`), each time on a line
-    /// of its own after `o` and `O`.
+    /// Repeats the text of a counted insert until it occurs `count` times:
+    /// `3ix` gives `xxx`. After `o` and `O`, each copy goes on a new line.
     fn repeat_insert(&mut self) {
         let count = std::mem::replace(&mut self.insert_count, 1);
         let keys = std::mem::take(&mut self.typed_in_insert);
-        // (It is all the one insert: one undo step, and for `.` the keys it
-        // was typed with.)
+        // The copies are part of one insert: one undo step, and one set of keys
+        // for `.`.
         let replaying = std::mem::replace(&mut self.replaying, true);
         for _ in 1..count {
             if self.insert_opens {
@@ -85,12 +84,12 @@ impl Editor {
         self.replaying = replaying;
     }
 
-    /// Cursor keys, shared by Insert mode and the plain keymap.
+    /// Moves the cursor for a cursor key, in Insert mode and the plain keymap.
     fn navigation_key(&mut self, press: KeyPress) {
         let vertical = matches!(press.key, Key::Up | Key::Down | Key::PageUp | Key::PageDown);
         let from = self.cursor;
-        // (A last line that has been emptied is a line still, when the
-        // cursor has left it.)
+        // A last line that the user emptied stays a line after the cursor
+        // leaves it.
         self.keep_last_line();
         match press.key {
             Key::Left if press.ctrl => self.cursor = word_backward(&self.rope, self.cursor, false),
@@ -102,7 +101,8 @@ impl Editor {
             Key::PageUp => self.move_lines(-(self.page_lines as isize)),
             Key::PageDown => self.move_lines(self.page_lines as isize),
             Key::Home if press.ctrl => self.cursor = 0,
-            // (The end of the last line, which a final line break ends.)
+            // Ctrl-End goes to the end of the last line, before a final line
+            // break.
             Key::End if press.ctrl => self.cursor = line_end(&self.rope, self.last_line()),
             Key::Home => self.cursor = line_start(&self.rope, self.line()),
             Key::End => self.cursor = line_end(&self.rope, self.line()),
@@ -110,20 +110,20 @@ impl Editor {
         }
         if !vertical {
             self.want_col = None;
-            // (Wherever the cursor is now, the indentation it was put after
-            // is no longer for it to take back.)
+            // After the cursor moves, the editor no longer removes the
+            // indentation that it added.
             self.auto_indent = false;
         }
-        // The cursor has been taken somewhere else: what is typed there is
-        // another insert. (Home and End say so wherever they leave it, as
-        // they do in Vim.)
+        // A cursor move starts a new insert, and Home and End always start one,
+        // as in Vim.
         if self.cursor != from || matches!(press.key, Key::Home | Key::End) {
             self.break_insert(true);
         }
     }
 
     fn move_lines(&mut self, delta: isize) {
-        // Leaving a line that was only ever indented leaves it empty.
+        // A line with only automatic indentation becomes empty when the cursor
+        // leaves it.
         let column = self.cursor - line_start(&self.rope, self.line());
         self.take_back_indent();
         let line = self.line();
@@ -142,11 +142,8 @@ impl Editor {
         self.undo_checkpoint();
     }
 
-    /// A line opened at the very end of the note and left with nothing on
-    /// it is a line all the same. The note's final line break ends its last
-    /// line rather than starting another, so the empty line is given a
-    /// break of its own: it is there to come back to, and it is what Vim
-    /// would write to the file.
+    /// Adds a line break at the end of the note if the cursor is on a new empty
+    /// last line. The result matches the file that Vim writes.
     pub(crate) fn keep_last_line(&mut self) {
         let len = self.rope.len_chars();
         let on_it = self.cursor == len && self.ends_with_break();
@@ -156,9 +153,8 @@ impl Editor {
         }
     }
 
-    /// Indentation the editor gave a new line is for what is typed on it.
-    /// If nothing was, and the line is being left, the indentation goes: no
-    /// line is left with only blanks on it that nobody typed.
+    /// Removes the indentation that the editor added to the cursor line if
+    /// nothing follows it.
     pub(crate) fn take_back_indent(&mut self) {
         if !std::mem::take(&mut self.auto_indent) {
             return;
@@ -183,20 +179,20 @@ impl Editor {
         if self.list_newline() {
             return;
         }
-        // Carry the current line's indentation, as far as the cursor.
+        // The new line copies the indentation of the current line, up to the
+        // cursor.
         let line = self.line();
         let start = line_start(&self.rope, line);
         let indent_end = first_non_blank(&self.rope, line).min(self.cursor);
         let indent = self.rope.slice(start..indent_end).to_string();
-        // Indentation that was put there for this line, and that nothing has
-        // been typed after, does not stay behind on it.
+        // Automatic indentation with no text after it does not stay on the old
+        // line.
         if std::mem::take(&mut self.auto_indent) && indent_end == self.cursor {
             self.replace(start, self.cursor, "");
             self.deleted_back_to(start);
         }
-        // Blanks after the cursor do not go down with the text: the new
-        // line's indentation stands for them. (The plain keymap breaks the
-        // line just where it is told to.)
+        // In the modal keymap, blanks after the cursor do not move down: the
+        // new indentation replaces them.
         let at = self.cursor;
         let mut rest = at;
         let end = line_end(&self.rope, line);
@@ -213,9 +209,8 @@ impl Editor {
 
     // ---- Replace mode ----------------------------------------------------
 
-    /// Text that is typed, or put in as if it were typed (from a register,
-    /// the clipboard or an input method). In Replace mode it goes over what
-    /// is there, a character for a character.
+    /// Inserts `text` as typed text from keys, a register, the clipboard or an
+    /// input method. In Replace mode, each character replaces one character.
     pub(crate) fn type_in(&mut self, text: &str) {
         if !self.replacing {
             return self.type_text(text);
@@ -229,7 +224,7 @@ impl Editor {
         }
     }
 
-    /// Enter: a line break, in whichever of the two modes.
+    /// Inserts a line break in Insert mode or Replace mode.
     fn enter(&mut self) {
         if self.replacing {
             self.break_line_over();
@@ -238,8 +233,8 @@ impl Editor {
         }
     }
 
-    /// In Replace mode: put `text` in place of the character under the
-    /// cursor; at the end of a line there is none, and it is added.
+    /// Replaces the character under the cursor with `text`, in Replace mode. At
+    /// the end of a line, adds `text`.
     fn type_over(&mut self, text: &str) {
         let at = self.cursor;
         let to = next_grapheme(&self.rope, at);
@@ -252,10 +247,9 @@ impl Editor {
         self.auto_indent = false;
     }
 
-    /// Enter in Replace mode: a line break goes in and nothing comes out.
-    /// Where it is the break and indentation that Enter makes anywhere,
-    /// Backspace can take them out again; where it is more (the next item
-    /// of a list, say) there is no going back over it.
+    /// Inserts a line break in Replace mode and removes no character. Backspace
+    /// can remove a plain break and indentation, but not a larger insert such
+    /// as a new list item.
     fn break_line_over(&mut self) {
         let (at, length) = (self.cursor, self.rope.len_chars());
         let end = line_end(&self.rope, self.line());
@@ -281,9 +275,8 @@ impl Editor {
         }
     }
 
-    /// Backspace in Replace mode: put back what the last thing typed took
-    /// the place of. Before where the typing started there is nothing to
-    /// put back, and the cursor goes back and that is all.
+    /// Restores the text that the last typed text replaced, in Replace mode.
+    /// Before the start of the typed text, moves the cursor back only.
     fn backspace_over(&mut self) {
         match self.overtyped.pop() {
             Some((typed, was)) => {
@@ -303,8 +296,8 @@ impl Editor {
         }
     }
 
-    /// Ctrl-W and Ctrl-U in Replace mode: back to `to`, putting back what
-    /// was typed over on the way and, past that, only moving.
+    /// Moves the cursor back to `to` for Ctrl-W and Ctrl-U in Replace mode.
+    /// Restores overtyped text on the way, and only moves past it.
     fn back_over_to(&mut self, to: usize) {
         while self.cursor > to && !self.overtyped.is_empty() {
             self.backspace_over();
@@ -315,7 +308,7 @@ impl Editor {
         }
     }
 
-    // ---- deleting while typing -------------------------------------------
+    // ---- deletion in Insert mode -----------------------------------------
 
     fn backspace(&mut self) {
         if self.replacing {
@@ -327,7 +320,8 @@ impl Editor {
             self.replace(from, self.cursor, "");
             self.deleted_back_to(from);
         } else if line > 0 {
-            // At the start of a line: join it to the one above.
+            // At the start of a line, Backspace joins the line to the line
+            // above.
             let from = line_end(&self.rope, line - 1);
             self.replace(from, self.cursor, "");
             self.deleted_back_to(from);
@@ -335,8 +329,8 @@ impl Editor {
         }
     }
 
-    /// The cursor has deleted its way back to `from`, which what is being
-    /// typed now starts no later than.
+    /// Moves the cursor to `from` after a delete, and moves the insert start
+    /// back to `from` if it is later.
     fn deleted_back_to(&mut self, from: usize) {
         self.cursor = from;
         self.want_col = None;
@@ -345,9 +339,9 @@ impl Editor {
         }
     }
 
-    /// Ctrl-W and Ctrl-U delete back to `from`, but stop on the way at the
-    /// start of what has been typed in this insert. From there, the next
-    /// one goes on into what was there before.
+    /// Returns the insert start if it lies between `from` and the cursor, else
+    /// returns `from`. Ctrl-W and Ctrl-U stop at the start of the current
+    /// insert.
     fn stopping_at_insert_start(&self, from: usize) -> usize {
         match self.insert_start {
             Some(start) if from < start && start < self.cursor => start,
@@ -380,8 +374,8 @@ impl Editor {
         self.deleted_back_to(from);
     }
 
-    /// Ctrl-U: delete what is before the cursor on its line. The line's
-    /// indentation stays, unless that is all there is to delete.
+    /// Deletes the text before the cursor on its line, for Ctrl-U. Keeps the
+    /// indentation unless only indentation is before the cursor.
     fn delete_line_back(&mut self) {
         let line = self.line();
         let start = line_start(&self.rope, line);
@@ -402,10 +396,10 @@ impl Editor {
         self.deleted_back_to(from);
     }
 
-    /// Ctrl-T and Ctrl-D: indent or dedent the line being typed, to the
-    /// next whole number of indents rather than by one indent's width.
+    /// Indents or dedents the cursor line to the next multiple of the indent
+    /// width, for Ctrl-T and Ctrl-D.
     fn shift_current_line(&mut self, indent: bool) {
-        // (What was typed over is not where Backspace would look for it.)
+        // Backspace cannot restore overtyped text after this change.
         self.overtyped.clear();
         let line = self.line();
         let start = line_start(&self.rope, line);
@@ -413,8 +407,7 @@ impl Editor {
         let spaces = (start..start + width).all(|i| self.rope.char(i) == ' ');
         let step = INDENT.len();
         if indent {
-            // (Indentation with tabs in it is not measured: it gets one
-            // more indent.)
+            // Indentation that contains tabs gets one more full indent.
             let added = if spaces { step - width % step } else { step };
             self.replace(start, start, &" ".repeat(added));
             self.cursor += added;
@@ -442,9 +435,8 @@ impl Editor {
     // ---- the plain keymap ------------------------------------------------
 
     pub(crate) fn plain_key(&mut self, press: KeyPress) -> Option<Request> {
-        // Text selected with the mouse: typing replaces it, the keys that
-        // delete remove it, and it can be copied or cut. Anything else lets
-        // go of it.
+        // Typed text replaces a selection, delete keys remove it, Ctrl-C and
+        // Ctrl-X copy or cut it, and other keys clear it.
         if self.is_visual() {
             let typed = !press.ctrl
                 && !press.alt
@@ -473,7 +465,7 @@ impl Editor {
                     None
                 };
                 self.undo_checkpoint();
-                // What is typed over is not what the next paste should be.
+                // The `_` register keeps overtyped text out of the next paste.
                 self.register_name = Some('_');
                 self.operate_on_selection(Op::Delete, false);
                 self.register_name = None;
@@ -506,8 +498,8 @@ impl Editor {
                 Key::Char('G') => self.run_motion(Motion::Search { reverse: true }),
                 Key::Char('s') => return Some(Request::Save),
                 Key::Char('q') => return Some(Request::Quit),
-                // (The tab, whatever panes there are: the plain keymap has
-                // the menu's commands for those.)
+                // Ctrl-W closes the tab in all pane layouts, because the plain
+                // keymap has menu commands for panes.
                 Key::Char('w') => return Some(Request::CloseTab),
                 Key::Char('p') => return Some(Request::FindNote),
                 Key::Char('P') => return Some(Request::Commands),
@@ -537,7 +529,7 @@ impl Editor {
                 return self.insert_key(press);
             }
             _ => {
-                // Moving the cursor ends the current undo step.
+                // A cursor move ends the current undo step.
                 self.last_typed = None;
                 self.navigation_key(press);
             }
@@ -545,7 +537,8 @@ impl Editor {
         None
     }
 
-    /// Begin a new undo step if the user paused or moved since the last edit.
+    /// Starts a new undo step after a pause of `TYPING_PAUSE` or a cursor move
+    /// since the last edit.
     fn start_typing_step(&mut self) {
         let now = Instant::now();
         if self

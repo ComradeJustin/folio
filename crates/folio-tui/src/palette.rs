@@ -1,7 +1,6 @@
-//! The colours of each part of the screen, made from a vault's theme.
-//!
-//! These are the window's own (`folio-gui` keeps the same table, with the
-//! same names): a theme chosen in one is the theme in the other.
+//! Screen colours, made from the theme of a vault. [`Theme`] holds one colour
+//! for each part of the screen. `folio-gui` keeps the same table with the same
+//! names, so one theme applies to both frontends.
 
 use folio_app::{
     markdown::{LABEL_COLORS, Tone},
@@ -22,10 +21,9 @@ pub struct Theme {
     pub quote: Rgb,
     pub rule: Rgb,
     pub warning: Rgb,
-    /// The mark under what will not run, or cannot be typeset.
+    /// Mark colour for code that does not run or does not typeset.
     pub error: Rgb,
-    /// In code: the words of the language, values with names, what is
-    /// called, numbers and comments.
+    /// Code colours: keywords, named values, calls, numbers and comments.
     pub keyword: Rgb,
     pub name: Rgb,
     pub call: Rgb,
@@ -43,7 +41,7 @@ pub struct Theme {
     pub mode_normal: Rgb,
     pub mode_insert: Rgb,
     pub mode_visual: Rgb,
-    /// The mark under a misspelled word.
+    /// Mark colour under a misspelled word.
     pub misspelled: Rgb,
     /// Text and background for each label colour.
     pub labels: [(Rgb, Rgb); LABEL_COLORS as usize],
@@ -92,7 +90,7 @@ impl Theme {
         }
     }
 
-    /// The colours for light surroundings: dark text on pale paper.
+    /// Returns the light theme: dark text on a pale background.
     pub fn light() -> Self {
         Theme {
             background: Rgb(250, 249, 246),
@@ -135,9 +133,9 @@ impl Theme {
         }
     }
 
-    /// The colours a vault has chosen: one of the sets that come with the
-    /// program, with whatever the vault's own theme says in place of it.
-    /// What is written for a colour and is not one is passed over.
+    /// Returns the vault theme: the built-in light or dark set, with the
+    /// vault's own colours over it. Skips each colour value that does not
+    /// parse.
     pub fn of(colours: &Colours) -> Self {
         let mut theme = match colours.light {
             true => Theme::light(),
@@ -197,7 +195,7 @@ impl Theme {
         theme
     }
 
-    /// The colour of a stretch of text, by what it is.
+    /// Returns the colour for a text tone.
     pub fn tone(&self, tone: Tone) -> Rgb {
         match tone {
             Tone::Text => self.text,
@@ -215,7 +213,8 @@ impl Theme {
         }
     }
 
-    /// The text and ground of a label, by which of the label colours it has.
+    /// Returns the text and background colours for label colour `color`, modulo
+    /// the label count.
     pub fn label(&self, color: u8) -> (Rgb, Rgb) {
         self.labels[color as usize % self.labels.len()]
     }
@@ -241,7 +240,6 @@ mod tests {
         assert_eq!(theme.background, Rgb(251, 247, 238));
         assert_eq!(theme.accent, Rgb(204, 0, 0));
         assert_eq!(theme.text, Theme::light().text);
-        // And its labels are in its own hues.
         assert_eq!(theme.label(0).0, Rgb(204, 0, 0));
         assert_eq!(theme.tone(Tone::Link), Rgb(204, 0, 0));
         assert_eq!(theme.tone(Tone::Label(6)), theme.label(0).0);

@@ -1,13 +1,8 @@
-//! Typst inside folio.
-//!
-//! Three things are typeset: math written in a note, a block of Typst in a
-//! note, and a whole `.typ` note. All of them come out as pictures, which is
-//! what a window or a terminal can draw.
-//!
-//! [`Engine`] does the work on the thread that calls it. [`Renderer`] wraps
-//! one in a thread of its own with a memory of what it has made, which is
-//! what a frontend wants: ask for a picture, draw it if it is there, be woken
-//! when it is.
+//! Typesets Typst content for folio: math in a note, a Typst block in a note
+//! and a whole `.typ` note. All output is pictures, which a window or a
+//! terminal can draw. [`Engine`] works on the thread of its caller.
+//! [`Renderer`] runs an engine on a separate thread with a cache, and wakes the
+//! frontend when a picture is ready.
 
 mod engine;
 pub mod latex;

@@ -1,9 +1,8 @@
-//! Wire messages.
-//!
-//! Clients send [`RequestFrame`]s; the daemon answers each with a
-//! [`ServerFrame::Response`] carrying the same id, and may send
-//! [`ServerFrame::Event`]s at any time. Frames are MessagePack maps with named
-//! fields, so the protocol can be spoken from other languages.
+//! Wire messages between a client and the daemon. A client sends
+//! [`RequestFrame`] values, and the daemon replies to each with a
+//! [`ServerFrame::Response`] with the same id. The daemon sends
+//! [`ServerFrame::Event`] values at any time. Frames are MessagePack maps with
+//! named fields, for use from other languages.
 
 use std::fmt;
 
@@ -11,10 +10,10 @@ use folio_core::{Backlink, DocId, NoteInfo, NoteSummary, SearchHit, Trashed};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
-/// Bumped on incompatible changes.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// Protocol version, incremented for each incompatible change.
+pub const PROTOCOL_VERSION: u32 = 7;
 
-/// Largest accepted frame. A note's full history travels in one frame.
+/// Maximum frame size, in bytes. One frame carries the full history of a note.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,8 +40,8 @@ pub enum NoteRef {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
-    /// Must be the first request. `client` is the actor name recorded in
-    /// history for this connection's edits.
+    /// First request of a connection, with `client` as the actor name for its
+    /// edits in history.
     Hello {
         client: String,
         protocol: u32,
@@ -52,14 +51,19 @@ pub enum Request {
         path: String,
         text: String,
     },
-    /// Subscribe to a note and fetch what the caller is missing. `version` is
-    /// the caller's version vector (empty for a fresh replica). Opening a note
-    /// that is already open is how a client resynchronises.
+    Adopt {
+        doc: DocId,
+        path: String,
+        update: ByteBuf,
+    },
+    /// Subscription to a note, with a request for the updates that the caller
+    /// lacks. `version` is the version vector of the caller, empty for a new
+    /// replica.
     Open {
         note: NoteRef,
         version: ByteBuf,
     },
-    /// Send local changes.
+    /// Local changes from a client.
     Push {
         doc: DocId,
         update: ByteBuf,
@@ -74,18 +78,18 @@ pub enum Request {
     Delete {
         doc: DocId,
     },
-    /// Move a folder, with everything in it, to another path.
+    /// Move of a folder and its contents to another path.
     RenameFolder {
         from: String,
         to: String,
     },
-    /// The notes that have been deleted and are kept in the trash.
+    /// Request for the deleted notes in the trash.
     Trash,
-    /// Bring a deleted note back.
+    /// Restore of a deleted note.
     Restore {
         doc: DocId,
     },
-    /// Write all pending changes to disk now instead of after the usual delay.
+    /// Immediate write of all pending changes to disk, without the usual delay.
     Flush,
     Overview {
         folder: String,
@@ -96,19 +100,19 @@ pub enum Request {
         skip: usize,
         limit: usize,
     },
-    /// The notes that link to this one.
+    /// Request for the notes that link to `doc`.
     Backlinks {
         doc: DocId,
     },
-    /// Literal text search across every note. At most `limit` hits.
+    /// Literal text search across all notes, with at most `limit` hits.
     Search {
         query: String,
         limit: u32,
     },
-    /// How the vault stands with its relay.
+    /// Request for the sync state of the vault with its relay.
     SyncStatus,
-    /// Read the vault's settings for syncing again, and do as they now
-    /// say: start, stop, or start afresh with another relay or key.
+    /// Reload of the vault sync settings: start, stop, or restart with another
+    /// relay or key.
     SyncReload,
 }
 
@@ -121,10 +125,9 @@ pub enum Response {
     Created {
         doc: DocId,
     },
-    /// `update` is what the caller lacked; `version` is the daemon's version
-    /// vector, so the caller can tell whether it has changes to push back.
-    /// `devices` names the replicas in the note that are on other devices,
-    /// each with what its device is called.
+    /// Reply to `Open`: `update` holds the changes that the caller lacks,
+    /// `version` holds the version vector of the daemon. `devices` maps each
+    /// replica from another device to the name of that device.
     Opened {
         doc: DocId,
         path: String,
@@ -132,18 +135,18 @@ pub enum Response {
         version: ByteBuf,
         devices: Vec<(u64, String)>,
     },
-    /// `pending` means the update depended on changes the daemon has not
-    /// seen; the client should resynchronise.
+    /// Reply to `Push`, with `pending` true if the update depends on changes
+    /// that the daemon lacks. The client resyncs when `pending` is true.
     Pushed {
         pending: bool,
     },
     Done,
-    /// How many notes moved with the folder.
+    /// Number of notes that moved with the folder.
     Moved {
         notes: u32,
     },
     Trash(Vec<Trashed>),
-    /// Where the note that was brought back is.
+    /// Path of the restored note.
     Restored {
         path: String,
     },
@@ -156,9 +159,9 @@ pub enum Response {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
-    /// Someone else changed a note this connection has open. If they are
-    /// on another device, `devices` names the replicas they wrote as, each
-    /// with what the device is called.
+    /// Change by another writer to a note that this connection has open.
+    /// `devices` maps each replica from another device to the name of that
+    /// device.
     Update {
         doc: DocId,
         update: ByteBuf,
@@ -177,64 +180,52 @@ pub enum Event {
         doc: DocId,
         path: String,
     },
-    /// This connection fell behind and events were dropped. Every open note
-    /// must be resynchronised.
+    /// Notice that events were dropped because this connection fell behind. The
+    /// client must resync each open note.
     Resync,
-    /// How the vault stands with its relay has changed.
+    /// Change of the sync state of the vault with its relay.
     Sync(SyncStatus),
 }
 
-/// Whether a vault is connected to its relay: the one its settings name,
-/// or a device of the vault on the same network that carries it for the
-/// others there.
+/// Connection state of a vault with its relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncState {
-    /// The vault is not synced.
+    /// No sync for this vault.
     Off,
-    /// The relay is being reached, or has been and is still saying what
-    /// happened while this device was away; or the vault's devices are
-    /// being looked for on this network.
+    /// Connection in progress, or replay of the events that occurred during the
+    /// absence of this device.
     Connecting,
-    /// The relay is reached and everything it had has been heard.
+    /// Connection to the relay, with all relay data received.
     Connected,
-    /// The relay could not be reached, or the connection to it was lost,
-    /// and none of the vault's devices was found on this network. Both are
-    /// tried again by themselves.
+    /// Relay not reached, or connection lost, with automatic retries.
     Unreached,
 }
 
-/// How a vault stands with its relay.
+/// Sync status of a vault with its relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncStatus {
     pub state: SyncState,
-    /// How many changes are waiting: notes and files changed here that the
-    /// relay has not taken yet, and what the relay has that has not been
-    /// taken in here.
+    /// Number of changes that wait: local notes and files that the relay lacks,
+    /// and relay changes that this device lacks.
     pub waiting: u32,
-    /// When this vault and its relay last had nothing to tell each other,
-    /// in seconds since the Unix epoch.
+    /// Time when the vault and its relay were last in sync, in seconds since
+    /// the Unix epoch.
     pub in_step_at: Option<i64>,
-    /// Where the relay is. Empty when the vault is not synced, and when it
-    /// has no relay: it is then synced with its devices on the same
-    /// network.
+    /// Location of the relay, empty if the vault is not synced.
     pub relay: String,
-    /// What this device is called on the others.
+    /// Name of this device on the other devices.
     pub device: String,
-    /// Why the relay is not reached, or is not taking what it is sent,
-    /// when there is something to say of it.
+    /// Reason why the vault does not reach the relay or the relay rejects its
+    /// data, if any.
     pub trouble: Option<String>,
-    /// The vault's other devices on this network that it is kept in step
-    /// with, by name, while it is kept in step that way.
     #[serde(default)]
     pub nearby: Vec<String>,
-    /// Whether the vault's devices are being looked for on this network:
-    /// it has no relay, or its relay is not reached.
     #[serde(default)]
     pub looking: bool,
 }
 
 impl SyncStatus {
-    /// The status of a vault that is not synced.
+    /// Returns the status of a vault that is not synced.
     pub fn off() -> SyncStatus {
         SyncStatus {
             state: SyncState::Off,
@@ -248,20 +239,20 @@ impl SyncStatus {
         }
     }
 
-    /// Whether the vault and its relay have nothing to tell each other.
+    /// Returns true if the vault and its relay are in sync.
     pub fn in_step(&self) -> bool {
         self.state == SyncState::Connected && self.waiting == 0
     }
 
-    /// The status in a few words, as it is said wherever it is said.
+    /// Returns the status in a few words, for display in each program.
     pub fn said(&self) -> String {
         let no_relay = self.relay.is_empty();
         match (self.state, self.waiting) {
             (SyncState::Off, _) => "off".to_owned(),
             (SyncState::Unreached, _) if no_relay => "no device nearby".to_owned(),
             (SyncState::Unreached, _) => "relay not reached".to_owned(),
-            (SyncState::Connected, 0) if !self.nearby.is_empty() => "in step nearby".to_owned(),
-            (SyncState::Connected, 0) => "in step".to_owned(),
+            (SyncState::Connected, 0) if !self.nearby.is_empty() => "in sync nearby".to_owned(),
+            (SyncState::Connected, 0) => "in sync".to_owned(),
             (SyncState::Connecting, 0) if no_relay => "looking nearby".to_owned(),
             (SyncState::Connecting, 0) => "connecting".to_owned(),
             (_, 1) => "1 change waiting".to_owned(),
@@ -275,7 +266,7 @@ pub enum ErrorKind {
     NotFound,
     AlreadyExists,
     InvalidPath,
-    /// The client broke the protocol.
+    /// Protocol violation by the client.
     Protocol,
     Internal,
 }

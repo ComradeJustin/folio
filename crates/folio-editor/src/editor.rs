@@ -16,10 +16,10 @@ use crate::{
     },
 };
 
-/// What Tab inserts and what `>>` shifts by.
+/// Indent text for Tab, and the shift unit of `>>`.
 pub(crate) const INDENT: &str = "    ";
 
-/// How many undo steps the cursor is remembered for.
+/// Number of undo steps with a stored cursor position.
 const STEPS_KEPT: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,96 +30,103 @@ pub enum Mode {
     VisualLine,
 }
 
-/// How keys are interpreted.
+/// The set of key bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keymap {
     /// Vim-style: Normal, Insert and Visual modes.
     Modal,
-    /// Typing always inserts, as in a conventional editor.
+    /// Keys that always insert text, as in a conventional editor.
     Plain,
 }
 
-/// Something the editor was asked to do that only its host can do.
+/// A request that only the host of the editor can carry out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// Close the whole window.
+    /// Request to close the whole window.
     Quit,
-    /// `:qa!`: close the whole window even if edits could not be saved.
     QuitAnyway,
-    /// Close this note's tab.
+    /// Request to close the tab of the note.
     Close,
-    /// `:q!`, `ZQ`: close it even if edits could not be saved.
     CloseAnyway,
-    /// Write pending changes to disk now.
+    /// Request to write pending changes to disk now.
     Save,
-    /// Open another note, by vault-relative path.
+    SaveAll,
+    Update,
+    WriteClose,
+    UpdateClose,
+    WriteQuit,
+    Revert,
+    /// Request to open another note, by vault-relative path.
     Open(String),
     NextTab,
     PrevTab,
-    /// One-based.
+    /// Tab number, one-based.
     GotoTab(usize),
-    /// Open the note the link under the cursor points at.
+    /// Request to open the target note of the link under the cursor.
     FollowLink,
-    /// Go back to where the cursor was before the last jump, in any note.
+    /// Request to return to the cursor position before the last jump, in any
+    /// note.
     Back,
     Forward,
-    /// Show the menu of quick actions.
+    /// Request to show the menu of quick actions.
     Leader,
     FindNote,
     SearchNotes,
     Backlinks,
     Commands,
     Scroll(Scroll),
-    /// `z=`: offer other spellings of the word under the cursor.
+    /// `z=`: request for other spellings of the word under the cursor.
     Spelling,
-    /// `zg`: take the word under the cursor as spelled correctly from now on.
+    /// `zg`: request to accept the word under the cursor as correct from now
+    /// on.
     GoodWord,
-    /// `]s` and `[s`: go to the next misspelled word, or the one before.
+    /// `]s` and `[s`: request to go to the next or previous misspelled word.
     Misspelling {
         forward: bool,
     },
-    /// `]d` and `[d`: go to the next thing found wrong with the note (in its
-    /// code, say), or the one before.
+    /// `]d` and `[d`: request to go to the next or previous problem in the
+    /// note, such as a code error.
     Problem {
         forward: bool,
     },
-    /// `Ctrl-W v`, `:vsplit`: show two notes side by side. With a path, the
-    /// note there is the one shown beside this one; with none, this note is
-    /// shown twice.
+    /// `Ctrl-W v`, `:vsplit`: request for a side-by-side split. The new pane
+    /// shows the note at the path, or this note if there is no path.
     Split(Option<String>),
-    /// `Ctrl-W w` and the like: give the keys to another pane.
+    /// `Ctrl-W w` and related keys: request to move the focus to another pane.
     Pane(Focus),
-    /// `Ctrl-W c`, `:close`: close the pane that has the keys, if it is not
-    /// the only one.
+    /// `Ctrl-W c`, `:close`: request to close the focused pane, if it is not
+    /// the only pane.
     ClosePane,
-    /// `Ctrl-W o`, `:only`: close every pane but the one that has the keys.
+    /// `Ctrl-W o`, `:only`: request to close every pane except the focused
+    /// pane.
     OnlyPane,
-    /// `:bdelete`: close the note's tab, and with it any pane showing it.
+    /// `:bdelete`: request to close the tab of the note and each pane that
+    /// shows it.
     CloseTab,
-    /// `:bdelete!`: the same, even if edits could not be saved.
     CloseTabAnyway,
 }
 
-/// Which pane the keys are to go to.
+/// The target pane for the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
-    /// The one that has not got them.
+    /// The pane that does not have the focus.
     Other,
     Left,
     Right,
 }
 
-/// Moving the view without moving the cursor.
+/// A move of the view without a move of the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scroll {
-    /// Put the cursor's line in the middle, at the top or at the bottom.
+    /// Placement of the cursor line at the middle, the top or the bottom of the
+    /// view.
     Center,
     Top,
     Bottom,
     Lines(isize),
 }
 
-/// The system clipboard, as far as the editor is concerned.
+/// The system clipboard interface of the editor.
 pub trait Clipboard {
     fn get(&mut self) -> Option<String>;
     fn get_for_note(&mut self) -> Option<String> {
@@ -144,11 +151,12 @@ pub(crate) enum Op {
 pub(crate) struct Find {
     pub target: char,
     pub forward: bool,
-    /// Stop just short of the character (`t`/`T`) instead of on it.
+    /// True if the motion stops one character before the target, as `t` and `T`
+    /// do.
     pub till: bool,
 }
 
-/// A key that needs one more character before it means anything.
+/// A key prefix that requires one more character.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Wait {
     Find {
@@ -161,21 +169,21 @@ pub(crate) enum Wait {
     },
     G,
     Z,
-    /// `[` or `]`: a place to go to, which the next key names.
+    /// `[` or `]`: a motion target that the next key names.
     Bracket {
         forward: bool,
     },
-    /// `"`: which register the next command uses.
+    /// `"`: the register for the next command.
     Register,
-    /// `m`: set a mark.
+    /// `m`: the name of the mark to set.
     SetMark,
-    /// `'` or `` ` ``: go to a mark's line, or its exact position.
+    /// `'` or `` ` ``: a jump to the line of a mark, or to its exact position.
     Mark {
         exact: bool,
     },
     /// `Z`: `ZZ` or `ZQ`.
     CapitalZ,
-    /// Ctrl-W: something to do with the panes of the window.
+    /// Ctrl-W: a command for the panes of the window.
     Window,
 }
 
@@ -185,9 +193,9 @@ pub(crate) struct Pending {
     pub op: Option<Op>,
     pub op_count: Option<usize>,
     pub wait: Option<Wait>,
-    /// The register named with `"x`, for the command that follows.
+    /// Register that `"x` names, for the next command.
     pub register: Option<char>,
-    /// What has been typed so far, for display.
+    /// Keys typed so far, for display.
     pub keys: String,
 }
 
@@ -203,9 +211,8 @@ pub(crate) struct Register {
     pub linewise: bool,
 }
 
-/// A place in the text that stays with the text as it changes: a marker
-/// where one can be had, and the offset to fall back on where it cannot (an
-/// empty note has nothing to mark).
+/// A text position that moves with the text: an anchor where possible, else an
+/// offset. An empty note has no character for an anchor.
 #[derive(Debug, Clone)]
 pub(crate) struct Place {
     anchor: Option<Anchor>,
@@ -220,79 +227,70 @@ pub(crate) struct LastVisual {
     pub mode: Mode,
 }
 
-/// What `u` has to know of an undo step to leave the cursor where Vim would:
-/// where the cursor was when the step's first change was made, and where
-/// the earliest of its changes starts.
+/// Undo step data for the cursor placement of `u`, as in Vim.
 #[derive(Debug, Clone)]
 struct Step {
     /// Line and column of the cursor before the first change.
     cursor: (usize, usize),
-    /// Where the earliest change starts.
+    /// Start position of the earliest change.
     top: usize,
-    /// Whether that change starts with a line break, which leaves the line
-    /// it starts on as it was: the first line changed is the one below.
+    /// True if that change starts with a line break, so the first changed line
+    /// is the line below.
     at_break: bool,
-    /// Just past the last of the changes, in the text as it is now. From
-    /// `top` to here is all that the step has touched.
+    /// End of the last change in the current text. The step changed only the
+    /// range from `top` to here.
     bottom: usize,
-    /// How long that stretch was before the step touched it.
+    /// Length of that range before the step.
     was: usize,
 }
 
 impl Step {
-    /// Take the stretch from `start` to `end` into what the step has
-    /// touched; it comes to be `now` long.
+    /// Adds the range from `start` to `end`, now `now` characters long, to the
+    /// changed range.
     fn take_in(&mut self, start: usize, end: usize, now: usize) {
         let (top, bottom) = (self.top.min(start), self.bottom.max(end));
-        // What is taken in beside what was there already was as it is.
+        // Text beside the earlier range is not changed, so its old length
+        // equals its current length.
         self.was += (self.top - top) + (bottom - self.bottom);
         self.top = top;
         self.bottom = bottom - (end - start) + now;
     }
 }
 
-/// A finished [`Step`], kept in a form that other writers' edits do not put
-/// out: the character before the earliest change is marked, and lines are
-/// counted from it.
+/// A finished [`Step`], anchored at the character before the earliest change,
+/// valid after edits by other writers.
 #[derive(Debug, Clone)]
 struct StepPlace {
     cursor: (usize, usize),
-    /// Where the earliest change starts, which is where it still starts
-    /// when the step comes to be undone unless another writer has changed
-    /// the text since: `others` is how many times one had when the step was
-    /// made.
+    /// Start position of the earliest change. It is valid at undo time only if
+    /// `others` still matches the remote change count.
     top: usize,
     others: u64,
-    /// For then: the character just before the earliest change; none at
-    /// the very start of the text. (It is no use otherwise: a character
-    /// that a later step took out and undoing put back is a new one.)
+    /// Anchor at the character before the earliest change, for a stale `top`.
+    /// `None` at the start of the text.
     before_top: Option<Place>,
-    /// The line the earliest change started on when the step was made.
+    /// Line of the earliest change when the step occurred.
     top_line: usize,
     at_break: bool,
-    /// How long the stretch the step touched is with the step undone, and
-    /// with it done.
+    /// Length of the changed range with the step undone, and with the step
+    /// done.
     undone: usize,
     done: usize,
 }
 
-/// Where a second view of the note is: the cursor of another pane that
-/// shows it, and what that pane has in view. The text is the one note's,
-/// with its history, marks, registers and searches, as a buffer's is in Vim
-/// however many windows show it; a view has only its own place in it, which
-/// stays on the text it was on as the text changes.
+/// The state of a second view of the note: the cursor and the visible area of
+/// another pane. The note owns the text, history, marks, registers and
+/// searches, as a Vim buffer does.
 pub struct Aside {
     cursor: Place,
-    /// The text that the positions here were last right for as they stand.
+    /// Text revision at which the positions here were last valid.
     revision: u64,
     want_col: Option<usize>,
     view_top: usize,
     view_rows: usize,
     page_lines: usize,
-    /// What the view is in the middle of. A view that has not the keys is
-    /// in the middle of nothing; but the editor's own view is kept here
-    /// while it looks from the other, with a selection or a search half
-    /// made.
+    /// Unfinished operation of the view. Only a stored focused view has one,
+    /// such as a partial selection or search.
     mode: Mode,
     visual_start: usize,
     prompt: Option<Prompt>,
@@ -302,12 +300,12 @@ pub(crate) struct Prompt {
     /// `:` for a command, `/` or `?` for a search.
     pub kind: char,
     pub text: String,
-    /// Where the cursor was when the prompt opened; a search previews its
-    /// first match while being typed and comes back here if abandoned.
+    /// Cursor position when the prompt opened. An abandoned search returns the
+    /// cursor here.
     pub origin: usize,
-    /// The search as typed so far, for highlighting while typing.
+    /// The search as typed so far, for highlights during input.
     pub preview: Option<Search>,
-    /// Position in the prompt history while browsing it with Up and Down.
+    /// Index in the prompt history for Up and Down.
     pub recalled: Option<usize>,
 }
 
@@ -317,7 +315,8 @@ pub struct Editor {
     pub(crate) actor: String,
     /// Mirror of the replica's text, for fast line and character lookups.
     pub(crate) rope: Rope,
-    /// Line break used for new lines; follows the note's existing ones.
+    /// Line break for new lines, the same as the existing line breaks of the
+    /// note.
     pub(crate) eol: &'static str,
     pub(crate) cursor: usize,
     /// Column that vertical movement tries to return to.
@@ -330,85 +329,84 @@ pub struct Editor {
     pub(crate) last_visual: Option<LastVisual>,
     pub(crate) pending: Pending,
     pub(crate) prompt: Option<Prompt>,
-    /// `"` is the unnamed register, `0` the last yank, `a`-`z` are named.
+    /// Registers: `"` unnamed, `0` the last yank, `a`-`z` named.
     pub(crate) registers: HashMap<char, Register>,
-    /// The register named with `"x` for the command being typed.
+    /// Register that `"x` names for the command in progress.
     pub(crate) register_name: Option<char>,
     pub(crate) clipboard: Option<Box<dyn Clipboard>>,
     pub(crate) search: Option<Search>,
-    /// Whether matches of the last search are highlighted (until `:noh`).
+    /// True if the matches of the last search are highlighted, until `:noh`.
     pub(crate) highlight: bool,
-    /// The last `:s`, for `&`, `g&` and a `:s` that does not say what.
+    /// The last `:s`, for `&`, `g&` and a `:s` without a substitution.
     pub(crate) last_substitute: Option<Substitution>,
     pub(crate) last_find: Option<Find>,
-    /// Marks stay attached to their text as it is edited, here or elsewhere.
+    /// Marks, anchored to their text through edits by any writer.
     pub(crate) marks: HashMap<char, Anchor>,
-    /// Where the cursor was before the last jump, until the host collects it.
+    /// Cursor position before the last jump, until the host collects it.
     pub(crate) jump_origin: Option<usize>,
     pub(crate) message: Option<String>,
-    /// Update blobs produced by local edits, waiting to be sent.
+    /// Update blobs from local edits, not yet sent.
     pub(crate) outbox: Vec<Vec<u8>>,
     pub(crate) needs_sync: bool,
     pub(crate) revision: u64,
-    /// Counts edits made here (not ones merged from elsewhere).
+    /// Number of local edits, without merged remote edits.
     pub(crate) local_edits: u64,
-    /// True while a key is being acted on: what changes then is changed by
-    /// a command of the user's, not by the host on their behalf.
+    /// True while the editor handles a key, so changes come from a user
+    /// command, not from the host.
     by_key: bool,
     pub(crate) page_lines: usize,
     pub(crate) view_top: usize,
-    /// How many lines the view shows, for `H`, `M` and `L`.
+    /// Number of lines in view, for `H`, `M` and `L`.
     pub(crate) view_rows: usize,
     pub(crate) last_typed: Option<Instant>,
-    /// Waiting for the register name after Ctrl-R in Insert mode.
+    /// True if the editor waits for a register name after Ctrl-R in Insert
+    /// mode.
     pub(crate) insert_register: bool,
-    /// Where the text being typed in Insert mode starts: Ctrl-W and Ctrl-U
-    /// stop there once before going on into what was there before.
+    /// Start of the text typed in this insert. Ctrl-W and Ctrl-U stop here once
+    /// before they continue into older text.
     pub(crate) insert_start: Option<usize>,
-    /// True while the line being typed has nothing on it but indentation
-    /// the editor put there. Leaving the line like that takes it back.
+    /// True if the current line holds only automatic indentation. The editor
+    /// removes it when the cursor leaves the line.
     pub(crate) auto_indent: bool,
-    /// How many times what is typed in this insert is typed in all: the
-    /// count given to the command that started it (`3ix` is `xxx`).
+    /// Total repeat count of the typed text in this insert, from the count of
+    /// the insert command. `3ix` gives `xxx`.
     pub(crate) insert_count: usize,
-    /// True if each of those times starts a line of its own, as after `o`
-    /// and `O`.
+    /// True if each repeat starts a new line, as after `o` and `O`.
     pub(crate) insert_opens: bool,
-    /// The keys typed in this insert so far, to be typed again for a count.
+    /// Keys typed in this insert, for replay with a count.
     pub(crate) typed_in_insert: Vec<KeyPress>,
-    /// Replace mode: Insert mode in which what is typed goes over what is
-    /// there.
+    /// True in Replace mode: Insert mode in which typed text overwrites the
+    /// existing text.
     pub(crate) replacing: bool,
-    /// What has been typed over, for Backspace to put back: for each thing
-    /// typed, how many characters it came to and the text it took the
-    /// place of (nothing, at the end of a line).
+    /// Overwritten text for Backspace to restore: for each typed item, its
+    /// character count and the replaced text. The replaced text is empty at the
+    /// end of a line.
     pub(crate) overtyped: Vec<(usize, String)>,
     pub(crate) command_history: Vec<String>,
     pub(crate) search_history: Vec<String>,
 
-    // Repeating the last change with `.`: the keys of the command being
-    // typed, and the keys of the last command that changed the text.
+    // State for the `.` repeat: the keys of the current command and of the last
+    // text change.
     recording: Vec<KeyPress>,
     edits_at_command_start: u64,
     repeatable: bool,
     pub(crate) last_change: Vec<KeyPress>,
     pub(crate) replaying: bool,
-    /// For a command typed in Visual mode: where in the recording it starts,
-    /// and keys that select as much text again from wherever the cursor is.
-    /// `.` repeats the command on that, as Vim does, not on whatever the
-    /// keys that made the selection would select the next time.
+    /// Start of a Visual mode command in the recording, and keys that reselect
+    /// the same amount of text from the cursor. `.` repeats the command on that
+    /// text, as in Vim.
     visual_command: Option<(usize, Vec<KeyPress>)>,
 
-    // Where `u` and Ctrl-R leave the cursor: the undo step being made, and
-    // those made and undone, in step with the replica's own two stacks.
+    // Undo state for the cursor of `u` and Ctrl-R, in sync with the two stacks
+    // of the replica.
     step: Option<Step>,
-    /// Where the next change is to be taken as made from, if not from where
-    /// the cursor is.
+    /// Position of the next change for undo, if it differs from the cursor.
     step_from: Option<(usize, usize)>,
-    /// How many times edits made elsewhere have been merged in.
+    /// Number of merges of edits from elsewhere.
     remote_changes: u64,
     undo_steps: Vec<StepPlace>,
     redo_steps: Vec<StepPlace>,
+    written_at: Option<usize>,
 }
 
 impl Editor {
@@ -473,6 +471,7 @@ impl Editor {
             remote_changes: 0,
             undo_steps: Vec::new(),
             redo_steps: Vec::new(),
+            written_at: Some(0),
         }
     }
 
@@ -490,7 +489,7 @@ impl Editor {
         self.cursor
     }
 
-    /// Zero-based line and column (in characters) of the cursor.
+    /// Returns the zero-based line and column of the cursor, in characters.
     pub fn line_col(&self) -> (usize, usize) {
         let line = line_of(&self.rope, self.cursor);
         (line, self.cursor - line_start(&self.rope, line))
@@ -504,8 +503,8 @@ impl Editor {
         self.keymap
     }
 
-    /// The selected range in Visual mode, as a half-open character range. It
-    /// takes in a line break when the selection's end is on one.
+    /// Returns the Visual mode selection as a half-open character range. The
+    /// range includes a line break under the end of the selection.
     pub fn selection(&self) -> Option<(usize, usize)> {
         let (lo, hi) = (
             self.cursor.min(self.visual_start),
@@ -524,9 +523,9 @@ impl Editor {
         }
     }
 
-    /// Just past the last character of a selection whose later end is at
-    /// `hi`. An end on a line break (after `$`, or on an empty line) takes
-    /// the break in; the last line has none to give.
+    /// Returns the position after the last selected character for a selection
+    /// that ends at `hi`. An end on a line break includes the break, except on
+    /// the last line.
     pub(crate) fn after_selected(&self, hi: usize) -> usize {
         let line = line_of(&self.rope, hi);
         if hi < line_end(&self.rope, line) {
@@ -538,7 +537,8 @@ impl Editor {
         }
     }
 
-    /// The command or search line being typed: its prefix and its text.
+    /// Returns the prefix and the text of the command or search line in
+    /// progress.
     pub fn prompt(&self) -> Option<(char, &str)> {
         self.prompt.as_ref().map(|p| (p.kind, p.text.as_str()))
     }
@@ -547,30 +547,40 @@ impl Editor {
         self.message.as_deref()
     }
 
-    /// Keys typed so far of a command that is not complete yet, such as `2d`.
+    /// Returns the typed keys of an incomplete command, such as `2d`.
     pub fn pending_keys(&self) -> &str {
         &self.pending.keys
     }
 
-    /// Changes whenever the text does.
+    /// Returns a number that changes with each change of the text.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// True when typed characters become text (rather than commands), which
-    /// is when an input method should be active.
+    pub fn is_modified(&self) -> bool {
+        self.step.is_some() || self.written_at != Some(self.undo_steps.len())
+    }
+
+    pub fn mark_written(&mut self) {
+        self.undo_checkpoint();
+        self.written_at = Some(self.undo_steps.len());
+    }
+
+    /// Returns true if typed characters become text instead of commands, which
+    /// is when an input method applies.
     pub fn wants_text(&self) -> bool {
         self.prompt.is_some() || self.mode == Mode::Insert
     }
 
-    /// The link the cursor is on, if any.
+    /// Returns the link under the cursor, if any.
     pub fn link_under_cursor(&self) -> Option<Link> {
         let (line, column) = self.line_col();
         link_at(&line_string(&self.rope, line), column)
     }
 
-    /// Search matches to highlight on the given lines, as half-open ranges:
-    /// those of the search being typed, or of the last search until `:noh`.
+    /// Returns the search matches to highlight on the given lines, as half-open
+    /// ranges. The matches are of the search in progress, or of the last search
+    /// until `:noh`.
     pub fn highlights(&self, first_line: usize, last_line: usize) -> Vec<(usize, usize)> {
         let typing = self
             .prompt
@@ -588,9 +598,8 @@ impl Editor {
 
     // ---- what a frontend tells it ---------------------------------------
 
-    /// Which lines are on screen: the first one, and how many of the note's
-    /// lines are in view. Sizes the paging commands and places `H`, `M` and
-    /// `L`.
+    /// Sets the first visible line and the number of visible lines. Paging
+    /// commands and `H`, `M` and `L` use these values.
     pub fn set_view(&mut self, top_line: usize, lines: usize) {
         self.view_top = top_line;
         self.view_rows = lines.max(1);
@@ -610,15 +619,14 @@ impl Editor {
         self.message = Some(message.into());
     }
 
-    /// Put the cursor somewhere directly, as a mouse click does.
+    /// Moves the cursor to `pos` directly, as a mouse click does.
     pub fn set_cursor(&mut self, pos: usize) {
         self.pending = Pending::default();
         if self.is_visual() {
             self.leave_visual();
         }
-        // In Insert mode, what is typed next is typed here, and nothing of
-        // the place the cursor has left bears on it: what was typed there
-        // is an insert that is over, as it is when a key moves the cursor.
+        // In Insert mode, a cursor move ends the current insert, as a motion
+        // key does.
         let moved = pos != self.cursor;
         let pos = match moved && self.typing_an_insert() {
             true => self.leave_typing_place(pos),
@@ -634,18 +642,14 @@ impl Editor {
         }
     }
 
-    /// True while keys typed go into the note as an insert that Escape will
-    /// end: Insert mode of the modal keymap, and not a change being typed
-    /// again by `.` or for a count.
+    /// Returns true if typed keys form an insert that Escape ends, which
+    /// excludes a replay by `.` or a count.
     fn typing_an_insert(&self) -> bool {
         self.keymap == Keymap::Modal && self.mode == Mode::Insert && !self.replaying
     }
 
-    /// The cursor is about to be taken from where text is being typed to
-    /// `pos`. The place is left as Escape would leave it: a last line that
-    /// was emptied is a line still, and indentation that nothing was typed
-    /// after is taken back if the cursor is leaving its line. Gives `pos` as
-    /// it is once that is done.
+    /// Cleans up the insert position before a cursor move to `pos`, as Escape
+    /// does. Returns `pos` adjusted for removed text.
     fn leave_typing_place(&mut self, pos: usize) -> usize {
         self.keep_last_line();
         let (at, length) = (self.cursor, self.rope.len_chars());
@@ -656,13 +660,8 @@ impl Editor {
         if pos >= at { pos - taken } else { pos }
     }
 
-    /// The cursor has been moved while text was being typed, by a key that
-    /// moves it or by the host (a click, say). As in Vim, what was typed
-    /// before is an insert that ended there, as if with Escape: an undo
-    /// step of its own, and what `.` repeats until something else is
-    /// typed. What is typed next is a new insert, as if after `i`, and a
-    /// count the first had is not its count. `by_key` says that the key
-    /// that moved the cursor is the last one recorded.
+    /// Ends the current insert after a cursor move, as Escape does in Vim.
+    /// `by_key` is true if the last recorded key moved the cursor.
     pub(crate) fn break_insert(&mut self, by_key: bool) {
         if !self.typing_an_insert() {
             return;
@@ -685,8 +684,8 @@ impl Editor {
         self.overtyped.clear();
     }
 
-    /// Go to a line and column, both zero-based, remembering where the
-    /// cursor came from so that the host can offer a way back.
+    /// Moves the cursor to a zero-based line and column, and stores the origin
+    /// for a jump back.
     pub fn jump_to(&mut self, line: usize, column: usize) {
         let from = self.cursor;
         let line = line.min(self.last_line());
@@ -694,25 +693,25 @@ impl Editor {
         self.note_jump(from);
     }
 
-    /// Where the cursor was before the last jump (a search, `G`, a mark and
-    /// so on), if there has been one since the last call.
+    /// Returns and clears the cursor position before the last jump, such as a
+    /// search, `G` or a mark.
     pub fn take_jump(&mut self) -> Option<usize> {
         self.jump_origin.take()
     }
 
-    /// Make this text the current search, as if it had been typed after
-    /// `/`: its matches are highlighted and `n` goes to the next one.
+    /// Sets `text` as the current literal search, with match highlight, as `/`
+    /// does.
     pub fn set_search_text(&mut self, text: &str) {
         self.search = Some(Search::new(&crate::search::literal(text), false));
         self.highlight = true;
     }
 
-    /// Stop highlighting search matches, as `:noh` does.
+    /// Removes the highlight of search matches, as `:noh` does.
     pub fn clear_highlight(&mut self) {
         self.highlight = false;
     }
 
-    /// Keep the cursor within the given lines, as scrolling the view does.
+    /// Moves the cursor into the given lines, as a scroll of the view does.
     pub fn keep_cursor_in_lines(&mut self, first: usize, last: usize) {
         let line = line_of(&self.rope, self.cursor);
         let target = line.clamp(first, last.max(first)).min(self.last_line());
@@ -720,7 +719,7 @@ impl Editor {
             let col = *self
                 .want_col
                 .get_or_insert(self.cursor - line_start(&self.rope, line));
-            // (Text being typed is left as a click elsewhere leaves it.)
+            // End the insert as a click elsewhere does.
             if self.typing_an_insert() {
                 self.leave_typing_place(line_start(&self.rope, target));
             }
@@ -731,8 +730,7 @@ impl Editor {
         }
     }
 
-    /// The mode in which nothing is half done: Normal mode, or in the plain
-    /// keymap the only one there is.
+    /// Returns the idle mode: Normal mode, or Insert mode in the plain keymap.
     fn resting_mode(&self) -> Mode {
         match self.keymap {
             Keymap::Modal => Mode::Normal,
@@ -740,10 +738,8 @@ impl Editor {
         }
     }
 
-    /// Leave whatever is half done, as Escape does: a command or search
-    /// being typed, text being typed, a selection. The host asks for this
-    /// before the keys go to another pane, which is left as a window is
-    /// left in Vim: in Normal mode.
+    /// Cancels each unfinished operation, as Escape does, and returns to Normal
+    /// mode. The host calls it before it moves the focus to another pane.
     pub fn settle(&mut self) {
         for _ in 0..3 {
             let resting =
@@ -755,7 +751,7 @@ impl Editor {
         }
     }
 
-    /// A second view of the note, which starts where this one is.
+    /// Returns a second view of the note at the current position.
     pub fn aside(&self) -> Aside {
         Aside {
             cursor: self.place(self.cursor),
@@ -770,11 +766,9 @@ impl Editor {
         }
     }
 
-    /// Look at the note from another view of it: the cursor goes to where
-    /// that view has it, and `aside` keeps where this one was, to change
-    /// back by. A host does this to give the keys to the other of two
-    /// panes that show the note, and a frontend to draw the pane that has
-    /// not got them, changing back when it has.
+    /// Swaps the current view with `aside`: the cursor moves to the position of
+    /// `aside`, and `aside` stores the old view. Hosts use it to change the
+    /// focused pane or to draw the unfocused pane.
     pub fn swap_view(&mut self, aside: &mut Aside) {
         let here = Aside {
             cursor: self.place(self.cursor),
@@ -788,9 +782,8 @@ impl Editor {
             prompt: self.prompt.take(),
         };
         let there = std::mem::replace(aside, here);
-        // Where the text has not changed since, the cursor is exactly where
-        // it was: a marker is only as good as the character it is on, and
-        // there may have been none (past the end of a line, while typing).
+        // Use the exact offset for unchanged text: an anchor needs a character,
+        // and a line end has none.
         let unchanged = there.revision == self.revision;
         self.cursor = match unchanged {
             true => there.cursor.pos,
@@ -809,8 +802,8 @@ impl Editor {
         self.clamp_cursor();
     }
 
-    /// True in Replace mode, which [`Editor::mode`] reports as Insert mode:
-    /// what is typed goes over what is there instead of in front of it.
+    /// Returns true in Replace mode, which [`Editor::mode`] reports as Insert
+    /// mode.
     pub fn replacing(&self) -> bool {
         self.mode == Mode::Insert && self.replacing
     }
@@ -826,8 +819,8 @@ impl Editor {
                 self.edits_at_command_start = self.local_edits;
                 self.repeatable = true;
             }
-            // A command typed on a selection starts here, whatever keys (or
-            // drag of the mouse) made the selection.
+            // A selection command starts here, whatever keys or mouse drag made
+            // the selection.
             if recorded && self.is_visual() && self.prompt.is_none() && self.pending.is_idle() {
                 self.visual_command = Some((self.recording.len(), self.selection_keys()));
             }
@@ -853,7 +846,7 @@ impl Editor {
             self.visual_command = None;
         }
 
-        // A finished command that changed the text is what `.` repeats.
+        // Store a finished command that changed the text for `.`.
         if recorded
             && self.at_command_boundary()
             && self.repeatable
@@ -864,15 +857,15 @@ impl Editor {
         request
     }
 
-    /// Keys that select, from the cursor, as much text as is selected now:
-    /// as many lines, and as many characters on the last of them.
+    /// Returns keys that select the same amount of text from the cursor: the
+    /// same line count and characters on the last line.
     fn selection_keys(&self) -> Vec<KeyPress> {
         let (lo, hi) = (
             self.cursor.min(self.visual_start),
             self.cursor.max(self.visual_start),
         );
         let (first, last) = (line_of(&self.rope, lo), line_of(&self.rope, hi));
-        // How many times `l` has to be pressed to get from one to the other.
+        // Count the `l` presses from one end to the other.
         let steps = |from: usize| {
             let mut pos = from;
             let mut count = 0;
@@ -901,7 +894,7 @@ impl Editor {
         parse_keys(&keys)
     }
 
-    /// One key, in whatever mode the editor is in.
+    /// Handles one key in the current mode.
     fn dispatch(&mut self, press: KeyPress) -> Option<Request> {
         let typing = self.mode == Mode::Insert;
         let request = self.dispatch_key(press);
@@ -922,7 +915,7 @@ impl Editor {
     }
 
     fn dispatch_key(&mut self, press: KeyPress) -> Option<Request> {
-        // Ctrl-Tab switches tabs whatever else is going on.
+        // Ctrl-Tab switches tabs in every mode and state.
         if press.key == Key::Tab && press.ctrl {
             return Some(if press.shift {
                 Request::PrevTab
@@ -935,7 +928,7 @@ impl Editor {
         } else if self.keymap == Keymap::Plain {
             self.plain_key(press)
         } else if self.mode == Mode::Insert {
-            // (Kept in case the insert has a count, to be typed again.)
+            // Store the key for replay if the insert has a count.
             if press.key != Key::Esc {
                 self.typed_in_insert.push(press);
             }
@@ -945,7 +938,7 @@ impl Editor {
         }
     }
 
-    /// Ctrl-[ and Ctrl-C mean Escape, as they do in Vim.
+    /// Maps Ctrl-[ and Ctrl-C to Escape, as Vim does.
     fn normalized(&self, press: KeyPress) -> KeyPress {
         match press.key {
             Key::Char('[' | 'c') if press.ctrl && self.keymap == Keymap::Modal => {
@@ -959,8 +952,8 @@ impl Editor {
         self.mode == Mode::Normal && self.pending.is_idle() && self.prompt.is_none()
     }
 
-    /// `.`: type the last change again. A count takes the place of the one
-    /// it had, and is the one it has from then on.
+    /// Repeats the last change for `.`. A count replaces the old count and
+    /// stays for later repeats.
     pub(crate) fn repeat_last_change(&mut self, count: Option<usize>) {
         self.repeatable = false;
         if self.last_change.is_empty() {
@@ -977,9 +970,8 @@ impl Editor {
         self.replaying = false;
     }
 
-    /// The host has put the editor in Insert mode without a key being
-    /// pressed. `.` must see what is typed next as an insert, so the command
-    /// is recorded as starting with the keys that would have done the same.
+    /// Records `keys` as the start of an Insert mode that the host enters
+    /// without a key, for `.`.
     pub(crate) fn begin_insert_as(&mut self, keys: &str) {
         if self.keymap == Keymap::Modal && !self.replaying {
             self.recording = parse_keys(keys);
@@ -994,12 +986,12 @@ impl Editor {
         self.overtyped.clear();
     }
 
-    /// Add to the command being recorded the keys that would have done what
-    /// the host has just done in Insert mode on the user's behalf.
+    /// Appends to the recorded command the keys equivalent to a host action in
+    /// Insert mode.
     pub(crate) fn record_keys(&mut self, keys: impl IntoIterator<Item = KeyPress>) {
         if self.keymap == Keymap::Modal && !self.replaying {
             let keys: Vec<KeyPress> = keys.into_iter().collect();
-            // (They are part of what a count types again, too.)
+            // A count also replays these keys.
             if self.mode == Mode::Insert {
                 self.typed_in_insert.extend(&keys);
             }
@@ -1007,10 +999,9 @@ impl Editor {
         }
     }
 
-    /// Start a new undo step, unless a repeated change is being replayed (it
-    /// is one step as a whole).
+    /// Starts a new undo step, unless a repeated change replays as one step.
     pub(crate) fn undo_checkpoint(&mut self) {
-        // (Said of a change that was not made after all.)
+        // Clear the start position of a change that did not occur.
         self.step_from = None;
         if !self.replaying {
             self.close_step();
@@ -1018,20 +1009,19 @@ impl Editor {
         }
     }
 
-    /// The host has changed the text on its own account (a box ticked, a
-    /// label set) since there were `before` edits. If a command is being
-    /// typed meanwhile, that is no part of it: the command is a change for
-    /// `.` to repeat only if it changes something itself.
+    /// Excludes host edits after `before` edits from the command in progress.
+    /// The command is a `.` change only if it changes text itself.
     pub(crate) fn not_the_command(&mut self, before: u64) {
         self.edits_at_command_start += self.local_edits - before;
     }
 
-    /// Mark the command being typed as one `.` must not repeat.
+    /// Marks the command in progress as not repeatable by `.`.
     pub(crate) fn not_repeatable(&mut self) {
         self.repeatable = false;
     }
 
-    /// Type a sequence of keys given in Vim notation (see [`parse_keys`]).
+    /// Types keys in the Vim notation of [`parse_keys`] and returns the
+    /// requests.
     pub fn feed(&mut self, notation: &str) -> Vec<Request> {
         parse_keys(notation)
             .into_iter()
@@ -1039,32 +1029,32 @@ impl Editor {
             .collect()
     }
 
-    /// Text that arrives whole rather than key by key: an input method's
-    /// committed text, or a paste.
+    /// Inserts text that arrives whole: committed input method text, or a
+    /// paste.
     pub fn insert_text(&mut self, text: &str) {
         if self.prompt.is_some() {
             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
             self.prompt_insert(&clean);
         } else if self.mode == Mode::Insert {
-            // So that `.` repeats it along with what was typed.
+            // Record the text for `.` with the typed keys.
             self.record_keys(typed(text));
             self.type_in(text);
         }
     }
 
-    /// Update blobs produced by local edits since the last call. The host
-    /// sends these to the daemon.
+    /// Returns the update blobs from local edits since the last call. The host
+    /// sends them to the daemon.
     pub fn take_updates(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.outbox)
     }
 
-    /// True if an applied remote update turned out to depend on something
-    /// that has not arrived, so the host should ask for a resync.
+    /// Returns true if an applied remote update depends on a missing update. A
+    /// true result requires a resync request from the host.
     pub fn take_needs_sync(&mut self) -> bool {
         std::mem::take(&mut self.needs_sync)
     }
 
-    /// Merge edits made elsewhere. The cursor stays on the text it was on.
+    /// Merges edits from elsewhere. The cursor stays on the same text.
     pub fn apply_remote(&mut self, updates: &[Vec<u8>]) {
         if updates.is_empty() {
             return;
@@ -1073,8 +1063,8 @@ impl Editor {
         let visual_start = self.place(self.visual_start);
         let insert_start = self.insert_start.map(|pos| self.place(pos));
         let origin = self.prompt.as_ref().map(|prompt| self.place(prompt.origin));
-        // (The change being made is still one undo step; where it starts
-        // moves with the text.)
+        // The open change stays one undo step, and its start moves with the
+        // text.
         let step_top = self.step.as_ref().map(|step| self.place(step.top));
         for update in updates {
             match self.doc.import(update) {
@@ -1096,7 +1086,7 @@ impl Editor {
         if let Some(top) = step_top {
             let top = self.locate(&top);
             if let Some(step) = self.step.as_mut() {
-                // (What it has touched goes along with where it starts.)
+                // The end of the changed range moves with its start.
                 step.bottom = (step.bottom + top).saturating_sub(step.top).max(top);
                 step.top = top;
             }
@@ -1105,8 +1095,7 @@ impl Editor {
         self.clamp_cursor();
     }
 
-    /// Mark a position so that it can be found again after the text has
-    /// changed around it.
+    /// Returns an anchored position that stays valid after changes around it.
     pub(crate) fn place(&self, pos: usize) -> Place {
         Place {
             anchor: self.doc.anchor(pos),
@@ -1114,7 +1103,7 @@ impl Editor {
         }
     }
 
-    /// Where a marked position is now.
+    /// Returns the current offset of a marked position.
     pub(crate) fn locate(&self, place: &Place) -> usize {
         place
             .anchor
@@ -1124,7 +1113,7 @@ impl Editor {
             .min(self.rope.len_chars())
     }
 
-    // ---- the one place text changes --------------------------------------
+    // ---- the one place where text changes --------------------------------
 
     pub(crate) fn replace(&mut self, start: usize, end: usize, text: &str) {
         if start == end && text.is_empty() {
@@ -1134,13 +1123,8 @@ impl Editor {
         if !self.splice(start, end, text) {
             return;
         }
-        // A command has emptied the last line of a note that does not end
-        // with a line break, or has put a break at its very end. The line
-        // after that break is a line of the note, as it is in Vim, and here
-        // a line break ends the last line rather than starting another: so
-        // the empty line is given a break of its own, to be the line the
-        // cursor is on. (While typing, the cursor may be past the last
-        // break anyway, and what is typed there is the line.)
+        // Give an empty last line its own break: here a break ends a line, not
+        // starts one.
         let by_command = self.by_key && self.keymap == Keymap::Modal && self.mode != Mode::Insert;
         if by_command && open_ended && self.ends_with_break() {
             let len = self.rope.len_chars();
@@ -1148,8 +1132,8 @@ impl Editor {
         }
     }
 
-    /// Change the replica and the mirror of its text. False if the replica
-    /// would not have it.
+    /// Changes the replica and its text mirror. Returns false if the replica
+    /// rejects the change.
     fn splice(&mut self, start: usize, end: usize, text: &str) -> bool {
         match self.doc.splice(&self.actor, start, end - start, text) {
             Ok(update) => {
@@ -1158,7 +1142,7 @@ impl Editor {
                 }
             }
             Err(e) => {
-                self.message = Some(format!("Edit failed: {e}"));
+                self.message = Some(format!("folio cannot apply the edit: {e}"));
                 return false;
             }
         }
@@ -1170,19 +1154,20 @@ impl Editor {
         true
     }
 
-    /// True if the text ends with a line break.
+    /// Returns true if the text ends with a line break.
     pub(crate) fn ends_with_break(&self) -> bool {
         let len = self.rope.len_chars();
         len > 0 && self.rope.char(len - 1) == '\n'
     }
 
-    /// Note, for the undo step being made, a change about to be applied.
+    /// Records a pending change for the open undo step.
     fn note_change(&mut self, start: usize, end: usize, text: &str) {
         let is_break = |c: char| c == '\n' || c == '\r';
         let at_break = if end > start {
             is_break(self.rope.char(start))
         } else {
-            // (Lines put in at the start of a line start on that line.)
+            // A break at the start of a line does not shift the first changed
+            // line.
             text.starts_with(is_break) && start > line_start(&self.rope, line_of(&self.rope, start))
         };
         let now = text.chars().count();
@@ -1206,16 +1191,14 @@ impl Editor {
         self.step_from = None;
     }
 
-    /// The change about to be made is to be undone to this line and column
-    /// rather than to where the cursor is: a column the line may not have
-    /// now, but may have when the change is done again.
+    /// Sets the undo position of the next change to this line and column, not
+    /// the cursor. The column can be absent now and present at redo.
     pub(crate) fn undo_from(&mut self, line: usize, column: usize) {
         self.step_from = Some((line, column));
     }
 
-    /// A command that works on whole lines has changed what it had to of
-    /// them. To undo, all of them are its: the cursor comes back to where it
-    /// was among them, though the first of them was left as it was.
+    /// Marks lines `first` to `last` as changed by a linewise command. Undo
+    /// returns the cursor to its position in them.
     pub(crate) fn changed_lines(&mut self, first: usize, last: usize) {
         let (start, end) = (
             line_start(&self.rope, first),
@@ -1229,17 +1212,20 @@ impl Editor {
         }
     }
 
-    /// True if anything has been changed since the last undo step ended.
+    /// Returns true if an edit exists after the end of the last undo step.
     pub(crate) fn has_changed(&self) -> bool {
         self.step.is_some()
     }
 
-    /// The undo step being made is complete: keep what `u` will need of it.
+    /// Closes the current undo step and stores the data that `u` needs.
     fn close_step(&mut self) {
         let Some(step) = self.step.take() else {
             return;
         };
         let top = step.top.min(self.rope.len_chars());
+        if self.written_at.is_some_and(|at| at > self.undo_steps.len()) {
+            self.written_at = None;
+        }
         self.undo_steps.push(StepPlace {
             cursor: step.cursor,
             top,
@@ -1250,30 +1236,30 @@ impl Editor {
             undone: step.was,
             done: step.bottom.saturating_sub(step.top),
         });
-        // A new change is the end of what could be redone.
+        // A new change clears the redo history.
         self.redo_steps.clear();
         if self.undo_steps.len() > STEPS_KEPT {
             self.undo_steps.remove(0);
+            self.written_at = self.written_at.and_then(|at| at.checked_sub(1));
         }
     }
 
-    /// Undo or redo this many steps, and put the cursor where the last of
-    /// them was made.
+    /// Undoes or redoes `count` steps, and moves the cursor to the place of the
+    /// last step.
     pub(crate) fn undo(&mut self, redo: bool, count: usize) {
-        // `.` repeats changes, not the undoing of them.
+        // `.` repeats changes, not the undo of changes.
         self.not_repeatable();
         self.close_step();
         for _ in 0..count {
-            // The column the cursor keeps to, while it is in the text it
-            // was put in.
+            // The cursor keeps this column while it stays in the restored text.
             let column = self.want_col.unwrap_or(self.line_col().1);
             let step = if redo {
                 self.doc.redo()
             } else {
                 self.doc.undo()
             };
-            // The replica has taken a step off one of its stacks and put it
-            // on the other, whatever came of it; so the same is done here.
+            // The replica moves a step from one stack to the other in all
+            // cases, so the editor does the same.
             let place = if redo {
                 self.redo_steps.pop()
             } else {
@@ -1304,18 +1290,16 @@ impl Editor {
                     break;
                 }
                 Err(e) => {
-                    self.message = Some(format!("Undo failed: {e}"));
+                    self.message = Some(format!("folio cannot undo: {e}"));
                     break;
                 }
             }
         }
     }
 
-    /// Put the cursor where Vim leaves it after undoing or redoing a step:
-    /// where it was before the change, if that is among the lines the change
-    /// touched, or the line above them (as it is after `o`) or below them;
-    /// otherwise on the first of those lines, in `column`, which is the one
-    /// the cursor was keeping to.
+    /// Moves the cursor where Vim puts it after an undo or redo of `step`. Uses
+    /// the old cursor line if it is in or next to the changed lines, else
+    /// `column` on the first changed line.
     fn go_to_step(&mut self, step: &StepPlace, redo: bool, column: usize) {
         let top = match &step.before_top {
             _ if step.others == self.remote_changes => step.top.min(self.rope.len_chars()),
@@ -1325,27 +1309,28 @@ impl Editor {
         let top_line = line_of(&self.rope, top);
         let last = self.last_line();
         let first = top_line + usize::from(step.at_break);
-        // How much of the text as it is now is the step's, and so how many
-        // lines after the first.
+        // The step's length in the current text gives the number of lines after
+        // the first.
         let length = if redo { step.done } else { step.undone };
         let end = (top + length).min(self.rope.len_chars());
         let after = match length {
             0 => first,
             _ => (line_of(&self.rope, end - 1) + 1).max(first),
         };
-        // Lines other writers have added or removed above it since.
+        // Adjust for lines that other writers added or removed above the step.
         let was_on = (step.cursor.0 + top_line).saturating_sub(step.top_line);
         if was_on + 1 < first || was_on > after {
             self.go_to_column(first, column);
         } else if was_on > last {
-            // (Its line is gone, with the lines after it.)
+            // The old cursor line and all lines after it no longer exist.
             self.go_to_column(last, column);
         } else {
             self.go_to_column(was_on, step.cursor.1);
         }
     }
 
-    /// Put the cursor on a line, in a column or as near it as the line goes.
+    /// Moves the cursor to `column` on `line`, or to the line end if the line
+    /// is shorter.
     pub(crate) fn go_to_column(&mut self, line: usize, column: usize) {
         let line = line.min(self.last_line());
         self.cursor = line_start(&self.rope, line)
@@ -1355,7 +1340,8 @@ impl Editor {
         self.clamp_cursor();
     }
 
-    /// After undo or redo: take the replica's text as it now is.
+    /// Replaces the text with the replica text after an undo or redo, and
+    /// returns the old text.
     pub(crate) fn reload(&mut self) -> Rope {
         self.revision += 1;
         std::mem::replace(&mut self.rope, Rope::from_str(&self.doc.text()))
@@ -1363,9 +1349,8 @@ impl Editor {
 
     pub(crate) fn clamp_cursor(&mut self) {
         self.cursor = self.cursor.min(self.rope.len_chars());
-        // While typing, the cursor may be on the empty line after a final
-        // line break (having just pressed Enter there); otherwise that line
-        // does not exist.
+        // In Insert mode only, the cursor can be on the empty line after a
+        // final line break.
         let last = if self.mode == Mode::Insert {
             line_count(&self.rope) - 1
         } else {
@@ -1373,10 +1358,7 @@ impl Editor {
         };
         let line = line_of(&self.rope, self.cursor).min(last);
         self.cursor = self.cursor.min(line_end(&self.rope, line));
-        // In Normal mode the cursor sits on a character, not after one. (A
-        // selection may end after the last one, on the line break, which is
-        // how it takes the break in. While a search is being typed it
-        // previews a match, which is on a character anyway.)
+        // In Normal mode the cursor is on a character, not after a character.
         if self.mode == Mode::Normal {
             self.cursor = self.cursor.min(last_char_start(&self.rope, line));
         }
@@ -1387,10 +1369,8 @@ impl Editor {
         line_of(&self.rope, self.cursor)
     }
 
-    /// The last line the cursor can be on. As in Vim, a final line break
-    /// ends the last line rather than starting an empty one. The plain keymap
-    /// is the exception: there the cursor may sit after it, as in any
-    /// conventional editor.
+    /// Returns the last line that the cursor can be on. In the modal keymap, a
+    /// final line break ends the last line, as in Vim.
     pub(crate) fn last_line(&self) -> usize {
         let lines = line_count(&self.rope);
         if self.keymap == Keymap::Modal && lines > 1 && self.ends_with_break() {
@@ -1423,8 +1403,8 @@ impl Editor {
         }
     }
 
-    /// Record that the cursor is about to make, or has made, a jump from
-    /// `from`: for `''`, and for the host's way back.
+    /// Records a jump from `from` for `''` and for back navigation in the host.
+    /// Does nothing if `from` is the cursor position.
     pub(crate) fn note_jump(&mut self, from: usize) {
         if from != self.cursor {
             self.jump_origin = Some(from);
@@ -1435,7 +1415,7 @@ impl Editor {
     }
 }
 
-/// The keys that type a piece of text in Insert mode.
+/// Returns the keys that type `text` in Insert mode.
 pub(crate) fn typed(text: &str) -> impl Iterator<Item = KeyPress> + '_ {
     text.chars().map(|c| match c {
         '\n' => KeyPress::plain(Key::Enter),
@@ -1443,9 +1423,8 @@ pub(crate) fn typed(text: &str) -> impl Iterator<Item = KeyPress> + '_ {
     })
 }
 
-/// The keys of a change with its count replaced by another. The count may
-/// have been typed before the operator, before its motion, or both; like
-/// Vim, the repeat has the one count, in front.
+/// Returns the keys of a change with its count replaced by `count`. Puts the
+/// one count in front, as Vim does for a repeat.
 fn with_count(keys: &[KeyPress], count: usize) -> Vec<KeyPress> {
     let char_at = |i: usize| match keys.get(i) {
         Some(press) if !press.ctrl && !press.alt => match press.key {
@@ -1454,7 +1433,7 @@ fn with_count(keys: &[KeyPress], count: usize) -> Vec<KeyPress> {
         },
         _ => None,
     };
-    // A count cannot start with a zero: that is the motion.
+    // A count cannot start with zero, because `0` is a motion.
     let after_count = |mut i: usize| {
         if matches!(char_at(i), Some('1'..='9')) {
             while matches!(char_at(i), Some('0'..='9')) {
@@ -1465,7 +1444,7 @@ fn with_count(keys: &[KeyPress], count: usize) -> Vec<KeyPress> {
     };
     let mut out = Vec::new();
     let mut i = 0;
-    // A register and a count, in either order.
+    // A register and a count can come in either order.
     loop {
         if char_at(i) == Some('"') && i + 1 < keys.len() {
             out.extend_from_slice(&keys[i..i + 2]);
@@ -1477,7 +1456,7 @@ fn with_count(keys: &[KeyPress], count: usize) -> Vec<KeyPress> {
         }
     }
     out.extend(typed(&count.to_string()));
-    // An operator, and the count its motion had.
+    // Copy the operator and drop the count before its motion.
     let operator = match (char_at(i), char_at(i + 1)) {
         (Some('d' | 'c' | 'y' | '<' | '>'), _) => 1,
         (Some('g'), Some('u' | 'U' | '~')) => 2,

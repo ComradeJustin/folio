@@ -1,21 +1,9 @@
-//! Running code in Jupyter kernels.
-//!
-//! A kernel is a program that runs the code of one language and stays
-//! running, so that a block can use what an earlier one defined; and that
-//! says what the code printed and showed in messages, so that a picture or
-//! a table is something it can send. Whoever has Jupyter has some: one for
-//! Python, and one for each other language that has been set up for it. A
-//! block is run in a kernel for its language where there is one.
-//!
-//! Kernels are found by their kernelspecs: folders with a `kernel.json` in
-//! them, in the places Jupyter keeps them. One is started with a file that
-//! says which ports to listen on and what key to sign with, and is spoken to
-//! over ZeroMQ in the Jupyter messaging protocol: code is sent to it on one
-//! socket, what comes of the code is published on another, and it is told
-//! to leave off or to shut down on a third.
-//!
-//! A note has a kernel to itself, started by the first block that is run in
-//! it and ended when the note is closed.
+//! Runs code in Jupyter kernels, persistent processes that keep definitions
+//! between blocks and return rich output. Kernels are found by kernelspecs,
+//! folders with a `kernel.json`, in the Jupyter data folders. Communication
+//! uses ZeroMQ and the Jupyter message protocol, on shell, iopub and control
+//! sockets. Each note has its own kernel, which the first run block starts and
+//! the note close ends.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -43,62 +31,56 @@ use zeromq::{
 
 use crate::run::{self, Handle, Printed};
 
-/// How long the kernels that were found are taken to be the kernels there
-/// are. One that has just been installed is found without starting again;
-/// and a note with many blocks does not have the disk searched for each.
+/// Cache lifetime of the kernel list. A new kernel appears without a restart,
+/// and many blocks do not search the disk each time.
 const FOUND_FOR: Duration = Duration::from_secs(5);
 
-/// How long a kernel has to start listening, and to answer. (Some take
-/// their time, the first time they are started; and one that is taking too
-/// long can be stopped like anything else that is running.)
+/// Maximum time for a kernel to listen and answer after start. Some kernels are
+/// slow at their first start.
 const START_WITHIN: Duration = Duration::from_secs(120);
 
-/// How long a kernel that was asked something as it started is waited on
-/// before it is asked again.
+/// Delay before the repeat of an unanswered request to a kernel at start.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
 
-/// How often what is being waited for is looked at again: whether the
-/// kernel is still there, and whether the run has been told to stop.
+/// Interval between checks for kernel exit and for a stop request.
 const TICK: Duration = Duration::from_millis(25);
 
-/// How long a kernel has to leave off what it is doing once it is told to,
-/// before it is ended instead.
+/// Maximum time for an interrupt to take effect, before the kernel is stopped.
 const LEAVE_OFF_WITHIN: Duration = Duration::from_secs(5);
 
-/// How long the second of the two things that end a run is waited for once
-/// the first has come: the answer to the request, and word that the kernel
-/// is idle again.
+/// Maximum wait for the second run-end event after the first: the execute reply
+/// and the idle status.
 const SETTLE_WITHIN: Duration = Duration::from_secs(2);
 
-/// The version of the messaging protocol spoken.
+/// Version of the Jupyter message protocol.
 const PROTOCOL: &str = "5.3";
 
-/// What comes between whom a message is for and the message, on the wire.
+/// Wire delimiter between the receiver frames and the message.
 const DELIMITER: &[u8] = b"<IDS|MSG>";
 
-// ---- the kernels there are ---------------------------------------------------
+// ---- the available kernels ---------------------------------------------------
 
-/// A kernel there is to start: what its `kernel.json` says of it.
+/// A kernel that can start, with the data of its `kernel.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec {
-    /// What Jupyter knows it by: the name of its folder.
+    /// Jupyter name of the kernel, which is the name of its folder.
     pub name: String,
-    /// The folder its `kernel.json` is in.
+    /// Folder that contains the `kernel.json`.
     pub folder: PathBuf,
-    /// The command that starts it, with `{connection_file}` where the file
-    /// that says how to reach it is to be named.
+    /// Start command, with `{connection_file}` in place of the connection file
+    /// path.
     pub argv: Vec<String>,
     pub display_name: String,
     pub language: String,
-    /// Whether it is told to leave off by a message, rather than a signal.
+    /// True if the kernel receives interrupts as a message, not a signal.
     pub interrupt_by_message: bool,
-    /// What it is to have in its environment.
+    /// Environment variables for the kernel.
     pub env: BTreeMap<String, String>,
 }
 
 impl Spec {
-    /// The kernel a folder holds, if it holds a `kernel.json` that says how
-    /// to start one.
+    /// Returns the kernel in `folder`, if its `kernel.json` gives a start
+    /// command.
     fn read(folder: &Path) -> Option<Spec> {
         let text = std::fs::read_to_string(folder.join("kernel.json")).ok()?;
         let said: Value = serde_json::from_str(&text).ok()?;
@@ -123,7 +105,8 @@ impl Spec {
         })
     }
 
-    /// What to call it where something is said of it.
+    /// Returns the display name, or the kernel name if the display name is
+    /// empty.
     fn called(&self) -> &str {
         match self.display_name.as_str() {
             "" => &self.name,
@@ -132,20 +115,14 @@ impl Spec {
     }
 }
 
-/// The folders kernels are kept in on this machine, the ones looked in
-/// first coming first.
+/// Returns the kernel folders on this device, in search order.
 pub fn folders() -> Vec<PathBuf> {
     folders_given(&|name| std::env::var_os(name))
 }
 
-/// The folders kernels are kept in, given what the environment says: where
-/// the user says to look (`JUPYTER_PATH`); Jupyter's own folder of the
-/// user's; the folder Python keeps what one user has installed in, which is
-/// where a kernel installed with `pip install --user` is; the Python
-/// environment that is switched on, if one is; beside each folder of
-/// programs on the `PATH`, which is where an installed Python, an
-/// environment or a package manager keeps what is shared; and the folders
-/// that are for everyone on the machine.
+/// Returns the kernel folders from the environment `env`, in search order. The
+/// order is `JUPYTER_PATH`, user Jupyter and Python folders, the active
+/// environment, folders near `PATH` entries, and system folders.
 fn folders_given(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let env = |name: &str| env(name).filter(|value| !value.is_empty());
     let folder = |name: &str| env(name).map(PathBuf::from);
@@ -171,7 +148,7 @@ fn folders_given(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     });
     data.extend(own_python.map(shared_in));
     if cfg!(target_os = "macos") {
-        // (A Python that is a framework keeps a folder for each version.)
+        // A framework Python keeps one folder for each version.
         let versions = in_home("Library/Python").and_then(|all| std::fs::read_dir(all).ok());
         let mut versions: Vec<PathBuf> = (versions.into_iter().flatten().flatten())
             .map(|version| version.path())
@@ -184,8 +161,8 @@ fn folders_given(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     }
     let path = env("PATH").unwrap_or_default();
     for programs in std::env::split_paths(&path).filter(|folder| folder.is_absolute()) {
-        // (Programs are in the folder itself on Windows, and in a folder
-        // of their own inside it everywhere else, and sometimes there.)
+        // On Windows programs are in the environment folder or a subfolder,
+        // elsewhere in a subfolder.
         data.extend(
             programs
                 .parent()
@@ -209,8 +186,8 @@ fn folders_given(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     folders
 }
 
-/// The kernels in some folders. Where two have one name, the one in the
-/// folder that comes first is the one there is, as Jupyter has it.
+/// Returns the kernels in `folders`. For a duplicate name, the first folder
+/// takes priority, as in Jupyter.
 pub fn specs_in(folders: &[PathBuf]) -> Vec<Spec> {
     let mut specs: Vec<Spec> = Vec::new();
     for folder in folders {
@@ -228,7 +205,7 @@ pub fn specs_in(folders: &[PathBuf]) -> Vec<Spec> {
     specs
 }
 
-/// The kernels on this machine.
+/// Returns the kernels on this device. The list is cached for `FOUND_FOR`.
 pub fn installed() -> Arc<Vec<Spec>> {
     static FOUND: Mutex<Option<(Instant, Arc<Vec<Spec>>)>> = Mutex::new(None);
     let mut found = FOUND
@@ -244,8 +221,7 @@ pub fn installed() -> Arc<Vec<Spec>> {
     }
 }
 
-/// What a language is called among kernels, whatever a block of code or a
-/// kernel calls it.
+/// Returns the canonical kernel language name for a language name or alias.
 fn language_name(language: &str) -> String {
     let language = language.trim().to_lowercase();
     let known = match language.as_str() {
@@ -268,9 +244,8 @@ fn language_name(language: &str) -> String {
     known.to_owned()
 }
 
-/// The kernel for a language among some, if there is one: the one a block
-/// names for itself (`python3`, `ir`), or the first that is for the
-/// language the block is in.
+/// Returns the kernel for `language`: a kernel with that exact name, else the
+/// first kernel for that language.
 pub fn for_language<'a>(specs: &'a [Spec], language: &str) -> Option<&'a Spec> {
     let named = language.trim().to_lowercase();
     if named.is_empty() {
@@ -284,7 +259,7 @@ pub fn for_language<'a>(specs: &'a [Spec], language: &str) -> Option<&'a Spec> {
     })
 }
 
-/// The kernel on this machine for a language, if there is one.
+/// Returns the installed kernel for `language`, if any.
 pub fn find(language: &str) -> Option<Spec> {
     for_language(&installed(), language).cloned()
 }
@@ -294,18 +269,18 @@ pub fn find(language: &str) -> Option<Spec> {
 /// A message of the Jupyter protocol.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
-    /// What comes before it on the wire: whom it is for, or what it was
-    /// published as.
+    /// Frames before the delimiter on the wire: the receiver, or the publish
+    /// topic of the kernel.
     pub before: Vec<Vec<u8>>,
     pub header: Value,
-    /// The header of the message this one is an answer to, or came of.
+    /// Header of the message that this message answers or comes from.
     pub parent: Value,
     pub metadata: Value,
     pub content: Value,
 }
 
-/// The signature of the parts of a message: their HMAC-SHA256 under the
-/// key of the connection, in hexadecimal. With no key, nothing is signed.
+/// Returns the HMAC-SHA256 of the message parts under the connection key, in
+/// hexadecimal. Returns an empty string if the key is empty.
 pub fn sign(key: &[u8], parts: &[impl AsRef<[u8]>]) -> String {
     let Some(mut mac) = Hmac::<Sha256>::new_from_slice(key)
         .ok()
@@ -321,7 +296,7 @@ pub fn sign(key: &[u8], parts: &[impl AsRef<[u8]>]) -> String {
 }
 
 impl Message {
-    /// A message to send: of a kind, in a session, saying something.
+    /// Returns a new message of type `kind` in `session`, with `content`.
     pub fn new(kind: &str, session: &str, content: Value) -> Message {
         let header = json!({
             "msg_id": uuid::Uuid::new_v4().to_string(),
@@ -340,7 +315,8 @@ impl Message {
         }
     }
 
-    /// What kind of message it is: `execute_request`, `stream`, `status`.
+    /// Returns the message type, for example `execute_request`, `stream` or
+    /// `status`.
     pub fn kind(&self) -> &str {
         self.header["msg_type"].as_str().unwrap_or_default()
     }
@@ -349,14 +325,13 @@ impl Message {
         self.header["msg_id"].as_str().unwrap_or_default()
     }
 
-    /// Whether it is an answer to the message with this id, or came of it.
+    /// Returns true if the message answers the message `id`, or comes from it.
     pub fn answers(&self, id: &str) -> bool {
         self.parent["msg_id"].as_str() == Some(id)
     }
 
-    /// The message as it goes on the wire, signed with the connection's
-    /// key: whom it is for, the delimiter, the signature, and its four
-    /// parts as JSON.
+    /// Returns the wire frames of the message, signed with `key`. The frames
+    /// are the receiver, the delimiter, the signature and the four JSON parts.
     pub fn frames(&self, key: &[u8]) -> Vec<Vec<u8>> {
         let parts = [&self.header, &self.parent, &self.metadata, &self.content]
             .map(|part| part.to_string().into_bytes());
@@ -367,8 +342,8 @@ impl Message {
         frames
     }
 
-    /// The message that came off the wire in these frames, if it is one
-    /// and is signed as the key signs it.
+    /// Parses a message from wire frames. Fails if a part is absent or the
+    /// signature does not match `key`.
     pub fn from_frames(frames: &[impl AsRef<[u8]>], key: &[u8]) -> Result<Message, String> {
         let delimiter = frames.iter().position(|frame| frame.as_ref() == DELIMITER);
         let at = delimiter.ok_or("it has no delimiter")?;
@@ -397,8 +372,8 @@ impl Message {
     }
 }
 
-/// What a kernel sent as one of the ways to show something: text, in one
-/// piece or in lines.
+/// Returns the text of a display value, sent as one string or as an array of
+/// lines.
 fn text_of(sent: &Value) -> Option<String> {
     match sent {
         Value::String(text) => Some(text.clone()),
@@ -407,20 +382,19 @@ fn text_of(sent: &Value) -> Option<String> {
     }
 }
 
-// ---- telling a kernel to leave off -------------------------------------------
+// ---- how to stop a kernel ----------------------------------------------------
 
 #[cfg(windows)]
 mod system {
-    //! On Windows a kernel is interrupted by an event it is given when it
-    //! is started, which it waits on; and it is given a handle on the
-    //! program that started it, so as to end when that does.
+    //! On Windows, an event that the kernel receives at start interrupts the
+    //! kernel. The kernel also receives a handle of this process, and ends when
+    //! this process ends.
 
     use std::{ffi::c_void, process::Command};
 
     type RawHandle = *mut c_void;
 
-    /// Who may have a handle, and whether what is started from here gets
-    /// it too.
+    /// Access rules for a handle, and whether child processes inherit it.
     #[repr(C)]
     struct SecurityAttributes {
         length: u32,
@@ -452,21 +426,20 @@ mod system {
         ) -> i32;
     }
 
-    /// A handle of the system's that a program started from here gets
-    /// with it. (Kept as a number, which is what it is to everything but
-    /// the system, and what the kernel is told it as.)
+    /// A system handle that a child process inherits. It is stored as a number,
+    /// the form in which the kernel receives it.
     struct Inherited(usize);
 
     impl Inherited {
-        /// An event, not yet set.
+        /// Creates an event that is not set.
         fn event() -> Option<Inherited> {
             let attributes = SecurityAttributes {
                 length: size_of::<SecurityAttributes>() as u32,
                 descriptor: std::ptr::null_mut(),
                 inherit: 1,
             };
-            // SAFETY: a call into the system with a pointer to a structure
-            // that is laid out as it documents and outlives the call.
+            // SAFETY: the structure has the documented layout and lives longer
+            // than the call.
             let event = unsafe { CreateEventW(&attributes, 0, 0, std::ptr::null()) };
             if event.is_null() {
                 return None;
@@ -474,11 +447,11 @@ mod system {
             Some(Inherited(event as usize))
         }
 
-        /// This program itself.
+        /// Returns an inheritable handle of this process.
         fn this_program() -> Option<Inherited> {
             let mut handle: RawHandle = std::ptr::null_mut();
-            // SAFETY: calls into the system; the one pointer is to where
-            // it is to put the handle it makes, which outlives the call.
+            // SAFETY: the only pointer is to the output handle, which lives
+            // longer than the call.
             let made = unsafe {
                 let this = GetCurrentProcess();
                 DuplicateHandle(this, this, this, &mut handle, 0, 1, DUPLICATE_SAME_ACCESS)
@@ -492,27 +465,28 @@ mod system {
 
     impl Drop for Inherited {
         fn drop(&mut self) {
-            // SAFETY: the handle is one that was made here and has not been
-            // closed.
+            // SAFETY: this code made the handle, and the handle is not closed
+            // yet.
             unsafe { CloseHandle(self.0 as RawHandle) };
         }
     }
 
-    /// The means of telling one kernel to leave off what it is doing.
+    /// Means to interrupt one kernel.
     pub struct Interrupt {
         event: Option<Inherited>,
-        /// Held only until the kernel has been started and has its own.
+        /// Handle of this process, held only until the kernel starts and has
+        /// its own.
         this_program: Option<Inherited>,
     }
 
     impl Interrupt {
-        /// Have a kernel that is about to be started be one that can be
-        /// told to leave off, and that ends when this program does.
+        /// Prepares a kernel command for interrupts, and for the kernel to end
+        /// when this process ends.
         pub fn prepare(command: &mut Command) -> Interrupt {
             let (event, this_program) = (Inherited::event(), Inherited::this_program());
             if let Some(event) = &event {
                 command.env("JPY_INTERRUPT_EVENT", event.0.to_string());
-                // (What it was called once, for a kernel that has not heard.)
+                // Old name of the variable, for older kernels.
                 command.env("IPY_INTERRUPT_EVENT", event.0.to_string());
             }
             if let Some(this_program) = &this_program {
@@ -524,32 +498,31 @@ mod system {
             }
         }
 
-        /// The kernel has been started.
+        /// Releases the handle of this process after the kernel starts.
         pub fn started(&mut self, _process: u32) {
             drop(self.this_program.take());
         }
 
-        /// Tell the kernel to leave off. Whether it could be told.
+        /// Sends an interrupt to the kernel. Returns true if the event is set.
         pub fn signal(&self) -> bool {
-            // SAFETY: the event is one that was made here and is not closed
-            // while this has it.
+            // SAFETY: this code made the event and does not close it while this
+            // value holds it.
             let set = |event: &Inherited| unsafe { SetEvent(event.0 as RawHandle) } != 0;
             self.event.as_ref().is_some_and(set)
         }
 
-        /// End everything the kernel started with it. (Here its own
-        /// process is all there is to end, and that is ended as any is.)
+        /// Ends all processes that the kernel started. On Windows this is a
+        /// no-op, and the kernel process stops as any process.
         pub fn end(&self) {}
     }
 }
 
 #[cfg(not(windows))]
 mod system {
-    //! Everywhere else a kernel is interrupted by the signal a terminal
-    //! sends for Ctrl-C. It is started in a group of its own, as Jupyter
-    //! starts it, so that the signal reaches what it has started too and
-    //! nothing else; and it is told which program started it, so as to end
-    //! when that does.
+    //! On other systems, `SIGINT` interrupts a kernel. The kernel starts in its
+    //! own process group, as in Jupyter, so the signal reaches only the kernel
+    //! and its children. `JPY_PARENT_PID` gives the kernel this process, and
+    //! the kernel ends when this process ends.
 
     use std::{os::unix::process::CommandExt, process::Command};
 
@@ -560,60 +533,61 @@ mod system {
         fn kill(process: i32, signal: i32) -> i32;
     }
 
-    /// The means of telling one kernel to leave off what it is doing.
+    /// Means to interrupt one kernel.
     pub struct Interrupt {
         process: Option<u32>,
     }
 
     impl Interrupt {
-        /// Have a kernel that is about to be started be one that can be
-        /// told to leave off, and that ends when this program does.
+        /// Prepares a kernel command for interrupts, and for the kernel to end
+        /// when this process ends.
         pub fn prepare(command: &mut Command) -> Interrupt {
             command.process_group(0);
             command.env("JPY_PARENT_PID", std::process::id().to_string());
             Interrupt { process: None }
         }
 
-        /// The kernel has been started.
+        /// Records the process id of the started kernel.
         pub fn started(&mut self, process: u32) {
             self.process = Some(process);
         }
 
         fn send(&self, signal: i32) -> bool {
-            // SAFETY: a call into the system with two numbers. (A group is
-            // named by the process that leads it, with a minus sign.)
+            // SAFETY: a system call with two numbers. A negative id names the
+            // process group of that leader.
             let sent = |process: u32| unsafe { kill(-(process as i32), signal) } == 0;
             self.process.is_some_and(sent)
         }
 
-        /// Tell the kernel to leave off. Whether it could be told.
+        /// Sends `SIGINT` to the kernel process group. Returns true if the
+        /// signal is sent.
         pub fn signal(&self) -> bool {
             self.send(SIGINT)
         }
 
-        /// End everything the kernel started with it. This is for before
-        /// the kernel's own process has been waited for: until then the
-        /// group's number is its own, and no other's.
+        /// Kills all processes in the kernel group. Call it before the wait for
+        /// the kernel process, while the group id is still unique.
         pub fn end(&self) {
             self.send(SIGKILL);
         }
     }
 }
 
-// ---- a kernel that is running ------------------------------------------------
+// ---- a kernel that runs ------------------------------------------------------
 
-/// Which socket of a kernel a message came from, or goes to.
+/// Kernel socket that a message comes from or goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Channel {
-    /// Where code is sent to be run, and the answer comes back.
+    /// Socket for code to run, which also carries the answer.
     Shell,
-    /// Where it is told to leave off, and to shut down.
+    /// Socket for interrupt and shutdown requests.
     Control,
-    /// Where what comes of the code is published.
+    /// Socket on which the kernel publishes the output of the code.
     Iopub,
 }
 
-/// The threads that kernels are spoken to on: a few, for all of them.
+/// Returns the shared two-thread runtime for all kernel sockets, or `None` if
+/// it fails to build.
 fn runtime() -> Option<&'static Runtime> {
     static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
     let made = RUNTIME.get_or_init(|| {
@@ -624,11 +598,9 @@ fn runtime() -> Option<&'static Runtime> {
     made.as_ref()
 }
 
-/// Pass on what comes from one socket of a kernel, for as long as there is
-/// anyone to pass it on to. What it publishes while nothing is being run
-/// in it (`wanted` says whether anything is) is let go by: nobody is
-/// waiting for it, and code that left something printing behind it would
-/// otherwise have all of that kept for the next block to wade through.
+/// Forwards messages from one kernel socket while a receiver exists. Discards
+/// published messages while `wanted` is false, so leftover output does not
+/// reach the next block.
 async fn listen(
     mut socket: impl SocketRecv + Send + 'static,
     from: Channel,
@@ -647,18 +619,15 @@ async fn listen(
                 }
                 Err(why) => tracing::debug!("a kernel sent what was not read: {why}"),
             },
-            // The kernel has gone, or is going. Whoever is waiting on it
-            // finds that out from its process, not from here.
+            // The kernel exit is detected from its process, not here.
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     }
 }
 
-/// What a kernelspec says a kernel is to have in its environment, with
-/// what that takes from the environment there is now put in: `${PATH}` and
-/// `$PATH` are what `PATH` is, as Jupyter has it, so that a kernel can be
-/// given a folder of its own in front of the others. A name for nothing
-/// that is set is left as it is written, and `$$` is a dollar sign.
+/// Returns a kernelspec environment value with `${NAME}` and `$NAME` replaced
+/// from the current environment, as in Jupyter. An unset name stays as written,
+/// and `$$` becomes `$`.
 fn with_environment(value: &str, set_now: &dyn Fn(&str) -> Option<String>) -> String {
     let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut said = String::with_capacity(value.len());
@@ -666,8 +635,7 @@ fn with_environment(value: &str, set_now: &dyn Fn(&str) -> Option<String>) -> St
     while let Some(at) = rest.find('$') {
         said.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        // How much of what follows is the name, and how much is written
-        // for it altogether.
+        // The name, and the length of its full reference in the text.
         let (name, written) = match after.strip_prefix('{').map(|inside| inside.find('}')) {
             Some(Some(end)) => (&after[1..=end], end + 2),
             Some(None) => ("", 0),
@@ -691,9 +659,9 @@ fn with_environment(value: &str, set_now: &dyn Fn(&str) -> Option<String>) -> St
     said + rest
 }
 
-/// Ports that nothing is listening on, for a kernel to listen on.
+/// Returns `count` local ports with no listener, for a kernel.
 fn free_ports(count: usize) -> std::io::Result<Vec<u16>> {
-    // (All held at once, so that they are all different.)
+    // Hold all listeners at once, so the ports are all different.
     let held: Vec<TcpListener> = (0..count)
         .map(|_| TcpListener::bind(("127.0.0.1", 0)))
         .collect::<Result<_, _>>()?;
@@ -701,7 +669,7 @@ fn free_ports(count: usize) -> std::io::Result<Vec<u16>> {
     ports.collect()
 }
 
-/// Write a file that only the user can read: it holds a key.
+/// Writes a file that only the user can read, because it contains a key.
 fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -713,42 +681,41 @@ fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     options.open(file)?.write_all(text.as_bytes())
 }
 
-/// A kernel that has been started for a note.
+/// A kernel started for a note.
 pub struct Kernel {
     spec: Spec,
-    /// Its process, while nothing is being run in it. (While something is,
-    /// whoever can stop the run has it.)
+    /// Kernel process while no code runs. During a run, the run handle holds
+    /// it.
     child: Option<Child>,
-    /// The file it was told how to be reached in.
+    /// Connection file that the kernel reads at start.
     file: PathBuf,
     key: Vec<u8>,
     session: String,
     shell: Option<DealerSendHalf>,
     control: Option<DealerSendHalf>,
-    /// What it has sent, from all its sockets, in the order it came; and
-    /// whether what it publishes is wanted just now.
+    /// Messages from all kernel sockets, in arrival order.
     heard: Receiver<(Channel, Message)>,
     wanted: Arc<AtomicBool>,
     listening: Vec<JoinHandle<()>>,
     interrupt: system::Interrupt,
-    /// The last of what it wrote where errors go, which is where it says
-    /// why it would not start.
+    /// Last stderr output of the kernel, which holds the reason for a failed
+    /// start.
     said: Arc<Mutex<Vec<u8>>>,
 }
 
-/// The kernels of one note, by their names.
+/// The kernels of one note, by name.
 pub type Kernels = Arc<Mutex<HashMap<String, Kernel>>>;
 
-/// How a block came out of a kernel.
+/// Result of a block run in a kernel.
 struct Ran {
     ok: bool,
-    /// Whether the kernel is still there.
+    /// True if the kernel process still exists.
     alive: bool,
 }
 
 impl Kernel {
-    /// Start a kernel, in a folder, and wait until it answers. Its process
-    /// is left with `handle`, so that it can be stopped meanwhile.
+    /// Starts a kernel in `folder` and waits for its answer. `handle` holds the
+    /// process, so the user can stop the start.
     fn start(spec: &Spec, folder: &Path, handle: &Handle) -> Result<Kernel, String> {
         let ports = free_ports(5).map_err(|e| format!("no ports for a kernel: {e}"))?;
         let key = uuid::Uuid::new_v4().to_string();
@@ -767,7 +734,7 @@ impl Kernel {
             "kernel_name": spec.name,
         });
         write_private(&file, &connection.to_string())
-            .map_err(|e| format!("could not write {}: {e}", file.display()))?;
+            .map_err(|e| format!("folio cannot write {}: {e}", file.display()))?;
 
         let said_of = |word: &String| {
             word.replace("{connection_file}", &file.to_string_lossy())
@@ -795,8 +762,8 @@ impl Kernel {
         };
         interrupt.started(child.id());
 
-        // What it says where errors go is read for as long as it runs, so
-        // that it never waits to be read; the last of it is kept.
+        // Read stderr for the whole run so the kernel never blocks on it, and
+        // keep the last part.
         let said = Arc::new(Mutex::new(Vec::new()));
         if let Some(mut errors) = child.stderr.take() {
             let said = said.clone();
@@ -833,13 +800,15 @@ impl Kernel {
         match ready {
             Ok(()) => Ok(kernel),
             Err(why) => {
-                // (It is ended, if it has not ended itself, as it is let
-                // go of; and it may have said why it would not start.)
+                // The drop of the kernel ends its process, and stderr can hold
+                // the reason for the failure.
                 kernel.child = handle.lock().take();
                 let called = spec.called();
-                // (Stopped as it started, it did not fail to start.)
+                // A kernel that the user stopped during start did not fail.
                 if handle.is_stopped() {
-                    return Err(format!("(the {called} kernel was stopped as it started)"));
+                    return Err(format!(
+                        "(the {called} kernel was stopped during its start)"
+                    ));
                 }
                 let said = kernel.said.lock().map(|said| run::tidy(&said));
                 let said = said.unwrap_or_default();
@@ -851,18 +820,17 @@ impl Kernel {
         }
     }
 
-    /// Reach the kernel's sockets, once it is listening on them.
+    /// Connects to the kernel sockets after the kernel listens on them.
     fn connect(
         &mut self,
         ports: &[u16],
         hearing: Sender<(Channel, Message)>,
         handle: &Handle,
     ) -> Result<(), String> {
-        let runtime = runtime().ok_or("no threads to speak to it on")?;
-        let gone = || "it ended as it was starting".to_owned();
-        // It is tried until it lets something in. (A try that is turned
-        // away is cut short: on some systems it is a second or more before
-        // one says so itself.)
+        let runtime = runtime().ok_or("no threads to connect to it")?;
+        let gone = || "it stopped during its start".to_owned();
+        // Retry with a short timeout, because some systems report a refused
+        // connection only after a second or more.
         let started = Instant::now();
         let shell = SocketAddr::from(([127, 0, 0, 1], ports[0]));
         while TcpStream::connect_timeout(&shell, Duration::from_millis(200)).is_err() {
@@ -870,7 +838,7 @@ impl Kernel {
                 return Err(gone());
             }
             if started.elapsed() > START_WITHIN {
-                return Err("it never listened".to_owned());
+                return Err("it did not accept a connection".to_owned());
             }
             std::thread::sleep(TICK);
         }
@@ -894,8 +862,8 @@ impl Kernel {
         }
         let connected = runtime.block_on(connecting);
         let (shell, control, published) = connected
-            .map_err(|e| format!("it could not be reached: {e}"))?
-            .map_err(|e| format!("it could not be reached: {e}"))?;
+            .map_err(|e| format!("folio cannot connect to it: {e}"))?
+            .map_err(|e| format!("folio cannot connect to it: {e}"))?;
         let (shell, from_shell) = shell.split();
         let (control, from_control) = control.split();
         (self.shell, self.control) = (Some(shell), Some(control));
@@ -911,20 +879,19 @@ impl Kernel {
         Ok(())
     }
 
-    /// Wait until the kernel answers, and until what it publishes is heard
-    /// here. It is asked what it is until both are so: what a kernel
-    /// publishes before it has been told that someone is listening is
-    /// never heard, and the first of what a block printed would be lost.
+    /// Waits until the kernel answers on the shell socket and its iopub
+    /// messages arrive. Repeats the info request until both hold, because the
+    /// kernel drops published messages before a subscriber connects.
     fn wait_until_ready(&mut self, handle: &Handle) -> Result<(), String> {
         let started = Instant::now();
         let (mut answered, mut published) = (false, false);
         let mut asked: Option<Instant> = None;
         while !(answered && published) {
             if handle.exited() {
-                return Err("it ended as it was starting".to_owned());
+                return Err("it stopped during its start".to_owned());
             }
             if started.elapsed() > START_WITHIN {
-                return Err("it never answered".to_owned());
+                return Err("it did not send a reply".to_owned());
             }
             if asked.is_none_or(|at| at.elapsed() > ASK_AGAIN) {
                 let ask = Message::new("kernel_info_request", &self.session, json!({}));
@@ -940,39 +907,40 @@ impl Kernel {
         Ok(())
     }
 
-    /// Send the kernel a message, on its shell socket or its control one.
+    /// Sends a message to the kernel on the shell or control socket. Fails if
+    /// the send takes longer than `within`.
     fn send(&mut self, to: Channel, message: &Message, within: Duration) -> Result<(), String> {
-        let runtime = runtime().ok_or("no threads to speak to the kernel on")?;
+        let runtime = runtime().ok_or("no threads to connect to the kernel")?;
         let socket = match to {
             Channel::Control => self.control.as_mut(),
             _ => self.shell.as_mut(),
         };
-        let socket = socket.ok_or("the kernel has not been reached")?;
+        let socket = socket.ok_or("folio is not connected to the kernel")?;
         let mut frames = message.frames(&self.key).into_iter();
         let mut wire = ZmqMessage::from(frames.next().unwrap_or_default());
         for frame in frames {
             wire.push_back(frame.into());
         }
-        // (Not for ever: a kernel that has gone takes nothing.)
+        // Limit the wait, because a kernel that is gone accepts nothing.
         let sent = runtime.block_on(async {
             let sending = socket.send(wire);
             tokio::time::timeout(within, sending).await
         });
         match sent {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(format!("could not send to the kernel: {e}")),
-            Err(_) => Err("the kernel is not taking what is sent to it".to_owned()),
+            Ok(Err(e)) => Err(format!("folio cannot send the message to the kernel: {e}")),
+            Err(_) => Err("the kernel does not accept the message".to_owned()),
         }
     }
 
-    /// Whether its process has ended, while nothing was being run in it.
+    /// Returns true if the kernel process ended while no code ran.
     fn gone(&mut self) -> bool {
         let ended = |child: &mut Child| !matches!(child.try_wait(), Ok(None));
         self.child.as_mut().is_none_or(ended)
     }
 
-    /// Tell the kernel to leave off what it is doing, in the way it says
-    /// it is to be told. Whether it could be.
+    /// Interrupts the kernel by the method its spec gives. Returns true if the
+    /// interrupt is sent.
     fn leave_off(&mut self) -> bool {
         if !self.spec.interrupt_by_message {
             return self.interrupt.signal();
@@ -982,9 +950,8 @@ impl Kernel {
             .is_ok()
     }
 
-    /// Run a block of code in the kernel, to its end. What it prints goes
-    /// to `printed` as it comes; the pictures it shows, and a page of what
-    /// else it shows, are left in `out`.
+    /// Runs a block of code in the kernel to its end. Printed text goes to
+    /// `printed` on arrival, and pictures and an HTML page go to `out`.
     fn run(&mut self, code: &str, handle: &Handle, printed: &Printed, out: &Path) -> Ran {
         let request = json!({
             "code": code,
@@ -996,7 +963,7 @@ impl Kernel {
         });
         let request = Message::new("execute_request", &self.session, request);
         let id = request.id().to_owned();
-        // (What is left of what came of the last block is not this one's.)
+        // Discard leftover messages from the last block.
         while self.heard.try_recv().is_ok() {}
         self.wanted.store(true, Ordering::Release);
         let mut showing = Showing {
@@ -1011,16 +978,16 @@ impl Kernel {
             let alive = !handle.exited();
             return Ran { ok: false, alive };
         }
-        // From here it can be told to leave off, and need not be ended.
+        // From here the run accepts an interrupt, and a stop does not need to
+        // kill the kernel.
         handle.can_leave_off();
 
-        // A run is over when the request has been answered and the kernel
-        // has said that it is idle again: by then everything the code
-        // printed has been published.
+        // A run ends after the execute reply and the idle status, when all
+        // output of the code is published.
         let (mut answer, mut idle) = (None::<bool>, false);
         let mut first_ending: Option<Instant> = None;
         let mut failed = false;
-        // Whether what has been shown is to go when there is more to show.
+        // True if the next output replaces the shown output.
         let mut clear = false;
         let mut told_to_leave_off: Option<Instant> = None;
         let mut alive = true;
@@ -1050,9 +1017,8 @@ impl Kernel {
                 {
                     let content = &message.content;
                     let ok = content["status"] == "ok";
-                    // What it has to say besides: the page a question mark
-                    // after a name asks for, and what went wrong where the
-                    // kernel has not published that.
+                    // Show payload pages, as from `?` after a name, and an
+                    // error that the kernel did not publish.
                     for page in content["payload"].as_array().into_iter().flatten() {
                         if let Some(text) = text_of(&page["data"]["text/plain"]) {
                             showing.block(&text);
@@ -1079,8 +1045,8 @@ impl Kernel {
                 alive = false;
                 break;
             }
-            // Told to stop, it is told to leave off; and ended if it
-            // cannot be told, or does not.
+            // On a stop request, interrupt the kernel, and kill it if the
+            // interrupt fails or times out.
             if handle.asked_to_leave_off() && told_to_leave_off.is_none() {
                 told_to_leave_off = Some(Instant::now());
                 if !self.leave_off() {
@@ -1102,9 +1068,8 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        // It is asked to shut down, which a kernel behind a launcher hears
-        // though the launcher is all that can be ended from here; given a
-        // moment for that to be on its way; and ended, whatever it answers.
+        // Request shutdown first, because a kill reaches only the launcher, not
+        // a kernel behind it.
         if self.control.is_some()
             && let Some(runtime) = runtime()
         {
@@ -1128,7 +1093,7 @@ impl Drop for Kernel {
         for listening in self.listening.drain(..) {
             listening.abort();
         }
-        // (The sockets are let go of on the threads they are used on.)
+        // Drop the sockets on the runtime threads that use them.
         if let Some(runtime) = runtime() {
             let _on_them = runtime.enter();
             (self.shell, self.control) = (None, None);
@@ -1137,8 +1102,8 @@ impl Drop for Kernel {
     }
 }
 
-/// What went wrong, as a kernel says it: the traceback, or failing that
-/// the name of the error and what it says.
+/// Returns the error text of a kernel reply: the traceback, else the error name
+/// and value.
 fn traceback(content: &Value) -> String {
     let lines = content["traceback"].as_array();
     let lines: Vec<&str> = (lines.into_iter().flatten())
@@ -1151,30 +1116,26 @@ fn traceback(content: &Value) -> String {
     format!("{}: {}", word("ename"), word("evalue"))
 }
 
-/// Whether the text a kernel sends beside something richer says only what
-/// kind of thing that is, as `<IPython.core.display.HTML object>` does: the
-/// one line a value is written as when nothing has said how to write it.
+/// Returns true if the plain text only names the type of a rich value, for
+/// example `<IPython.core.display.HTML object>`.
 fn only_names(text: &str) -> bool {
     let text = text.trim();
     !text.contains('\n') && text.starts_with('<') && text.ends_with('>')
 }
 
-/// What a block has shown so far, as its kernel says it. What it printed
-/// goes on to be shown as it comes; a picture is saved where a run's
-/// pictures are looked for; and what can only be shown as HTML is kept for
-/// a page, with the text the kernel sends with it (a table's rows, say)
-/// shown in the note as well, unless it only names what the page is.
+/// Output of a block so far: printed text, saved pictures, and HTML for one
+/// page.
 struct Showing<'a> {
     printed: &'a Printed,
     out: &'a Path,
-    /// Whether the last of what was printed did not end its line.
+    /// True if the last printed text does not end its line.
     mid_line: bool,
     pictures: usize,
     pages: Vec<String>,
 }
 
 impl Showing<'_> {
-    /// Text as the code printed it.
+    /// Adds printed text to the output.
     fn stream(&mut self, text: &str) {
         if !text.is_empty() {
             self.printed.push(text.as_bytes());
@@ -1182,8 +1143,7 @@ impl Showing<'_> {
         }
     }
 
-    /// Text that stands by itself, on lines of its own: a value, or what
-    /// went wrong.
+    /// Adds text on lines of its own, for a value or an error.
     fn block(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -1197,8 +1157,8 @@ impl Showing<'_> {
         }
     }
 
-    /// Something shown, which a kernel offers in several ways at once: the
-    /// richest of them that can be shown here is the one taken.
+    /// Adds a display value in the richest of its formats that the output
+    /// supports.
     fn display(&mut self, data: &Value) {
         const PICTURES: [(&str, &str); 5] = [
             ("image/png", "png"),
@@ -1211,8 +1171,7 @@ impl Showing<'_> {
             let Some(sent) = text_of(&data[kind]) else {
                 continue;
             };
-            // (A picture that is not itself text is sent as base64, which
-            // may be broken into lines.)
+            // Binary pictures arrive as base64, which can contain line breaks.
             let bytes = match kind {
                 "image/svg+xml" => Some(sent.into_bytes()),
                 _ => {
@@ -1229,8 +1188,8 @@ impl Showing<'_> {
             }
         }
         let page = text_of(&data["text/html"]);
-        // (Beside a page, text that only names the kind of thing shown
-        // says nothing the page does not: a table's text is kept.)
+        // Beside a page, drop text that only names the type, but keep the text
+        // of a table.
         let text = text_of(&data["text/plain"]);
         if let Some(text) = text.filter(|text| page.is_none() || !only_names(text)) {
             self.block(&text);
@@ -1238,8 +1197,7 @@ impl Showing<'_> {
         self.pages.extend(page);
     }
 
-    /// The code has said to clear what it has shown, to show something in
-    /// its place.
+    /// Deletes the shown output and its pictures, for new output in its place.
     fn clear(&mut self) {
         self.printed.clear();
         for picture in std::fs::read_dir(self.out).into_iter().flatten().flatten() {
@@ -1251,8 +1209,8 @@ impl Showing<'_> {
         self.pages.clear();
     }
 
-    /// The run is over: what could only be shown as HTML is left as one
-    /// page, where the page of a run is looked for.
+    /// Writes the HTML output of the run as one page, at the page location of
+    /// the run.
     fn finish(self) {
         if self.pages.is_empty() {
             return;
@@ -1266,9 +1224,8 @@ impl Showing<'_> {
     }
 }
 
-/// Run a block in the note's kernel of a kind, starting it if it is not
-/// running. What the block defines is there for the next block. Whether it
-/// went well.
+/// Runs a block in the note's kernel of `spec`, and starts the kernel if
+/// needed. Returns true if the block succeeds.
 pub(crate) fn execute(
     job: &run::Job,
     spec: &Spec,
@@ -1280,7 +1237,7 @@ pub(crate) fn execute(
     let mut kernels = kernels
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // One that has ended by itself since it was last used is not there.
+    // Remove a kernel that ended after its last use.
     if kernels.get_mut(&spec.name).is_some_and(Kernel::gone) {
         kernels.remove(&spec.name);
     }
@@ -1291,7 +1248,8 @@ pub(crate) fn execute(
     let Some(kernel) = kernels.get_mut(&spec.name) else {
         return Err(format!("no {} kernel to run in", spec.called()));
     };
-    // Stopping the run for good ends the kernel: it is the same process.
+    // A stop ends the kernel too, because the run and the kernel are one
+    // process.
     if let Some(child) = kernel.child.take() {
         handle.hold(child);
     }
@@ -1300,11 +1258,12 @@ pub(crate) fn execute(
     match ran.alive {
         true => kernel.child = child,
         false => {
-            // It died or was ended; the next block starts another.
+            // The kernel died or was killed, and the next block starts a new
+            // one.
             if let Some(mut kernel) = kernels.remove(&spec.name) {
                 kernel.child = child;
             }
-            printed.push(format!("\n(the {} kernel ended)", spec.called()).as_bytes());
+            printed.push(format!("\n(the {} kernel stopped)", spec.called()).as_bytes());
         }
     }
     Ok(ran.ok)
@@ -1316,8 +1275,6 @@ mod tests {
 
     #[test]
     fn messages_are_signed_and_framed_as_jupyter_has_them() {
-        // The HMAC-SHA256 of RFC 4231's second case, over one part and
-        // over the same bytes in several.
         let expected = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
         assert_eq!(sign(b"Jefe", &["what do ya want for nothing?"]), expected);
         assert_eq!(
@@ -1335,8 +1292,6 @@ mod tests {
         let other = Message::new("execute_request", "a-session", json!({}));
         assert_ne!(message.id(), other.id(), "every message has its own id");
 
-        // On the wire: whom it is for, the delimiter, the signature of the
-        // four parts, and the parts.
         message.before = vec![b"someone".to_vec()];
         let frames = message.frames(key);
         assert_eq!(frames.len(), 7);
@@ -1345,12 +1300,8 @@ mod tests {
         assert_eq!(frames[2], sign(key, &frames[3..]).into_bytes());
         assert_eq!(frames[4], b"{}", "it answers nothing");
         assert_eq!(frames[6], br#"{"code":"1 + 1"}"#);
-        // And off it again, the same.
         assert_eq!(Message::from_frames(&frames, key), Ok(message.clone()));
 
-        // What follows the parts is passed over; a message that is signed
-        // with another key, or has been changed, or is not all there, is
-        // not read.
         let mut longer = frames.clone();
         longer.push(b"a buffer".to_vec());
         assert_eq!(Message::from_frames(&longer, key), Ok(message.clone()));
@@ -1364,7 +1315,6 @@ mod tests {
             "no delimiter"
         );
 
-        // An answer names what it answers.
         let mut answer = Message::new("execute_reply", "a-session", json!({ "status": "ok" }));
         answer.parent = message.header.clone();
         assert!(answer.answers(message.id()) && !answer.answers(other.id()));
@@ -1404,8 +1354,6 @@ mod tests {
             r#"{"argv": ["xcpp", "-f", "{connection_file}"], "display_name": "C++17",
                 "language": "C++17", "interrupt_mode": "message"}"#,
         );
-        // What is not a kernel is passed over: no `kernel.json`, one that
-        // cannot be read, one that does not say how to start anything.
         std::fs::create_dir_all(dir.path().join("own/kernels/empty")).unwrap();
         spec("own", "broken", "{ not json");
         spec("own", "idle", r#"{"argv": [], "language": "python"}"#);
@@ -1434,8 +1382,6 @@ mod tests {
         );
         assert!(specs[2].interrupt_by_message);
 
-        // The kernel for a block: by the language the block is in, however
-        // that is written; or by the kernel's own name.
         let found = |language: &str| for_language(&specs, language).map(|spec| spec.name.as_str());
         assert_eq!(found("python"), Some("python3"));
         assert_eq!(found("py"), Some("python3"));
@@ -1461,7 +1407,6 @@ mod tests {
         assert_eq!(with("/kernel/bin:${PATH}"), "/kernel/bin:/usr/bin");
         assert_eq!(with("$HOME/lib:$PATH"), "/home/me/lib:/usr/bin");
         assert_eq!(with("caf\u{e9}$HOME \u{e9}"), "caf\u{e9}/home/me \u{e9}");
-        // What names nothing that is set is left as it is written.
         assert_eq!(with("${UNSET}/x $NOR_THIS."), "${UNSET}/x $NOR_THIS.");
         assert_eq!(with("$PATHS"), "$PATHS");
         assert_eq!(
@@ -1485,7 +1430,6 @@ mod tests {
                 "APPDATA" => Some(roaming.clone().into()),
                 "VIRTUAL_ENV" => Some(root.join("venv").into()),
                 "PATH" => Some(path.clone()),
-                // (What is set to nothing is not set.)
                 "JUPYTER_DATA_DIR" => Some(OsString::new()),
                 _ => None,
             }
@@ -1496,11 +1440,8 @@ mod tests {
             let at = folders.iter().position(|found| *found == folder);
             at.unwrap_or_else(|| panic!("{} is not looked in: {folders:?}", folder.display()))
         };
-        // Where the user says to look comes first, in the order said.
         assert_eq!(at(root.join("mine")), 0);
         assert_eq!(at(root.join("theirs")), 1);
-        // Then Jupyter's own folder of the user's, and the folder Python
-        // keeps what one user has installed in.
         let (own, pythons) = match cfg!(windows) {
             true => (roaming.join("jupyter"), roaming.join("Python")),
             false if cfg!(target_os = "macos") => {
@@ -1510,20 +1451,16 @@ mod tests {
         };
         let pythons = at(pythons.join("share").join("jupyter"));
         assert!(at(own) <= pythons && pythons <= 3);
-        // Then the environment that is switched on, and what is beside the
-        // programs on the PATH.
         let environment = at(root.join("venv").join("share").join("jupyter"));
         let beside = at(root.join("python").join("share").join("jupyter"));
         assert!(pythons < environment && environment < beside);
         assert!(beside < at(programs.join("share").join("jupyter")));
         assert!(!folders.iter().any(|folder| folder.starts_with("relative")));
-        // Nothing is looked in twice.
         let mut once = folders.clone();
         once.sort();
         once.dedup();
         assert_eq!(once.len(), folders.len());
 
-        // Told where Jupyter's own folder is, that is where it is.
         let told = |name: &str| -> Option<OsString> {
             match name {
                 "JUPYTER_DATA_DIR" => Some(root.join("data").into()),
@@ -1547,14 +1484,11 @@ mod tests {
             pictures: 0,
             pages: Vec::new(),
         };
-        // What is printed is as it was printed; a value is on a line of
-        // its own, though what was printed before it did not end its line.
         showing.stream("no end");
         showing.display(&json!({ "text/plain": "42" }));
         showing.stream("after\n");
         assert_eq!(printed.text(), "no end\n42\nafter");
 
-        // A picture is saved, and the text sent with it is not shown.
         let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG not really");
         let broken: String = format!("{}\n{}\n", &png[..8], &png[8..]);
         showing.display(&json!({ "image/png": broken, "text/plain": "<Figure>" }));
@@ -1569,19 +1503,15 @@ mod tests {
         );
         assert_eq!(printed.text(), "no end\n42\nafter");
 
-        // HTML is kept for the page, and the text sent with it is shown.
         showing.display(&json!({ "text/html": "<table></table>", "text/plain": "a table" }));
         showing.display(&json!({ "text/html": "<b>bold</b>" }));
         assert_eq!(printed.text(), "no end\n42\nafter\na table");
-        // Text that only names what the page is, is not: the page is it.
         let named = "<IPython.core.display.HTML object>";
         showing.display(&json!({ "text/html": "<i>named</i>", "text/plain": named }));
         assert_eq!(printed.text(), "no end\n42\nafter\na table");
         assert_eq!(showing.pages.len(), 3);
-        // By itself it is all there is to show.
         showing.display(&json!({ "text/plain": "<a thing at 0x1>" }));
         assert!(printed.text().ends_with("a table\n<a thing at 0x1>"));
-        // What went wrong is the traceback, or what there is to say.
         let wrong = json!({ "ename": "ZeroDivisionError", "evalue": "division by zero",
             "traceback": ["\u{1b}[31mTraceback\u{1b}[0m", "ZeroDivisionError: division by zero"] });
         showing.block(&traceback(&wrong));
@@ -1599,7 +1529,6 @@ mod tests {
         assert!(page.starts_with("<!doctype html>"), "{page}");
         assert!(page.contains("<table></table>\n<b>bold</b>"), "{page}");
 
-        // Cleared, there is nothing: no text, no pictures, no page.
         let mut showing = Showing {
             printed: &printed,
             out: out.path(),

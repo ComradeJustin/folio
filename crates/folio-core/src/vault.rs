@@ -29,22 +29,21 @@ pub struct NoteInfo {
     pub path: NotePath,
 }
 
-/// A deleted note that is kept in the trash, and can be brought back.
+/// A deleted note in the trash, available to restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trashed {
     pub id: DocId,
-    /// Where it was.
+    /// Path of the note before deletion.
     pub path: String,
-    /// When it was deleted, in seconds since the Unix epoch, if that is
-    /// known.
+    /// Time of deletion, in seconds since the Unix epoch, if known.
     pub deleted: Option<i64>,
 }
 
-/// Something that happened to the vault that other replicas need to hear
-/// about. Collected by [`Vault`] and drained with [`Vault::take_events`].
+/// A change in the vault for other replicas. [`Vault`] collects these events,
+/// and [`Vault::take_events`] removes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultEvent {
-    /// The filesystem changed a note; `update` carries the edit.
+    /// Note change from the file system, with the edit in `update`.
     Updated {
         id: DocId,
         update: Vec<u8>,
@@ -64,17 +63,16 @@ pub enum VaultEvent {
     },
 }
 
-/// What a note's file is known to contain: its hash, and the CRDT version that
-/// produced exactly that content. This is the merge base for anything that
-/// edits the file behind our back.
+/// Known content of a note file: its hash and the CRDT version of exactly that
+/// content. It is the merge base for external edits to the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Projection {
     hash: Hash,
     frontiers: Vec<u8>,
 }
 
-/// On-disk form of a [`Projection`], plus the note's path so that a trashed
-/// document can be recognised if its file comes back.
+/// On-disk form of a [`Projection`], with the note path. The path identifies a
+/// trashed document if its file comes back.
 #[derive(Serialize, Deserialize)]
 struct MetaFile {
     path: String,
@@ -84,7 +82,8 @@ struct MetaFile {
 
 struct Loaded {
     doc: NoteDoc,
-    /// `None` only when the file does not exist yet.
+    /// Projection of the file on disk, `None` only if the file does not exist
+    /// yet.
     disk: Option<Projection>,
     snapshot_stale: bool,
     meta_stale: bool,
@@ -96,20 +95,20 @@ struct TrashEntry {
     hash: Hash,
 }
 
-/// What became of an update from another device.
+/// Result of an update from another device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
-    /// It was taken into a note of the vault.
+    /// Update applied to a note of the vault.
     Applied(ImportOutcome),
-    /// It is of a note that is not in the vault (it was deleted, or the
-    /// news of where it is has yet to come), and was put by for it.
+    /// Update stored for a note outside the vault: a deleted note, or one whose
+    /// location is not known yet.
     Kept,
 }
 
 enum Flushed {
     Done,
-    /// The file was there last time we looked and is gone now. It may have
-    /// been moved or deleted; a reconcile decides which.
+    /// File present at the last check and absent now. A reconcile decides
+    /// between a move and a deletion.
     FileVanished,
 }
 
@@ -156,26 +155,26 @@ impl Sidecar {
 pub struct Vault {
     root: PathBuf,
     sidecar: Sidecar,
-    /// Held for the lifetime of the vault; the OS releases it if we crash.
+    /// Lock file, held for the lifetime of the vault. The OS releases the lock
+    /// if folio crashes.
     _lock: File,
     manifest: Manifest,
     loaded: HashMap<DocId, Loaded>,
-    /// Loaded notes whose snapshot, file or meta is behind the CRDT.
+    /// Loaded notes whose snapshot, file or meta is older than the CRDT.
     dirty: BTreeSet<DocId>,
-    /// The notes recorded on disk as not yet written, to be written when the vault is next opened.
     unwritten: BTreeSet<DocId>,
-    /// Notes whose history may have grown since [`Vault::take_touched`]
-    /// was last called: what another device may not have yet.
+    /// Notes whose history can be longer than at the last
+    /// [`Vault::take_touched`] call. Another device can lack this history.
     touched: BTreeSet<DocId>,
     trash: Option<Vec<TrashEntry>>,
-    /// The links in every note, as of the text last written to or read from
-    /// its file.
+    /// Links in each note, from the text that the vault last wrote to or read
+    /// from its file.
     index: LinkIndex,
     events: Vec<VaultEvent>,
 }
 
 impl Vault {
-    /// Turn `root` into a vault. Safe to call on an existing vault.
+    /// Makes `root` a vault. A second call on the same vault is safe.
     pub fn init(root: &Path) -> Result<()> {
         let sidecar = Sidecar::at(root);
         for dir in [&sidecar.docs, &sidecar.tmp, &sidecar.trash] {
@@ -184,7 +183,8 @@ impl Vault {
         Ok(())
     }
 
-    /// The nearest enclosing vault of `start`, like git finds its repository.
+    /// Returns the nearest vault that contains `start`, as git finds its
+    /// repository.
     pub fn find_root(start: &Path) -> Option<PathBuf> {
         let start = std::path::absolute(start).ok()?;
         start
@@ -193,10 +193,9 @@ impl Vault {
             .map(Path::to_path_buf)
     }
 
-    /// Open a vault and take exclusive ownership of it.
-    ///
-    /// This does not look at the note files; call [`Vault::reconcile_all`] to
-    /// pick up whatever changed while nothing was watching.
+    /// Opens a vault and takes exclusive ownership of it. It does not read the
+    /// note files, so call [`Vault::reconcile_all`] for changes while the vault
+    /// was closed.
     pub fn open(root: &Path) -> Result<Self> {
         let root = std::path::absolute(root).at(root)?;
         if !root.join(SIDECAR_DIR).is_dir() {
@@ -217,7 +216,7 @@ impl Vault {
             Err(fs::TryLockError::Error(e)) => return Err(e).at(&sidecar.lock),
         }
 
-        // Leftovers from a crash mid-write.
+        // Files in the temp folder are leftovers from a crash during a write.
         if let Ok(entries) = fs::read_dir(&sidecar.tmp) {
             for entry in entries.flatten() {
                 let _ = fs::remove_file(entry.path());
@@ -241,7 +240,6 @@ impl Vault {
             index: LinkIndex::default(),
             events: Vec::new(),
         };
-        // Loading a note whose file is behind marks it to be written.
         for id in vault.unwritten.clone() {
             if vault.manifest.path_of(id).is_some() {
                 let _ = vault.load(id);
@@ -272,7 +270,7 @@ impl Vault {
         &self.root
     }
 
-    /// All notes, ordered by path.
+    /// Returns all notes, ordered by path.
     pub fn list(&self) -> Vec<NoteInfo> {
         let mut notes: Vec<_> = self
             .manifest
@@ -302,10 +300,9 @@ impl Vault {
         self.manifest.path_of(id)
     }
 
-    /// The notes that link to `id`, with the line each link is on.
-    ///
-    /// Reflects what is on disk, so an edit shows up here once it has been
-    /// flushed. The index is filled by [`Vault::reconcile_all`].
+    /// Returns the notes that link to `id`, with the line of each link. The
+    /// result shows flushed edits only, from the index that
+    /// [`Vault::reconcile_all`] fills.
     pub fn backlinks(&self, id: DocId) -> Result<Vec<Backlink>> {
         if self.manifest.path_of(id).is_none() {
             return Err(Error::UnknownDoc(id));
@@ -318,8 +315,8 @@ impl Vault {
         Ok(self.index.backlinks(id, &notes))
     }
 
-    /// Every note with its title and labels, ordered by path. Like
-    /// [`Vault::backlinks`], this reflects what is on disk.
+    /// Returns each note with its title and labels, ordered by path. As for
+    /// [`Vault::backlinks`], the result reflects the files on disk.
     pub fn overview(&self) -> Vec<NoteSummary> {
         self.filtered_overview("", None)
     }
@@ -335,28 +332,50 @@ impl Vault {
         notes
     }
 
-    /// True if some note has changes that have not reached disk yet.
+    /// Returns true if a note has changes that are not on disk yet.
     pub fn has_unflushed(&self) -> bool {
         !self.dirty.is_empty()
     }
 
-    /// Drain the events produced since the last call.
+    /// Returns and removes the events since the last call.
     pub fn take_events(&mut self) -> Vec<VaultEvent> {
         std::mem::take(&mut self.events)
     }
 
-    // ---- client-facing operations -------------------------------------
+    // ---- operations for clients ---------------------------------------
 
     pub fn create(&mut self, path: NotePath, text: &str, actor: &str) -> Result<DocId> {
+        let id = DocId::generate();
+        self.admit(id, path, NoteDoc::with_text(text, actor))?;
+        Ok(id)
+    }
+
+    pub fn take_draft(&mut self, id: DocId, path: NotePath, update: &[u8]) -> Result<()> {
+        if self.manifest.path_of(id).is_some() {
+            return match update.is_empty() {
+                true => Ok(()),
+                false => self.import(id, update).map(drop),
+            };
+        }
+        if self.sidecar.trashed_snapshot(id).exists() {
+            return Err(Error::AlreadyExists(path.to_string()));
+        }
+        let doc = match update.is_empty() {
+            true => NoteDoc::new(),
+            false => NoteDoc::from_bytes(update)?,
+        };
+        self.admit(id, path, doc)
+    }
+
+    fn admit(&mut self, id: DocId, path: NotePath, doc: NoteDoc) -> Result<()> {
         if self.manifest.id_of(&path).is_some() || path.to_fs(&self.root).exists() {
             return Err(Error::AlreadyExists(path.to_string()));
         }
-        let id = DocId::generate();
         self.manifest.set(id, path.clone())?;
         self.loaded.insert(
             id,
             Loaded {
-                doc: NoteDoc::with_text(text, actor),
+                doc,
                 disk: None,
                 snapshot_stale: true,
                 meta_stale: true,
@@ -367,18 +386,18 @@ impl Vault {
         self.flush_now(id)?;
         self.save_manifest()?;
         self.events.push(VaultEvent::Created { id, path });
-        Ok(id)
+        Ok(())
     }
 
-    /// Every note there is, with where it is.
+    /// Returns each note with its path.
     fn everywhere(&self) -> Vec<(DocId, NotePath)> {
         let notes = self.manifest.iter();
         notes.map(|(id, path)| (id, path.clone())).collect()
     }
 
-    /// Move a note to another path. The links that this would break are
-    /// written again, by `actor`: those to the note in other notes, and
-    /// those in it that are found from where it is.
+    /// Moves a note to `to`, and `actor` rewrites the links that the move
+    /// breaks. These are links to the note in other notes, and relative links
+    /// in the note.
     pub fn rename(&mut self, id: DocId, to: NotePath, actor: &str) -> Result<()> {
         let from = self
             .manifest
@@ -397,9 +416,8 @@ impl Vault {
         Ok(())
     }
 
-    /// Move a folder to another path, with everything in it: its notes, the
-    /// folders in it, and whatever else is there. Links follow, as they do
-    /// when one note moves. Returns how many notes moved.
+    /// Moves a folder with all its contents to `to` and returns the number of
+    /// moved notes. Links follow as for a single note move.
     pub fn rename_folder(&mut self, from: &str, to: &str, actor: &str) -> Result<usize> {
         let source = NotePath::parse(&format!("{from}/note.md"))?;
         let target = NotePath::parse(&format!("{to}/note.md"))?;
@@ -407,13 +425,14 @@ impl Vault {
         if from.is_empty() || to.is_empty() || target.is_at_or_under(from) {
             return Err(Error::InvalidPath {
                 path: to.to_owned(),
-                reason: "a folder cannot be moved into itself or the vault root",
+                reason: "cannot move a folder into itself or the vault root",
             });
         }
         let old = checked_directory(&self.root, from)?;
         let new = checked_directory(&self.root, to)?;
         let resolved_source = old.canonicalize().at(&old)?;
-        // Also catch aliases on case-insensitive filesystems.
+        // Compare canonical paths to catch aliases on case-insensitive file
+        // systems.
         for ancestor in new.ancestors() {
             if ancestor
                 .canonicalize()
@@ -421,7 +440,7 @@ impl Vault {
             {
                 return Err(Error::InvalidPath {
                     path: to.to_owned(),
-                    reason: "destination is inside the source",
+                    reason: "the destination is inside the source",
                 });
             }
         }
@@ -433,7 +452,8 @@ impl Vault {
                 .filter(|tail| tail.is_empty() || tail.starts_with('/'))
                 .map(|tail| format!("{to}{tail}"))
         };
-        // Every note in it, with where it goes; none of which may be taken.
+        // Collect each note in the folder with its new path, and fail if a new
+        // path is taken.
         let mut inside = Vec::new();
         for (id, was) in &before {
             let Some(now) = moved(was.as_str()) else {
@@ -487,8 +507,7 @@ impl Vault {
         }
     }
 
-    /// Move a note's file, and say where the note is now. Links are not
-    /// looked at here.
+    /// Moves the file of a note and records its new path, without link changes.
     fn move_note(&mut self, id: DocId, from: &NotePath, to: &NotePath) -> Result<()> {
         let to_abs = to.to_fs(&self.root);
         if self.manifest.id_of(to).is_some() || to_abs.exists() {
@@ -504,7 +523,7 @@ impl Vault {
         match fs::rename(from.to_fs(&self.root), &to_abs) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // Nothing to move; write the note out at its new path instead.
+                // No file to move, so the note is written at its new path.
                 let loaded = self.load(id)?;
                 loaded.disk = None;
                 loaded.meta_stale = true;
@@ -527,10 +546,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Write again the links that moves would otherwise have broken.
-    /// `before` is every note as it was, and `moved` says where a path has
-    /// gone. A note whose links cannot be written is left as it is: the
-    /// move has happened, and stands.
+    /// Rewrites the links that the moves break, with `before` as the old notes
+    /// and `moved` as the path map. A note whose links cannot be rewritten
+    /// stays unchanged, and the move stands.
     fn follow_moves(
         &mut self,
         before: &[(DocId, NotePath)],
@@ -551,7 +569,7 @@ impl Vault {
             .iter()
             .map(|(id, path)| (*id, (path.clone(), now(path))))
             .collect();
-        // Only the notes with a link that no longer leads where it did are
+        // Only notes with a link that no longer reaches its old target are
         // opened.
         let sources = self.index.with_links(|id, kind, target| {
             places.get(&id).is_some_and(|(was_at, is_at)| {
@@ -564,7 +582,7 @@ impl Vault {
             };
             let written = self.rewrite_links(source, (was_at, is_at), moved, &was, &is, actor);
             if let Err(e) = written {
-                tracing::warn!(note = %is_at, error = %e, "could not write its links again");
+                tracing::warn!(note = %is_at, error = %e, "cannot write its links again");
             }
         }
     }
@@ -590,15 +608,14 @@ impl Vault {
         loaded.snapshot_stale = true;
         self.dirty.insert(source);
         self.touched.insert(source);
-        // Whoever has the note open sees it change.
+        // The event updates each client that has the note open.
         for update in updates {
             self.events.push(VaultEvent::Updated { id: source, update });
         }
         self.flush_now(source)
     }
 
-    /// The notes that have been deleted and can be brought back, the last
-    /// deleted first.
+    /// Returns the restorable deleted notes, most recently deleted first.
     pub fn trashed(&mut self) -> Vec<Trashed> {
         let sidecar = &self.sidecar;
         let index = self.trash.get_or_insert_with(|| read_trash_index(sidecar));
@@ -614,9 +631,9 @@ impl Vault {
         found
     }
 
-    /// Bring a deleted note back, with its history: to where it was, or
-    /// beside there under another name if something else is there now.
-    /// Returns where it is.
+    /// Restores a deleted note with its history and returns its path. If
+    /// another file uses the old path, the note goes beside it under another
+    /// name.
     pub fn restore_trashed(&mut self, id: DocId) -> Result<NotePath> {
         let sidecar = &self.sidecar;
         let index = self.trash.get_or_insert_with(|| read_trash_index(sidecar));
@@ -636,7 +653,7 @@ impl Vault {
             tried += 1;
         }
         self.restore(id, &path)?;
-        // Its file is written again from what was kept.
+        // The note file is written again from the kept snapshot.
         let loaded = self.load(id)?;
         loaded.disk = None;
         loaded.meta_stale = true;
@@ -651,7 +668,7 @@ impl Vault {
         Ok(path)
     }
 
-    /// Delete a note's file. Its history is kept in the sidecar trash.
+    /// Deletes the file of a note and keeps its history in the sidecar trash.
     pub fn delete(&mut self, id: DocId) -> Result<()> {
         let path = self
             .manifest
@@ -689,12 +706,12 @@ impl Vault {
         self.load(id)?.doc.history()
     }
 
-    /// Everything the vault has for `id` that a replica at `version` lacks.
+    /// Returns all data for `id` that a replica at `version` lacks.
     pub fn export_since(&mut self, id: DocId, version: &[u8]) -> Result<Vec<u8>> {
         self.load(id)?.doc.export_since(version)
     }
 
-    /// Apply an update from a client replica. The change reaches disk on the
+    /// Imports an update from a client replica. The change reaches disk on the
     /// next [`Vault::flush`].
     pub fn import(&mut self, id: DocId, update: &[u8]) -> Result<ImportOutcome> {
         let loaded = self.load(id)?;
@@ -707,20 +724,19 @@ impl Vault {
 
     // ---- other devices -------------------------------------------------
     //
-    // Another device has a copy of the vault of its own, and the two are
-    // kept in step by exchanging updates: of each note, and of the map
-    // that says which note is where. Nothing here knows how the updates
-    // travel.
+    // Another device has its own copy of the vault. The two copies stay in sync
+    // when the devices exchange updates. The devices exchange the updates of
+    // each note and of the map of notes. The map shows the path of each note.
+    // No code here knows how the updates travel.
 
-    /// The notes whose history may have grown since this was last called,
-    /// by any writer: what another device may not have yet.
+    /// Returns and clears the notes whose history can be longer since the last
+    /// call. Another device can lack this history.
     pub fn take_touched(&mut self) -> Vec<DocId> {
         std::mem::take(&mut self.touched).into_iter().collect()
     }
 
-    /// Every note with the version of it that is kept: the one held in
-    /// memory, or for a note that is not, the one last saved. Read without
-    /// loading the notes.
+    /// Returns each note with its kept version, from memory or else from the
+    /// last saved snapshot. The call does not load the notes.
     pub fn versions(&self) -> Vec<(DocId, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.manifest.len());
         for (id, _) in self.manifest.iter() {
@@ -736,9 +752,9 @@ impl Vault {
         out
     }
 
-    /// Take in an update to a note from another device. A note that is
-    /// not in the vault has it put by: for when the note is brought back,
-    /// or for when the news that there is such a note arrives.
+    /// Imports an update to a note from another device. For a note not in the
+    /// vault, the vault keeps the update until the note is restored or its
+    /// location arrives.
     pub fn import_remote(&mut self, id: DocId, update: &[u8]) -> Result<Taken> {
         if self.manifest.path_of(id).is_some() {
             return self.import(id, update).map(Taken::Applied);
@@ -754,35 +770,21 @@ impl Vault {
         Ok(Taken::Kept)
     }
 
-    /// The version of the map of notes: everything this vault has seen of
-    /// which note is where.
+    /// Returns the version of the note map: all note locations that this vault
+    /// has seen.
     pub fn manifest_version(&self) -> Vec<u8> {
         self.manifest.version()
     }
 
-    /// Everything this vault knows of which note is where that a device
-    /// at `version` does not.
+    /// Returns the note map data that this vault has and a device at `version`
+    /// lacks.
     pub fn manifest_export_since(&self, version: &[u8]) -> Result<Vec<u8>> {
         self.manifest.export_since(version)
     }
 
-    /// Take in what other devices did to the map of notes, and make the
-    /// folder agree with it: a note made or brought back there appears
-    /// here, one moved there moves here, one deleted there goes into the
-    /// trash here. `theirs` is what the device that sent the updates is
-    /// called, and `mine` what this one is.
-    ///
-    /// Two devices can each have made a note at one path while apart. They
-    /// are the same note only if they say the same thing: then the one
-    /// made first is kept, and the other goes into the trash. Otherwise
-    /// both are kept: the one made first keeps the path, and the other is
-    /// moved to a name beside it that says which device it came from,
-    /// `plan (from laptop).md`. Paths that differ only in the case of
-    /// their letters are one path, as they are one file on most systems.
-    /// Every device decides the same way, so they agree without asking.
-    ///
-    /// As for a note, the outcome says whether part of what was sent
-    /// builds on changes that have not been seen here, and is held back.
+    /// Imports note map updates from other devices and makes the folder agree
+    /// with the map. On a path conflict, the note made first keeps the path,
+    /// and a different note gets a device suffix.
     pub fn import_manifest(
         &mut self,
         updates: &[Vec<u8>],
@@ -792,14 +794,12 @@ impl Vault {
         if updates.is_empty() {
             return Ok(ImportOutcome { pending: false });
         }
-        // While the map is still as it was, so that it is known whose
-        // each file is: whatever is in the files that are about to be left
-        // behind, or written over, is read first.
+        // The map still shows the owner of each file, so read the files that
+        // the import leaves or overwrites now.
         let coming = self.manifest.preview(updates)?;
         let before = self.manifest.all();
-        // (A file at a path a note is coming to, that is nobody's yet, is
-        // a note from here on, and is not written over. One that is a
-        // note's already, under whatever case of letters, is that note's.)
+        // An unowned file at a target path becomes a note and is not
+        // overwritten, for any letter case.
         let known: BTreeSet<String> = (before.values())
             .map(|path| path.as_str().to_lowercase())
             .collect();
@@ -819,102 +819,98 @@ impl Vault {
             match self.sync_file(*id) {
                 Ok(Some(update)) => self.events.push(VaultEvent::Updated { id: *id, update }),
                 Ok(None) => {}
-                Err(e) => tracing::warn!(%path, error = %e, "could not read a note that is moving"),
+                Err(e) => tracing::warn!(%path, error = %e, "cannot read a note that will move"),
             }
-            // A note that is moving is held from here on, so that nothing
-            // of it has to be read from where it is going.
+            // Each note that moves stays in memory from here, so nothing comes
+            // from its new path.
             if coming.contains_key(id)
                 && let Err(e) = self.load(*id)
             {
-                tracing::warn!(%path, error = %e, "could not read a note that is moving");
+                tracing::warn!(%path, error = %e, "cannot read a note that will move");
             }
         }
         if let Err(e) = self.flush() {
-            tracing::warn!(error = %e, "could not write everything before taking in a move");
+            tracing::warn!(error = %e, "cannot write everything before the vault applies a move");
         }
         let before = self.manifest.all();
 
         let whole = self.manifest.import(updates)?;
         let after = self.manifest.all();
 
-        // From here on the map is as the other devices have it, and the
-        // folder is made to agree with it as far as it can be. A file that
-        // cannot be removed or moved just now (another program has it
-        // open) is left where it is, to be found again as a file nobody
-        // knows of: nothing is given up half way, and nothing is written
-        // over.
+        // A file that cannot move now stays in place as an unknown file, so
+        // nothing stops half done or is overwritten.
 
-        // Notes that are no longer anywhere.
+        // These notes are absent from the new map.
         for (id, was) in &before {
             if after.contains_key(id) {
                 continue;
             }
             if let Err(e) = remove_if_present(&was.to_fs(&self.root)) {
-                tracing::warn!(path = %was, error = %e, "could not remove a deleted note's file");
+                tracing::warn!(path = %was, error = %e, "cannot remove the file of a deleted note");
             }
             if let Err(e) = self.put_away(*id, was) {
-                tracing::warn!(path = %was, error = %e, "could not put a deleted note away");
+                tracing::warn!(path = %was, error = %e, "cannot put a deleted note in the trash");
             }
             self.events.push(VaultEvent::Removed {
                 id: *id,
                 path: was.clone(),
             });
         }
-        // Notes that are somewhere else: their files are taken from where
-        // they were, and are written where they are once every path is
-        // settled.
+        // These notes moved: the old files go now, and the new files are
+        // written after all paths are settled.
         let mut arriving: Vec<(DocId, Option<NotePath>)> = Vec::new();
         for (id, was) in &before {
             if after.get(id).is_none_or(|now| now == was) {
                 continue;
             }
             if let Err(e) = remove_if_present(&was.to_fs(&self.root)) {
-                tracing::warn!(path = %was, error = %e, "could not remove a moved note's file");
+                tracing::warn!(path = %was, error = %e, "cannot remove the file of a moved note");
             }
             arriving.push((*id, Some(was.clone())));
         }
-        // Notes that are new here, or back.
+        // These notes are new or restored on this device.
         for id in after.keys() {
             if !before.contains_key(id) {
                 if let Err(e) = self.take_out(*id) {
-                    tracing::warn!(%id, error = %e, "could not bring out what was kept of a note");
+                    tracing::warn!(%id, error = %e, "cannot restore the kept data of a note");
                 }
                 arriving.push((*id, None));
             }
         }
         self.settle_paths(&before, &mut arriving, theirs, mine);
 
-        // A path that two notes still have (one of them could not be got
-        // out of the way) is written to by neither of them.
+        // Neither note writes to a path that two notes still claim, for example
+        // after a failed move.
         let mut claims: HashMap<String, usize> = HashMap::new();
         for (_, path) in self.manifest.iter() {
             *claims.entry(path.as_str().to_lowercase()).or_default() += 1;
         }
         for (id, from) in arriving {
-            // (Not one that turned out to be the same note as another.)
+            // This rule excludes a note that is a duplicate of another note.
             let Some(path) = self.manifest.path_of(id).cloned() else {
                 continue;
             };
             if claims.get(&path.as_str().to_lowercase()) != Some(&1) {
-                tracing::warn!(%path, "two notes are at one path; the one that arrived is not written");
+                tracing::warn!(%path, "two notes are at one path: folio does not write the note that arrived");
                 continue;
             }
             match self.load(id) {
-                // Its file is to be written, whatever was last known of it.
+                // The note file is written again, without regard to its last
+                // known state.
                 Ok(loaded) => {
                     loaded.disk = None;
                     loaded.meta_stale = true;
                 }
                 Err(e) => {
-                    tracing::warn!(%path, error = %e, "could not read a note that arrived");
+                    tracing::warn!(%path, error = %e, "cannot read a note that arrived");
                     continue;
                 }
             }
             self.dirty.insert(id);
-            // What this vault has of it may be more than the others have.
+            // This vault can have more of the note than the other devices.
             self.touched.insert(id);
             if let Err(e) = self.flush_now(id) {
-                tracing::warn!(%path, error = %e, "could not write a note that arrived; will retry");
+                tracing::warn!(%path, error = %e, "cannot write a note that arrived and will try again");
             }
             match from {
                 Some(from) if from == path => {}
@@ -926,10 +922,9 @@ impl Vault {
         Ok(ImportOutcome { pending: !whole })
     }
 
-    /// Have a note that has come into the map of notes held in memory, as
-    /// what was kept of it: it was deleted here, or its text came ahead of
-    /// the news that it exists. Empty, if nothing was kept. Its file is
-    /// not looked at: there is none of its own yet.
+    /// Loads a note that arrived in the note map from its kept data, or empty
+    /// if there is none. The note has no file of its own yet, so the file is
+    /// not read.
     fn take_out(&mut self, id: DocId) -> Result<()> {
         if self.loaded.contains_key(&id) {
             return Ok(());
@@ -939,7 +934,7 @@ impl Vault {
         let doc = match saved.as_deref().map(NoteDoc::from_bytes) {
             Some(Ok(doc)) => Some(doc),
             Some(Err(e)) => {
-                tracing::warn!(%id, error = %e, "what was kept of a note is unreadable");
+                tracing::warn!(%id, error = %e, "cannot read the kept data of a note");
                 None
             }
             None => None,
@@ -948,7 +943,7 @@ impl Vault {
             &self.sidecar.trashed_snapshot(id),
             &self.sidecar.snapshot(id),
         )?;
-        // (Where it was, and what its file held then, is no longer so.)
+        // The old location and the old file record are no longer valid.
         remove_if_present(&self.sidecar.trashed_meta(id))?;
         remove_if_present(&self.sidecar.meta(id))?;
         if let Some(index) = self.trash.as_mut() {
@@ -966,9 +961,9 @@ impl Vault {
         Ok(())
     }
 
-    /// See that no two notes are at one path, after other devices' notes
-    /// have joined this one's. `here` is the notes that were in the vault
-    /// before, and `arriving` those that have no file of their own yet.
+    /// Ensures that no two notes share one path after the merge of notes from
+    /// other devices. `here` holds the earlier notes, and `arriving` holds the
+    /// notes without a file yet.
     fn settle_paths(
         &mut self,
         here: &BTreeMap<DocId, NotePath>,
@@ -976,8 +971,8 @@ impl Vault {
         theirs: &str,
         mine: &str,
     ) {
-        // (In the order of their ids, which is the order they were made
-        // in: the first at a path is the one made first.)
+        // The ids are in creation order, so the first note at a path is the
+        // oldest.
         let mut claims: BTreeMap<String, Vec<DocId>> = BTreeMap::new();
         for (id, path) in self.manifest.iter() {
             claims
@@ -994,16 +989,15 @@ impl Vault {
                 };
                 let was_here = here.contains_key(loser);
                 if let Err(e) = self.settle(keeper, *loser, was_here, arriving, whose) {
-                    tracing::warn!(error = %e, "could not tell two notes at one path apart");
+                    tracing::warn!(error = %e, "cannot separate two notes at one path");
                 }
             }
         }
     }
 
-    /// Of two notes at one path, have the one made later (`loser`) give
-    /// way to the one made first (`keeper`): into the trash if they say
-    /// the same thing, and otherwise to a name beside, which says that it
-    /// came from the device called `whose`.
+    /// Resolves two notes at one path in favor of `keeper`, the older note. An
+    /// identical `loser` goes to the trash, else it moves to a name with the
+    /// device name `whose`.
     fn settle(
         &mut self,
         keeper: DocId,
@@ -1016,9 +1010,9 @@ impl Vault {
             return Ok(());
         };
         let coming = |id: DocId| arriving.iter().any(|(coming, _)| *coming == id);
-        // Whether the file at the path is the later note's alone.
+        // True if the file at the path belongs only to the later note.
         let in_the_way = !coming(loser) && coming(keeper);
-        // (A note that cannot be read is not the same as any other.)
+        // A note that cannot be read is never identical to another note.
         let texts = (
             self.text_for_settling(keeper),
             self.text_for_settling(loser),
@@ -1026,9 +1020,9 @@ impl Vault {
         if let (Ok(first), Ok(later)) = &texts
             && first == later
         {
-            // The same note, made twice: one is enough.
+            // A device made the same note twice, and one copy is enough.
             if in_the_way && let Err(e) = remove_if_present(&path.to_fs(&self.root)) {
-                tracing::warn!(%path, error = %e, "could not remove the file of a note made twice");
+                tracing::warn!(%path, error = %e, "cannot remove the file of a note made twice");
             }
             self.manifest.remove(loser)?;
             self.put_away(loser, &path)?;
@@ -1039,34 +1033,32 @@ impl Vault {
         }
         let beside = self.free_beside(&path, whose)?;
         if in_the_way {
-            // Its file goes with it, and the path is the other's. If the
-            // file cannot be moved, the note that is arriving goes beside
-            // it instead: either way there are two notes at two paths.
+            // If the file cannot move, the keeper takes the other path instead,
+            // so the two notes always have two paths.
             if let Err(e) = self.move_note(loser, &path, &beside) {
-                tracing::warn!(%path, error = %e, "could not move a note out of another's way");
+                tracing::warn!(%path, error = %e, "cannot move a note away from the path of another note");
                 self.manifest.set(keeper, beside)?;
             }
             return Ok(());
         }
         self.manifest.set(loser, beside)?;
         if !coming(loser) {
-            // (Two notes that had one file between them: this one is
-            // written out where it is now.)
+            // The two notes shared one file, so this note is written at its new
+            // path.
             self.load(loser)?;
             arriving.push((loser, Some(path)));
         }
         Ok(())
     }
 
-    /// A note's text, to tell whether another note is the same note. A
-    /// file that was written on a system that ends lines another way says
-    /// the same thing.
+    /// Returns the text of a note with `\r\n` as `\n`, to compare notes for
+    /// duplicates.
     fn text_for_settling(&mut self, id: DocId) -> Result<String> {
         Ok(self.load(id)?.doc.text().replace("\r\n", "\n"))
     }
 
-    /// A path beside `path` that no note has and no file is at, which
-    /// says which device the note came from: `plan (from laptop).md`.
+    /// Returns a free path beside `path` that names the source device, such as
+    /// `plan (from laptop).md`.
     fn free_beside(&self, path: &NotePath, device: &str) -> Result<NotePath> {
         let device: String = device
             .chars()
@@ -1101,10 +1093,9 @@ impl Vault {
         }
     }
 
-    /// The files that notes name which are not notes (pictures, and
-    /// whatever else a note links to), as paths in the vault. Going by the
-    /// notes as they are on disk, as [`Vault::backlinks`] does; and
-    /// whether there is a file at each is not looked at.
+    /// Returns the vault paths of the non-note files that notes name. The
+    /// result reflects the notes on disk, and the files are not checked for
+    /// existence.
     pub fn linked_files(&self) -> BTreeSet<String> {
         let mut files = BTreeSet::new();
         for (id, path) in self.manifest.iter() {
@@ -1114,19 +1105,16 @@ impl Vault {
         files
     }
 
-    /// A number that is another whenever [`Vault::linked_files`] may give
-    /// another answer.
+    /// Returns a number that changes when [`Vault::linked_files`] can return a
+    /// different result.
     pub fn links_changed(&self) -> u64 {
         self.index.changes()
     }
 
     // ---- CRDT -> disk --------------------------------------------------
 
-    /// Write every pending change to disk: snapshot first, then the note
-    /// file, then the record of what the file holds.
-    ///
-    /// That order is what makes a crash at any point recoverable: the record
-    /// never claims the file holds something the saved CRDT does not contain.
+    /// Writes each pending change to disk in the order snapshot, note file,
+    /// file record. The order makes a crash at any point recoverable.
     pub fn flush(&mut self) -> Result<()> {
         let mut first_error = None;
         let mut vanished = false;
@@ -1137,7 +1125,7 @@ impl Vault {
                 }
                 Ok(Flushed::FileVanished) => vanished = true,
                 Err(e) => {
-                    tracing::warn!(%id, error = %e, "flush failed; will retry");
+                    tracing::warn!(%id, error = %e, "cannot flush the note and will try again");
                     first_error.get_or_insert(e);
                 }
             }
@@ -1151,7 +1139,7 @@ impl Vault {
                     }
                     Ok(Flushed::FileVanished) => {
                         first_error.get_or_insert_with(|| Error::Io {
-                            context: format!("note {id} disappeared during save"),
+                            context: format!("note {id} disappeared during the save"),
                             source: io::ErrorKind::NotFound.into(),
                         });
                     }
@@ -1182,8 +1170,8 @@ impl Vault {
         }
         let abs = path.to_fs(&self.root);
 
-        // Look before overwriting: if the file is not what we last saw,
-        // something else wrote it and that edit has to be merged in first.
+        // Read the file before the write: an external edit since the last flush
+        // must merge first.
         let looked = match fs::read(&abs) {
             Ok(bytes) => {
                 let hash = hash_bytes(&bytes);
@@ -1200,7 +1188,6 @@ impl Vault {
             }
             Err(e) => Err(e).at(&abs),
         };
-        // The edits are kept in the sidecar even when the file is out of reach.
         let kept = self.keep_snapshot(id);
         looked?;
         kept?;
@@ -1241,23 +1228,20 @@ impl Vault {
 
     // ---- disk -> CRDT --------------------------------------------------
 
-    /// Compare the whole vault directory with what the vault knows.
+    /// Reconciles the whole vault directory with the vault state.
     pub fn reconcile_all(&mut self) -> Result<()> {
         let root = self.root.clone();
         self.reconcile_paths(&[root])
     }
 
-    /// Compare the given files or directories with what the vault knows and
-    /// absorb the differences: edited files are merged, new files become
-    /// notes, moved files keep their identity, deleted files are trashed.
-    ///
-    /// This looks only at the current state of the disk, so it does not
-    /// matter which filesystem events were seen, in what order, or how often.
+    /// Reconciles the given files or directories with the vault, and merges,
+    /// adopts, moves or trashes each changed note. Only the current disk state
+    /// counts, so the order and count of file system events do not matter.
     pub fn reconcile_paths(&mut self, paths: &[PathBuf]) -> Result<()> {
         let mut on_disk = BTreeSet::new();
         let mut prefixes = Vec::new();
         for scope in paths {
-            // `None` means outside the vault or inside something hidden.
+            // `None` means a path outside the vault or inside a hidden entry.
             let Some(prefix) = relative_slash_path(&self.root, scope) else {
                 continue;
             };
@@ -1285,7 +1269,7 @@ impl Vault {
                     Ok(meta) => meta.is_file(),
                     Err(e) if is_gone(&e) => false,
                     Err(e) => {
-                        tracing::warn!(%path, error = %e, "could not check note; skipping");
+                        tracing::warn!(%path, error = %e, "cannot check the note and skips it");
                         continue;
                     }
                 }
@@ -1295,7 +1279,7 @@ impl Vault {
                     Ok(Some(update)) => self.events.push(VaultEvent::Updated { id, update }),
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::warn!(%path, error = %e, "could not read note; leaving it as it was")
+                        tracing::warn!(%path, error = %e, "cannot read the note and leaves it as it was")
                     }
                 }
             } else {
@@ -1303,19 +1287,20 @@ impl Vault {
             }
         }
 
-        // Whatever is left on disk has no document yet.
+        // Each file still on disk has no document yet.
         for path in on_disk {
             let abs = path.to_fs(&self.root);
             let bytes = match fs::read(&abs) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    tracing::warn!(%path, error = %e, "could not read new file; skipping");
+                    tracing::warn!(%path, error = %e, "cannot read the new file and skips it");
                     continue;
                 }
             };
             let hash = hash_bytes(&bytes);
 
-            // Same content as a note that just went missing: it was moved.
+            // A file with the content of a note that just disappeared is that
+            // note after a move.
             let moved = missing
                 .iter()
                 .position(|(id, _)| self.last_seen_hash(*id) == Some(hash));
@@ -1329,12 +1314,12 @@ impl Vault {
                 continue;
             }
 
-            // A note we trashed earlier is back (an editor that saves by
-            // delete-and-recreate, or a move seen as two separate events).
+            // A trashed note returns when an editor saves by delete and create,
+            // or a move arrives as two events.
             if let Some(id) = self.find_in_trash(&path, hash) {
                 self.restore(id, &path)?;
                 if let Err(e) = self.sync_file(id) {
-                    tracing::warn!(%path, error = %e, "restored note could not be read");
+                    tracing::warn!(%path, error = %e, "cannot read the restored note");
                 }
                 self.events.push(VaultEvent::Created { id, path });
                 continue;
@@ -1345,7 +1330,7 @@ impl Vault {
                     let id = self.adopt(&path, &text, hash)?;
                     self.events.push(VaultEvent::Created { id, path });
                 }
-                Err(_) => tracing::warn!(%path, "not valid UTF-8; skipping"),
+                Err(_) => tracing::warn!(%path, "skips a file that is not valid UTF-8"),
             }
         }
 
@@ -1357,8 +1342,8 @@ impl Vault {
         self.save_manifest()
     }
 
-    /// Bring a known note's CRDT in line with its file. Returns the update to
-    /// broadcast, if the file held something new.
+    /// Updates the CRDT of a known note from its file. Returns the update to
+    /// broadcast, if the file had new content.
     fn sync_file(&mut self, id: DocId) -> Result<Option<Vec<u8>>> {
         let path = self
             .manifest
@@ -1377,14 +1362,15 @@ impl Vault {
         {
             self.index.update(id, hash, text);
         }
-        // The common case, without loading the document at all.
+        // This common case needs no load of the document.
         if !self.loaded.contains_key(&id) && self.read_meta(id).is_some_and(|m| m.hash == hash) {
             return Ok(None);
         }
         self.absorb(id, bytes, hash)
     }
 
-    /// Merge file content into the CRDT unless it is what we last saw there.
+    /// Merges the file content into the CRDT, unless the vault saw this content
+    /// there last.
     fn absorb(&mut self, id: DocId, bytes: Vec<u8>, hash: Hash) -> Result<Option<Vec<u8>>> {
         let path = self
             .manifest
@@ -1397,10 +1383,8 @@ impl Vault {
         }
         let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8 { path })?;
         if text == loaded.doc.text() {
-            // The file already holds exactly what the CRDT holds; only our
-            // record of it is out of date (a crash after writing the file but
-            // before recording it). Merging here would apply the same edit
-            // twice.
+            // The file already matches the CRDT and only the record is old, so
+            // a merge here applies the same edit twice.
             loaded.disk = Some(Projection {
                 hash,
                 frontiers: loaded.doc.frontiers(),
@@ -1422,7 +1406,8 @@ impl Vault {
         Ok((!merge.update.is_empty()).then_some(merge.update))
     }
 
-    /// A file with no document: give it one whose history starts here.
+    /// Creates a document for a file without one, with a history that starts
+    /// here.
     fn adopt(&mut self, path: &NotePath, text: &str, hash: Hash) -> Result<DocId> {
         let id = DocId::generate();
         let doc = NoteDoc::with_text(text, FS_ACTOR);
@@ -1442,7 +1427,7 @@ impl Vault {
         Ok(id)
     }
 
-    // ---- loading -------------------------------------------------------
+    // ---- load ----------------------------------------------------------
 
     fn load(&mut self, id: DocId) -> Result<&mut Loaded> {
         if !self.loaded.contains_key(&id) {
@@ -1450,7 +1435,8 @@ impl Vault {
             if needs_flush {
                 self.dirty.insert(id);
             }
-            // (Its history may have been made again from its file.)
+            // A stale snapshot means the load rebuilt the history from the
+            // file.
             if loaded.snapshot_stale {
                 self.touched.insert(id);
             }
@@ -1468,7 +1454,7 @@ impl Vault {
             Ok(bytes) => match NoteDoc::from_bytes(&bytes) {
                 Ok(doc) => Some(doc),
                 Err(e) => {
-                    tracing::warn!(%path, error = %e, "snapshot unreadable; rebuilding history from the file");
+                    tracing::warn!(%path, error = %e, "cannot read the snapshot and builds the history again from the file");
                     None
                 }
             },
@@ -1478,14 +1464,13 @@ impl Vault {
         let mut snapshot_stale = saved.is_none();
         let doc = saved.unwrap_or_default();
 
-        // A projection record is only usable if the CRDT actually contains
-        // the version it names (it may not, if the sidecar was restored from
-        // an older backup than the files).
+        // A projection record counts only if the CRDT contains its version,
+        // which fails after a sidecar restore from an older backup.
         let mut meta_stale = false;
         let mut disk = self.read_meta(id).filter(|m| doc.contains(&m.frontiers));
         if disk.is_none() {
-            // No trustworthy record of what the file corresponds to, so the
-            // file wins: its content becomes the note's content.
+            // No trusted record of the file version exists, so the file content
+            // becomes the note content.
             match fs::read(&abs) {
                 Ok(bytes) => {
                     let hash = hash_bytes(&bytes);
@@ -1505,8 +1490,8 @@ impl Vault {
             }
         }
 
-        // After a crash between saving the snapshot and writing the file, the
-        // CRDT is ahead of the file; the next flush brings the file up to date.
+        // After a crash between the snapshot save and the file write, the next
+        // flush updates the file.
         let file_is_behind =
             disk.as_ref().map(|d| d.hash) != Some(hash_bytes(doc.text().as_bytes()));
         let needs_flush = snapshot_stale || meta_stale || file_is_behind;
@@ -1556,7 +1541,7 @@ impl Vault {
 
     // ---- trash ---------------------------------------------------------
 
-    /// Forget a note whose file is gone, keeping its history in the trash.
+    /// Removes a note whose file is gone and keeps its history in the trash.
     fn discard(&mut self, id: DocId) -> Result<()> {
         let Some(path) = self.manifest.remove(id)? else {
             return Ok(());
@@ -1564,14 +1549,14 @@ impl Vault {
         self.put_away(id, &path)
     }
 
-    /// Put what is kept of a note that is no longer in the map of notes
-    /// into the trash: it was at `path`.
+    /// Moves the kept data of a note that left the note map to the trash, with
+    /// `path` as its old path.
     fn put_away(&mut self, id: DocId, path: &NotePath) -> Result<()> {
         self.dirty.remove(&id);
         self.index.remove(id);
 
         if let Some(loaded) = self.loaded.remove(&id) {
-            // Whatever is only in memory goes into the trash too.
+            // Data that is only in memory also goes to the trash.
             if loaded.snapshot_stale {
                 let file = self.sidecar.snapshot(id);
                 atomic_write(&self.sidecar.tmp, &file, &loaded.doc.snapshot()?).at(&file)?;
@@ -1591,7 +1576,7 @@ impl Vault {
             &self.sidecar.trashed_snapshot(id),
         )?;
         move_if_present(&self.sidecar.meta(id), &self.sidecar.trashed_meta(id))?;
-        // When it was deleted is when its record was last touched.
+        // The modification time of the trashed record is the deletion time.
         let record = fs::OpenOptions::new()
             .write(true)
             .open(self.sidecar.trashed_meta(id));
@@ -1604,8 +1589,8 @@ impl Vault {
         Ok(())
     }
 
-    /// A trashed document that this file is a continuation of: one with the
-    /// same content, or failing that the one last seen at this path.
+    /// Returns the trashed document with the same content as this file, else
+    /// the last one at this path.
     fn find_in_trash(&mut self, path: &NotePath, hash: Hash) -> Option<DocId> {
         let sidecar = &self.sidecar;
         let index = self.trash.get_or_insert_with(|| read_trash_index(sidecar));
@@ -1657,12 +1642,14 @@ fn read_trash_index(sidecar: &Sidecar) -> Vec<TrashEntry> {
             })
         })
         .collect();
-    // Ids sort by creation time; searching from the back prefers recent notes.
+    // Ids sort by creation time, so a search from the back prefers recent
+    // notes.
     index.sort_by_key(|entry| entry.id);
     index
 }
 
-/// When a file was last changed, in seconds since the Unix epoch.
+/// Returns the last modification time of a file, in seconds since the Unix
+/// epoch.
 fn modified(file: &Path) -> Option<i64> {
     let changed = fs::metadata(file).ok()?.modified().ok()?;
     let since = changed.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -1704,7 +1691,6 @@ fn check_folder_move(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Files the system keeps in folders it has shown: no reason to refuse a move.
 fn is_clutter(name: &std::ffi::OsStr) -> bool {
     let known = |name: &str| {
         name == ".DS_Store"
@@ -1714,7 +1700,6 @@ fn is_clutter(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(known)
 }
 
-/// Moves what it can; `left` is given whatever stayed, with why.
 fn carry(from: &Path, to: &Path, left: &mut Vec<(PathBuf, io::Error)>) {
     let entries = match fs::create_dir_all(to).and_then(|()| fs::read_dir(from)) {
         Ok(entries) => entries,
@@ -1743,11 +1728,9 @@ fn carry(from: &Path, to: &Path, left: &mut Vec<(PathBuf, io::Error)>) {
             left.push((path, e));
         }
     }
-    // A folder still in use stays: what was in it has moved.
     let _ = fs::remove_dir(from);
 }
 
-/// A file is as missing when a folder on the way to it has become a file.
 fn is_gone(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -1771,8 +1754,8 @@ fn move_if_present(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// Collect every note file at or below `start`, skipping hidden entries and
-/// symlinks.
+/// Collects each note file at or below `start`, without hidden entries and
+/// symbolic links.
 fn walk(root: &Path, start: &Path, out: &mut BTreeSet<NotePath>) {
     let Ok(meta) = fs::symlink_metadata(start) else {
         return;

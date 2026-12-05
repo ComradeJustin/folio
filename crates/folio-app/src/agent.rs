@@ -1,4 +1,6 @@
-//! ACP client over newline-delimited JSON-RPC on stdio. The workspace handles incoming [`Event`]s. Agents receive the vault tools through MCP.
+//! ACP client over newline-delimited JSON-RPC on stdio. [`Agent`] runs one
+//! agent process, and the workspace handles its [`Event`]s. Agents receive the
+//! vault tools through MCP.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -38,7 +40,8 @@ impl Spec {
         ]
     }
 
-    /// Migrate retired Claude adapter package names in saved settings.
+    /// Replaces retired Claude adapter package names in the saved arguments.
+    /// Returns true if an argument changed.
     pub fn renew(&mut self) -> bool {
         let mut changed = false;
         for arg in &mut self.args {
@@ -54,8 +57,8 @@ impl Spec {
     }
 }
 
-/// The program, fetched by `npx`, that lets Claude Code speak the protocol;
-/// and the names it had before, which are no longer kept up.
+/// npm package of the ACP adapter for Claude Code, fetched by `npx`.
+/// `RETIRED_ADAPTERS` holds its old, unmaintained names.
 const CLAUDE_ADAPTER: &str = "@agentclientprotocol/claude-agent-acp";
 const RETIRED_ADAPTERS: &[&str] = &[
     "@zed-industries/claude-code-acp",
@@ -66,19 +69,18 @@ const RETIRED_ADAPTERS: &[&str] = &[
 pub struct Choice {
     pub id: String,
     pub name: String,
-    /// `allow_once`, `allow_always`, `reject_once` or `reject_always`.
+    /// Choice kind: `allow_once`, `allow_always`, `reject_once` or
+    /// `reject_always`.
     pub kind: String,
 }
 
-/// Something about a session that can be chosen: which model answers, how
-/// it goes about its work, how hard it thinks. What the agent calls it, the
-/// values it can have, and the one it has.
+/// A session option that the user can choose, such as the model, the mode or
+/// the thought level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setting {
     pub id: String,
     pub name: String,
-    /// What kind of thing it is, where the agent says: `model`, `mode`,
-    /// `thought_level`.
+    /// Option category from the agent: `model`, `mode` or `thought_level`.
     pub category: String,
     pub current: String,
     pub values: Vec<Offer>,
@@ -92,8 +94,8 @@ pub struct Offer {
     pub about: String,
 }
 
-/// How a setting is set: as the protocol has it now, or one of the two
-/// ways it had before, which some agents still speak.
+/// Protocol method for a setting: the current method, or one of two older
+/// methods that some agents still use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum How {
     Option,
@@ -109,9 +111,8 @@ impl Setting {
     }
 }
 
-/// What a session says can be chosen about it, as it says so when it is
-/// opened: its options, and the models and modes of agents that still say
-/// those apart.
+/// Returns the session options from a session open result: config options, and
+/// the separate models and modes of older agents.
 fn settings(result: &Value) -> Vec<Setting> {
     let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
     let offer = |entry: &Value, value: &str| Offer {
@@ -187,90 +188,88 @@ fn settings(result: &Value) -> Vec<Setting> {
     found
 }
 
-/// What is known of a tool an agent is using, as far as an update says:
-/// what is not said is as it was.
+/// Tool call state from one update. A field that the update omits keeps its old
+/// value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ToolUpdate {
     pub id: String,
     pub title: Option<String>,
-    /// `read`, `edit`, `delete`, `move`, `search`, `execute`, `think`,
-    /// `fetch` or `other`.
+    /// Tool kind: `read`, `edit`, `delete`, `move`, `search`, `execute`,
+    /// `think`, `fetch` or `other`.
     pub kind: Option<String>,
-    /// `pending`, `in_progress`, `completed` or `failed`.
+    /// Tool status: `pending`, `in_progress`, `completed` or `failed`.
     pub status: Option<String>,
-    /// The files it has to do with.
+    /// Files that the tool call concerns.
     pub paths: Vec<String>,
 }
 
-/// Something an agent said, did or asked.
+/// An event from an agent: output, activity or a request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// It has a session: what the agent calls it, to ask for it again
-    /// another day; and whether it is one that was asked for again, with
-    /// what was said in it remembered, rather than a new one.
+    /// Session start, with the agent session ID for a later resume. `resumed`
+    /// is true if the agent loaded the requested session.
     Session {
         id: String,
         resumed: bool,
     },
-    /// It is ready to be talked to. What it calls itself, if it said.
+    /// Readiness for input, with the agent name if it gave one.
     Ready(Option<String>),
-    /// More of what it is saying.
+    /// Next chunk of the agent reply.
     Text(String),
-    /// More of what it is thinking.
+    /// Next chunk of the agent reasoning.
     Thought(String),
     Tool(ToolUpdate),
-    /// What it means to do, a step at a time, each with how far it has got:
-    /// `pending`, `in_progress` or `completed`.
+    /// Agent plan as steps, each with a state: `pending`, `in_progress` or
+    /// `completed`.
     Plan(Vec<(String, String)>),
-    /// It asks leave to do something. `request` is what to answer.
+    /// Permission request from the agent. `request` is the message to answer.
     Permission {
         request: Value,
         title: String,
         choices: Vec<Choice>,
     },
-    /// It asks for the text of a file: from `line` (counting from one) if
-    /// given, and at most `limit` lines.
+    /// Request for the text of a file, from one-based `line` if given, at most
+    /// `limit` lines.
     Read {
         request: Value,
         path: String,
         line: Option<usize>,
         limit: Option<usize>,
     },
-    /// It asks for a file to be written.
+    /// Request to write a file.
     Write {
         request: Value,
         path: String,
         content: String,
     },
-    /// What can be chosen about the session, and what is: all of it, each
-    /// time any of it changes.
+    /// All session options and their values, sent on each change.
     Settings(Vec<Setting>),
-    /// It has finished answering: why it stopped (`end_turn`, `cancelled`,
-    /// and so on).
+    /// End of the agent answer, with the stop reason, such as `end_turn` or
+    /// `cancelled`.
     Done(String),
-    /// Something went wrong that it, or folio, has to say.
+    /// Error to show the user, from the agent or from folio.
     Failed(String),
-    /// It has gone: what it last said for itself, if anything.
+    /// Agent exit, with its last log output, if any.
     Exited(String),
 }
 
-/// What was asked of the agent, to know what its answer is an answer to.
+/// An open request to the agent, kept to match the response to it.
 enum Asked {
-    /// The session to ask for once it has said hello; and the one it had
-    /// before, to ask for again if it can do that.
+    /// Initialize request: the session request to send next, and the session ID
+    /// to resume if the agent supports it.
     Hello {
         session: Value,
         resume: Option<String>,
     },
     Session,
-    /// A session it had before, by what it called it; and the session to
-    /// ask for if it no longer has that one.
+    /// Session load request by agent session ID, with the new session request
+    /// as fallback.
     Load {
         session: Value,
         id: String,
     },
     Prompt,
-    /// A setting, to have this value.
+    /// Request to set the option `id` to `value`.
     Set {
         id: String,
         value: String,
@@ -280,22 +279,21 @@ enum Asked {
 struct Link {
     stdin: Mutex<Option<ChildStdin>>,
     session: Mutex<Option<String>>,
-    /// What the agent calls itself, once it has said.
+    /// Agent name, once the agent states it.
     name: Mutex<Option<String>>,
-    /// The ways it said it can be signed in to, each as it describes it.
+    /// Sign-in methods that the agent offers, each in the agent description.
     sign_in: Mutex<Vec<String>>,
     next: AtomicU64,
     asked: Mutex<HashMap<u64, Asked>>,
     events: Mutex<Sender<Event>>,
     waker: Arc<dyn Fn() + Send + Sync>,
-    /// The last of what it wrote for the log: said when it goes, as the
-    /// likeliest reason why.
+    /// Last log lines from the agent, at most 12, reported on exit as the
+    /// likely cause.
     said: Mutex<VecDeque<String>>,
-    /// What can be chosen about the session, as last heard.
+    /// Session options, as last received from the agent.
     settings: Mutex<Vec<Setting>>,
-    /// Whether a session it had before is being taken up again: until it
-    /// is, what the agent tells of is that session said over, which the
-    /// conversation that was kept here has already.
+    /// True while a session load is in progress. The agent replays the old
+    /// session, which the stored conversation already holds.
     loading: AtomicBool,
 }
 
@@ -307,7 +305,8 @@ impl Link {
         }
     }
 
-    /// Send a message. Returns whether there was anything to send it to.
+    /// Sends `message` to the agent. Returns false if the agent input is
+    /// closed.
     fn send(&self, message: &Value) -> bool {
         let mut stdin = self.stdin.lock().unwrap();
         let Some(pipe) = stdin.as_mut() else {
@@ -326,7 +325,7 @@ impl Link {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
     }
 
-    /// The agent answered something it was asked.
+    /// Handles the agent response to request `id`.
     fn answered(&self, id: u64, message: &Value) {
         let Some(asked) = self.asked.lock().unwrap().remove(&id) else {
             return;
@@ -335,14 +334,14 @@ impl Link {
         let why = error.map(why);
         let result = &message["result"];
         match (asked, why) {
-            (Asked::Hello { .. }, Some(why)) => {
-                self.emit(Event::Failed(format!("Could not start: {why}")))
-            }
+            (Asked::Hello { .. }, Some(why)) => self.emit(Event::Failed(format!(
+                "folio cannot start the agent: {why}"
+            ))),
             (Asked::Hello { session, resume }, None) => {
                 if result["protocolVersion"].as_u64() != Some(PROTOCOL) {
                     let theirs = &result["protocolVersion"];
                     return self.emit(Event::Failed(format!(
-                        "Protocol version {theirs}; folio speaks {PROTOCOL}"
+                        "The agent uses protocol version {theirs}, but folio uses version {PROTOCOL}"
                     )));
                 }
                 let info = &result["agentInfo"];
@@ -358,8 +357,8 @@ impl Link {
                         })
                     })
                     .collect();
-                // The session it had before is asked for again, where the
-                // agent says it can do that; and a new one where it cannot.
+                // Resume the old session if the agent supports `loadSession`,
+                // else start a new one.
                 let can = result["agentCapabilities"]["loadSession"] == true;
                 match resume.filter(|_| can) {
                     Some(id) => {
@@ -373,8 +372,8 @@ impl Link {
                     }
                 }
             }
-            // A session it no longer has is not the end of anything: a new
-            // one is asked for, and the conversation goes on in that.
+            // If the old session is gone, start a new session and continue the
+            // conversation there.
             (Asked::Load { session, .. }, Some(_)) => {
                 self.loading.store(false, Ordering::SeqCst);
                 self.request("session/new", session, Asked::Session);
@@ -388,16 +387,17 @@ impl Link {
                 self.emit(Event::Ready(name));
             }
             (Asked::Session, Some(why)) => {
-                // folio keeps no account of its own with anyone: an agent
-                // is signed in to with its own program, on this machine.
+                // folio has no account of its own: the user signs in through
+                // the agent program on this device.
                 let ways = self.sign_in.lock().unwrap().join("; ");
                 let how = match ways.is_empty() {
-                    true => "If it wants signing in, do that with its own program in a \
-                             terminal (Claude Code: `claude`, then `/login`)"
+                    true => "To sign in, run the program of the agent in a terminal (Claude Code: `claude`, then `/login`)"
                         .to_owned(),
                     false => format!("Sign in: {ways}"),
                 };
-                self.emit(Event::Failed(format!("No session: {why}. {how}.")))
+                self.emit(Event::Failed(format!(
+                    "folio cannot start a session: {why}. {how}."
+                )))
             }
             (Asked::Session, None) => match result["sessionId"].as_str() {
                 Some(id) => {
@@ -418,10 +418,10 @@ impl Link {
                 self.emit(Event::Done(stop.to_owned()));
             }
             (Asked::Set { .. }, Some(why)) => {
-                self.emit(Event::Failed(format!("Could not change that: {why}")))
+                self.emit(Event::Failed(format!("folio cannot change that: {why}")))
             }
-            // It says what everything is now; or, the older ways, nothing,
-            // and it is as it was asked to be.
+            // Newer agents return all options, and older agents return nothing
+            // for a set that succeeds.
             (Asked::Set { id, value }, None) => match result["configOptions"].is_array() {
                 true => self.heard(settings(result), false),
                 false => self.now(&id, &value),
@@ -429,9 +429,8 @@ impl Link {
         }
     }
 
-    /// Take in what the agent says its options are, and tell of them.
-    /// `all` is whether that is everything there is to choose; otherwise
-    /// what was said the older ways (its models and modes, apart) is kept.
+    /// Stores the options from the agent and sends them as an event. If `all`
+    /// is false, keeps the models and modes from the older methods.
     fn heard(&self, mut said: Vec<Setting>, all: bool) {
         let mut settings = self.settings.lock().unwrap();
         if !all {
@@ -449,7 +448,8 @@ impl Link {
         self.emit(Event::Settings(said));
     }
 
-    /// A setting has a value now: one of those said the older ways.
+    /// Sets the current value of option `id`, for the older methods, and sends
+    /// all options.
     fn now(&self, id: &str, value: &str) {
         let mut settings = self.settings.lock().unwrap();
         if let Some(known) = settings.iter_mut().find(|known| known.id == id) {
@@ -460,12 +460,13 @@ impl Link {
         self.emit(Event::Settings(all));
     }
 
-    /// The agent told of something, without asking anything.
+    /// Handles a notification from the agent.
     fn told(&self, method: &str, params: &Value) {
         if method != "session/update" {
             return;
         }
-        // (A session being taken up again is said over from its start.)
+        // Ignore updates during a session load, because the agent replays the
+        // session from its start.
         if self.loading.load(Ordering::SeqCst) {
             return;
         }
@@ -483,7 +484,7 @@ impl Link {
                         .collect(),
                 ))
             }
-            // What can be chosen has changed, or what was chosen has.
+            // The options or their values changed.
             Some("config_option_update") => {
                 self.heard(settings(update), false);
                 None
@@ -494,7 +495,7 @@ impl Link {
                 }
                 None
             }
-            // What it says of its commands and usage is not shown.
+            // Command lists and usage updates are not shown.
             _ => None,
         };
         if let Some(event) = event {
@@ -502,7 +503,7 @@ impl Link {
         }
     }
 
-    /// The agent asked for something.
+    /// Handles a request from the agent.
     fn asked(&self, method: &str, id: Value, params: &Value) {
         let text = |key: &str| params[key].as_str().unwrap_or("").to_owned();
         let number = |key: &str| params[key].as_u64().map(|number| number as usize);
@@ -541,10 +542,12 @@ impl Link {
     }
 }
 
-/// What an agent says went wrong, as far as it says: its message, and
-/// whatever more it gives, which is where the reason usually is.
+/// Returns the error text from an agent: its message and its extra data, which
+/// usually holds the reason.
 fn why(error: &Value) -> String {
-    let said = error["message"].as_str().unwrap_or("it did not say why");
+    let said = error["message"]
+        .as_str()
+        .unwrap_or("it did not give a reason");
     let data = &error["data"];
     let more = match data {
         Value::String(more) => Some(more.clone()),
@@ -564,9 +567,8 @@ fn why(error: &Value) -> String {
     }
 }
 
-/// Of what an agent wrote for its log before it went, the lines that say
-/// why: those that speak of something wrong, or failing those the last few.
-/// What only says where a longer log is kept is left out.
+/// Returns the log lines that explain an agent exit: error lines, else the last
+/// lines. Drops lines that only name the location of a full log.
 pub(crate) fn last_words(said: &str) -> Vec<String> {
     let lines: Vec<&str> = said
         .lines()
@@ -592,8 +594,7 @@ pub(crate) fn last_words(said: &str) -> Vec<String> {
     if telling.is_empty() {
         telling = lines[lines.len().saturating_sub(2)..].to_vec();
     }
-    // npm says the same thing on several lines, each under the same few
-    // words: those words once are enough.
+    // npm puts the same prefix on each line, so remove it.
     let plain = |line: &str| {
         let line = line
             .trim_start_matches("npm error")
@@ -610,7 +611,7 @@ pub(crate) fn last_words(said: &str) -> Vec<String> {
     kept
 }
 
-/// What a block of content has to show, as text.
+/// Returns the display text of a content block.
 fn shown(content: &Value) -> String {
     match content["type"].as_str() {
         Some("text") => content["text"].as_str().unwrap_or("").to_owned(),
@@ -620,7 +621,7 @@ fn shown(content: &Value) -> String {
     }
 }
 
-/// What an update says of a tool.
+/// Returns the tool state from a tool update.
 fn tool(update: &Value) -> ToolUpdate {
     let text = |key: &str| update[key].as_str().map(str::to_owned);
     let mut paths: Vec<String> = Vec::new();
@@ -646,18 +647,17 @@ fn tool(update: &Value) -> ToolUpdate {
     }
 }
 
-/// An agent that has been started.
+/// A started agent process.
 pub struct Agent {
     link: Arc<Link>,
     child: Arc<Mutex<Option<Child>>>,
-    /// Something standing by to end the agent's programs if this program
-    /// is killed, and so never gets to end them itself.
+    /// Guard process that stops the agent processes if this program is killed
+    /// and cannot stop them.
     guard: Mutex<Option<Child>>,
     events: Receiver<Event>,
 }
 
-/// A server of tools to hand an agent: its name, the program, and what the
-/// program is given.
+/// A tool server for an agent: its name, program and arguments.
 pub struct Tools {
     pub name: String,
     pub command: String,
@@ -665,14 +665,9 @@ pub struct Tools {
 }
 
 impl Agent {
-    /// Start an agent to work in `folder`, with `tools` to hand it. `waker`
-    /// is called, from another thread, whenever there is an [`Event`] to
-    /// take. An agent that cannot be started says so as its first event.
-    ///
-    /// `resume` is a session the agent had before, by what it called it:
-    /// that one is taken up again if the agent can do that and still has
-    /// it, and otherwise a new one is opened. Which it was is said by
-    /// [`Event::Session`].
+    /// Starts an agent in `folder` with `tools`, and calls `waker` from another
+    /// thread for each [`Event`]. Resumes `resume` if the agent can, and
+    /// [`Event::Session`] reports which session opened.
     pub fn start(
         spec: &Spec,
         folder: &Path,
@@ -702,8 +697,8 @@ impl Agent {
             events: taken,
         };
 
-        // On Windows a command installed by npm is a script, which has to
-        // be asked for by its whole name.
+        // On Windows an npm command is a script, which needs its full name with
+        // extension.
         let names: &[&str] = if cfg!(windows) && Path::new(&spec.command).extension().is_none() {
             &["", ".exe", ".cmd", ".bat"]
         } else {
@@ -718,7 +713,7 @@ impl Agent {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            // With a group of its own, so that all of it can be ended.
+            // Give it its own process group, to stop all of it.
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
             started = command.spawn();
@@ -732,10 +727,10 @@ impl Agent {
             Err(e) => {
                 let why = match e.kind() {
                     std::io::ErrorKind::NotFound => format!(
-                        "{} was not found: is {} installed, and on the PATH?",
+                        "folio cannot find {}. Make sure that {} is installed and on the PATH.",
                         spec.command, spec.name
                     ),
-                    _ => format!("Could not start {}: {e}", spec.command),
+                    _ => format!("folio cannot start {}: {e}", spec.command),
                 };
                 link.emit(Event::Failed(why));
                 return agent;
@@ -743,9 +738,8 @@ impl Agent {
         };
         *link.stdin.lock().unwrap() = process.stdin.take();
         let (stdout, stderr) = (process.stdout.take(), process.stderr.take());
-        // folio's own program stands guard over it: it is told the agent's
-        // number and holds a pipe from here, which closes when this
-        // program goes, however it goes.
+        // folio guards the agent: the guard gets its PID and a pipe that closes
+        // when this program exits.
         if let Some(folio) = tools.as_ref().map(|tools| tools.command.as_str()) {
             let guard = crate::run::quiet(folio)
                 .args(["guard", &process.id().to_string()])
@@ -757,7 +751,7 @@ impl Agent {
         }
         *child.lock().unwrap() = Some(process);
 
-        // What it writes for the log is kept, a little of it.
+        // Keep the last 12 log lines.
         if let Some(stderr) = stderr {
             let link = link.clone();
             std::thread::spawn(move || {
@@ -794,18 +788,18 @@ impl Agent {
         agent
     }
 
-    /// What the agent has said, done and asked since the last call.
+    /// Returns the events since the last call.
     pub fn take(&self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
 
-    /// Whether a session is open: whether it can be talked to yet.
+    /// Returns true if a session is open and the agent accepts prompts.
     pub fn is_ready(&self) -> bool {
         self.link.session.lock().unwrap().is_some()
     }
 
-    /// Say something to the agent: text, and anything else the protocol has
-    /// a block for. Returns whether it was there to be told.
+    /// Sends a prompt of text and other protocol content blocks to the agent.
+    /// Returns true if the agent received the prompt.
     pub fn prompt(&self, blocks: Vec<Value>) -> bool {
         let Some(session) = self.link.session.lock().unwrap().clone() else {
             return false;
@@ -814,9 +808,8 @@ impl Agent {
         self.link.request("session/prompt", params, Asked::Prompt)
     }
 
-    /// Choose something about the session: the value a setting is to
-    /// have. The agent says when it has it. Returns whether there was such
-    /// a setting, and an agent to tell.
+    /// Requests value `value` for session option `id`. Returns false if the
+    /// option or the session does not exist.
     pub fn set(&self, id: &str, value: &str) -> bool {
         let Some(session) = self.link.session.lock().unwrap().clone() else {
             return false;
@@ -852,7 +845,8 @@ impl Agent {
         self.link.request(method, params, asked)
     }
 
-    /// Ask the agent to stop what it is doing. It says when it has.
+    /// Requests that the agent stop its current work. The agent reports the
+    /// stop.
     pub fn cancel(&self) {
         if let Some(session) = self.link.session.lock().unwrap().clone() {
             let params = json!({ "sessionId": session });
@@ -861,21 +855,21 @@ impl Agent {
         }
     }
 
-    /// Answer something the agent asked.
+    /// Sends `result` as the answer to agent request `request`.
     pub fn respond(&self, request: &Value, result: Value) {
         self.link
             .send(&json!({ "jsonrpc": "2.0", "id": request, "result": result }));
     }
 
-    /// Say that what the agent asked for could not be done.
+    /// Sends an error with reason `why` for agent request `request`.
     pub fn refuse(&self, request: &Value, why: &str) {
         let error = json!({ "code": -32000, "message": why });
         self.link
             .send(&json!({ "jsonrpc": "2.0", "id": request, "error": error }));
     }
 
-    /// Answer a request for leave: with one of the choices it offered, or
-    /// with nothing, which is to say the question was dropped.
+    /// Answers a permission request with choice `choice`, or cancels it if
+    /// `choice` is `None`.
     pub fn decide(&self, request: &Value, choice: Option<&str>) {
         let outcome = match choice {
             Some(id) => json!({ "outcome": "selected", "optionId": id }),
@@ -884,17 +878,16 @@ impl Agent {
         self.respond(request, json!({ "outcome": outcome }));
     }
 
-    /// End it, and everything it started.
+    /// Stops the agent and all processes that it started.
     pub fn stop(&self) {
-        // (The guard is stood down first: there is nothing left for it to
-        // do, and it should not do it to whatever has the number next.)
+        // Stop the guard first, because a later process can reuse the agent
+        // PID.
         if let Some(mut guard) = self.guard.lock().unwrap().take() {
             let _ = guard.kill();
             let _ = guard.wait();
         }
-        // All of it first, while what started the rest is still there to
-        // be found by: told that nobody is listening, it may go by itself,
-        // and leave the rest with nothing to find them from.
+        // Stop the whole tree first, while its root process exists to find the
+        // children.
         if let Some(mut child) = self.child.lock().unwrap().take() {
             end_all(&mut child);
             let _ = child.wait();
@@ -903,10 +896,8 @@ impl Agent {
     }
 }
 
-/// End a program and whatever it started. An agent is seldom one program:
-/// the command that starts it starts a shell, which starts the agent, which
-/// starts the servers of the tools it was given; and ending only the first
-/// leaves the rest running, with the vault still in their hands.
+/// Stops a process and all processes that it started. An agent starts a shell
+/// and tool servers, which keep vault access if they stay active.
 fn end_all(child: &mut Child) {
     let id = child.id().to_string();
     let quietly = |program: &str, args: &[&str]| {
@@ -916,10 +907,10 @@ fn end_all(child: &mut Child) {
         let _ = command.status();
     };
     if cfg!(windows) {
-        // The program, and the tree of what it started.
+        // Stop the process and its child tree.
         quietly("taskkill", &["/PID", &id, "/T", "/F"]);
     } else {
-        // The group it was started as the first of.
+        // Stop the process group that it leads.
         quietly("kill", &["-TERM", "--", &format!("-{id}")]);
     }
     let _ = child.kill();
@@ -931,10 +922,10 @@ impl Drop for Agent {
     }
 }
 
-/// Read what the agent writes until it stops writing.
+/// Reads agent messages from `stdout` until the stream ends.
 fn read(link: &Link, stdout: impl Read) {
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        // Anything that is not a message is not for us.
+        // Skip lines that are not JSON messages.
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -957,19 +948,9 @@ fn read(link: &Link, stdout: impl Read) {
     link.emit(Event::Exited(said.join("\n")));
 }
 
-/// The folder an agent's program is started in. What the agent works on is
-/// the vault whichever it is: it is told so when a session is made (`cwd`).
-///
-/// An agent that the vault names is started in the vault, as the vault's
-/// other programs are: what it is started with may be written from there
-/// (`python tools/agent.py`), and it runs only once it has been allowed.
-/// One that folio comes with is started in the user's own folder instead.
-/// A program takes what is in the folder it is started in for its own:
-/// `npx` runs a package of the name it is given out of that folder's
-/// `node_modules` before the one it would fetch, and on Windows a script
-/// looks there first for the programs it calls. Started in a vault, an
-/// agent of folio's own would so run what the vault had put there, in a
-/// vault whose programs had not been allowed.
+/// Returns the start folder: the vault for a vault agent, else the home folder
+/// or the temp folder. A built-in agent stays out of the vault, because `npx`
+/// runs packages from the start folder.
 fn started_in(spec: &Spec, vault: &Path, home: Option<PathBuf>) -> PathBuf {
     if !Spec::known().contains(spec) {
         return vault.to_path_buf();
@@ -986,19 +967,14 @@ mod tests {
     fn an_agent_of_folios_own_is_not_started_in_the_vault() {
         let (vault, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mine = Some(home.path().to_path_buf());
-        // Those folio comes with are started in the user's own folder,
-        // whatever the vault has in it;
         for spec in Spec::known() {
             assert_eq!(started_in(&spec, vault.path(), mine.clone()), home.path());
-            // (or, where that cannot be told, in none of the vault's.)
             let nowhere = Some(home.path().join("not-there"));
             for home in [None, nowhere] {
                 let somewhere = started_in(&spec, vault.path(), home);
                 assert!(!somewhere.starts_with(vault.path()), "{somewhere:?}");
             }
         }
-        // and one the vault names, which has to have been allowed, in the
-        // vault: so is one that only has the name of one of folio's.
         let theirs = Spec {
             name: "Claude Code".to_owned(),
             command: "python".to_owned(),
@@ -1034,7 +1010,6 @@ mod tests {
         assert_eq!(read.status.as_deref(), Some("pending"));
         assert_eq!(read.paths, ["/v/plan.md", "/v/other.md"]);
 
-        // A later word on the same tool says only what has changed.
         let later = tool(&json!({ "toolCallId": "call_1", "status": "completed" }));
         assert_eq!(
             (later.title, later.status.as_deref()),
@@ -1047,7 +1022,6 @@ mod tests {
 
     #[test]
     fn what_can_be_chosen_about_a_session_is_read() {
-        // As the protocol has it now: options, whose values may be grouped.
         let opened = json!({
             "sessionId": "s",
             "configOptions": [
@@ -1078,7 +1052,6 @@ mod tests {
         assert_eq!(found[1].value_name(), "High");
         assert_eq!((found[2].value_name(), found[2].how), ("on", How::Switch));
 
-        // As it was before, and as some agents still say it.
         let older = json!({
             "sessionId": "s",
             "models": { "currentModelId": "b", "availableModels": [
@@ -1098,7 +1071,6 @@ mod tests {
             (found[1].how, found[1].value_name()),
             (How::Mode, "Ask first")
         );
-        // Said both ways, it is taken as the newer way says it.
         let mut both = opened.clone();
         both["models"] = older["models"].clone();
         assert_eq!(settings(&both)[0].how, How::Option);
@@ -1132,7 +1104,6 @@ mod tests {
             assert!(saved.renew(), "{old}");
             assert_eq!(saved.args, ["-y", CLAUDE_ADAPTER]);
         }
-        // What is current, or someone's own, is left alone.
         let mut current = Spec::known().remove(0);
         assert!(!current.renew());
         let mut own = spec(&["-y", "@zed-industries/claude-code-acp-fork"]);
@@ -1161,10 +1132,8 @@ mod tests {
             said(json!({ "message": "Bad", "data": { "code": 7 } })),
             "Bad: {\"code\":7}"
         );
-        assert_eq!(said(json!({ "code": 1 })), "it did not say why");
+        assert_eq!(said(json!({ "code": 1 })), "it did not give a reason");
 
-        // Of a log, the lines that say why, without npm's own words and
-        // without where the rest of the log is.
         let log = "npm warn deprecated something\n\
                    npm error code E404\n\
                    npm error 404 Not Found - GET https://registry.npmjs.org/nothing\n\

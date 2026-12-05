@@ -1,4 +1,4 @@
-"""Check native WebKit rendering under Xvfb. GTK criticals fail the test."""
+"""Do a check of the native WebKit rendering under Xvfb. A GTK critical message fails the test."""
 import os
 from pathlib import Path
 import subprocess
@@ -22,7 +22,7 @@ def test_webview(gui, scratch):
     note = vault / "lab.md"
     note.write_text("# Lab\n\n```python\ntable\n```\n```output\na table\n```\n"
                     "[output](assets/run-1.html)\n\nafter\n")
-    # A note path is opened in its enclosing vault.
+    # Folio opens a note path in the vault that contains the note.
     (vault / ".folio").mkdir()
     with private_display(env, "1024x768") as display:
         env["DISPLAY"] = display

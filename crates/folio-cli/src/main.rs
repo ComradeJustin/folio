@@ -1,4 +1,5 @@
-//! Frontend launcher, vault commands, and MCP server.
+//! Entry point of the `folio` command line. It starts a frontend, runs vault
+//! commands and serves MCP over stdio. The main types are `Cli` and `Cmd`.
 
 mod mcp;
 mod sync;
@@ -18,18 +19,20 @@ use folio_ipc::{Client, Event, Note};
 #[command(
     name = "folio",
     version,
-    about = "Keyboard-first notes with conflict-free editing"
+    about = "folio is a note editor that you control with the keyboard. It merges concurrent edits without conflicts."
 )]
 struct Cli {
-    /// Vault directory. Defaults to the nearest enclosing vault.
+    /// Set the vault directory. The default is the nearest vault that contains
+    /// the current directory.
     #[arg(long, global = true, value_name = "DIR")]
     vault: Option<PathBuf>,
 
-    /// Author for note history. Defaults to `cli` or the MCP client's name.
+    /// Set the author name for note history. The default is `cli` or the name
+    /// of the MCP client.
     #[arg(long = "as", global = true, value_name = "NAME")]
     actor: Option<String>,
 
-    /// More logging for the daemon or relay.
+    /// Show more log output from the daemon or the relay.
     #[arg(short, long, global = true)]
     verbose: bool,
 
@@ -44,7 +47,7 @@ enum Cmd {
     /// Open a note or vault in the terminal.
     Tui {
         path: Option<PathBuf>,
-        /// Override terminal image detection (kitty, sixel, blocks, none).
+        /// Override terminal image detection with kitty, sixel, blocks or none.
         #[arg(long, value_name = "HOW")]
         graphics: Option<String>,
     },
@@ -55,14 +58,14 @@ enum Cmd {
     },
     /// Run the vault's daemon in the foreground until Ctrl-C.
     Daemon,
-    /// Terminate the agent's process tree when the parent closes stdin.
+    /// Stop the process tree of the agent when the parent closes stdin.
     #[command(hide = true)]
     Guard { pid: u32 },
-    /// Serve MCP over stdio, starting the vault daemon if needed.
+    /// Serve MCP over stdio and start the vault daemon if it does not run.
     Mcp,
     /// List notes.
     Ls,
-    /// Create a note. Use `-` as the text to read it from standard input.
+    /// Create a note, and read its text from standard input if the text is `-`.
     New {
         note: String,
         #[arg(default_value = "", allow_hyphen_values = true)]
@@ -83,7 +86,7 @@ enum Cmd {
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
-    /// Replace every occurrence of one string with another.
+    /// Replace each occurrence of one string with another string.
     Replace {
         note: String,
         #[arg(allow_hyphen_values = true)]
@@ -91,18 +94,19 @@ enum Cmd {
         #[arg(allow_hyphen_values = true)]
         to: String,
     },
-    /// Replace a note's text with standard input, keeping concurrent edits.
+    /// Replace the text of a note with standard input, and keep concurrent
+    /// edits.
     Write { note: String },
-    /// Move or rename a note, or a folder with everything in it. Links
-    /// are kept working.
+    /// Move or rename a note, or a folder with its contents, and keep links
+    /// valid.
     Mv { note: String, to: String },
-    /// Delete a note. It is kept in the trash.
+    /// Delete a note and keep it in the trash.
     Rm { note: String },
-    /// List the deleted notes that can be brought back.
+    /// List the deleted notes that the vault can restore.
     Trash,
-    /// Bring a deleted note back, by where it was.
+    /// Restore a deleted note from the path where it was.
     Restore { note: String },
-    /// Print a note every time it changes.
+    /// Print a note each time it changes.
     Watch { note: String },
     /// Show who changed a note and when.
     Log { note: String },
@@ -113,14 +117,12 @@ enum Cmd {
     },
     /// List the notes that link to a note.
     Backlinks { note: String },
-    /// List every label with how many notes carry it, or the notes that
-    /// carry one label.
+    /// List each label with its note count, or list the notes with one label.
     Labels { label: Option<String> },
-    /// Run a relay: what the machines of a vault reach each other through.
-    /// It keeps what they send it and can read none of it.
+    /// Run a relay that stores data for the devices of a vault but cannot read
+    /// it.
     Relay(sync::RelayArgs),
-    /// Keep this vault in step with its other machines: through a relay,
-    /// or whenever they are on the same network.
+    /// Sync this vault with its other devices through a relay.
     Sync {
         #[command(subcommand)]
         command: sync::SyncCmd,
@@ -135,13 +137,13 @@ fn guard(pid: u32) {
     let _ = std::io::stdin().read_to_end(&mut held);
     let id = pid.to_string();
     let mut end = match cfg!(windows) {
-        // The program, and the tree of what it started.
+        // `taskkill /T` stops the program and each process that it started.
         true => {
             let mut end = Command::new("taskkill");
             end.args(["/PID", &id, "/T", "/F"]);
             end
         }
-        // The group it was started as the first of.
+        // On Unix, the signal goes to the process group that the program leads.
         false => {
             let mut end = Command::new("kill");
             end.args(["-TERM", "--", &format!("-{id}")]);
@@ -175,11 +177,10 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if let Cmd::Init { dir } = &command {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("could not create {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         Vault::init(dir)?;
         println!(
-            "Initialised vault in {}",
+            "folio created a vault in {}",
             std::path::absolute(dir)?.display()
         );
         return Ok(());
@@ -190,7 +191,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // The relay is no vault's, and joining may make the vault it is for.
+    // These commands run before vault lookup: the relay has no vault, and a
+    // join can create the vault.
     let command = match command {
         Cmd::Relay(relay) => return sync::relay(relay, cli.verbose).await,
         Cmd::Sync { command } => {
@@ -213,8 +215,8 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Start the window and leave it running by itself: the `folio-gui` that is
-/// beside this program, or failing that whichever is found by that name.
+/// Starts the `folio-gui` next to this program, or else any `folio-gui` by
+/// name, as a detached process.
 fn open_window(
     path: Option<&Path>,
     vault: Option<&Path>,
@@ -242,13 +244,12 @@ fn open_window(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("could not start the window ({name})"))?;
+        .with_context(|| format!("cannot start the window ({name})"))?;
     Ok(())
 }
 
-/// Run folio in this terminal until it is quit: the `folio-tui` that is
-/// beside this program, or failing that whichever is found by that name.
-/// It has this terminal while it runs, and this program ends as it ends.
+/// Runs the `folio-tui` next to this program, or else any `folio-tui` by name,
+/// in this terminal until it exits.
 fn open_terminal(
     path: Option<&Path>,
     vault: Option<&Path>,
@@ -275,7 +276,7 @@ fn open_terminal(
     }
     let ended = terminal
         .status()
-        .with_context(|| format!("could not start folio in the terminal ({name})"))?;
+        .with_context(|| format!("cannot start folio in the terminal ({name})"))?;
     std::process::exit(ended.code().unwrap_or(1));
 }
 
@@ -286,7 +287,7 @@ fn vault_root(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
             let cwd = std::env::current_dir()?;
             Vault::find_root(&cwd).with_context(|| {
                 format!(
-                    "{} is not inside a vault; run `folio init` or pass --vault",
+                    "{} is not inside a vault: run `folio init` or use --vault",
                     cwd.display()
                 )
             })
@@ -307,9 +308,9 @@ async fn run_daemon(root: &Path, verbose: bool) -> anyhow::Result<()> {
         .init();
 
     let daemon = Daemon::start(root, Options::default())?;
-    tracing::info!(endpoint = %daemon.endpoint(), "listening; press Ctrl-C to stop");
+    tracing::info!(endpoint = %daemon.endpoint(), "the daemon listens: press Ctrl-C to stop it");
     tokio::signal::ctrl_c().await?;
-    tracing::info!("shutting down");
+    tracing::info!("the daemon stops");
     daemon.shutdown().await
 }
 
@@ -362,11 +363,11 @@ async fn run_client(client: &Client, root: &Path, command: Cmd) -> anyhow::Resul
                 let id = client.open(&note).await?.id();
                 client.rename(id, &to).await?;
             }
-            // Not a note's name: a folder's.
+            // The path is not a note, so it names a folder.
             Err(_) => {
                 let (from, to) = (note.trim_matches('/'), to.trim_matches('/'));
                 let moved = client.rename_folder(from, to).await?;
-                println!("{moved} notes moved");
+                println!("folio moved {moved} notes");
             }
         },
         Cmd::Trash => {
@@ -420,7 +421,8 @@ async fn run_client(client: &Client, root: &Path, command: Cmd) -> anyhow::Resul
                     for label in notes.iter().flat_map(|note| &note.labels) {
                         *counts.entry(label.to_lowercase()).or_default() += 1;
                     }
-                    // (And those the vault keeps that no note has yet.)
+                    // Kept labels with no notes also appear, with a count of
+                    // zero.
                     for label in folio_core::labels::kept(root) {
                         counts.entry(label.to_lowercase()).or_default();
                     }
@@ -479,11 +481,12 @@ fn read_stdin() -> anyhow::Result<String> {
     Ok(text)
 }
 
-/// Seconds since the Unix epoch as `YYYY-MM-DD HH:MM:SSZ`.
+/// Formats seconds since the Unix epoch as `YYYY-MM-DD HH:MM:SSZ`.
 fn format_utc(timestamp: i64) -> String {
     let days = timestamp.div_euclid(86_400);
     let secs = timestamp.rem_euclid(86_400);
-    // Civil-from-days (Howard Hinnant's algorithm).
+    // Converts days to a civil date with the civil-from-days algorithm of
+    // Howard Hinnant.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

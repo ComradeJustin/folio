@@ -1,4 +1,6 @@
-//! Local sync credentials live in `.folio/sync.json`. Relay progress is stored separately in `.folio/sync/`.
+//! Stores the sync settings of a vault on this device in `.folio/sync.json`.
+//! [`Config`] holds the relay address, the vault key and the device name. The
+//! relay progress is in `.folio/sync/`, separate from the settings.
 
 use std::{
     fs, io,
@@ -10,17 +12,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{code, keys::VaultKey};
 
-/// A vault's settings for syncing, on this device.
+/// The sync settings of a vault on this device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Where the relay is: `host:port`.
+    /// Address of the relay, as `host:port`.
     pub relay: String,
     pub key: VaultKey,
-    /// What the other devices call this one, in a note's history.
+    /// Name of this device in the note history on other devices.
     pub device: String,
 }
 
-/// The file as it is written.
+/// The on-disk form of the settings file.
 #[derive(Serialize, Deserialize)]
 struct Written {
     relay: String,
@@ -29,17 +31,17 @@ struct Written {
 }
 
 impl Config {
-    /// Where a vault's settings for syncing are kept.
+    /// Returns the path of the vault's sync settings file.
     pub fn file(root: &Path) -> PathBuf {
         root.join(SIDECAR_DIR).join("sync.json")
     }
 
-    /// The folder a device keeps its place in the log in.
+    /// Returns the folder where a device keeps its relay log position.
     pub fn state_dir(root: &Path) -> PathBuf {
         root.join(SIDECAR_DIR).join("sync")
     }
 
-    /// The vault's settings, or nothing if it is not synced.
+    /// Returns the vault's sync settings, or `None` if the vault is not synced.
     pub fn load(root: &Path) -> io::Result<Option<Config>> {
         let file = Self::file(root);
         let text = match fs::read_to_string(&file) {
@@ -53,11 +55,11 @@ impl Config {
                 format!("{} {why}", file.display()),
             )
         };
-        let written: Written =
-            serde_json::from_str(&text).map_err(|_| unreadable("could not be read"))?;
+        let written: Written = serde_json::from_str(&text)
+            .map_err(|_| unreadable("has text that folio cannot read"))?;
         let key = VaultKey::from_hex(&written.key).ok_or_else(|| unreadable("has no key in it"))?;
-        // (A name that was written into the file by hand is held to what a
-        // name may be, as one given on the command line is.)
+        // A device name edited by hand gets the same rules as a name from the
+        // command line.
         let device = match device_name(&written.device) {
             name if name.is_empty() => machine_name(),
             name => name,
@@ -69,7 +71,7 @@ impl Config {
         }))
     }
 
-    /// Write the settings, for the user alone to read.
+    /// Writes the settings to a file that only the user can read.
     pub fn save(&self, root: &Path) -> io::Result<()> {
         let written = Written {
             relay: self.relay.clone(),
@@ -80,9 +82,8 @@ impl Config {
         folio_core::atomic_write_private(&Self::file(root), text.as_bytes())
     }
 
-    /// Forget the relay and the key on this device, and where it had got
-    /// to. The notes are not touched. Says whether there was anything to
-    /// forget.
+    /// Removes the relay, the key and the log position on this device, but not
+    /// the notes. Returns true if there were settings to remove.
     pub fn remove(root: &Path) -> io::Result<bool> {
         let was = match fs::remove_file(Self::file(root)) {
             Ok(()) => true,
@@ -97,15 +98,15 @@ impl Config {
         Ok(was)
     }
 
-    /// The code that takes this vault to another device.
+    /// Returns the pairing code of this vault.
     pub fn code(&self) -> String {
         code::encode(&self.key, &self.relay)
     }
 }
 
-/// What this machine is called, to name a device by when nothing else is
-/// said. Whatever characters cannot be part of a file's name are left out
-/// of it, since a note may come to be named after the device it came from.
+/// Returns the system name of this device, as the default device name. Removes
+/// characters that are invalid in file names, because a note name can include a
+/// device name.
 pub fn machine_name() -> String {
     let found = machine_name_as_the_system_has_it();
     let name = device_name(found.as_deref().unwrap_or(""));
@@ -115,8 +116,8 @@ pub fn machine_name() -> String {
     }
 }
 
-/// A name for a device that can stand in a note's name: one line, nothing a
-/// file system refuses, and not too long to read.
+/// Returns `wanted` as a device name that can appear in a note name. Removes
+/// control and file system characters, and cuts the name to 40 characters.
 pub fn device_name(wanted: &str) -> String {
     let kept: String = wanted
         .chars()
@@ -127,7 +128,7 @@ pub fn device_name(wanted: &str) -> String {
     cut.trim().to_owned()
 }
 
-/// The name the system has for this machine, however this system says it.
+/// Returns the host name of this device from the system, or `None`.
 fn machine_name_as_the_system_has_it() -> Option<String> {
     let said = |name: &str| {
         std::env::var(name)
@@ -135,12 +136,11 @@ fn machine_name_as_the_system_has_it() -> Option<String> {
             .filter(|said| !said.trim().is_empty())
     };
     if cfg!(windows) {
-        // Windows always says, in its environment.
+        // Windows always sets `COMPUTERNAME` in the environment.
         return said("COMPUTERNAME");
     }
-    // Elsewhere a shell may say, without passing it on to what it starts;
-    // Linux keeps it in a file; and every Unix has a command for it, which
-    // is what a Mac is left with.
+    // A shell does not always export `HOSTNAME`, Linux has `/etc/hostname`, and
+    // macOS has only the `hostname` command.
     said("HOSTNAME")
         .or_else(|| fs::read_to_string("/etc/hostname").ok())
         .or_else(|| {
@@ -151,8 +151,7 @@ fn machine_name_as_the_system_has_it() -> Option<String> {
                 .ok()?;
             String::from_utf8(ran.stdout).ok()
         })
-        // (A machine's full name on a network is longer than what it is
-        // called.)
+        // Keep only the first label of a fully qualified host name.
         .map(|name| name.trim().split('.').next().unwrap_or("").to_owned())
         .filter(|name| !name.is_empty())
 }
@@ -179,7 +178,6 @@ mod tests {
         };
         config.save(dir.path()).unwrap();
         assert_eq!(Config::load(dir.path()).unwrap(), Some(config.clone()));
-        // The code it gives is the code for its key and its relay.
         let (key, relay) = code::decode(&config.code()).unwrap();
         assert_eq!((key, relay), (config.key.clone(), config.relay.clone()));
 
@@ -200,7 +198,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = vault();
-        // Even if it was there before, with more allowed.
         fs::write(Config::file(dir.path()), b"{}").unwrap();
         let previous = dir.path().join("previous");
         fs::hard_link(Config::file(dir.path()), &previous).unwrap();
@@ -232,7 +229,6 @@ mod tests {
         )
         .unwrap();
         let error = Config::load(dir.path()).unwrap_err();
-        // It says which file, and nothing of what was in it.
         assert!(error.to_string().contains("sync.json"), "{error}");
         assert!(!error.to_string().contains("abc"), "{error}");
     }
@@ -258,7 +254,6 @@ mod tests {
         assert_eq!(device_name("Ana's MacBook (work)"), "Ana's MacBook work");
         assert_eq!(device_name("..."), "");
         assert_eq!(device_name(&"x".repeat(100)).chars().count(), 40);
-        // This machine has some name, and it is one of those.
         let name = machine_name();
         assert!(!name.is_empty());
         assert_eq!(device_name(&name), name);

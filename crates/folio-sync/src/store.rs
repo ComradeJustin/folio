@@ -1,21 +1,9 @@
-//! What the relay keeps on disk: a folder to a room.
-//!
-//! ```text
-//! DATA/rooms/<room, in hex>/
-//!     room.json     what the room's token hashes to, and when the room was made
-//!     log           every entry, one after another: a length, then the entry
-//!     blobs/<name>  a file, under the name its sender gave it
-//! ```
-//!
-//! The log is only ever added to. An entry's number is its place in the
-//! file, counting from one, so nothing but the file itself has to be kept
-//! right: when a room is opened the log is read through once to find where
-//! each entry starts, and an entry that was cut short by the relay being
-//! stopped in the middle of writing it is taken off the end.
-//!
-//! Nothing here is plain: entries and blobs arrive sealed, and a room's
-//! folder is named by what the room is called, which says nothing of the
-//! vault.
+//! The relay storage on disk: one folder per room, under `DATA/rooms/<room
+//! hex>/`. A room folder holds `room.json` with the token hash and the epoch,
+//! the append-only `log`, and `blobs/<name>`. The entry number is its position
+//! in the log, and an open removes a partial entry at the end. All data is
+//! sealed, and the folder name is the room name, which reveals nothing about
+//! the vault.
 
 use std::{
     fs::{self, File},
@@ -27,16 +15,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::{BLOB_LEN, ROOM_LEN};
 
-/// What a room's folder says of the room.
+/// The room metadata in its folder.
 #[derive(Serialize, Deserialize)]
 struct Meta {
     /// SHA-256 of the room's token, in hex.
     check: String,
-    /// What tells this room from one made later under the same name.
+    /// Identifier that distinguishes this room from a later room with the same
+    /// name, in hex.
     epoch: String,
 }
 
-/// The bytes before each entry in the log: how long the entry is.
+/// Size of the length prefix of each log entry, in bytes.
 const HEADER: u64 = 4;
 
 pub(crate) struct Room {
@@ -44,31 +33,31 @@ pub(crate) struct Room {
     check: [u8; 32],
     epoch: [u8; 16],
     log: File,
-    /// Where each entry's header starts in the log.
+    /// Log offset of each entry header.
     starts: Vec<u64>,
-    /// How long the log is.
+    /// Length of the log, in bytes.
     end: u64,
-    /// How much the room's blobs hold, together.
+    /// Total size of the room's blobs, in bytes.
     blob_bytes: u64,
 }
 
-/// The folder of a room.
+/// Returns the folder of `room` under `data`.
 pub(crate) fn room_dir(data: &Path, room: &[u8; ROOM_LEN]) -> PathBuf {
     data.join("rooms").join(folio_core::to_hex(room))
 }
 
-/// How many rooms there are.
+/// Returns the number of rooms.
 pub(crate) fn count_rooms(data: &Path) -> usize {
     fs::read_dir(data.join("rooms")).map_or(0, |rooms| rooms.flatten().count())
 }
 
 impl Room {
-    /// Whether a room has been made in this folder.
+    /// Returns true if a room exists in `dir`.
     pub fn exists(dir: &Path) -> bool {
         dir.join("room.json").is_file()
     }
 
-    /// Make a room, whose token hashes to `check`.
+    /// Creates a room whose token hash is `check`.
     pub fn create(dir: &Path, check: [u8; 32], epoch: [u8; 16]) -> io::Result<Room> {
         fs::create_dir_all(dir.join("blobs"))?;
         let meta = Meta {
@@ -76,7 +65,7 @@ impl Room {
             epoch: folio_core::to_hex(&epoch),
         };
         let text = serde_json::to_string(&meta).expect("two strings");
-        // The log first: a room is there once what says so is.
+        // Create the log first: the room exists only after `room.json` exists.
         File::create(dir.join("log"))?.sync_all()?;
         let mut file = File::create(dir.join("room.json"))?;
         file.write_all(text.as_bytes())?;
@@ -84,12 +73,12 @@ impl Room {
         Room::open(dir)
     }
 
-    /// Open a room that was made before.
+    /// Opens a room that the relay created before.
     pub fn open(dir: &Path) -> io::Result<Room> {
         let unreadable = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{} could not be read", dir.join("room.json").display()),
+                format!("cannot read {}", dir.join("room.json").display()),
             )
         };
         let text = fs::read_to_string(dir.join("room.json"))?;
@@ -105,10 +94,10 @@ impl Room {
             .truncate(false)
             .open(dir.join("log"))?;
         let (starts, end) = entries(&mut log)?;
-        // What was half written when the relay last stopped is not an
-        // entry: nobody was told it was kept.
+        // A partial entry from the last stop is not an entry, because no device
+        // received a confirmation for it.
         if log.metadata()?.len() != end {
-            tracing::warn!(dir = %dir.display(), "the log ended in half an entry; taking it off");
+            tracing::warn!(dir = %dir.display(), "removes an incomplete entry at the end of the log");
             log.set_len(end)?;
         }
         log.seek(SeekFrom::Start(end))?;
@@ -118,7 +107,8 @@ impl Room {
         for blob in fs::read_dir(dir.join("blobs"))?.flatten() {
             let name = blob.file_name();
             if name.to_string_lossy().ends_with(".tmp") {
-                // A blob that was being written when the relay stopped.
+                // A temporary file from a blob write that a relay stop
+                // interrupted.
                 let _ = fs::remove_file(blob.path());
                 continue;
             }
@@ -143,22 +133,23 @@ impl Room {
         &self.epoch
     }
 
-    /// The number of the last entry: how many there are.
+    /// Returns the number of the last entry, which equals the entry count.
     pub fn head(&self) -> u64 {
         self.starts.len() as u64
     }
 
-    /// How much the room holds, in bytes: its log and its blobs.
+    /// Returns the room size in bytes, log and blobs included.
     pub fn used(&self) -> u64 {
         self.end + self.blob_bytes
     }
 
-    /// Add an entry to the log, and return its number. It is on disk when
-    /// this returns.
+    /// Appends an entry to the log and returns its number. The entry is on disk
+    /// when the function returns.
     pub fn append(&mut self, data: &[u8]) -> io::Result<u64> {
         let length = u32::try_from(data.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "an entry too long"))?;
-        // In one write, so that as little as can be is ever half there.
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "an entry is too long"))?;
+        // Use one write, to keep the risk of a partial entry as small as
+        // possible.
         let mut record = Vec::with_capacity(data.len() + HEADER as usize);
         record.extend_from_slice(&length.to_be_bytes());
         record.extend_from_slice(data);
@@ -167,7 +158,8 @@ impl Room {
             .write_all(&record)
             .and_then(|()| self.log.sync_data());
         if let Err(e) = written {
-            // Whatever part of it was written is not an entry.
+            // A partial write is not an entry, so truncate the log to its old
+            // end.
             let _ = self.log.set_len(self.end);
             let _ = self.log.seek(SeekFrom::Start(self.end));
             return Err(e);
@@ -177,15 +169,15 @@ impl Room {
         Ok(self.head())
     }
 
-    /// The entries after number `after`, in order: as many as fit in
-    /// `budget` bytes, and one at least if there is one.
+    /// Returns the entries after number `after`, in order, as many as fit in
+    /// `budget` bytes. Returns at least one entry if one exists.
     pub fn read(&self, after: u64, budget: usize) -> io::Result<Vec<(u64, Vec<u8>)>> {
         let mut out = Vec::new();
         let Some(start) = self.starts.get(after as usize) else {
             return Ok(out);
         };
-        // (Another handle on the file: the one that writes stays at the
-        // end of it.)
+        // Use a separate file handle, because the write handle stays at the end
+        // of the file.
         let mut log = File::open(self.dir.join("log"))?;
         log.seek(SeekFrom::Start(*start))?;
         let mut taken = 0;
@@ -208,18 +200,18 @@ impl Room {
         self.dir.join("blobs").join(folio_core::to_hex(name))
     }
 
-    /// Count a blob that is about to be written as held.
+    /// Counts `bytes` of a blob in the room size before the blob write.
     pub fn reserve(&mut self, bytes: u64) {
         self.blob_bytes += bytes;
     }
 
-    /// Take back what was counted for a blob that could not be written.
+    /// Removes the count of a blob that the relay failed to write.
     pub fn release(&mut self, bytes: u64) {
         self.blob_bytes = self.blob_bytes.saturating_sub(bytes);
     }
 }
 
-/// Write a blob where it is to be, all of it or none.
+/// Writes a blob to `file` atomically: all of it or nothing.
 pub(crate) fn write_blob(file: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
     let written = File::create(&tmp).and_then(|mut out| {
@@ -233,7 +225,8 @@ pub(crate) fn write_blob(file: &Path, data: &[u8]) -> io::Result<()> {
     moved
 }
 
-/// Where each whole entry starts in a log, and where the last of them ends.
+/// Returns the start of each complete entry in a log, and the end of the last
+/// one.
 fn entries(log: &mut File) -> io::Result<(Vec<u64>, u64)> {
     let length = log.metadata()?.len();
     let mut reader = io::BufReader::new(log);
@@ -287,7 +280,6 @@ mod tests {
         assert_eq!(room.read(2, 1000).unwrap(), [(3, b"three".to_vec())]);
         assert!(room.read(3, 1000).unwrap().is_empty());
         assert!(room.read(99, 1000).unwrap().is_empty());
-        // A few at a time, where they do not all fit: one at least.
         assert_eq!(room.read(0, 1).unwrap(), [(1, b"one".to_vec())]);
         assert_eq!(room.read(0, 3).unwrap().len(), 2);
         assert_eq!(room.used(), 3 * HEADER + 8);
@@ -313,8 +305,8 @@ mod tests {
 
     #[test]
     fn half_an_entry_at_the_end_of_the_log_is_taken_off() {
-        // The relay stopped while writing: a length that promises more
-        // than is there, or only part of a length.
+        // Torn writes: a length larger than the data that follows, or a partial
+        // length.
         for torn in [&[0u8, 0, 0, 9, b'h', b'a'][..], &[0u8, 0][..]] {
             let dir = tempfile::TempDir::new().unwrap();
             let mut made = room(dir.path());
@@ -330,7 +322,6 @@ mod tests {
             let mut room = Room::open(dir.path()).unwrap();
             assert_eq!(room.head(), 1);
             assert_eq!(room.read(0, 1000).unwrap(), [(1, b"whole".to_vec())]);
-            // And the next entry goes where the half one was.
             assert_eq!(room.append(b"next").unwrap(), 2);
             drop(room);
             let room = Room::open(dir.path()).unwrap();
@@ -345,7 +336,6 @@ mod tests {
         let file = room.blob_file(&[3; BLOB_LEN]);
         write_blob(&file, b"sealed bytes").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"sealed bytes");
-        // Nothing is left beside it.
         let beside: Vec<_> = fs::read_dir(dir.path().join("blobs")).unwrap().collect();
         assert_eq!(beside.len(), 1);
     }

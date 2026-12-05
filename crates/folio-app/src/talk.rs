@@ -1,4 +1,5 @@
-//! Agent conversations and their on-disk transcripts.
+//! Agent conversations and their transcripts on disk. `Talk` holds one
+//! conversation, and `Entry` is one item of it.
 
 use std::{
     path::{Path, PathBuf},
@@ -16,21 +17,21 @@ use crate::agent::{Agent, Choice, Event, Setting, ToolUpdate};
 #[serde(rename_all = "snake_case")]
 pub enum Entry {
     You(String),
-    /// What it said: Markdown, as it wrote it.
+    /// Reply of the agent, in Markdown as written.
     Agent(String),
     Thought(String),
     Tool {
         id: String,
         title: String,
-        /// `read`, `edit`, `delete`, `move`, `search`, `execute`, `think`,
-        /// `fetch` or `other`.
+        /// Tool kind: `read`, `edit`, `delete`, `move`, `search`, `execute`,
+        /// `think`, `fetch` or `other`.
         kind: String,
-        /// `pending`, `in_progress`, `completed` or `failed`.
+        /// Tool status: `pending`, `in_progress`, `completed` or `failed`.
         status: String,
         paths: Vec<String>,
     },
-    /// Something folio has to say of it: that it stopped, or could not be
-    /// started.
+    /// Message from folio about the agent, for example a stop or a failed
+    /// start.
     Note(String),
 }
 
@@ -42,7 +43,7 @@ pub enum Status {
     Stopped,
 }
 
-/// Leave that the agent has asked for, and is waiting on.
+/// Permission request from the agent that awaits an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asking {
     pub(crate) request: Value,
@@ -50,9 +51,8 @@ pub struct Asking {
     pub choices: Vec<Choice>,
 }
 
-/// The keys that have to do with the panel, as they are said (`Space a a`),
-/// for the panel to say them. Any may be nothing, where the vault has taken
-/// the key away.
+/// Panel keys as display text, for example `Space a a`. A key is empty if the
+/// vault removes it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keys {
     pub talk: String,
@@ -62,42 +62,43 @@ pub struct Keys {
 
 pub struct Talk {
     pub agent: String,
-    /// Which of the agents in the settings it is.
+    /// Name of the agent entry in the settings.
     pub spec: String,
     pub settings: Vec<Setting>,
     pub keys: Keys,
     pub entries: Vec<Entry>,
     pub plan: Vec<(String, String)>,
     pub input: String,
-    /// How far back from the end of that the cursor is, in characters.
+    /// Cursor distance from the end of the input, in characters.
     pub back: usize,
     pub focused: bool,
-    /// Put out of sight for now; the agent goes on with what it is doing.
+    /// True if the panel is hidden. The agent continues its work.
     pub hidden: bool,
     pub status: Status,
     pub asking: Option<Asking>,
     /// Revision used to invalidate frontend layout across sessions.
     pub version: u64,
     pub(crate) link: Option<Agent>,
-    /// What was said before the agent was ready to hear it.
+    /// Messages that the user sent before the agent was ready.
     pub(crate) unsaid: Vec<Vec<Value>>,
     pub(crate) session: Option<String>,
-    /// How much had been said when the agent was last started: what is
-    /// before that was said in a session it may no longer have.
+    /// Number of entries at the last agent start. Earlier entries belong to an
+    /// earlier session of the agent.
     since: usize,
-    /// Whether anything has been said since the conversation was last
-    /// written down, and when that was.
+    /// True if there are new entries since the last write of the conversation.
+    /// `last_save` holds the time of that write.
     unkept: bool,
     last_save: Option<(Instant, bool)>,
 }
 
-pub const REMEMBERS_FROM_HERE: &str = "The agent remembers from here.";
+pub const REMEMBERS_FROM_HERE: &str = "The agent has context from this point only.";
 
-/// How often, at most, a conversation is written down while an answer is
-/// coming, a few words at a time.
+/// Minimum interval between conversation writes while an answer arrives in
+/// parts.
 const KEEP_EVERY: Duration = Duration::from_secs(2);
 
-/// Start each session in a distinct range of layout revisions.
+/// Returns the first revision of a new range, so each session has a distinct
+/// range of layout revisions.
 fn fresh_version() -> u64 {
     static STARTED: AtomicU64 = AtomicU64::new(1);
     STARTED.fetch_add(1, Ordering::Relaxed) << 32
@@ -110,8 +111,8 @@ struct Keeping<'a> {
     entries: &'a [Entry],
 }
 
-/// The same, read back. (Each entry by itself: one that cannot be read,
-/// which a later folio may have written, is passed over and the rest kept.)
+/// Saved conversation, as read back. An entry that is not readable, for example
+/// from a later version, is skipped.
 #[derive(Deserialize)]
 struct Kept {
     #[serde(default)]
@@ -126,8 +127,7 @@ fn folder(root: &Path) -> PathBuf {
     root.join(SIDECAR_DIR).join("talks")
 }
 
-/// The file the conversation with an agent is kept in, going by which of
-/// the agents in the settings it is.
+/// Returns the conversation file of the agent entry `spec`.
 fn file(root: &Path, spec: &str) -> PathBuf {
     let letters = spec.trim().chars().map(|c| match c {
         c if c.is_alphanumeric() => c.to_ascii_lowercase(),
@@ -141,9 +141,9 @@ fn file(root: &Path, spec: &str) -> PathBuf {
     folder(root).join(format!("{name}.json"))
 }
 
-/// Put away the conversation that is kept with an agent, so that the next
-/// one starts with nothing said: the file goes to a folder beside it, under
-/// a name with the time in it. Returns where it went, if there was one.
+/// Moves the saved conversation of `spec` to a time-stamped file in the `kept`
+/// folder, so the next conversation starts empty. Returns the new path, or
+/// `None` if there is no conversation.
 pub(crate) fn put_away(root: &Path, spec: &str) -> std::io::Result<Option<PathBuf>> {
     let file = file(root, spec);
     if !file.is_file() {
@@ -164,7 +164,7 @@ pub(crate) fn put_away(root: &Path, spec: &str) -> std::io::Result<Option<PathBu
 }
 
 impl Talk {
-    /// Restore the transcript for this configured agent.
+    /// Restores the saved transcript of the agent `agent`.
     pub(crate) fn open(root: &Path, agent: String) -> Talk {
         let mut talk = Talk {
             spec: agent.clone(),
@@ -195,8 +195,8 @@ impl Talk {
             Ok(kept) => {
                 let read = |entry: Value| serde_json::from_value::<Entry>(entry).ok();
                 talk.entries = kept.entries.into_iter().filter_map(read).collect();
-                // What the agent was in the middle of when it was last
-                // heard from, it never finished.
+                // A tool that was pending or in progress at the last save did
+                // not finish.
                 for entry in &mut talk.entries {
                     if let Entry::Tool { status, .. } = entry
                         && matches!(status.as_str(), "pending" | "in_progress")
@@ -209,9 +209,8 @@ impl Talk {
                     talk.agent = kept.agent;
                 }
             }
-            // A file that cannot be read is passed over, and moved aside so
-            // that the conversation there is from now on is not written
-            // over whatever it was.
+            // Move an unreadable file aside, so the new conversation does not
+            // overwrite it.
             Err(e) => {
                 tracing::warn!("could not read {}: {e}", file.display());
                 let _ = std::fs::rename(&file, file.with_extension("unreadable.json"));
@@ -220,13 +219,13 @@ impl Talk {
         talk
     }
 
-    /// It is shown again, after another conversation was: whoever lays it
-    /// out has that one laid out, and has to be able to tell.
+    /// Gives the conversation a new layout revision after another conversation
+    /// is shown, so the frontend detects the change.
     pub(crate) fn shown_anew(&mut self) {
         self.version = fresh_version();
     }
 
-    /// The agent has been started, for the first time or again.
+    /// Records a start or restart of the agent.
     pub(crate) fn start(&mut self, link: Agent) {
         self.link = Some(link);
         self.status = Status::Starting;
@@ -236,10 +235,9 @@ impl Talk {
         self.version += 1;
     }
 
-    /// Write the conversation down in the vault's sidecar, if anything has
-    /// been said since it last was. While an answer is coming it is not
-    /// written for every few words of it, unless it has to be `now`: when
-    /// the window is closing, say.
+    /// Writes the conversation to the vault sidecar if there are new entries.
+    /// During an answer, writes are limited to one each `KEEP_EVERY`, unless
+    /// `now` is true.
     pub(crate) fn keep(&mut self, root: &Path, now: bool) {
         if !self.unkept {
             return;
@@ -252,7 +250,7 @@ impl Talk {
             return;
         }
         self.unkept = false;
-        // (A conversation in which nothing has been said is not one yet.)
+        // An empty conversation is not written.
         if self.entries.is_empty() {
             return;
         }
@@ -272,19 +270,19 @@ impl Talk {
         }
     }
 
-    /// Where in what is being typed the cursor is, in bytes.
+    /// Returns the cursor position in the input, in bytes.
     pub fn caret(&self) -> usize {
         crate::field::caret(&self.input, self.back)
     }
 
-    /// Say something that is neither side's: what folio has to say.
+    /// Adds a message from folio, not from the user or the agent.
     pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.entries.push(Entry::Note(text.into()));
         self.version += 1;
         self.unkept = true;
     }
 
-    /// Tell the agent something, or keep it until the agent can be told.
+    /// Sends a message to the agent, or holds it until the agent is ready.
     pub(crate) fn say(&mut self, shown: String, blocks: Vec<Value>) {
         self.entries.push(Entry::You(shown));
         self.version += 1;
@@ -295,16 +293,15 @@ impl Talk {
                 self.status = Status::Working;
             }
             Some(_) if self.status != Status::Stopped => self.unsaid.push(blocks),
-            _ => self.note("No agent running."),
+            _ => self.note("There is no agent session."),
         }
     }
 
-    /// Take in something the agent said, did or asked. What it asks of the
-    /// vault is given back, for whoever has the vault to answer.
+    /// Applies an event from the agent. Returns a vault request of the agent,
+    /// for the caller to answer.
     pub(crate) fn take(&mut self, event: Event) -> Option<Event> {
         self.version += 1;
-        // (What it lets be chosen, what it means to do and what it asks
-        // are not part of what was said.)
+        // Settings, plans and requests are not conversation text.
         let apart = matches!(
             event,
             Event::Settings(_)
@@ -317,9 +314,8 @@ impl Talk {
         match event {
             Event::Session { id, resumed } => {
                 self.session = Some(id);
-                // A new session under an old conversation: the agent was
-                // not there for what is above this. (Said once, however
-                // often it is started with nothing said in between.)
+                // A new session under an old conversation gets one marker,
+                // because the agent does not have the earlier entries.
                 let above = self.since.checked_sub(1);
                 let told = above.is_some_and(|above| {
                     matches!(&self.entries[above], Entry::Note(note) if note == REMEMBERS_FROM_HERE)
@@ -334,7 +330,7 @@ impl Talk {
                     self.agent = name;
                 }
                 self.status = Status::Ready;
-                // What was said while it was starting is said now.
+                // Send the held messages now that the agent is ready.
                 if let (Some(link), false) = (&self.link, self.unsaid.is_empty()) {
                     for blocks in self.unsaid.drain(..) {
                         link.prompt(blocks);
@@ -370,10 +366,10 @@ impl Talk {
                 let why = match stop.as_str() {
                     "end_turn" => None,
                     "cancelled" => Some("Stopped.".to_owned()),
-                    "max_tokens" => Some("Out of room to answer.".to_owned()),
-                    "max_turn_requests" => Some("Step limit reached.".to_owned()),
+                    "max_tokens" => Some("The agent reached the output limit.".to_owned()),
+                    "max_turn_requests" => Some("The agent reached the step limit.".to_owned()),
                     "refusal" => Some("Refused.".to_owned()),
-                    other => Some(format!("Stopped: {other}.")),
+                    other => Some(format!("The agent stopped: {other}.")),
                 };
                 if let Some(why) = why {
                     self.entries.push(Entry::Note(why));
@@ -390,14 +386,14 @@ impl Talk {
                 };
             }
             Event::Exited(said) => {
-                // One that goes before it could be talked to never started.
+                // An agent that exits before it is ready did not start.
                 let started = self.status != Status::Starting;
                 self.status = Status::Stopped;
                 self.drop_question();
                 self.link = None;
                 let gone = match started {
                     true => "The agent stopped.",
-                    false => "The agent could not start.",
+                    false => "The agent did not start.",
                 };
                 let words = crate::agent::last_words(&said);
                 self.entries.push(Entry::Note(match words.is_empty() {
@@ -410,19 +406,18 @@ impl Talk {
         None
     }
 
-    /// The setting of a kind, if the agent has one: `model`, say.
+    /// Returns the agent setting of `category`, for example `model`, if any.
     pub fn setting(&self, category: &str) -> Option<&Setting> {
         let of_kind = |setting: &&Setting| setting.category == category;
         self.settings.iter().find(of_kind)
     }
 
-    /// A question the agent is no longer waiting on.
+    /// Removes the question that the agent no longer waits for.
     fn drop_question(&mut self) {
         self.asking = None;
     }
 
-    /// What is now known of a tool it is using: one it has been seen using
-    /// already, or a new one.
+    /// Updates a known tool entry of the agent, or adds a new one.
     fn tool(&mut self, update: ToolUpdate) {
         let known = self.entries.iter_mut().rev().find_map(|entry| match entry {
             Entry::Tool {
@@ -455,8 +450,8 @@ impl Talk {
         }
     }
 
-    /// Answer what the agent is asking leave for: with one of its choices,
-    /// by where it is in the list, or with none, which drops the question.
+    /// Answers the agent permission request with the choice at index `choice`.
+    /// `None` drops the question.
     pub(crate) fn answer(&mut self, choice: Option<usize>) {
         let Some(asking) = self.asking.take() else {
             return;
@@ -474,7 +469,8 @@ impl Talk {
         self.entries.push(Entry::Note(said));
     }
 
-    /// Where in its choices the first of a kind is: `allow` or `reject`.
+    /// Returns the index of the first choice of kind `kind`, for example
+    /// `allow` or `reject`.
     pub(crate) fn choice_of(&self, kind: &str) -> Option<usize> {
         let choices = &self.asking.as_ref()?.choices;
         choices
@@ -493,7 +489,6 @@ mod tests {
         let root = dir.path();
         let mut talk = Talk::open(root, "Some Agent".to_owned());
         assert!(talk.entries.is_empty() && talk.session.is_none());
-        // With nothing said there is nothing to keep.
         talk.keep(root, true);
         assert!(!file(root, "Some Agent").exists());
 
@@ -524,7 +519,6 @@ mod tests {
             kept.strip_prefix(root).unwrap(),
             Path::new(".folio/talks/some-agent.json")
         );
-        // Written once: nothing more is written until more is said.
         std::fs::remove_file(&kept).unwrap();
         talk.keep(root, true);
         assert!(!kept.exists());
@@ -536,17 +530,13 @@ mod tests {
         assert_eq!(again.entries.len(), 7);
         assert_eq!(again.session.as_deref(), Some("s-1"));
         assert!(again.link.is_none() && again.status == Status::Stopped);
-        // No two conversations are ever at the same number.
         assert_ne!(again.version >> 32, talk.version >> 32);
 
-        // Put away, it is under another name, and there is none kept.
         let to = put_away(root, "Some Agent").unwrap().expect("one was kept");
         assert!(to.starts_with(root.join(".folio/talks/kept")) && to.is_file());
         assert!(Talk::open(root, "Some Agent".to_owned()).entries.is_empty());
         assert_eq!(put_away(root, "Some Agent").unwrap(), None);
 
-        // What an agent was in the middle of when it was last heard from
-        // is not shown as still being done.
         let mut busy = Talk::open(root, "Busy".to_owned());
         busy.take(Event::Tool(tool("in_progress")));
         busy.keep(root, true);
@@ -566,16 +556,13 @@ mod tests {
             id: "s".to_owned(),
             resumed,
         };
-        // Nothing was said before a first session: nothing to mark.
         talk.since = talk.entries.len();
         talk.take(session(false));
         assert!(talk.entries.is_empty());
         talk.note("earlier");
-        // A session taken up again is one the agent remembers.
         talk.since = talk.entries.len();
         talk.take(session(true));
         assert_eq!(talk.entries.len(), 1);
-        // A new one is marked, above what was said while it was starting.
         talk.since = talk.entries.len();
         talk.entries.push(Entry::You("said meanwhile".to_owned()));
         talk.take(session(false));

@@ -1,4 +1,5 @@
-//! Terminal editor.
+//! Entry point of the `folio-tui` terminal editor. Parses the command line, and
+//! opens the workspace or writes a frame dump.
 
 use std::{
     io::IsTerminal,
@@ -25,12 +26,13 @@ use folio_tui::{
 
 #[derive(clap::Args)]
 struct Launch {
-    /// Note or vault folder. Defaults to the current or last vault.
+    /// Opens this note or vault folder. The default is the current vault, or
+    /// the last vault.
     note: Option<PathBuf>,
-    /// Open this vault.
+    /// Opens the vault at `DIR`.
     #[arg(long, global = true, value_name = "DIR")]
     vault: Option<PathBuf>,
-    /// Type without Vim modes.
+    /// Edits without Vim modes.
     #[arg(long, global = true)]
     plain: bool,
     #[arg(long = "as", global = true, hide = true, default_value = "editor")]
@@ -43,7 +45,8 @@ struct Launch {
         allow_hyphen_values = true
     )]
     keys: String,
-    /// Override terminal image detection (kitty, sixel, blocks, none).
+    /// Sets the terminal image mode instead of detection: kitty, sixel, blocks
+    /// or none.
     #[arg(long, global = true, value_name = "MODE")]
     graphics: Option<String>,
     #[arg(long, global = true, hide = true)]
@@ -54,10 +57,11 @@ struct Launch {
 
 #[derive(clap::Args)]
 struct FrameOptions {
-    /// Render the real vault session. Scripted keys can edit its notes.
+    /// Renders the real vault session, where the scripted keys can edit its
+    /// notes.
     #[arg(long)]
     live: bool,
-    /// Frame dimensions in terminal cells.
+    /// Sets the frame size in terminal cells. The default is 100x30.
     #[arg(long, default_value = "100x30")]
     size: String,
     #[arg(long, hide = true, requires = "live")]
@@ -66,8 +70,8 @@ struct FrameOptions {
 
 #[derive(clap::Subcommand)]
 enum CommandLine {
-    /// Write a frame as text, ANSI, and PNG.
-    #[command(after_help = "Use --keys <KEYS> to replay editor input before capture.")]
+    /// Writes one frame as text, ANSI and PNG files.
+    #[command(after_help = "Use --keys <KEYS> to replay editor input before the capture.")]
     Dump {
         out: PathBuf,
         note: Option<PathBuf>,
@@ -77,7 +81,11 @@ enum CommandLine {
 }
 
 #[derive(Parser)]
-#[command(name = "folio-tui", version, about = "folio in a terminal")]
+#[command(
+    name = "folio-tui",
+    version,
+    about = "folio-tui runs folio in a terminal"
+)]
 struct Args {
     #[command(flatten)]
     launch: Launch,
@@ -85,7 +93,8 @@ struct Args {
     command: Option<CommandLine>,
 }
 
-// Accept previously documented capture flags, including options before the output path.
+// Accept the previously documented capture flags, also with options before the
+// output path.
 #[derive(Parser)]
 struct LegacyCapture {
     #[command(flatten)]
@@ -126,7 +135,6 @@ impl Args {
                 }),
             });
         }
-        // A bare subcommand name that is also a note or folder there opens it.
         if let Ok(only) = LaunchOnly::try_parse_from(args)
             && only.launch.note.as_deref().is_some_and(exists)
         {
@@ -161,17 +169,16 @@ fn run() -> anyhow::Result<()> {
         true => Keymap::Plain,
         false => Keymap::Modal,
     };
-    let graphics =
-        match &args.graphics {
-            Some(name) => Some(Graphics::named(name).with_context(|| {
-                format!("--graphics is kitty, sixel, blocks or none, not {name}")
-            })?),
-            None => None,
-        };
+    let graphics = match &args.graphics {
+        Some(name) => Some(Graphics::named(name).with_context(|| {
+            format!("--graphics must be kitty, sixel, blocks or none, not {name}")
+        })?),
+        None => None,
+    };
     let depth = match &args.colours {
         Some(name) => Some(
             Depth::named(name)
-                .with_context(|| format!("--colours is true, 256 or 16, not {name}"))?,
+                .with_context(|| format!("--colours must be true, 256 or 16, not {name}"))?,
         ),
         None => None,
     };
@@ -179,20 +186,20 @@ fn run() -> anyhow::Result<()> {
         Some(size) => Some(
             pair(size)
                 .filter(|(wide, tall)| (2..=64).contains(wide) && (4..=128).contains(tall))
-                .context("--cell must look like 10x20")?,
+                .context("--cell must have the form 10x20")?,
         ),
         None => None,
     };
 
     if let Some(CommandLine::Dump { out, note, options }) = command {
         if note.is_some() && args.note.is_some() {
-            bail!("specify one note to render");
+            bail!("give only one note to render");
         }
         args.note = note.or(args.note);
         init_logging(false);
         let (cols, rows) = pair(&options.size)
             .filter(|(cols, rows)| (1..=1000).contains(cols) && (1..=500).contains(rows))
-            .context("--size must look like 100x30")?;
+            .context("--size must have the form 100x30")?;
         return dump::dump(&Dump {
             out,
             note: args.note.clone(),
@@ -231,14 +238,14 @@ fn run() -> anyhow::Result<()> {
     };
     let session = Session::connect(&place.vault, &args.actor)?;
     let note = place.note.unwrap_or_else(|| {
-        // The note it was left at, the last time it was open.
+        // Default note: the note that was open last in this vault.
         let known = registry.as_ref().and_then(|list| list.find(&place.vault));
         vaults::first_note(&session, known.and_then(|known| known.note).as_deref())
     });
     let mut workspace = Workspace::open(session, &note, options)?;
     workspace.set_registry(registry);
     if place.first_time {
-        // Nowhere has been said to hold notes yet: ask.
+        // On first run no vault folder is chosen, so open the vault list.
         workspace.run_command(Command::Vaults);
     }
     let run = run::Options {
@@ -251,13 +258,11 @@ fn run() -> anyhow::Result<()> {
     workspace.shutdown()
 }
 
-/// Truncate the log on open when it exceeds this size.
+/// The log file is truncated on open when it exceeds this size, in bytes.
 const LOG_BYTES: u64 = 1 << 20;
 
-/// Warnings and errors go to stderr while a frame is only being written
-/// down; while the terminal is taken over there is nowhere on it for them,
-/// and they are added to a file beside the list of vaults (`folio.log`),
-/// to be looked at afterwards.
+/// Sends warnings and errors to stderr for a dump, and to `folio.log` beside
+/// the vault list otherwise.
 fn init_logging(taken: bool) {
     use tracing::Level;
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -265,7 +270,8 @@ fn init_logging(taken: bool) {
     let kept = taken.then(kept_log).flatten();
     let (writer, plain) = match (kept, taken) {
         (Some(file), _) => (BoxMakeWriter::new(Mutex::new(file)), true),
-        // (Nowhere to keep them: better unsaid than drawn over the note.)
+        // With no log file, drop the messages: they must not draw over the
+        // note.
         (None, true) => (BoxMakeWriter::new(std::io::sink), true),
         (None, false) => (BoxMakeWriter::new(std::io::stderr), false),
     };
@@ -276,7 +282,7 @@ fn init_logging(taken: bool) {
         .try_init();
 }
 
-/// The file that warnings are added to while the terminal is taken over.
+/// Returns the log file that receives warnings while the terminal is in use.
 fn kept_log() -> Option<std::fs::File> {
     let folder = vaults::config_dir()?;
     std::fs::create_dir_all(&folder).ok()?;

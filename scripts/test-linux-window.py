@@ -1,4 +1,4 @@
-"""Exercise window management, file drops, and clipboard paste in a private Sway session."""
+"""Do a test of window management, file drops, and clipboard paste in a private Sway session."""
 import json
 import os
 from pathlib import Path
@@ -180,7 +180,7 @@ def test_window(gui, scratch, display):
             wait_for(lambda: (w := window())["fullscreen_mode"] and size(w) == (1280, 720),
                      "fullscreen at the output's native size")
             wait_for(lambda: pixels(corner) != background, "fullscreen frame on the output")
-            # Allow Folio to process the configure event and subsequent redraws.
+            # Let Folio process the configure event and the redraws that follow.
             for _ in range(12):
                 time.sleep(0.1)
                 assert window()["fullscreen_mode"], "Folio cancelled compositor fullscreen"

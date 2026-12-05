@@ -1,5 +1,6 @@
-//! Compiling the three kinds of thing folio shows: math within a note, a
-//! block of Typst within a note, and a whole Typst document.
+//! Compiles the three kinds of Typst content: inline math in a note, a Typst
+//! block in a note, and a whole Typst document. Main types: [`Engine`],
+//! [`Piece`], [`Look`] and [`Document`].
 
 use std::path::{Path, PathBuf};
 
@@ -12,23 +13,23 @@ use crate::packages::Packages;
 use crate::picture::{MARK_PT, Picture, rasterize};
 use crate::world::{Compiled, Files, Problem, Shared, compile, written_at};
 
-/// How math in a note is written.
+/// Syntax of math in a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MathSyntax {
-    /// As in LaTeX, which is what `$...$` means in Markdown everywhere else.
+    /// LaTeX syntax, the usual meaning of `$...$` in Markdown.
     #[default]
     Latex,
     Typst,
 }
 
-/// How a piece should look, so that it sits well in the text around it.
+/// Text colour, size and scale that make a piece match the text around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Look {
-    /// The colour of text.
+    /// Text colour, as RGB.
     pub color: [u8; 3],
     /// Text size in thousandths of a point.
     size: u32,
-    /// Pixels to the point, in thousandths.
+    /// Pixels per point, in thousandths.
     scale: u32,
 }
 
@@ -50,8 +51,8 @@ impl Look {
         self.scale as f32 / 1000.0
     }
 
-    /// Settings every piece starts with: no page to speak of, and text in
-    /// the colour and size of the note's own.
+    /// Returns the Typst settings for every piece: the page setup, no fill, and
+    /// text in the colour and size of the note.
     fn preamble(&self, page: &str) -> String {
         let [r, g, b] = self.color;
         let ink = format!("rgb({r}, {g}, {b})");
@@ -65,26 +66,26 @@ impl Look {
     }
 }
 
-/// A piece of a note to turn into a picture.
+/// A piece of a note to render as a picture.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Piece {
-    /// Math. `display` math stands on its own; otherwise it sits in a line
-    /// of text and its picture has a baseline.
+    /// Math. `display` math stands alone, else the math is inline and its
+    /// picture has a baseline.
     Math {
         source: String,
         syntax: MathSyntax,
         display: bool,
     },
-    /// Typst markup, set to a width in points. `folder` is where in the
-    /// vault the note is, for paths written in the markup.
+    /// Typst markup, set to `width_pt` points. `folder` is the note folder in
+    /// the vault, for relative paths in the markup.
     Markup {
         source: String,
         width_pt: u32,
         folder: String,
     },
-    /// A picture in a file, at a path as written in a note in `folder`. It is
-    /// shown at its own size times `scale` (in thousandths), but no larger
-    /// than `widest_pt` by `tallest_pt`.
+    /// An image file at a path relative to note folder `folder`. Its size is
+    /// natural size times `scale` thousandths, at most `widest_pt` by
+    /// `tallest_pt`.
     Image {
         path: String,
         folder: String,
@@ -92,27 +93,24 @@ pub enum Piece {
         widest_pt: u32,
         tallest_pt: u32,
     },
-    /// A piece that is to be no wider than `widest_pt`. It is set as it
-    /// would be anyway, and where that is too wide, drawn as much smaller
-    /// as makes it fit: a long formula is all there, small, rather than
-    /// cut off at the edge of the text.
+    /// A piece at most `widest_pt` wide. A wider result shrinks to fit, so a
+    /// long formula shows whole.
     Within { piece: Box<Piece>, widest_pt: u32 },
 }
 
-/// The compiler and what it needs, ready to use. Making one reads the fonts
-/// installed on the machine, which takes a moment.
+/// The Typst compiler and its resources, ready for use. Construction reads the
+/// installed fonts, which takes a short time.
 pub struct Engine {
     shared: Shared,
     root: Option<PathBuf>,
 }
 
-/// Why there is nothing to show of something that was to be typeset.
+/// Reason that a piece has no typeset result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unset {
-    /// It cannot be typeset: what is wrong with it.
+    /// Typeset failure, with the error text.
     Failed(String),
-    /// It imports packages that are being fetched: which. It can be typeset
-    /// when they have arrived.
+    /// Imported packages in fetch. The piece typesets after they arrive.
     Fetching(Vec<String>),
 }
 
@@ -129,23 +127,24 @@ impl From<&str> for Unset {
 }
 
 impl Unset {
-    /// In words, for whoever has no way to tell the two apart.
+    /// Returns the reason as text, for callers that do not distinguish the two
+    /// cases.
     fn said(self) -> String {
         match self {
             Unset::Failed(why) => why,
-            Unset::Fetching(packages) => format!("{} is being fetched", packages.join(", ")),
+            Unset::Fetching(packages) => format!("folio fetches {}", packages.join(", ")),
         }
     }
 }
 
 impl Engine {
-    /// `root` is the vault: the only place files may be read from. Packages
-    /// are looked for where the Typst command line keeps them.
+    /// Returns an engine that reads files only from vault `root`, with packages
+    /// from the folders of the Typst command line.
     pub fn new(root: Option<&Path>) -> Self {
         Self::with_packages(root, Packages::system())
     }
 
-    /// The same, with packages from wherever they are given as being.
+    /// Returns an engine with packages from `packages`.
     pub fn with_packages(root: Option<&Path>, packages: Packages) -> Self {
         Engine {
             shared: Shared::new(packages),
@@ -153,13 +152,13 @@ impl Engine {
         }
     }
 
-    /// Turn a piece of a note into a picture, or say why not.
+    /// Renders a piece of a note as a picture, or returns the failure reason.
     pub fn picture(&self, piece: &Piece, look: &Look) -> Result<Picture, String> {
         self.typeset(piece, look).map_err(Unset::said)
     }
 
-    /// Turn a piece of a note into a picture; or say why not, or what it is
-    /// waiting for.
+    /// Renders a piece as a picture, or returns the failure reason or the
+    /// packages in fetch.
     pub(crate) fn typeset(&self, piece: &Piece, look: &Look) -> Result<Picture, Unset> {
         let (piece, widest_pt) = match piece {
             Piece::Within { piece, widest_pt } => (piece.as_ref(), Some(*widest_pt)),
@@ -177,14 +176,14 @@ impl Engine {
                     MathSyntax::Latex => latex::to_typst(source)?,
                 };
                 if math.is_empty() {
-                    return Err("nothing to show".into());
+                    return Err("there is nothing to show".into());
                 }
                 let page = "width: auto, height: auto, margin: 1pt";
                 let body = if *display {
                     format!("$ {math} $")
                 } else {
-                    // The mark shows where the baseline is; the edges make
-                    // the page as tall as the math and no taller.
+                    // The mark gives the baseline, and the bounds edges make
+                    // the page as tall as the math.
                     format!(
                         "#set text(top-edge: \"bounds\", bottom-edge: \"bounds\")\n\
                          #box(width: {MARK_PT}pt, height: {MARK_PT}pt, fill: rgb(0, 0, 0, 0))${math}$"
@@ -208,9 +207,9 @@ impl Engine {
                 tallest_pt,
             } => {
                 if path.contains("://") {
-                    return Err("pictures are not fetched from the web".into());
+                    return Err("folio does not fetch pictures from the web".into());
                 }
-                // As a Typst string: forward slashes, and quotes escaped.
+                // Quote the path as a Typst string, with forward slashes.
                 let quoted = path.replace('\\', "/").replace('"', "\\\"");
                 let scale = *scale as f32 / 1000.0;
                 let body = format!(
@@ -237,18 +236,18 @@ impl Engine {
             }
             let first = problems.first();
             return Err(first.map_or_else(
-                || "could not be typeset".into(),
+                || "cannot typeset this".into(),
                 |first| describe(first).into(),
             ));
         };
-        let page = document.pages().first().ok_or("nothing to show")?;
+        let page = document.pages().first().ok_or("there is nothing to show")?;
         let wide = page.frame.width().to_pt() as f32;
         let fit = widest_pt.map_or(1.0, |widest| (widest as f32 / wide.max(1.0)).min(1.0));
         Ok(rasterize(page, look.pixels_per_pt() * fit))
     }
 
-    /// Start compiling a document that will change: a `.typ` note at `path`
-    /// in the vault.
+    /// Starts an incremental compilation of the `.typ` note at `path` in the
+    /// vault.
     pub fn document(&self, path: &str) -> Result<Document<'_>, String> {
         let path = format!("/{path}").replace("//", "/");
         let files = Files::new(&self.shared, self.root.as_deref(), &path, String::new())?;
@@ -260,15 +259,14 @@ impl Engine {
         })
     }
 
-    /// The PDF of a whole document: a `.typ` note at `path` in the vault,
-    /// as its text is. A text with errors has no PDF: the first of them is
-    /// why not, with its line.
+    /// Returns the PDF of the `.typ` note at `path` with text `text`. Fails
+    /// with the first error and its line if the text has errors.
     pub fn pdf(&self, path: &str, text: String) -> Result<Vec<u8>, String> {
         self.export(path, text).map_err(Unset::said)
     }
 
-    /// The PDF of a document; or why there is none, or what it is waiting
-    /// for.
+    /// Returns the PDF of a document, or the failure reason or the packages in
+    /// fetch.
     pub(crate) fn export(&self, path: &str, text: String) -> Result<Vec<u8>, Unset> {
         let mut document = self.document(path)?;
         let problems = document.update(text);
@@ -281,14 +279,17 @@ impl Engine {
                 .map_or(String::new(), |(line, _)| format!("line {}: ", line + 1));
             return Err(format!("{line}{}", describe(problem)).into());
         }
-        let pages = document.pages.as_ref().ok_or("nothing to export")?;
+        let pages = document
+            .pages
+            .as_ref()
+            .ok_or("there is nothing to export")?;
         let options = PdfOptions {
             timestamp: now(),
             ..PdfOptions::default()
         };
         typst_pdf::pdf(pages, &options).map_err(|errors| {
             let first = errors.first().map(|error| error.message.to_string());
-            first.map_or_else(|| "could not be made a PDF".into(), Unset::Failed)
+            first.map_or_else(|| "cannot make a PDF of this".into(), Unset::Failed)
         })
     }
 }
@@ -300,7 +301,7 @@ fn describe(problem: &Problem) -> String {
     }
 }
 
-/// The time now, for a PDF to say when it was made.
+/// Returns the current UTC time for the PDF creation date.
 fn now() -> Option<Timestamp> {
     use chrono::{Datelike, Timelike};
     let now = chrono::Utc::now();
@@ -316,39 +317,38 @@ fn now() -> Option<Timestamp> {
     Some(Timestamp::new_utc(datetime))
 }
 
-/// A Typst document being edited: compiled again each time its text changes,
-/// reusing what did not change.
+/// A Typst document in edit, compiled again on each text change, with reuse of
+/// unchanged parts.
 pub struct Document<'a> {
     engine: &'a Engine,
     files: Files,
-    /// The pages from the last compilation that worked.
+    /// Pages from the last successful compilation.
     pages: Option<PagedDocument>,
-    /// The packages the last compilation wanted that are being fetched.
+    /// Packages from the last compilation that are in fetch.
     fetching: Vec<String>,
 }
 
-/// Where in a document's pages something is.
+/// A position in the pages of a document.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Place {
-    /// Zero-based.
+    /// Page index, zero-based.
     pub page: usize,
-    /// Points from the left edge of that page, and from its top: where the
-    /// text starts, on the line it stands on.
+    /// Start of the text line, in points from the left and top edges of the
+    /// page.
     pub x_pt: f32,
     pub y_pt: f32,
 }
 
 impl Document<'_> {
-    /// Compile the text as it is now. Returns what the compiler said; the
-    /// pages are replaced only if it worked, so that a half-typed line does
-    /// not blank the preview.
+    /// Compiles the current text and returns the compiler problems. Replaces
+    /// the pages only on success, so a partial line keeps the preview.
     pub fn update(&mut self, text: String) -> Vec<Problem> {
         self.files.set_text(text);
         self.compile()
     }
 
-    /// Compile the same text again, when something it reads may have
-    /// changed: a package it imports has arrived, say.
+    /// Compiles the same text again, for example after an imported package
+    /// arrives.
     pub fn again(&mut self) -> Vec<Problem> {
         self.files.again();
         self.compile()
@@ -364,20 +364,19 @@ impl Document<'_> {
             self.pages = Some(document);
         }
         self.fetching = fetching;
-        // Let go of what the compiler remembered and has not used lately.
+        // Release compiler cache entries that recent compilations did not use.
         typst::comemo::evict(10);
         problems
     }
 
-    /// The packages the text imports that are being fetched, as of the last
-    /// compilation. While there are any, what the compiler said then was
-    /// said for want of them, and the text wants compiling again
-    /// ([`Self::again`]) when they have arrived.
+    /// Returns the imported packages in fetch at the last compilation. While
+    /// any remain, the problems come from their absence, and [`Self::again`]
+    /// recompiles after arrival.
     pub fn fetching(&self) -> &[String] {
         &self.fetching
     }
 
-    /// The size of each page, in points.
+    /// Returns the size of each page, in points.
     pub fn page_sizes(&self) -> Vec<(f32, f32)> {
         let pages = self.pages.iter().flat_map(|document| document.pages());
         pages
@@ -390,8 +389,7 @@ impl Document<'_> {
             .collect()
     }
 
-    /// Something that changes when a page's contents do, to tell whether a
-    /// picture of it is still good.
+    /// Returns a hash of the page contents, which changes when they change.
     pub fn page_stamp(&self, index: usize) -> Option<u128> {
         let page = self.pages.as_ref()?.pages().get(index)?;
         Some(typst::utils::hash128(&page.frame))
@@ -402,7 +400,7 @@ impl Document<'_> {
         Some(rasterize(page, pixels_per_pt))
     }
 
-    /// Where the text at a byte offset of the source ended up on the pages.
+    /// Returns the position on the pages of the text at a source byte offset.
     pub fn locate(&self, byte: usize) -> Option<Place> {
         let source = self.files.source()?;
         let position = typst_ide::jump_from_cursor(self.pages.as_ref()?, &source, byte)
@@ -415,11 +413,9 @@ impl Document<'_> {
         })
     }
 
-    /// The other way about: where in the source, as a byte offset, what is
-    /// at a point of a page was written. The point is in points from the
-    /// page's top left corner. Nothing, where there is nothing at the point
-    /// or what is there was not written in this text: it came from a
-    /// package, or from another file.
+    /// Returns the source byte offset of the content at a point of a page, in
+    /// points from its top left corner. Returns `None` if nothing is there or
+    /// the content comes from a package or another file.
     pub fn written_at(&self, page: usize, x_pt: f32, y_pt: f32) -> Option<usize> {
         let pages = self.pages.as_ref()?;
         written_at(&self.engine.shared, &self.files, pages, page, (x_pt, y_pt))

@@ -28,8 +28,8 @@ use crate::{
 
 type Reply = oneshot::Sender<Result<Response, WireError>>;
 
-/// A connection to a vault's daemon. Cheap to clone; the connection closes
-/// when the last clone and every [`Note`] made from it are dropped.
+/// A connection to the daemon of a vault, cheap to clone. The connection closes
+/// when the last clone and each [`Note`] from it are dropped.
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -37,23 +37,22 @@ pub struct Client {
 
 struct Inner {
     actor: String,
-    /// Where frames for the daemon go: replaced when the client connects
-    /// again.
+    /// Sender of the frames to the daemon, replaced on each reconnect.
     outgoing: Mutex<mpsc::UnboundedSender<Bytes>>,
-    /// Which connection this is, counting from nothing: a reader that
-    /// belonged to an earlier one has no say over this one.
+    /// Number of the connection, zero-based. A reader of an earlier connection
+    /// cannot change the client.
     generation: AtomicU64,
     pending: Mutex<HashMap<u64, Reply>>,
     next_id: AtomicU64,
     closed: AtomicBool,
     open: Mutex<HashMap<DocId, Arc<NoteState>>>,
     events: broadcast::Sender<Event>,
-    /// `Some(id)` resynchronises one note, `None` all of them.
+    /// Resync requests: `Some(id)` for one note, `None` for all notes.
     resync: mpsc::UnboundedSender<Option<DocId>>,
-    /// For work started from threads that are not part of the runtime, such
+    /// Runtime handle for work that starts on threads outside the runtime, such
     /// as a UI thread.
     runtime: tokio::runtime::Handle,
-    /// Dropping this stops the reader task.
+    /// Sender that stops the reader task when it is dropped.
     alive: Mutex<oneshot::Sender<()>>,
 }
 
@@ -61,12 +60,15 @@ struct NoteState {
     id: DocId,
     path: Mutex<String>,
     doc: Arc<NoteDoc>,
-    /// `Some` once the owner has asked to apply remote updates itself; they
-    /// queue up here instead of being imported on arrival.
+    /// Queue of remote updates, `Some` after [`Note::hold_remote_updates`]. The
+    /// replica does not import queued updates on arrival.
     held: Mutex<Option<Vec<Vec<u8>>>>,
-    /// Bumped whenever the text may have changed, locally or remotely.
+    /// Change counter, incremented when the text can change, locally or
+    /// remotely.
     changed: watch::Sender<u64>,
     removed: AtomicBool,
+    holding: AtomicBool,
+    draft: AtomicBool,
 }
 
 impl NoteState {
@@ -74,8 +76,12 @@ impl NoteState {
         self.changed.send_modify(|n| *n += 1);
     }
 
-    /// Take in an update from the daemon. Returns false if the replica turned
-    /// out to be missing something the update builds on.
+    fn keeps_edits(&self) -> bool {
+        self.holding.load(Ordering::SeqCst) || self.draft.load(Ordering::SeqCst)
+    }
+
+    /// Imports an update from the daemon. Returns false if the replica lacks
+    /// changes that the update depends on.
     fn receive(&self, update: &[u8]) -> bool {
         let complete = match self.held.lock().unwrap().as_mut() {
             Some(queue) => {
@@ -90,8 +96,8 @@ impl NoteState {
 }
 
 impl Client {
-    /// Connect to the daemon of the vault at `vault_root`. `actor` is the
-    /// name recorded in note history for edits made through this connection.
+    /// Connects to the daemon of the vault at `vault_root`, with `actor` as the
+    /// history name of its edits.
     pub async fn connect(vault_root: &Path, actor: &str) -> Result<Client> {
         let root = std::path::absolute(vault_root)?;
         let Some(endpoint) = Endpoint::read(&root)? else {
@@ -112,7 +118,7 @@ impl Client {
         Self::over(stream, actor).await
     }
 
-    /// Speak the protocol over an already-established byte stream.
+    /// Runs the protocol over a connected byte stream.
     pub async fn over<S>(stream: S, actor: &str) -> Result<Client>
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
@@ -151,7 +157,8 @@ impl Client {
         Ok(client)
     }
 
-    /// Say who this is, and check that both ends speak the same protocol.
+    /// Sends `Hello` with the actor name. Fails if the daemon uses a different
+    /// protocol version.
     async fn hello(&self) -> Result<()> {
         let hello = Request::Hello {
             client: self.inner.actor.clone(),
@@ -167,10 +174,9 @@ impl Client {
         }
     }
 
-    /// Connect again, to whatever daemon the vault has now, after the one
-    /// this client was connected to went away. The notes that are open stay
-    /// open, with everything written in them meanwhile: each replica and
-    /// the daemon exchange what the other lacks.
+    /// Connects to the current daemon of the vault after the previous daemon
+    /// stops. Open notes stay open, and each replica and the daemon exchange
+    /// the updates that the other lacks.
     pub async fn reconnect(&self, vault_root: &Path) -> Result<()> {
         let root = std::path::absolute(vault_root)?;
         let Some(endpoint) = Endpoint::read(&root)? else {
@@ -216,7 +222,8 @@ impl Client {
         &self.inner.actor
     }
 
-    /// Notes being created, renamed and removed, by anyone.
+    /// Returns a receiver for events when any writer creates, renames or
+    /// removes a note.
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
     }
@@ -241,7 +248,7 @@ impl Client {
         }
     }
 
-    /// Open a note by path and keep a live replica of it.
+    /// Opens the note at `path` and keeps a live replica of it.
     pub async fn open(&self, path: &str) -> Result<Note> {
         self.open_ref(NoteRef::Path(path.to_owned())).await
     }
@@ -250,8 +257,35 @@ impl Client {
         self.open_ref(NoteRef::Id(id)).await
     }
 
+    pub fn draft(&self, path: &str, text: &str) -> Note {
+        let state = Arc::new(NoteState {
+            id: DocId::generate(),
+            path: Mutex::new(path.to_owned()),
+            doc: Arc::new(NoteDoc::with_text(text, &self.inner.actor)),
+            held: Mutex::new(None),
+            changed: watch::channel(0).0,
+            removed: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
+            draft: AtomicBool::new(true),
+        });
+        Note {
+            client: self.clone(),
+            state,
+        }
+    }
+
+    pub async fn reopen(&self, id: DocId) -> Result<Note> {
+        let was = self.inner.open.lock().unwrap().remove(&id);
+        let opened = self.open_ref(NoteRef::Id(id)).await;
+        if let (Err(_), Some(was)) = (&opened, was) {
+            self.inner.open.lock().unwrap().entry(id).or_insert(was);
+        }
+        opened
+    }
+
     async fn open_ref(&self, note: NoteRef) -> Result<Note> {
-        // Open requests the full history. A retained Note uses sync() for incremental updates.
+        // An empty version requests the full history, and a retained `Note`
+        // calls `sync` for incremental updates.
         let Response::Opened { doc, .. } = self
             .request(Request::Open {
                 note,
@@ -261,7 +295,8 @@ impl Client {
         else {
             return Err(IpcError::UnexpectedResponse);
         };
-        // The reader task created the replica when it saw the response.
+        // The reader task creates the replica when it receives the `Opened`
+        // response.
         let state = self
             .inner
             .open
@@ -282,8 +317,8 @@ impl Client {
             to: to.to_owned(),
         })
         .await?;
-        // The daemon tells everyone a moment later; whoever asked knows
-        // already, and should not have to wait to see it.
+        // The daemon event to all clients arrives later, so the caller updates
+        // the path now.
         if let Some(state) = self.inner.open.lock().unwrap().get(&doc) {
             *state.path.lock().unwrap() = to.to_owned();
         }
@@ -294,8 +329,8 @@ impl Client {
         self.expect_done(Request::Delete { doc }).await
     }
 
-    /// Move a folder, with everything in it, to another path. Returns how
-    /// many notes moved.
+    /// Moves the folder `from` with its contents to `to`, and returns the
+    /// number of moved notes.
     pub async fn rename_folder(&self, from: &str, to: &str) -> Result<u32> {
         let request = Request::RenameFolder {
             from: from.to_owned(),
@@ -304,7 +339,8 @@ impl Client {
         let Response::Moved { notes } = self.request(request).await? else {
             return Err(IpcError::UnexpectedResponse);
         };
-        // As for one note: whoever asked knows where the open ones are now.
+        // As for one note, the caller updates the paths of open notes before
+        // the daemon event arrives.
         for state in self.inner.open.lock().unwrap().values() {
             let mut path = state.path.lock().unwrap();
             let inside = path.strip_prefix(from).filter(|rest| rest.starts_with('/'));
@@ -315,8 +351,7 @@ impl Client {
         Ok(notes)
     }
 
-    /// The notes that have been deleted and can be brought back, the last
-    /// deleted first.
+    /// Returns the restorable deleted notes, most recently deleted first.
     pub async fn trash(&self) -> Result<Vec<folio_core::Trashed>> {
         match self.request(Request::Trash).await? {
             Response::Trash(notes) => Ok(notes),
@@ -324,7 +359,7 @@ impl Client {
         }
     }
 
-    /// Bring a deleted note back. Returns where it is.
+    /// Restores a deleted note and returns its path.
     pub async fn restore(&self, doc: DocId) -> Result<String> {
         match self.request(Request::Restore { doc }).await? {
             Response::Restored { path } => Ok(path),
@@ -332,7 +367,7 @@ impl Client {
         }
     }
 
-    /// Ask the daemon to write pending changes to disk now.
+    /// Requests the daemon to write pending changes to disk now.
     pub async fn flush(&self) -> Result<()> {
         self.expect_done(Request::Flush).await
     }
@@ -353,7 +388,7 @@ impl Client {
         self.flush().await
     }
 
-    /// Every note with its title and labels, ordered by path.
+    /// Returns each note with its title and labels, ordered by path.
     pub async fn overview(&self) -> Result<Vec<NoteSummary>> {
         self.filtered_overview("", None).await
     }
@@ -389,7 +424,7 @@ impl Client {
         }
     }
 
-    /// The notes that link to `doc`, with the line each link is on.
+    /// Returns the notes that link to `doc`, with the line of each link.
     pub async fn backlinks(&self, doc: DocId) -> Result<Vec<Backlink>> {
         match self.request(Request::Backlinks { doc }).await? {
             Response::Backlinks(links) => Ok(links),
@@ -397,8 +432,8 @@ impl Client {
         }
     }
 
-    /// Search the text of every note. Letter case is ignored unless the
-    /// query contains an uppercase letter.
+    /// Searches the text of all notes, case-insensitive unless `query` contains
+    /// an uppercase letter.
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>> {
         let request = Request::Search {
             query: query.to_owned(),
@@ -410,7 +445,7 @@ impl Client {
         }
     }
 
-    /// How the vault stands with its relay.
+    /// Returns the sync state of the vault with its relay.
     pub async fn sync_status(&self) -> Result<SyncStatus> {
         match self.request(Request::SyncStatus).await? {
             Response::Sync(status) => Ok(status),
@@ -418,8 +453,8 @@ impl Client {
         }
     }
 
-    /// Have the daemon read the vault's settings for syncing again, after
-    /// they were written or removed, and do as they now say.
+    /// Requests the daemon to read the sync settings of the vault again and
+    /// apply them.
     pub async fn sync_reload(&self) -> Result<SyncStatus> {
         match self.request(Request::SyncReload).await? {
             Response::Sync(status) => Ok(status),
@@ -441,8 +476,7 @@ impl Client {
         }
     }
 
-    /// Queue a request without waiting for its response. Requests go out in
-    /// the order this is called.
+    /// Queues a request in call order and returns a receiver for its response.
     fn send(&self, body: Request) -> Result<oneshot::Receiver<Result<Response, WireError>>> {
         let inner = &self.inner;
         let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
@@ -450,8 +484,8 @@ impl Client {
         let (reply, response) = oneshot::channel();
         inner.pending.lock().unwrap().insert(id, reply);
 
-        // The reader sets `closed` before it fails the pending requests, so
-        // checking after registering cannot miss a disconnect.
+        // The reader sets `closed` before it fails pending requests, so this
+        // check after registration cannot miss a disconnect.
         let sent = || inner.outgoing.lock().unwrap().send(frame).is_ok();
         if inner.closed.load(Ordering::SeqCst) || !sent() {
             inner.pending.lock().unwrap().remove(&id);
@@ -460,15 +494,18 @@ impl Client {
         Ok(response)
     }
 
-    /// False once the connection to the daemon has been lost.
+    /// Returns true until the client loses the connection to the daemon.
     pub fn is_connected(&self) -> bool {
         !self.inner.closed.load(Ordering::SeqCst)
     }
 
-    /// Exchange whatever this replica and the daemon are missing from each
-    /// other. Used after dropped events and after a push the daemon could not
-    /// apply yet.
+    /// Exchanges absent updates with the daemon, after dropped events or a push
+    /// that the daemon cannot apply.
     async fn resync(&self, id: DocId) -> Result<()> {
+        self.exchange(id, false).await
+    }
+
+    async fn exchange(&self, id: DocId, write: bool) -> Result<()> {
         let Some(state) = self.inner.open.lock().unwrap().get(&id).cloned() else {
             return Ok(());
         };
@@ -484,15 +521,17 @@ impl Client {
         else {
             return Err(IpcError::UnexpectedResponse);
         };
-        // The reader task has already imported what we lacked.
-        if state.doc.is_ahead_of(&theirs)? {
+        // The reader task imports the daemon's updates before this response
+        // arrives.
+        let sends = write || !state.holding.load(Ordering::SeqCst);
+        if sends && state.doc.is_ahead_of(&theirs)? {
             let update = ByteBuf::from(state.doc.export_since(&theirs)?);
             match self.request(Request::Push { doc: id, update }).await? {
                 Response::Pushed { pending: false } => {}
                 Response::Pushed { pending: true } => {
                     return Err(IpcError::Remote(WireError::new(
                         ErrorKind::Internal,
-                        "the daemon is still missing edits",
+                        "the daemon still does not have all the edits",
                     )));
                 }
                 _ => return Err(IpcError::UnexpectedResponse),
@@ -503,8 +542,8 @@ impl Client {
 }
 
 impl Inner {
-    /// Runs on the reader task, in stream order, so that updates which follow
-    /// an `Opened` response always find the replica already registered.
+    /// Registers the replica on the reader task in stream order, so later
+    /// updates always find it.
     fn on_opened(&self, id: DocId, path: &str, update: &[u8], devices: &[(u64, String)]) {
         let state = self
             .open
@@ -519,16 +558,18 @@ impl Inner {
                     held: Mutex::new(None),
                     changed: watch::channel(0).0,
                     removed: AtomicBool::new(false),
+                    holding: AtomicBool::new(false),
+                    draft: AtomicBool::new(false),
                 })
             })
             .clone();
         *state.path.lock().unwrap() = path.to_owned();
-        // Whose the note's history is, before any of it is shown.
+        // Replica names go in first, before any part of the history is shown.
         state.doc.name_replicas(devices.iter().cloned());
         if update.is_empty() {
             state.bump();
         } else if !state.receive(update) {
-            tracing::warn!(%id, "could not apply the daemon's state");
+            tracing::warn!(%id, "cannot apply the daemon's state");
         }
     }
 
@@ -543,7 +584,8 @@ impl Inner {
                 if let Some(state) = state {
                     state.doc.name_replicas(devices.iter().cloned());
                     if !state.receive(update) {
-                        // Something this update builds on never reached us.
+                        // The replica lacks changes that this update depends
+                        // on.
                         let _ = self.resync.send(Some(*doc));
                     }
                 }
@@ -552,7 +594,7 @@ impl Inner {
             Event::Renamed { doc, to, .. } => {
                 if let Some(state) = self.open.lock().unwrap().get(doc) {
                     *state.path.lock().unwrap() = to.clone();
-                    // Whoever shows the note shows where it is.
+                    // Wakes each watcher so the view shows the new path.
                     state.bump();
                 }
             }
@@ -611,19 +653,19 @@ async fn read_loop<R: AsyncRead + Unpin>(
             }
             Ok(ServerFrame::Event(event)) => inner.on_event(event),
             Err(e) => {
-                tracing::warn!(error = %e, "undecodable frame from the daemon; closing");
+                tracing::warn!(error = %e, "cannot decode a frame from the daemon and closes the connection");
                 break;
             }
         }
     }
-    // The connection is over; unless the client has made another since, in
-    // which case this one's end is no news.
+    // Only the current connection marks the client closed, not a reader of an
+    // earlier connection.
     if let Some(inner) = client.upgrade()
         && inner.generation.load(Ordering::SeqCst) == generation
     {
         inner.closed.store(true, Ordering::SeqCst);
         inner.pending.lock().unwrap().clear();
-        // Whoever is watching a note hears that something has happened.
+        // Wakes each watcher of an open note.
         for state in inner.open.lock().unwrap().values() {
             state.bump();
         }
@@ -640,17 +682,14 @@ async fn resync_loop(client: Weak<Inner>, mut requests: mpsc::UnboundedReceiver<
         };
         for id in ids {
             if let Err(e) = client.resync(id).await {
-                tracing::warn!(%id, error = %e, "resync failed");
+                tracing::warn!(%id, error = %e, "cannot sync the note again");
             }
         }
     }
 }
 
-/// A live replica of one note.
-///
-/// Reads are local and instant. Edits apply to the local replica first and
-/// are then sent to the daemon; edits made elsewhere arrive in the background
-/// and merge in. Watch [`Note::changes`] to learn when the text has changed.
+/// A live replica of one note, with local reads. Edits apply locally first, and
+/// [`Note::changes`] signals each local or remote change.
 #[derive(Clone)]
 pub struct Note {
     client: Client,
@@ -662,7 +701,7 @@ impl Note {
         self.state.id
     }
 
-    /// The note's current path; follows renames.
+    /// Returns the current path of the note, updated on each rename.
     pub fn path(&self) -> String {
         self.state.path.lock().unwrap().clone()
     }
@@ -671,22 +710,22 @@ impl Note {
         self.state.doc.text()
     }
 
-    /// Length in Unicode scalar values, the unit of edit positions.
+    /// Returns the length in Unicode scalar values, the unit of edit positions.
     pub fn len_chars(&self) -> usize {
         self.state.doc.len_chars()
     }
 
-    /// True once the note has been deleted from the vault.
+    /// Returns true if the vault deleted the note.
     pub fn is_removed(&self) -> bool {
         self.state.removed.load(Ordering::SeqCst)
     }
 
-    /// A counter that advances whenever the text may have changed.
+    /// Returns a counter that increases when the text can change.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.state.changed.subscribe()
     }
 
-    /// Who changed the note and when, newest first.
+    /// Returns the authors and times of the changes to the note, newest first.
     pub fn history(&self) -> Result<Vec<ChangeInfo>> {
         Ok(self.state.doc.history()?)
     }
@@ -711,14 +750,15 @@ impl Note {
         self.push(update).await
     }
 
-    /// Replace `len` characters at `pos` with `text`, as one change.
+    /// Replaces `len` characters at `pos` with `text` as one change.
     pub async fn splice(&self, pos: usize, len: usize, text: &str) -> Result<()> {
         let update = (self.state.doc).splice(self.client.actor(), pos, len, text)?;
         self.push(update).await
     }
 
-    /// Count exact matches and replace them in a single CRDT update. An ambiguous
-    /// match leaves the replica alone unless `all` is set.
+    /// Replaces exact matches of `old` with `new` in one CRDT update and
+    /// returns the count. An ambiguous match leaves the replica unchanged
+    /// unless `all` is set.
     pub async fn replace_matches(&self, old: &str, new: &str, all: bool) -> Result<usize> {
         let (count, update) = self
             .state
@@ -728,21 +768,55 @@ impl Note {
         Ok(count)
     }
 
-    /// Replace the whole text by applying the smallest diff from the current
-    /// text, so concurrent edits elsewhere in the note are kept.
+    /// Replaces the whole text through the smallest diff, which keeps
+    /// concurrent edits elsewhere in the note.
     pub async fn set_text(&self, text: &str) -> Result<()> {
         let update = self.state.doc.set_text(self.client.actor(), text)?;
         self.push(update).await
     }
 
-    /// Exchange anything this replica and the daemon are missing from each
-    /// other, and wait until that is done.
+    /// Exchanges absent updates with the daemon and waits until the exchange is
+    /// complete.
     pub async fn sync(&self) -> Result<()> {
         self.client.resync(self.state.id).await
     }
 
-    /// Stop receiving updates for this note.
+    pub fn hold_edits(&self, hold: bool) {
+        self.state.holding.store(hold, Ordering::SeqCst);
+    }
+
+    pub fn is_draft(&self) -> bool {
+        self.state.draft.load(Ordering::SeqCst)
+    }
+
+    pub fn move_draft(&self, to: &str) {
+        if self.is_draft() {
+            *self.state.path.lock().unwrap() = to.to_owned();
+            self.state.bump();
+        }
+    }
+
+    pub async fn write(&self) -> Result<()> {
+        let id = self.state.id;
+        if self.is_draft() {
+            let request = Request::Adopt {
+                doc: id,
+                path: self.path(),
+                update: ByteBuf::from(self.state.doc.export_since(&[])?),
+            };
+            self.client.expect_done(request).await?;
+            let open = &self.client.inner.open;
+            open.lock().unwrap().insert(id, self.state.clone());
+            self.state.draft.store(false, Ordering::SeqCst);
+        }
+        self.client.exchange(id, true).await
+    }
+
+    /// Stops updates from the daemon for this note.
     pub async fn close(self) -> Result<()> {
+        if self.is_draft() {
+            return Ok(());
+        }
         self.client
             .inner
             .open
@@ -756,21 +830,19 @@ impl Note {
 
     // ---- for an owner that edits the replica itself (an editor UI) --------
 
-    /// The replica. An editor holds this and edits it directly, then hands
-    /// the resulting update blobs to [`Note::push_update`].
+    /// Returns the replica for an owner that edits it directly. The owner sends
+    /// the updates from its edits with [`Note::push_update`].
     pub fn doc(&self) -> Arc<NoteDoc> {
         self.state.doc.clone()
     }
 
-    /// From now on, queue updates from the daemon instead of applying them
-    /// as they arrive. The owner collects them with
-    /// [`Note::take_remote_updates`] and imports them when it is ready, so
-    /// the text never changes underneath it in the middle of an edit.
+    /// Queues updates from the daemon instead of an import on arrival. The
+    /// owner imports them from [`Note::take_remote_updates`] when it is ready.
     pub fn hold_remote_updates(&self) {
         self.state.held.lock().unwrap().get_or_insert_with(Vec::new);
     }
 
-    /// The updates that arrived since the last call, oldest first.
+    /// Returns the updates that arrived since the last call, oldest first.
     pub fn take_remote_updates(&self) -> Vec<Vec<u8>> {
         self.state
             .held
@@ -781,11 +853,11 @@ impl Note {
             .unwrap_or_default()
     }
 
-    /// Send an update produced by editing [`Note::doc`] directly. Returns at
-    /// once and may be called from any thread. If the connection is down the
-    /// edit stays in the replica and goes out with the next sync.
+    /// Sends an update from a direct edit of [`Note::doc`] without a wait, from
+    /// any thread. If the connection is down, the edit stays in the replica
+    /// until the next sync.
     pub fn push_update(&self, update: Vec<u8>) {
-        if update.is_empty() {
+        if update.is_empty() || self.state.keeps_edits() {
             return;
         }
         let id = self.state.id;
@@ -808,8 +880,8 @@ impl Note {
         });
     }
 
-    /// Ask for a resync in the background, for example after importing an
-    /// update that turned out to depend on something not yet received.
+    /// Requests a resync in the background, for example after an update that
+    /// depends on changes that the replica lacks.
     pub fn request_sync(&self) {
         let _ = self.client.inner.resync.send(Some(self.state.id));
     }
@@ -819,6 +891,9 @@ impl Note {
             return Ok(());
         }
         self.state.bump();
+        if self.state.keeps_edits() {
+            return Ok(());
+        }
         let request = Request::Push {
             doc: self.state.id,
             update: ByteBuf::from(update),

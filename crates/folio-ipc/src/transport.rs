@@ -1,12 +1,8 @@
-//! Where a vault's daemon listens.
-//!
-//! The daemon picks an endpoint, starts listening, and writes the endpoint
-//! into `.folio/endpoint`. Clients read that file, so they find the daemon no
-//! matter how the vault's path was spelled.
-//!
-//! - Unix: a socket file, in `$XDG_RUNTIME_DIR/folio/` when that exists
-//!   (private to the user) and otherwise inside the vault's sidecar.
-//! - Windows: a named pipe.
+//! [`Endpoint`]: the address where the daemon of a vault listens. The daemon
+//! selects an endpoint, listens on it and writes it to `.folio/endpoint`.
+//! Clients read that file, so any form of the vault path finds the daemon. The
+//! endpoint is a named pipe on Windows, and on Unix a socket file in
+//! `$XDG_RUNTIME_DIR/folio/` or the vault sidecar.
 
 use std::{
     fs, io,
@@ -20,15 +16,15 @@ use interprocess::local_socket::{ListenerOptions, Name, tokio::prelude::*};
 /// A local-socket address, in a form that can be written to a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
-    /// A socket file (Unix).
+    /// Socket file, on Unix.
     File(PathBuf),
-    /// A name in the OS's socket namespace (a named pipe on Windows).
+    /// Name in the socket namespace of the OS, a named pipe on Windows.
     Named(String),
 }
 
 impl Endpoint {
-    /// The endpoint a daemon for the vault at `root` should listen on. The
-    /// name is derived from the vault's path, so it is stable across restarts.
+    /// Returns the endpoint for the daemon of the vault at `root`, derived from
+    /// the path and stable across restarts.
     pub fn for_vault(root: &Path) -> io::Result<Endpoint> {
         let root = std::path::absolute(root)?;
         let digest = blake3::hash(root.as_os_str().as_encoded_bytes());
@@ -48,7 +44,7 @@ impl Endpoint {
         Ok(Endpoint::File(socket))
     }
 
-    /// The endpoint recorded by the vault's daemon, if there is one.
+    /// Returns the endpoint that the daemon of the vault recorded, if any.
     pub fn read(root: &Path) -> io::Result<Option<Endpoint>> {
         match fs::read_to_string(endpoint_file(root)) {
             Ok(text) => Ok(Endpoint::parse(text.trim())),
@@ -57,12 +53,12 @@ impl Endpoint {
         }
     }
 
-    /// Record this endpoint for clients to find.
+    /// Records this endpoint in the vault for clients to find.
     pub fn publish(&self, root: &Path) -> io::Result<()> {
         fs::write(endpoint_file(root), self.to_string())
     }
 
-    /// Remove the record. Called when the daemon shuts down cleanly.
+    /// Removes the endpoint record, on a clean daemon shutdown.
     pub fn unpublish(root: &Path) {
         let _ = fs::remove_file(endpoint_file(root));
     }
@@ -87,8 +83,8 @@ impl Endpoint {
         }
     }
 
-    /// Start listening. A socket file left behind by a crashed daemon is
-    /// replaced, so the caller must already hold the vault's lock.
+    /// Listens on this endpoint. The caller must hold the vault lock, because a
+    /// stale socket file is replaced.
     pub fn listen(&self) -> io::Result<Listener> {
         ListenerOptions::new()
             .name(self.name()?)
@@ -101,7 +97,7 @@ impl Endpoint {
     }
 }
 
-/// Wait for the next client.
+/// Waits for the next client connection.
 pub async fn accept(listener: &Listener) -> io::Result<Stream> {
     listener.accept().await
 }

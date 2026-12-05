@@ -1,6 +1,3 @@
-//! `folio mcp`, spoken to as an agent speaks to it: a line of JSON in, a
-//! line of JSON out, against a real vault.
-
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -18,7 +15,6 @@ struct Agent {
 }
 
 impl Agent {
-    /// Start the server on a vault, and say hello as an agent does.
     fn connect(vault: &Path, named: &str) -> Agent {
         let mut child = Command::new(env!("CARGO_BIN_EXE_folio"))
             .arg("--vault")
@@ -57,7 +53,6 @@ impl Agent {
         stdin.flush().unwrap();
     }
 
-    /// Send a request and wait for its answer.
     fn ask(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
@@ -70,7 +65,6 @@ impl Agent {
         answer
     }
 
-    /// Use a tool: what it says, and whether it said it had failed.
     fn tool(&mut self, name: &str, arguments: Value) -> (String, bool) {
         let answer = self.ask(
             "tools/call",
@@ -82,14 +76,12 @@ impl Agent {
         (text.to_owned(), result["isError"] == true)
     }
 
-    /// Use a tool that is expected to work.
     fn does(&mut self, name: &str, arguments: Value) -> String {
         let (text, failed) = self.tool(name, arguments);
         assert!(!failed, "{name} failed: {text}");
         text
     }
 
-    /// Hang up, and wait for the server to finish what it has to do.
     fn leave(mut self) {
         drop(self.stdin.take());
         assert!(self.child.wait().unwrap().success());
@@ -127,7 +119,6 @@ fn an_agent_reads_and_writes_the_vault() {
     ]);
     let mut agent = Agent::connect(dir.path(), "Test Agent");
 
-    // What there is to use.
     let listed = agent.ask("tools/list", json!({}));
     let names: Vec<&str> = listed["result"]["tools"]
         .as_array()
@@ -146,7 +137,6 @@ fn an_agent_reads_and_writes_the_vault() {
     }
     assert_eq!(agent.ask("ping", json!({}))["result"], json!({}));
 
-    // Looking round.
     let notes = agent.does("list_notes", json!({}));
     assert_eq!(
         notes,
@@ -158,7 +148,7 @@ fn an_agent_reads_and_writes_the_vault() {
     );
     assert_eq!(
         agent.does("list_notes", json!({ "folder": "nowhere" })),
-        "No notes."
+        "There are no notes."
     );
     let plan = agent.does("read_note", json!({ "path": "work/Plan.md" }));
     assert!(plan.ends_with("- [ ] write the report\n- [ ] send it\n"));
@@ -181,7 +171,6 @@ fn an_agent_reads_and_writes_the_vault() {
     );
     assert_eq!(agent.does("list_labels", json!({})), "#work  1");
 
-    // Writing: one stretch of a note, the end of it, a new note.
     agent.does(
         "edit_note",
         json!({ "path": "work/Plan.md", "old_text": "- [ ] write the report", "new_text": "- [x] write the report" }),
@@ -203,7 +192,6 @@ fn an_agent_reads_and_writes_the_vault() {
         "# Report\n\nDone, per [[Plan]].\n"
     );
 
-    // What cannot be done is said, as something to act on.
     let (said, failed) = agent.tool(
         "edit_note",
         json!({ "path": "work/Plan.md", "old_text": "- [ ]", "new_text": "- [x]" }),
@@ -219,7 +207,6 @@ fn an_agent_reads_and_writes_the_vault() {
     );
     assert!(changed.contains("2 places"), "{changed}");
 
-    // Moving a note takes the links to it along.
     agent.does(
         "move_note",
         json!({ "from": "work/Plan.md", "to": "archive/Roadmap" }),
@@ -234,17 +221,15 @@ fn an_agent_reads_and_writes_the_vault() {
     );
     assert!(dir.path().join("archive/Roadmap.md").exists());
 
-    // Deleting is not for ever.
     agent.does("delete_note", json!({ "path": "work/Report.md" }));
     assert!(!dir.path().join("work/Report.md").exists());
     assert_eq!(agent.does("list_trash", json!({})), "work/Report.md");
     assert_eq!(
         agent.does("restore_note", json!({ "path": "work/Report.md" })),
-        "Restored work/Report.md."
+        "folio restored work/Report.md."
     );
     assert!(dir.path().join("work/Report.md").exists());
 
-    // A tool session can keep reading while another writer deletes and reuses the path.
     let mut writer = Agent::connect(dir.path(), "writer");
     let scratch = "scratch.md";
     writer.does("create_note", json!({ "path": scratch, "text": "old" }));
@@ -258,11 +243,9 @@ fn an_agent_reads_and_writes_the_vault() {
     assert_eq!(read(&dir, scratch), "α犬 α犬");
     writer.leave();
 
-    // It is all in the history, under the agent's name.
     let history = agent.does("note_history", json!({ "path": "archive/Roadmap.md" }));
     assert!(history.contains("test-agent"), "{history}");
 
-    // What the protocol asks for where there is nothing to do it with.
     let unknown = agent.ask(
         "tools/call",
         json!({ "name": "no_such_tool", "arguments": {} }),
@@ -272,15 +255,12 @@ fn an_agent_reads_and_writes_the_vault() {
     assert_eq!(unknown["error"]["code"], -32601);
     agent.leave();
 
-    // With the agent gone, the vault is as it left it, and can be opened
-    // again by the next one.
     let mut agent = Agent::connect(dir.path(), "another");
     let notes = agent.does("list_notes", json!({ "folder": "archive" }));
     assert_eq!(notes, "archive/Roadmap.md  \u{2014} The plan  #work");
     agent.leave();
 }
 
-/// Whether a program is still running, by its number.
 fn running(id: u32) -> bool {
     let (program, args) = match cfg!(windows) {
         true => (
@@ -305,8 +285,8 @@ fn a_guard_ends_what_it_guards_when_whoever_started_it_goes() {
     let dir = tempfile::tempdir().unwrap();
     folio_core::Vault::init(dir.path()).unwrap();
     let folio = env!("CARGO_BIN_EXE_folio");
-    // Something that would otherwise run for as long as it is left to: a
-    // vault's daemon, in a group of its own as an agent is.
+    // The daemon runs until it is stopped, in its own process group, as an
+    // agent does.
     let mut daemon = Command::new(folio);
     daemon.arg("--vault").arg(dir.path()).arg("daemon");
     daemon
@@ -328,8 +308,8 @@ fn a_guard_ends_what_it_guards_when_whoever_started_it_goes() {
     assert!(running(daemon.id()), "it stands by while it is held");
     assert!(guard.try_wait().unwrap().is_none());
 
-    // Whoever held the guard goes, without a word: its end of the pipe
-    // closes, as it does when a program is killed.
+    // The dropped stdin acts as a killed parent: the pipe end closes in the
+    // same way.
     drop(guard.stdin.take());
     assert!(guard.wait().unwrap().success());
     let _ = daemon.wait();

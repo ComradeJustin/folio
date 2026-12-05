@@ -1,31 +1,27 @@
-//! LaTeX math, as Markdown notes everywhere write it, into Typst math.
+//! Converts LaTeX math, as Markdown notes write it, to Typst math. [`to_typst`]
+//! converts the inside of `$...$`.
 
 use tylax::L2TOptions;
 
-/// Convert the inside of `$...$`, written as LaTeX, to Typst math.
+/// Converts the inside of `$...$`, written as LaTeX, to Typst math.
 pub fn to_typst(latex: &str) -> Result<String, String> {
     let latex = latex.trim();
     if latex.is_empty() {
         return Ok(String::new());
     }
-    // A fraction is always written out as one (`frac(a, b)`). The converter
-    // would write a short one with a stroke (`a/b`), and that is only the
-    // fraction it was while nothing stands beside it: what follows runs on
-    // into the denominator (`\frac{g}{L}\sin` became `g/Lsin`, a name Typst
-    // has never heard of), and a power or a bracket after it is the
-    // denominator's and not the fraction's.
+    // Disable slash fractions: text after `a/b` joins the denominator, as
+    // `\frac{g}{L}\sin` became `g/Lsin`.
     let options = L2TOptions {
         frac_to_slash: false,
         ..L2TOptions::default()
     };
-    // The converter is not ours and takes arbitrary input; a formula it
-    // cannot cope with must not take the renderer down with it.
+    // The converter is external and accepts any input, so catch its panics to
+    // keep the renderer alive.
     let converted =
         std::panic::catch_unwind(|| tylax::latex_to_typst_with_options(latex, &options))
-            .map_err(|_| "this LaTeX could not be converted".to_owned())?;
-    // Environments that are displays in their own right (`align`,
-    // `equation`) come back already wrapped as one; the wrapping is ours to
-    // do.
+            .map_err(|_| "cannot convert this LaTeX".to_owned())?;
+    // Strip the display wrapper of environments such as `align`, because folio
+    // adds the wrapper.
     let converted = converted.trim();
     let unwrapped = converted
         .strip_prefix('$')

@@ -1,15 +1,8 @@
-//! Pictures in a terminal: typeset math, blocks of Typst and the pictures
-//! in a note, shown by the best means the terminal has.
-//!
-//! There are three. The kitty graphics protocol takes a picture as it is
-//! and keeps it, to be put on screen wherever it is wanted. Sixel takes it
-//! as rows of six pixels in up to 256 colours, drawn where the cursor is.
-//! And any terminal can show two pixels to a cell with the upper half
-//! block, in a colour of its own, on a ground of another.
-//!
-//! Whichever it is, a picture is first set on a [`Canvas`]: a whole number
-//! of cells, with the ground behind it filled in, so that it is put on
-//! screen and taken off it a cell at a time like everything else.
+//! Shows typeset math, Typst blocks and note images in a terminal, with the
+//! best method that the terminal supports. [`Graphics`] selects the kitty
+//! protocol, sixel or half blocks. Each picture is first set on a [`Canvas`] of
+//! whole cells, with the background filled in. A canvas goes on screen and off
+//! screen one cell at a time, as text does.
 
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
@@ -21,19 +14,19 @@ use crate::{
     grid::{Grid, Style},
 };
 
-/// How pictures are shown.
+/// Picture method of the terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Graphics {
     Kitty,
     Sixel,
-    /// Two pixels to a cell, with half blocks.
+    /// Two pixels per cell, with half-block characters.
     Blocks,
-    /// Not at all: everything is shown as it is written.
+    /// No pictures: all text shows as written.
     None,
 }
 
 impl Graphics {
-    /// One named outright: `kitty`, `sixel`, `blocks` or `none`.
+    /// Returns the mode for a name: `kitty`, `sixel`, `blocks` or `none`.
     pub fn named(name: &str) -> Option<Graphics> {
         match name.to_lowercase().as_str() {
             "kitty" => Some(Graphics::Kitty),
@@ -54,25 +47,23 @@ impl Graphics {
     }
 }
 
-/// A picture set on a whole number of cells, over the colour that is
-/// behind it there.
+/// A picture set on a whole number of cells, over the background colour.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Canvas {
-    /// A number of its own, which a terminal that keeps pictures knows it
-    /// by.
+    /// Canvas id, by which a kitty terminal identifies the stored picture.
     pub id: u32,
     pub cols: usize,
     pub rows: usize,
-    /// In pixels.
+    /// Size in pixels.
     pub width: usize,
     pub height: usize,
-    /// Four bytes a pixel, none of them seen through.
+    /// Pixels, four bytes each, all fully opaque.
     pub rgba: Vec<u8>,
 }
 
 impl Canvas {
-    /// Set a picture on a canvas of `cols` by `rows` cells, each `cell`
-    /// pixels, with its top left corner `at` pixels from the canvas's.
+    /// Sets `picture` on a canvas of `cols` by `rows` cells, `cell` pixels
+    /// each, with its top left at offset `at`.
     pub fn of(
         id: u32,
         picture: &Picture,
@@ -120,13 +111,13 @@ impl Canvas {
         }
     }
 
-    /// The pixel at a place on it.
+    /// Returns the colour of the pixel at `x`, `y`.
     pub fn pixel(&self, x: usize, y: usize) -> Rgb {
         let at = (y * self.width + x) * 4;
         Rgb(self.rgba[at], self.rgba[at + 1], self.rgba[at + 2])
     }
 
-    /// How tall a cell of it is, in pixels.
+    /// Returns the height of a cell, in pixels.
     pub fn cell_height(&self) -> usize {
         self.height / self.rows.max(1)
     }
@@ -136,21 +127,21 @@ impl Canvas {
     }
 }
 
-/// A canvas on screen: where its top left cell is, and which of its rows
-/// are in sight (a picture may be part-way off the top or the foot of
-/// what it is in).
+/// A canvas on screen: the screen cell of its first visible row, and the range
+/// of visible rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub canvas: Rc<Canvas>,
-    /// The cell on screen of the first of the rows in sight.
+    /// Screen cell of the first visible row.
     pub x: usize,
     pub y: usize,
-    /// The rows of the canvas that are in sight.
+    /// Visible rows of the canvas.
     pub rows: std::ops::Range<usize>,
 }
 
 impl Placement {
-    /// The cells of the screen it is on: left, top, right, bottom.
+    /// Returns the screen cells that it covers as left, top, right, bottom,
+    /// with right and bottom exclusive.
     pub fn cells(&self) -> [usize; 4] {
         [
             self.x,
@@ -161,27 +152,28 @@ impl Placement {
     }
 }
 
-/// What a canvas was made from: the picture (by where it is kept), where on
-/// the canvas it is, how many cells the canvas is, and what is behind it.
+/// Canvas cache key: picture address, offset on the canvas, canvas size in
+/// cells, and background colour.
 type CanvasKey = (usize, (i64, i64), (usize, usize), Rgb);
 
-/// The canvases that have been made, kept while they are being shown:
-/// making one, and sending it to a terminal, is not to be done every frame.
+/// Cache of shown canvases, to avoid a new canvas and a new terminal upload for
+/// each frame.
 #[derive(Default)]
 pub struct Canvases {
     made: HashMap<CanvasKey, (Rc<Canvas>, Arc<Picture>, u64)>,
     next: u32,
     frame: u64,
-    /// Those let go since they were last asked after, for a terminal that
-    /// keeps pictures to be told to let them go too.
+    /// Ids of canvases released since the last `take_dropped`, for removal from
+    /// a kitty terminal.
     dropped: Vec<u32>,
 }
 
-/// Canvases not shown for this many frames are let go.
+/// Number of frames without display before the cache releases a canvas.
 const KEPT_FOR: u64 = 240;
 
 impl Canvases {
-    /// The canvas of a picture set so, made now if it has not been.
+    /// Returns the canvas of `picture` with this placement, and makes it if it
+    /// is not in the cache.
     pub fn canvas(
         &mut self,
         picture: &Arc<Picture>,
@@ -190,8 +182,8 @@ impl Canvases {
         at: (i64, i64),
         ground: Rgb,
     ) -> Rc<Canvas> {
-        // (A picture is kept with its canvas, so that where it is kept is
-        // not given to another while the canvas is still known by it.)
+        // The cache holds the `Arc` of the picture, so its address stays unique
+        // while the key uses it.
         let key = (Arc::as_ptr(picture) as usize, at, size, ground);
         let frame = self.frame;
         if let Some((canvas, _, used)) = self.made.get_mut(&key) {
@@ -205,8 +197,8 @@ impl Canvases {
         canvas
     }
 
-    /// A frame has been laid out: what has not been shown for a long while
-    /// is let go.
+    /// Counts a frame and releases each canvas that is not shown for
+    /// [`KEPT_FOR`] frames.
     pub fn frame_done(&mut self) {
         self.frame += 1;
         let frame = self.frame;
@@ -220,27 +212,26 @@ impl Canvases {
         });
     }
 
-    /// Every canvas is let go: the cells are another size, or the colours
-    /// are other colours.
+    /// Releases every canvas, for a change of cell size or colours.
     pub fn clear(&mut self) {
         let ids = self.made.values().map(|(canvas, ..)| canvas.id);
         self.dropped.extend(ids);
         self.made.clear();
     }
 
-    /// The canvases let go since this was last asked.
+    /// Returns and clears the ids of canvases released since the last call.
     pub fn take_dropped(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.dropped)
     }
 }
 
-/// The most bytes of a picture that go in one escape sequence of the kitty
-/// protocol, as the protocol has it.
+/// Maximum bytes of picture data in one kitty escape sequence, from the
+/// protocol.
 const KITTY_CHUNK: usize = 4096;
 
-/// Give a terminal a picture to keep, by the kitty graphics protocol: its
-/// pixels, four bytes each, in base64, in pieces of no more than
-/// [`KITTY_CHUNK`] bytes. Nothing is shown by this; see [`kitty_place`].
+/// Returns the kitty sequences that store a picture in the terminal, as base64
+/// in chunks of [`KITTY_CHUNK`] bytes. The picture stays hidden until
+/// [`kitty_place`].
 pub fn kitty_send(id: u32, width: usize, height: usize, rgba: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(rgba);
     let mut out = String::with_capacity(encoded.len() + encoded.len() / KITTY_CHUNK * 16 + 64);
@@ -249,14 +240,14 @@ pub fn kitty_send(id: u32, width: usize, height: usize, rgba: &[u8]) -> String {
     while let Some(piece) = pieces.next() {
         let more = u8::from(pieces.peek().is_some());
         match first {
-            // (`q=2`: the terminal is not to answer, whether it could take
-            // the picture or not. An answer would arrive as keys.)
+            // `q=2` suppresses all replies, because the program reads a reply
+            // as keys.
             true => out.push_str(&format!(
                 "\x1b_Ga=t,q=2,f=32,i={id},s={width},v={height},m={more};"
             )),
             false => out.push_str(&format!("\x1b_Gm={more};")),
         }
-        // (Base64 is letters, digits and three marks: one byte each.)
+        // Base64 is ASCII, so the conversion from bytes cannot fail.
         out.push_str(std::str::from_utf8(piece).unwrap_or_default());
         out.push_str("\x1b\\");
         first = false;
@@ -264,9 +255,9 @@ pub fn kitty_send(id: u32, width: usize, height: usize, rgba: &[u8]) -> String {
     out
 }
 
-/// Show a picture the terminal has been given, where its cursor is: the
-/// rows of it from `top`, `tall` pixels of them, over `cols` by `rows`
-/// cells. The cursor is left where it was.
+/// Returns a sequence that shows pixel rows `top` to `top + tall` of a stored
+/// picture over `cols` by `rows` cells. The picture starts at the cursor, and
+/// the cursor does not move.
 pub fn kitty_place(
     id: u32,
     placement: u32,
@@ -278,29 +269,26 @@ pub fn kitty_place(
     )
 }
 
-/// Take every picture off the screen. The terminal keeps what it was
-/// given, to show again.
+/// Returns the sequence that removes all pictures from the screen. The terminal
+/// keeps the stored pictures.
 pub fn kitty_clear() -> &'static str {
     "\x1b_Ga=d,q=2,d=a\x1b\\"
 }
 
-/// Have the terminal let go of a picture it was given.
+/// Returns the sequence that deletes the stored picture `id` from the terminal.
 pub fn kitty_forget(id: u32) -> String {
     format!("\x1b_Ga=d,q=2,d=I,i={id}\x1b\\")
 }
 
-/// A picture as sixels, to be drawn where the cursor is: `rgba` is four
-/// bytes a pixel, the fourth not looked at. The colours are the picture's
-/// own where it has no more than 256, and otherwise as near them as 256
-/// allow.
+/// Returns `rgba` as a sixel sequence to draw at the cursor, with the alpha
+/// byte ignored. A picture with more than 256 colours gets the nearest 256.
 pub fn sixel(width: usize, height: usize, rgba: &[u8]) -> String {
     let (palette, pixels) = quantize(width, height, rgba);
-    // (`P2=1`: what no colour is drawn on is left as it was, so that a
-    // picture whose height is not a whole number of sixes paints nothing
-    // below itself.)
+    // `P2=1` leaves undrawn pixels unchanged, so a height that is not a
+    // multiple of six paints nothing below the picture.
     let mut out = format!("\x1bP0;1;0q\"1;1;{width};{height}");
     for (index, colour) in palette.iter().enumerate() {
-        // Sixel says a colour in hundredths.
+        // Sixel colour components are percentages.
         let part = |part: u8| (part as u32 * 100 + 127) / 255;
         out.push_str(&format!(
             "#{index};2;{};{};{}",
@@ -311,8 +299,7 @@ pub fn sixel(width: usize, height: usize, rgba: &[u8]) -> String {
     }
     let mut used = vec![false; palette.len()];
     for band in 0..height.div_ceil(6) {
-        // (On to the next six rows: said between bands and not after the
-        // last, which would be a row more than the picture has.)
+        // `-` goes between bands only: a `-` after the last band adds a row.
         if band > 0 {
             out.push('-');
         }
@@ -323,7 +310,7 @@ pub fn sixel(width: usize, height: usize, rgba: &[u8]) -> String {
         }
         let mut drawn = false;
         for (colour, _) in used.iter().enumerate().filter(|(_, used)| **used) {
-            // Each colour of the band in turn, from the band's left edge.
+            // `$` returns to the left edge of the band before each colour.
             if drawn {
                 out.push('$');
             }
@@ -347,8 +334,7 @@ pub fn sixel(width: usize, height: usize, rgba: &[u8]) -> String {
                     }
                 }
             }
-            // (What is left of a row with nothing of this colour in it need
-            // not be said.)
+            // Omit the final run with no pixels of this colour.
             if let Some(run) = run.filter(|(six, _)| *six != 0) {
                 sixel_run(&mut out, run);
             }
@@ -358,8 +344,7 @@ pub fn sixel(width: usize, height: usize, rgba: &[u8]) -> String {
     out
 }
 
-/// Write a run of one sixel: as it is where it is short, and as a count
-/// and the sixel where that is shorter.
+/// Writes a run of one sixel: literal for up to three, else a `!` repeat count.
 fn sixel_run(out: &mut String, (six, count): (u8, usize)) {
     let character = (b'?' + six) as char;
     match count {
@@ -369,8 +354,8 @@ fn sixel_run(out: &mut String, (six, count): (u8, usize)) {
     }
 }
 
-/// The colours of a picture, cut down to 256 at most, and each pixel as
-/// which of them it is.
+/// Returns at most 256 colours for a picture, and the palette index of each
+/// pixel.
 fn quantize(width: usize, height: usize, rgba: &[u8]) -> (Vec<Rgb>, Vec<u8>) {
     let count = width * height;
     let pixel = |at: usize| {
@@ -380,10 +365,8 @@ fn quantize(width: usize, height: usize, rgba: &[u8]) -> (Vec<Rgb>, Vec<u8>) {
             None => Rgb(0, 0, 0),
         }
     };
-    // Colours are taken together that agree in their first so many bits:
-    // all eight to begin with, which keeps every colour as it is, and fewer
-    // until there are few enough. Each lot is shown as the mean of what is
-    // in it.
+    // Group colours by their top bits, from all eight down, until 256 groups or
+    // fewer remain.
     for bits in [8u32, 6, 5, 4, 3] {
         let shift = 8 - bits;
         let key = |colour: Rgb| {
@@ -409,8 +392,8 @@ fn quantize(width: usize, height: usize, rgba: &[u8]) -> (Vec<Rgb>, Vec<u8>) {
         if too_many && bits > 3 {
             continue;
         }
-        // (Three bits of each is 512 lots at most: the last resort is to
-        // let go of a bit more of blue, which the eye misses least.)
+        // Three bits each allow 512 groups, so the fallback drops a bit of
+        // blue, the least visible loss.
         if too_many {
             return quantize_coarsely(count, pixel);
         }
@@ -425,8 +408,8 @@ fn quantize(width: usize, height: usize, rgba: &[u8]) -> (Vec<Rgb>, Vec<u8>) {
     quantize_coarsely(count, pixel)
 }
 
-/// Three bits of red, three of green and two of blue: 256 colours whatever
-/// the picture is.
+/// Maps each pixel to a fixed palette of 256 colours: three bits red, three
+/// green, two blue.
 fn quantize_coarsely(count: usize, pixel: impl Fn(usize) -> Rgb) -> (Vec<Rgb>, Vec<u8>) {
     let key = |colour: Rgb| (colour.0 >> 5 << 5) | (colour.1 >> 5 << 2) | (colour.2 >> 6);
     let palette = (0..=255u8)
@@ -438,10 +421,9 @@ fn quantize_coarsely(count: usize, pixel: impl Fn(usize) -> Rgb) -> (Vec<Rgb>, V
     (palette, (0..count).map(|at| key(pixel(at))).collect())
 }
 
-/// Draw rows of a canvas into the grid with half blocks: each cell is two
-/// pixels, one above the other, the upper in the colour of the block and
-/// the lower in the colour behind it. The canvas is a pixel to a cell
-/// across and two to a cell down.
+/// Draws visible canvas rows into `grid` as upper half blocks: foreground is
+/// the upper pixel, background the lower. The canvas has one pixel per cell
+/// across and two per cell down.
 pub fn blocks(grid: &mut Grid, placement: &Placement) {
     let canvas = &placement.canvas;
     for (down, row) in placement.rows.clone().enumerate() {
@@ -461,7 +443,6 @@ pub fn blocks(grid: &mut Grid, placement: &Placement) {
 mod tests {
     use super::*;
 
-    /// A small picture: `width` by `height`, each pixel what `colour` says.
     pub fn picture(width: u32, height: u32, colour: impl Fn(u32, u32) -> [u8; 4]) -> Picture {
         let mut rgba = Vec::new();
         for y in 0..height {
@@ -479,7 +460,6 @@ mod tests {
 
     #[test]
     fn a_picture_is_set_on_whole_cells_over_what_is_behind_it() {
-        // Two by two, the last pixel half seen through.
         let small = picture(2, 2, |x, y| match (x, y) {
             (1, 1) => [255, 255, 255, 128],
             _ => [200, 0, 0, 255],
@@ -493,12 +473,10 @@ mod tests {
         assert_eq!(canvas.pixel(2, 2), Rgb(128, 128, 178));
         assert_eq!(canvas.pixel(3, 1), ground);
         assert!(canvas.rgba.chunks(4).all(|pixel| pixel[3] == 255));
-        // A picture that hangs over the edge is cut there.
         let over = Canvas::of(8, &small, (1, 1), (2, 2), (-1, 1), ground);
         assert_eq!(over.pixel(0, 1), Rgb(200, 0, 0));
         assert_eq!(over.pixel(1, 1), ground);
 
-        // The same picture set the same way is made once.
         let mut canvases = Canvases::default();
         let small = Arc::new(small);
         let one = canvases.canvas(&small, (2, 1), (3, 4), (1, 1), ground);
@@ -506,7 +484,6 @@ mod tests {
         assert!(Rc::ptr_eq(&one, &again));
         let moved = canvases.canvas(&small, (2, 1), (3, 4), (0, 1), ground);
         assert_ne!(moved.id, one.id);
-        // And is let go when it has not been shown for a long while.
         for _ in 0..KEPT_FOR {
             canvases.frame_done();
             canvases.canvas(&small, (2, 1), (3, 4), (0, 1), ground);
@@ -518,7 +495,6 @@ mod tests {
 
     #[test]
     fn a_picture_goes_to_kitty_in_pieces_of_base64() {
-        // Forty by forty: 6400 bytes, 8536 of base64, three pieces.
         let rgba: Vec<u8> = (0..40 * 40 * 4).map(|at| (at % 251) as u8).collect();
         let sent = kitty_send(3, 40, 40, &rgba);
         let pieces: Vec<&str> = sent.split_inclusive("\x1b\\").collect();
@@ -537,10 +513,8 @@ mod tests {
             .decode(encoded)
             .unwrap();
         assert_eq!(back, rgba);
-        // A small one is a single piece, and the last.
         let small = kitty_send(4, 1, 1, &[1, 2, 3, 255]);
         assert_eq!(small, "\x1b_Ga=t,q=2,f=32,i=4,s=1,v=1,m=0;AQID/w==\x1b\\");
-        // It is shown by its number: these rows of it, over these cells.
         assert_eq!(
             kitty_place(4, 2, (40, 20, 60), (4, 3)),
             "\x1b_Ga=p,q=2,i=4,p=2,x=0,y=20,w=40,h=60,c=4,r=3,C=1\x1b\\"
@@ -550,7 +524,6 @@ mod tests {
 
     #[test]
     fn a_picture_is_drawn_with_half_blocks_two_pixels_to_a_cell() {
-        // Three across and four down: two rows of cells.
         let stripes = picture(3, 4, |x, y| [(x * 100) as u8, (y * 60) as u8, 0, 255]);
         let canvas = Canvas::of(1, &stripes, (3, 2), (1, 2), (0, 0), Rgb(9, 9, 9));
         let placement = Placement {
@@ -572,7 +545,6 @@ mod tests {
         }
         assert_eq!(placement.cells(), [2, 1, 5, 3]);
 
-        // Only the rows in sight are drawn, from where it is put.
         let cut = Placement {
             rows: 1..2,
             ..placement.clone()
@@ -586,12 +558,11 @@ mod tests {
 
     #[test]
     fn a_picture_with_many_colours_is_cut_down_to_what_sixel_has() {
-        // 4096 colours: more than there are registers for.
+        // 4096 colours, more than the sixel colour registers hold.
         let many = picture(64, 64, |x, y| [(x * 4) as u8, (y * 4) as u8, 128, 255]);
         let (palette, pixels) = quantize(64, 64, &many.rgba);
         assert!(palette.len() <= 256 && palette.len() > 32);
         assert_eq!(pixels.len(), 64 * 64);
-        // Each pixel is still near what it was.
         for (at, index) in pixels.iter().enumerate() {
             let was = Rgb(
                 many.rgba[at * 4],
@@ -604,7 +575,6 @@ mod tests {
         }
         let said = sixel(64, 64, &many.rgba);
         assert!(said.starts_with("\x1bP0;1;0q\"1;1;64;64#0;2;"));
-        // Sixty-four rows are eleven bands, with ten steps between them.
         assert!(said.ends_with("\x1b\\"));
         assert_eq!(said.matches('-').count(), 10);
     }

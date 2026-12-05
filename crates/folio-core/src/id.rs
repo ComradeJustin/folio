@@ -3,14 +3,14 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Stable identity of a note. It never changes when the note is renamed or
-/// moved, which is what lets a rename and a concurrent edit both survive.
+/// Stable identity of a note, independent of its path. A rename and a
+/// concurrent edit both survive because the id never changes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DocId(Uuid);
 
 impl DocId {
-    /// A fresh id. UUIDv7 sorts by creation time.
+    /// Returns a new UUIDv7 id, which sorts by creation time.
     pub fn generate() -> Self {
         DocId(Uuid::now_v7())
     }

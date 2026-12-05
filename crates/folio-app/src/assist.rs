@@ -1,26 +1,21 @@
-//! Help with what to type.
-//!
-//! Two kinds. While typing, a short list of what could come next: the
-//! command being typed in a piece of math, the note being linked to, the
-//! label being put on; in a block of code, the names the note's code
-//! defines, what is in the things it imports, and the words of the
-//! language; in Typst, its functions. And on request, a reference of how
-//! things are written, in Markdown and in math, which can be searched and
-//! which puts the thing chosen into the note.
+//! Suggestions for input, and a syntax reference. Inline suggestions cover math
+//! commands, note links, labels, code names and Typst functions. The reference
+//! lists Markdown and math syntax and inserts the chosen entry. [`Suggestion`]
+//! is one entry.
 
 use crate::{check::Names, run};
 
-/// Something that could be typed, offered in place of what has been.
+/// A completion candidate for the text before the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suggestion {
-    /// What is shown: the thing itself.
+    /// Display text: the candidate itself.
     pub label: String,
-    /// What it is, or looks like.
+    /// Description or preview of the candidate.
     pub hint: String,
-    /// What is put in the note.
+    /// Text to insert into the note.
     pub insert: String,
-    /// How far back from the end of what was put in the cursor is left: in
-    /// the first pair of braces, say, ready to fill them.
+    /// Cursor offset from the end of the inserted text, in characters, such as
+    /// inside the first braces.
     pub back: usize,
 }
 
@@ -35,8 +30,7 @@ impl Suggestion {
     }
 }
 
-/// What is being typed just before the cursor, as far as there is help for
-/// it.
+/// The construct before the cursor that has suggestions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Typing {
     /// A command in math: the letters after the backslash.
@@ -45,22 +39,20 @@ pub enum Typing {
     Link(String),
     /// A `#label`.
     Label(String),
-    /// A label in the note's header, where they are written without the
-    /// `#`: what has been typed of it, and the labels the header has
-    /// already.
+    /// A label in the note header, without `#`: the typed text and the labels
+    /// already there.
     Tag { typed: String, already: Vec<String> },
-    /// What a code block holds, after its backticks.
+    /// Language of a code block, after its backticks.
     Language(String),
-    /// A name in a block of code: the names joined by full stops that it
-    /// comes after (`np.linalg` in `np.linalg.no`), and what has been typed
-    /// of the name itself.
+    /// A name in a code block: the dotted owner path before it, such as
+    /// `np.linalg`, and the typed part.
     Code { owner: String, typed: String },
     /// A Typst function, after its `#`.
     Typst(String),
 }
 
-/// Whether a line of code, as far as it is given, ends inside a string or
-/// after the start of a comment: where a name is not a name.
+/// Returns true if the code in `chars` ends inside a string or a comment, where
+/// names do not apply.
 fn in_words(chars: &[char], language: &str) -> bool {
     let hash = run::is_python(language)
         || matches!(
@@ -101,8 +93,8 @@ fn in_words(chars: &[char], language: &str) -> bool {
     quote.is_some()
 }
 
-/// What is being typed at the end of `before`, a line of code up to the
-/// cursor, and the column it starts at.
+/// Returns the name typed at the end of `before`, a code line up to the cursor,
+/// and its start column.
 pub fn typing_code(before: &str, language: &str) -> Option<(usize, Typing)> {
     let chars: Vec<char> = before.chars().collect();
     let part = |c: &char| c.is_alphanumeric() || *c == '_';
@@ -126,7 +118,7 @@ pub fn typing_code(before: &str, language: &str) -> Option<(usize, Typing)> {
             .is_some_and(|c| c.is_alphabetic() || c == '_');
         return named.then_some((start, Typing::Code { owner, typed: word }));
     }
-    // A letter alone could be the start of anything.
+    // A single letter is too short to suggest from.
     (typed >= 2).then_some((
         start,
         Typing::Code {
@@ -136,8 +128,8 @@ pub fn typing_code(before: &str, language: &str) -> Option<(usize, Typing)> {
     ))
 }
 
-/// A Typst function being typed at the end of `before`: a `#` and what
-/// follows it, where a `#` starts one.
+/// Returns the Typst function typed at the end of `before`: a `#` and the text
+/// after it.
 pub fn typing_typst(before: &str) -> Option<(usize, Typing)> {
     let chars: Vec<char> = before.chars().collect();
     let typed = chars
@@ -153,7 +145,8 @@ pub fn typing_typst(before: &str) -> Option<(usize, Typing)> {
     Some((hash, Typing::Typst(chars[start..].iter().collect())))
 }
 
-/// The names written in some code, each once, in the order they first come.
+/// Returns the names of 3 or more characters in `code`, each once, in order of
+/// first use.
 pub fn words(code: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for word in code.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
@@ -165,10 +158,8 @@ pub fn words(code: &str) -> Vec<String> {
     found
 }
 
-/// Names for a block of code in `language`. After a full stop, what is in
-/// `owner`, as far as that is known. Otherwise what the note's Python
-/// defines, the words of the language, what comes with Python, and the
-/// names already written in the note's code (`written`), in that order.
+/// Returns name suggestions for a code block in `language`. After a dot, lists
+/// the members of `owner`, else definitions, keywords and `written`.
 pub fn code(
     language: &str,
     owner: &str,
@@ -181,8 +172,8 @@ pub fn code(
         let Some(inside) = names.members.get(owner) else {
             return Vec::new();
         };
-        // Those that start as typed, capitals and all, come before those
-        // that start so but for their capitals, or only have it in them.
+        // Exact-case prefix matches come before case-insensitive prefix matches
+        // and substring matches.
         let mut found = matching(inside.iter(), |name| name.as_str(), typed);
         found.sort_by_key(|name| !name.starts_with(typed));
         return found
@@ -205,10 +196,14 @@ pub fn code(
         .map(|(name, kind)| plain(name, kind));
     let all = defined
         .chain(keywords.iter().map(|word| plain(word, "keyword")))
-        .chain(built_in.iter().map(|word| plain(word, "comes with Python")))
+        .chain(
+            built_in
+                .iter()
+                .map(|word| plain(word, "included in Python")),
+        )
         .chain(written.iter().map(|word| plain(word, "in this note")));
-    // Those that start as typed, capitals and all, before those that start
-    // so but for their capitals; and each name only once.
+    // Exact-case prefix matches come before other matches, and each name
+    // appears once.
     let lower = typed.to_lowercase();
     let mut found: Vec<Suggestion> = Vec::new();
     let mut loose: Vec<Suggestion> = Vec::new();
@@ -229,7 +224,8 @@ pub fn code(
     found
 }
 
-/// Typst functions that start as typed, then the rest that have it in them.
+/// Returns the Typst functions that start with `typed`, followed by those that
+/// contain it.
 pub fn typst(typed: &str) -> Vec<Suggestion> {
     matching(TYPST.iter(), |(name, ..)| name, typed)
         .into_iter()
@@ -351,8 +347,8 @@ const SHELL_KEYWORDS: &[&str] = &[
     "function", "return", "export", "local", "read", "exit", "printf", "source", "shift",
 ];
 
-/// Typst functions: the name, what it is for, what is put in, and how far
-/// back the cursor is left. The common ones come first.
+/// Typst functions: name, purpose, inserted text and cursor offset from the
+/// end, common ones first.
 const TYPST: &[(&str, &str, &str, usize)] = &[
     ("set", "a rule for what follows", "#set ", 0),
     ("show", "change how something looks", "#show ", 0),
@@ -372,7 +368,7 @@ const TYPST: &[(&str, &str, &str, usize)] = &[
     ("align", "left, center or right", "#align(center)[]", 1),
     (
         "footnote",
-        "a note at the foot of the page",
+        "a note at the bottom of the page",
         "#footnote[]",
         1,
     ),
@@ -393,7 +389,7 @@ const TYPST: &[(&str, &str, &str, usize)] = &[
         6,
     ),
     ("box", "something kept in the line", "#box[]", 1),
-    ("block", "something on its own", "#block[]", 1),
+    ("block", "something separate from the line", "#block[]", 1),
     ("rect", "a rectangle", "#rect[]", 1),
     ("circle", "a circle", "#circle[]", 1),
     ("line", "a line", "#line(length: 100%)", 0),
@@ -434,7 +430,7 @@ const TYPST: &[(&str, &str, &str, usize)] = &[
     ),
     (
         "set par",
-        "how paragraphs are set",
+        "the layout of paragraphs",
         "#set par(justify: true)",
         0,
     ),
@@ -452,21 +448,20 @@ const TYPST: &[(&str, &str, &str, usize)] = &[
     ),
 ];
 
-/// What is being typed at the end of `before` (a line up to the cursor), and
-/// the column it starts at. `in_math` is whether the line is inside a block
-/// of math; math within the line is seen here.
+/// Returns the construct typed at the end of `before`, a line up to the cursor,
+/// and its start column. `in_math` is true inside a math block.
 pub fn typing(before: &str, in_math: bool) -> Option<(usize, Typing)> {
     let chars: Vec<char> = before.chars().collect();
     let tail = |start: usize| chars[start..].iter().collect::<String>();
 
-    // The language of a code block being opened.
+    // Detect the language of a new code fence.
     let ticks = chars.iter().take_while(|&&c| c == '`').count();
     if ticks >= 3 && chars[ticks..].iter().all(|c| c.is_alphanumeric()) {
         return Some((0, Typing::Language(tail(ticks))));
     }
 
-    // A command: a backslash and letters, inside math. Math within a line
-    // is open if an odd number of dollar signs came before.
+    // Detect a math command: a backslash and letters, in math, which is open
+    // after an odd number of `$`.
     let letters = chars
         .iter()
         .rev()
@@ -484,7 +479,7 @@ pub fn typing(before: &str, in_math: bool) -> Option<(usize, Typing)> {
         }
     }
 
-    // A link to a note: `[[` and a name, not yet closed.
+    // Detect an unclosed note link: `[[` and a name.
     if let Some(open) = (0..chars.len().saturating_sub(1))
         .rev()
         .find(|&at| chars[at] == '[' && chars[at + 1] == '[')
@@ -495,7 +490,8 @@ pub fn typing(before: &str, in_math: bool) -> Option<(usize, Typing)> {
         }
     }
 
-    // A label: `#` after a space or at the start, and at least one letter.
+    // Detect a label: `#` at the start or after a space, with at least one
+    // letter.
     let named = chars
         .iter()
         .rev()
@@ -512,11 +508,8 @@ pub fn typing(before: &str, in_math: bool) -> Option<(usize, Typing)> {
     None
 }
 
-/// A label being typed in a note's header: on the `tags:` line of its front
-/// matter, or in the list under one. `lines` are the note's lines, `line`
-/// the one being typed on, and `before` that line up to the cursor. Gives
-/// the column the label starts at. The header need not be closed yet: it is
-/// being written.
+/// Returns the label typed in the front matter, on the `tags:` line or in its
+/// list, with its start column. The front matter need not be closed.
 pub fn typing_tag(lines: &[&str], line: usize, before: &str) -> Option<(usize, Typing)> {
     let fence = |text: &str| text.trim_end() == "---";
     if line == 0 || !lines.first().is_some_and(|first| fence(first)) {
@@ -525,7 +518,7 @@ pub fn typing_tag(lines: &[&str], line: usize, before: &str) -> Option<(usize, T
     if lines.iter().take(line).skip(1).any(|above| fence(above)) {
         return None;
     }
-    // Where on a line its labels start: after the key, if it has it.
+    // Return the label start on a line: after the key, if the line has one.
     let keyed = |text: &str| {
         let lower = text.to_ascii_lowercase();
         let keys = ["tags:", "tag:", "labels:"];
@@ -534,11 +527,11 @@ pub fn typing_tag(lines: &[&str], line: usize, before: &str) -> Option<(usize, T
             .map(|key| key.len())
     };
     let item = |text: &str| text.trim_start().starts_with('-');
-    // The line the labels start on, and where on this line they do.
+    // Find the first label line and the label start on this line.
     let (first, from) = match keyed(before) {
         Some(from) => (line, from),
-        // One of a list: every line back to the key is one too, and the
-        // key's own line has nothing else on it.
+        // In a list, each line back to the key is an item, and the key line
+        // holds nothing else.
         None if item(before) => {
             let mut above = line;
             let key = loop {
@@ -556,7 +549,7 @@ pub fn typing_tag(lines: &[&str], line: usize, before: &str) -> Option<(usize, T
         None => return None,
     };
     let value = &before[from..];
-    // A list in brackets that has been closed has no more to come.
+    // A closed bracket list takes no more labels.
     if value.contains(']') {
         return None;
     }
@@ -564,8 +557,8 @@ pub fn typing_tag(lines: &[&str], line: usize, before: &str) -> Option<(usize, T
     let last = value.char_indices().rev().find(|(_, c)| between(*c));
     let start = from + last.map_or(0, |(at, c)| at + c.len_utf8());
     let typed = &before[start..];
-    // What the header has already: on the lines of the list so far, and on
-    // the whole of this one, but for what is being typed.
+    // Labels already in the header: on the list lines so far, and on this line
+    // except the typed text.
     let written = lines.iter().take(line + 1).skip(first);
     let mut already: Vec<String> = Vec::new();
     for text in written {
@@ -595,8 +588,8 @@ pub fn typing_tag(lines: &[&str], line: usize, before: &str) -> Option<(usize, T
     ))
 }
 
-/// Labels for a note's header: those in use that it does not have yet,
-/// written as the header writes them, without a `#`.
+/// Returns header label suggestions: used labels that the note does not have,
+/// without `#`.
 pub fn tags(typed: &str, known: &[String], already: &[String]) -> Vec<Suggestion> {
     let has = |label: &String| already.iter().any(|has| has.eq_ignore_ascii_case(label));
     let free: Vec<&String> = known.iter().filter(|label| !has(label)).collect();
@@ -604,7 +597,7 @@ pub fn tags(typed: &str, known: &[String], already: &[String]) -> Vec<Suggestion
         .into_iter()
         .filter(|label| !label.eq_ignore_ascii_case(typed))
         .map(|label| {
-            // One with a space in it is one label only inside quotes.
+            // Quote a label with a space or comma to keep it one label.
             let insert = match label.contains([' ', ',']) {
                 true => format!("\"{label}\""),
                 false => label.clone(),
@@ -614,11 +607,11 @@ pub fn tags(typed: &str, known: &[String], already: &[String]) -> Vec<Suggestion
         .collect()
 }
 
-/// The most suggestions offered at once.
+/// Maximum number of suggestions at a time.
 pub const MOST: usize = 8;
 
-/// The best of `known` for what has been typed of a name: those that start
-/// with it first, then those that have it somewhere, in the order given.
+/// Returns the best entries of `known` for `typed`: prefix matches, followed by
+/// substring matches, each group in input order.
 fn matching<'a, T>(
     known: impl Iterator<Item = &'a T> + Clone,
     name: impl Fn(&T) -> &str,
@@ -635,8 +628,8 @@ fn matching<'a, T>(
     starts.chain(holds).take(MOST).collect()
 }
 
-/// Commands that start as typed (capitals mattering, as they do in LaTeX),
-/// then the rest that contain it.
+/// Returns LaTeX commands with a case-sensitive prefix match, followed by
+/// case-insensitive substring matches, at most `MOST`.
 pub fn commands(typed: &str) -> Vec<Suggestion> {
     let exact = COMMANDS.iter().filter(|(name, ..)| name.starts_with(typed));
     let loose = COMMANDS.iter().filter(|(name, ..)| {
@@ -651,8 +644,8 @@ pub fn commands(typed: &str) -> Vec<Suggestion> {
         .collect()
 }
 
-/// Notes to link to: `names` are their names, with a line about each.
-/// `closed` is whether the link's closing brackets are already there.
+/// Returns note link suggestions from `names`, each a name with a description.
+/// If `closed` is true, the `]]` is not inserted.
 pub fn links(typed: &str, names: &[(String, String)], closed: bool) -> Vec<Suggestion> {
     let close = if closed { "" } else { "]]" };
     matching(names.iter(), |(name, _)| name.as_str(), typed)
@@ -661,17 +654,18 @@ pub fn links(typed: &str, names: &[(String, String)], closed: bool) -> Vec<Sugge
         .collect()
 }
 
-/// Labels that are in use.
+/// Returns suggestions from the labels in use.
 pub fn labels(typed: &str, known: &[String]) -> Vec<Suggestion> {
     matching(known.iter(), |label| label.as_str(), typed)
         .into_iter()
-        // One that is typed out in full already needs no suggesting.
+        // Omit a label that is typed in full, unless it is not the only known
+        // label.
         .filter(|label| !label.eq_ignore_ascii_case(typed) || known.len() > 1)
         .map(|label| Suggestion::new(&format!("#{label}"), "", &format!("#{label}"), 0))
         .collect()
 }
 
-/// What a code block can hold that something is done with.
+/// Returns the code block languages that folio acts on.
 pub fn languages(typed: &str) -> Vec<Suggestion> {
     let known: Vec<(&str, &str)> = LANGUAGES.to_vec();
     matching(known.iter(), |(name, _)| name, typed)
@@ -696,8 +690,8 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("text", "shown as written"),
 ];
 
-/// LaTeX commands: the name, what it gives, what is put in, and how far
-/// back the cursor is left. The common ones come first.
+/// LaTeX commands: name, result, inserted text and cursor offset from the end,
+/// common ones first.
 const COMMANDS: &[(&str, &str, &str, usize)] = &[
     ("frac", "a over b", "\\frac{}{}", 3),
     ("sqrt", "\u{221a} root", "\\sqrt{}", 1),
@@ -807,8 +801,8 @@ const COMMANDS: &[(&str, &str, &str, usize)] = &[
     ),
 ];
 
-/// How things are written: what it is called, what it looks like, what is
-/// put in the note for it, and how far back the cursor is left.
+/// Syntax reference entries: name, appearance, inserted text and cursor offset
+/// from the end.
 pub const REFERENCE: &[(&str, &str, &str, usize)] = &[
     ("Heading", "# Title    ## Section    ### Smaller", "## ", 0),
     ("Bold", "**bold**", "****", 2),
@@ -916,7 +910,6 @@ mod tests {
 
     #[test]
     fn what_is_being_typed_is_recognised() {
-        // A command, only in math.
         assert_eq!(
             typing("so $x = \\fr", false),
             Some((8, Typing::Command("fr".into())))
@@ -933,7 +926,6 @@ mod tests {
             Some((5, Typing::Command(String::new())))
         );
 
-        // A link, until it is closed or given other text to show.
         assert_eq!(
             typing("see [[Pro", false),
             Some((4, Typing::Link("Pro".into())))
@@ -945,7 +937,6 @@ mod tests {
         assert_eq!(typing("see [[Plan]] and", false), None);
         assert_eq!(typing("see [[Plan|the", false), None);
 
-        // A label, but not a heading or the middle of a word.
         assert_eq!(
             typing("about #pro", false),
             Some((6, Typing::Label("pro".into())))
@@ -958,7 +949,6 @@ mod tests {
         assert_eq!(typing("issue#12", false), None);
         assert_eq!(typing("about #", false), None);
 
-        // What a code block holds.
         assert_eq!(
             typing("```py", false),
             Some((0, Typing::Language("py".into())))
@@ -981,7 +971,6 @@ mod tests {
             let lines: Vec<&str> = text.lines().collect();
             typing_tag(&lines, line, before)
         };
-        // On the line of the key, in brackets or without.
         let note = "---\ntags: [work, pro\n---\ntext\n";
         assert_eq!(
             at(note, 1, "tags: [work, pro"),
@@ -997,18 +986,14 @@ mod tests {
             at("---\nTags: a, b\n", 1, "Tags: a, b"),
             Some((9, tag("b", &["a"])))
         );
-        // The header need not be closed yet.
         assert_eq!(
             at("---\nlabels: id", 1, "labels: id"),
             Some((8, tag("id", &[])))
         );
-        // In a list under the key.
         let list = "---\ntitle: T\ntags:\n  - work\n  - re\n---\n";
         assert_eq!(at(list, 4, "  - re"), Some((4, tag("re", &["work"]))));
         assert_eq!(at(list, 3, "  - wo"), Some((4, tag("wo", &[]))));
 
-        // Not once the brackets are closed, nor on another key's line or
-        // list, nor outside the header, nor in a note without one.
         assert_eq!(at("---\ntags: [a] b\n---\n", 1, "tags: [a] b"), None);
         assert_eq!(at(list, 1, "title: T"), None);
         assert_eq!(at("---\nauthors:\n  - me\n---\n", 2, "  - me"), None);
@@ -1016,7 +1001,6 @@ mod tests {
         assert_eq!(at("tags: a\n", 0, "tags: a"), None);
         assert_eq!(at("text\ntags: a\n", 1, "tags: a"), None);
 
-        // Those in use that the header does not have, as it writes them.
         let known = ["work", "reading", "two words", "Project"].map(str::to_owned);
         let offered = |typed: &str, already: &[&str]| -> Vec<String> {
             let already: Vec<String> = already.iter().map(|label| (*label).to_owned()).collect();
@@ -1049,7 +1033,6 @@ mod tests {
             MOST,
             "the common ones, with nothing typed yet"
         );
-        // Capitals matter where both exist.
         assert_eq!(commands("Om")[0].label, "\\Omega");
         assert_eq!(commands("om")[0].label, "\\omega");
         assert!(commands("zzz").is_empty());
@@ -1094,11 +1077,9 @@ mod tests {
             typing_code("np.linalg.", "python"),
             Some((10, code("np.linalg", "")))
         );
-        // One letter is not enough to go on; nor is a number a name.
         assert_eq!(typing_code("x", "python"), None);
         assert_eq!(typing_code("x = 12", "python"), None);
         assert_eq!(typing_code("x = 1.5", "python"), None);
-        // Not in a string, nor in a comment.
         assert_eq!(typing_code("print(\"hello wor", "python"), None);
         assert_eq!(typing_code("x = 1  # then pri", "python"), None);
         assert_eq!(typing_code("let s = 'it\\'s don", "js"), None);
@@ -1107,7 +1088,6 @@ mod tests {
             typing_code("print(\"a\", val", "python"),
             Some((11, code("", "val")))
         );
-        // A `#` is not a comment everywhere.
         assert_eq!(typing_code("a #pri", "js"), Some((3, code("", "pri"))));
 
         assert_eq!(
@@ -1147,26 +1127,21 @@ mod tests {
             found.iter().map(|s| s.label.clone()).collect()
         };
 
-        // What the note defines first, then what comes with the language,
-        // then what is written elsewhere; nothing twice.
         let found = code("python", "", "pri", &names, &written);
         assert_eq!(labels(&found), ["prices", "price_of", "print", "printer"]);
         assert_eq!(found[1].hint, "function(item)");
         assert_eq!((found[0].insert.as_str(), found[0].back), ("prices", 0));
-        // What is typed out already needs no suggesting.
         assert_eq!(
             labels(&code("python", "", "print", &names, &written)),
             ["printer"]
         );
         assert!(code("python", "", "zzz", &names, &written).is_empty());
-        // Capitals as typed come first.
         assert_eq!(labels(&code("python", "", "Tr", &names, &[]))[0], "True");
         assert_eq!(
             labels(&code("python", "", "tr", &names, &[]))[..2],
             ["try", "True"]
         );
 
-        // After a full stop, what is in the thing before it.
         assert_eq!(
             labels(&code("python", "np", "", &names, &written)),
             ["array", "linspace", "logspace"]
@@ -1185,7 +1160,6 @@ mod tests {
         );
         assert!(code("python", "unknown", "", &names, &written).is_empty());
 
-        // Another language has its own words, and no Python.
         assert_eq!(labels(&code("js", "", "fun", &names, &[])), ["function"]);
         assert_eq!(
             labels(&code("lua", "", "pri", &names, &written)),

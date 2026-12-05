@@ -1,6 +1,6 @@
-//! What goes over the note: the Space menu, lists with a line to type in,
-//! a single line to type into, the settings, and what is being suggested
-//! under the cursor.
+//! Lays out the overlays above the note: the Space menu, pickers, the input
+//! line, the settings and completions. [`BoxFrame`] gives the column range of a
+//! box and its first content row.
 
 use folio_app::{
     Completion, InputBox, Menu, Picker, PickerKind,
@@ -17,7 +17,7 @@ use crate::grid::{Style, columns};
 struct BoxFrame {
     left: usize,
     right: usize,
-    /// The row its rows start at, under the line being typed.
+    /// First row of content, below the input line.
     content_top: usize,
 }
 
@@ -27,7 +27,8 @@ impl Screen {
     }
 
     pub fn picker_columns(&self) -> usize {
-        // Two cells of padding on each side, the check mark, and the row margin.
+        // Two cells of padding on each side, the check mark, and the row
+        // margin.
         self.box_width().saturating_sub(7)
     }
 
@@ -39,9 +40,8 @@ impl Screen {
         let columns_fit = (self.cols.saturating_sub(2) / across).clamp(1, 4);
         let rows = count.div_ceil(columns_fit);
         let head = usize::from(!menu.title.is_empty());
-        // On a screen too short for that many rows there are more columns,
-        // each of them narrower: everything on the menu is on it, and none
-        // of it above the top of the screen.
+        // A short screen gets more, narrower columns, so all entries fit below
+        // the top.
         let room = self.rows.saturating_sub(1 + self.tab_rows);
         let most = room.saturating_sub(head).max(1);
         let (in_row, across) = match rows > most {
@@ -95,7 +95,8 @@ impl Screen {
         }
     }
 
-    /// Draw a bordered overlay with a title and input field.
+    /// Draws a bordered overlay with a title and an input field, and returns
+    /// its frame.
     fn layout_box(
         &mut self,
         title: &str,
@@ -103,8 +104,8 @@ impl Screen {
         typed: Option<(&str, usize)>,
         body_rows: usize,
     ) -> BoxFrame {
-        // (A screen with no room for a box has none: nothing is drawn, and
-        // what would go in it is put where there is no screen.)
+        // Without room for a box, return a frame below the screen, so nothing
+        // is drawn.
         if self.cols < 10 || self.rows < 4 {
             return BoxFrame {
                 left: 1,
@@ -173,9 +174,9 @@ impl Screen {
             .put(inner_left, y, ">", field.ink(theme.accent), inner_right);
         let text_left = inner_left + 2;
         let room = inner_right.saturating_sub(text_left);
-        // Where the cursor is: after what is typed, until it is moved back.
         let before = wide(&typed[..caret.min(typed.len())]);
-        // Scroll the input horizontally while keeping context before the caret.
+        // Scroll the input sideways, with two cells of context before the
+        // caret.
         let to_end = (wide(typed) + 1).saturating_sub(room);
         let over = to_end.min(before.saturating_sub(2));
         let mut at = 0;
@@ -200,14 +201,13 @@ impl Screen {
 
     fn box_room(&self, head: usize) -> usize {
         let top = (self.tab_rows + 1).min(self.rows.saturating_sub(4));
-        // (Its two edges, and under it the status line.)
+        // Subtract the two box edges and the status line below.
         self.rows.saturating_sub(top + 3 + head)
     }
 
     pub(super) fn layout_picker(&mut self, picker: &Picker) {
         let theme = self.theme.clone();
-        // (A question has answers to choose from: nothing is typed to find
-        // one.)
+        // A confirmation has fixed answers, so it has no input line.
         let asked = picker.kind == PickerKind::Confirm;
         let title = match picker.count() {
             Some(count) if count > 0 => format!("{}  ({count})", picker.heading()),
@@ -274,8 +274,8 @@ impl Screen {
                 left => cut(&item.detail, left),
             };
             let mut text: Run = run(mark, on.ink(theme.accent));
-            // The characters that matched what was typed are picked out.
-            // (Those of them that are still there, in a name that was cut.)
+            // Highlight matched characters only up to the ellipsis in a cut
+            // name.
             let shown = named.chars().count() - usize::from(named != item.label);
             for (index, c) in named.chars().enumerate() {
                 let matched = index < shown && item.matched.contains(&index);
@@ -338,7 +338,7 @@ impl Screen {
         }
     }
 
-    /// Lay out settings grouped by section and filtered by the query.
+    /// Lays out the settings, grouped by section and filtered by the query.
     pub(super) fn layout_settings(&mut self, page: &SettingsPage) {
         let theme = self.theme.clone();
         let mut listed: Vec<Option<usize>> = Vec::new();
@@ -370,7 +370,7 @@ impl Screen {
             self.grid.put(
                 frame.left,
                 frame.content_top,
-                "No matches",
+                "There are no matches",
                 ground.ink(theme.dim),
                 frame.right,
             );
@@ -414,7 +414,7 @@ impl Screen {
             self.overlay_targets.push((rect, Target::Setting(index)));
             let control_left =
                 self.layout_control(&setting.control, (index, chosen), (frame.right, y));
-            // What it is called; and, for the one chosen, what it does.
+            // Show the setting name, and the description for the selected row.
             let space = control_left.saturating_sub(frame.left + 1);
             let name = cut(setting.name, space);
             let mut text = run(&name, on);
@@ -435,8 +435,8 @@ impl Screen {
         }
     }
 
-    /// What a row of the settings is changed with, at the row's right-hand
-    /// end. Returns where it starts, across the screen.
+    /// Draws the control of a settings row at its right end, and returns its
+    /// first column.
     fn layout_control(
         &mut self,
         control: &Control,
@@ -449,7 +449,7 @@ impl Screen {
             false => theme.panel,
         };
         let on = Style::new(theme.text, back);
-        // A stretch of text with something to press under it.
+        // Each part is text with an optional click target.
         let part =
             |screen: &mut Screen, text: &str, x: usize, style: Style, target: Option<usize>| {
                 let end = screen.grid.put(x, y, text, style, right);
@@ -474,7 +474,8 @@ impl Screen {
                 options,
                 chosen: which,
             } => {
-                // All of them on one field, the one that is chosen marked.
+                // All options share one field, with the selected option
+                // highlighted.
                 let cells: usize = options.iter().map(|option| wide(option) + 2).sum();
                 let start = right.saturating_sub(cells);
                 let mut x = start;
@@ -506,8 +507,7 @@ impl Screen {
                 start
             }
             Control::Go(now) => {
-                // The end of it, if it is long: that is the part that
-                // tells one place from another.
+                // Cut a long path at its start: the end tells places apart.
                 let text = format!("{} \u{203a} ", cut_start(now, 36));
                 let x = right.saturating_sub(wide(&text));
                 let ink = match chosen {
@@ -520,7 +520,7 @@ impl Screen {
         }
     }
 
-    /// What could be typed next, listed under where it would go.
+    /// Lists the completions under the insert position.
     pub(super) fn layout_completion(&mut self, completion: Option<&Completion>) {
         let Some(completion) = completion.filter(|completion| !completion.items.is_empty()) else {
             return;
@@ -530,16 +530,15 @@ impl Screen {
         };
         let theme = self.theme.clone();
         let (top, foot) = (self.body_top, self.body_top + self.body_rows);
-        // Each on a row: the thing, then what it is.
+        // Each row shows the item and its hint.
         let widest = completion.items.iter().map(|item| wide(&item.label));
         let widest = widest.max().unwrap_or(0);
         let hints = completion.items.iter().map(|item| wide(&item.hint));
         let (pane_left, pane_right) = (self.pane.left, self.pane.right);
         let room = pane_right.saturating_sub(pane_left).max(4);
         let width = (widest + 2 + hints.max().unwrap_or(0) + 2).min(room);
-        // Under the line being typed on, or over it where there is no
-        // room; and as many of them as there are rows for, round the one
-        // that is chosen.
+        // Show the list below the line, or above it without room, around the
+        // selected item.
         let (under, over) = (foot.saturating_sub(y + 1), y.saturating_sub(top));
         let below = under >= completion.items.len().min(4) || under >= over;
         let most = match below {

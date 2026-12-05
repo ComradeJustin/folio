@@ -1,28 +1,24 @@
-//! Colour for code: which stretches of a line are words of the language,
-//! which are text, numbers, comments, and the names of things being called.
-//!
-//! This is not a parser. Each language is described by its words, how its
-//! comments are written and what encloses its text; a line is read left to
-//! right with that, and the only thing carried from one line to the next is
-//! whether a comment or a piece of text is still open. That is enough to
-//! make code readable, and is the same work for every language.
+//! Syntax colours for code: keywords, strings, numbers, comments and called
+//! names. The module is not a parser, and each `Language` defines keywords,
+//! comment markers and string delimiters. A line is read left to right, and
+//! only an open comment or string carries to the next line.
 
 use crate::markdown::Tone;
 
-/// A language there is colour for.
+/// A language with syntax colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Language {
-    /// One that is not known: all of it is shown alike.
+    /// Unknown language, with all code in one style.
     #[default]
     Other,
     Python,
     JavaScript,
     Rust,
     Go,
-    /// C, and the many languages that are written much like it.
+    /// C, and the many languages with a similar syntax.
     CLike,
     Shell,
-    /// JSON, TOML, YAML: names and what they are set to.
+    /// JSON, TOML and YAML: keys and their values.
     Data,
     Lua,
     Ruby,
@@ -30,7 +26,7 @@ pub enum Language {
 }
 
 impl Language {
-    /// The language a code block says it holds.
+    /// Returns the language that a code block name gives.
     pub fn named(name: &str) -> Language {
         match name.to_ascii_lowercase().trim_matches(['{', '}', '.']) {
             "python" | "py" | "python3" => Language::Python,
@@ -68,19 +64,21 @@ impl Language {
     }
 }
 
-/// What is still open at the end of a line, and so at the start of the next.
+/// Construct that is open at the end of a line and at the start of the next
+/// line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
     #[default]
     Code,
-    /// A comment that runs over lines.
+    /// A comment that continues over more than one line.
     Comment,
-    /// Text that runs over lines: which of the language's kinds of text.
+    /// Text that continues over more than one line, with the index of its quote
+    /// kind in the language.
     Text(u8),
 }
 
-/// A kind of text: what opens it, what closes it, and whether it may run on
-/// over the end of a line.
+/// A kind of text: its open and close marks, and whether it continues past a
+/// line end.
 struct Quote {
     open: &'static str,
     close: &'static str,
@@ -92,18 +90,18 @@ const fn quote(open: &'static str, close: &'static str, lines: bool) -> Quote {
 }
 
 struct Syntax {
-    /// The words of the language.
+    /// Keywords of the language.
     words: &'static [&'static str],
-    /// Words that stand for values, and the names of what comes with the
-    /// language: `true`, `None`, `String`.
+    /// Value words and built-in names of the language, for example `true`,
+    /// `None` and `String`.
     names: &'static [&'static str],
-    /// What starts a comment that runs to the end of its line.
+    /// Marks that start a comment to the end of the line.
     comment: &'static [&'static str],
-    /// What opens and closes a comment that may run over lines.
+    /// Open and close marks of a comment that can continue over lines.
     block: Option<(&'static str, &'static str)>,
-    /// The kinds of text, the longest opening first.
+    /// Kinds of text, longest open mark first.
     quotes: &'static [Quote],
-    /// Whether words are words whatever their capitals.
+    /// True if letter case does not change a word.
     any_case: bool,
 }
 
@@ -457,14 +455,14 @@ const SQL: Syntax = Syntax {
     any_case: true,
 };
 
-/// Whether `chars` has `wanted` at `at`.
+/// Returns true if `chars` contains `wanted` at `at`.
 fn has(chars: &[char], at: usize, wanted: &str) -> bool {
     let mut rest = chars[at..].iter();
     wanted.chars().all(|c| rest.next() == Some(&c))
 }
 
-/// Where `close` is found from `from` on, as the place just past it. A
-/// character after a backslash is never the start of it.
+/// Returns the position after the first `close` from `from` on, or `None`. A
+/// character after a backslash never starts `close`.
 fn closes(chars: &[char], from: usize, close: &str) -> Option<usize> {
     let mut at = from;
     while at < chars.len() {
@@ -479,9 +477,8 @@ fn closes(chars: &[char], from: usize, close: &str) -> Option<usize> {
     None
 }
 
-/// What each character of a line of code is, and so what colour it gets.
-/// `state` is what was open at the start of the line, and is left as what
-/// is open at the end of it.
+/// Returns the tone of each character in a line of code. `state` is the open
+/// construct at the line start, and receives the one at the line end.
 pub fn line(chars: &[char], language: Language, state: &mut State) -> Vec<Tone> {
     let count = chars.len();
     let Some(syntax) = language.syntax() else {
@@ -493,7 +490,7 @@ pub fn line(chars: &[char], language: Language, state: &mut State) -> Vec<Tone> 
     };
     let mut at = 0;
 
-    // What was open when the line began runs on until it is closed.
+    // A construct open at the line start continues until its close mark.
     let open = match *state {
         State::Code => None,
         State::Comment => syntax.block.map(|(_, close)| (close, Tone::Comment)),
@@ -504,7 +501,8 @@ pub fn line(chars: &[char], language: Language, state: &mut State) -> Vec<Tone> 
     };
     if let Some((close, tone)) = open {
         let end = match tone {
-            // A comment is closed by its end wherever that is.
+            // A comment ends at its close mark, and a backslash does not escape
+            // it.
             Tone::Comment => (0..count)
                 .find(|&at| has(chars, at, close))
                 .map(|at| at + close.chars().count()),
@@ -524,7 +522,7 @@ pub fn line(chars: &[char], language: Language, state: &mut State) -> Vec<Tone> 
     while at < count {
         let c = chars[at];
         if syntax.comment.iter().any(|mark| has(chars, at, mark))
-            // (Lua's long comments start as its short ones do.)
+            // Lua long comments start with the same mark as short comments.
             && !syntax.block.is_some_and(|(open, _)| has(chars, at, open))
         {
             paint(&mut tones, at, count, Tone::Comment);
@@ -600,9 +598,8 @@ pub fn line(chars: &[char], language: Language, state: &mut State) -> Vec<Tone> 
 mod tests {
     use super::*;
 
-    /// A line, with each stretch of it that is not plain marked by what it
-    /// is: `k` a word of the language, `n` a name, `c` a call, `s` text,
-    /// `0` a number, `#` a comment.
+    /// Returns one mark per character of the line: `k` keyword, `n` name, `c`
+    /// call, `s` text, `0` number, `#` comment, `.` plain.
     fn marked(source: &str, language: &str, state: &mut State) -> String {
         let chars: Vec<char> = source.chars().collect();
         let tones = line(&chars, Language::named(language), state);
@@ -652,12 +649,10 @@ mod tests {
             one("if [ -f \"$f\" ]; then echo hi; fi # ok", "bash"),
             "kk......ssss....kkkk..........kk.####"
         );
-        // A word inside a longer one is not a word; nor is a digit in a name.
         assert_eq!(
             one("format = information2", "python"),
             "....................."
         );
-        // A language there are no words for is shown all alike.
         assert_eq!(one("anything at all", "cobol"), "sssssssssssssss");
     }
 
@@ -687,15 +682,12 @@ mod tests {
         );
         assert_eq!(state, State::Code);
 
-        // Text that may not run over a line ends with its line.
         assert_eq!(
             marked("s = 'never closed", "python", &mut state),
             "....sssssssssssss"
         );
         assert_eq!(state, State::Code);
-        // An escaped quotation mark does not close the text it is in.
         assert_eq!(one("'it\\'s' + x", "js"), "sssssss....");
-        // Lua's long comment, and its short one.
         assert_eq!(marked("--[[ long", "lua", &mut state), "#########");
         assert_eq!(state, State::Comment);
         assert_eq!(

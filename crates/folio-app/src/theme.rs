@@ -1,29 +1,18 @@
-//! The colours of the window, as a vault says them.
-//!
-//! A number of sets come with the program: `dark` and `light`, which are
-//! folio's own, and the ones programmers know by name (Gruvbox, Solarized,
-//! Nord and the rest). A vault adds its own by keeping files in
-//! `.folio/themes`: `.folio/themes/paper.json` is the theme called `paper`.
-//! Such a file says which of those that come it starts from, and the colours
-//! that differ:
-//!
-//! ```json
-//! { "base": "light", "background": "#fbf7ee", "accent": "#b4541c" }
-//! ```
-//!
-//! Nothing here knows what a colour looks like: a colour is a name and what
-//! is written for it. The window is what makes pixels of them.
+//! Loads window colours for a vault: the built-in [`PRESETS`] and the theme
+//! files of the vault. Built-in themes are `dark`, `light` and named sets such
+//! as Gruvbox, Solarized and Nord. A file `.folio/themes/<name>.json` defines
+//! theme `<name>` with a `base` preset and the colours that differ. [`Colours`]
+//! holds colours as written strings, and the window converts them to pixels.
 
 use std::{collections::BTreeMap, path::Path};
 
 use folio_core::SIDECAR_DIR;
 
-/// The names of the colours a theme can set, each with what it is the
-/// colour of.
+/// Colour names that a theme can set, each with the item that it colours.
 pub const COLOURS: &[(&str, &str)] = &[
     ("background", "behind the note"),
     ("text", "the note's text"),
-    ("dim", "what recedes: markup, line numbers, hints"),
+    ("dim", "less important text: markup, line numbers, hints"),
     ("heading", "headings"),
     ("accent", "links, list markers, what is chosen"),
     ("code", "code, and text in code"),
@@ -55,17 +44,16 @@ pub const COLOURS: &[(&str, &str)] = &[
     ("misspelled", "under misspelled words"),
 ];
 
-/// A theme that comes with the program.
+/// A built-in theme.
 pub struct Preset {
-    /// What it is called in the settings file, and by a theme that starts
-    /// from it.
+    /// Name in the settings file and in the `base` of a theme file.
     pub name: &'static str,
-    /// What it is called on screen.
+    /// Name on the screen.
     pub label: &'static str,
-    /// Whether it is dark text on a light ground.
+    /// True if the theme is dark text on a light background.
     pub light: bool,
-    /// Its colours, each as it is written. `dark` and `light` have none
-    /// here: theirs are the ones the window starts from.
+    /// Colours as written, in name and value pairs. Empty for `dark` and
+    /// `light`, which use the window defaults.
     pub colours: &'static [(&'static str, &'static str)],
 }
 
@@ -80,7 +68,7 @@ macro_rules! preset {
     };
 }
 
-/// The themes that come with the program, in the order they are listed.
+/// Built-in themes, in list order.
 pub const PRESETS: &[Preset] = &[
     preset!("dark", "Dark", light: false, {}),
     preset!("light", "Light", light: true, {}),
@@ -262,30 +250,29 @@ pub const PRESETS: &[Preset] = &[
     }),
 ];
 
-/// The theme of that name that comes with the program, if one does.
+/// Returns the built-in theme named `name`, if one exists.
 pub fn preset(name: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|preset| preset.name == name)
 }
 
-/// What a theme is called on screen: the name of one that comes with the
-/// program as it is usually written, and a vault's own as its file is named.
+/// Returns the display name of a theme: the preset label, or the file name for
+/// a vault theme.
 pub fn label(name: &str) -> String {
     preset(name).map_or_else(|| name.to_owned(), |preset| preset.label.to_owned())
 }
 
-/// A theme: what it is called, whether it is dark text on a light ground,
-/// and the colours it says for itself, as they are written (`#rrggbb`).
-/// What it does not say is as `dark` or `light` has it.
+/// A theme: its name, its light flag and the colours that it sets, as
+/// `#rrggbb`. Colours that it does not set come from `dark` or `light`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Colours {
     pub name: String,
-    /// Whether it starts from the light set rather than the dark.
+    /// True if the theme starts from the light set and not the dark set.
     pub light: bool,
     pub set: BTreeMap<String, String>,
 }
 
 impl Colours {
-    /// One that comes with the program.
+    /// Returns the colours of a built-in theme.
     fn of(preset: &Preset) -> Colours {
         let written = |(name, colour): &(&str, &str)| ((*name).to_owned(), (*colour).to_owned());
         Colours {
@@ -300,8 +287,8 @@ fn folder(root: &Path) -> std::path::PathBuf {
     root.join(SIDECAR_DIR).join("themes")
 }
 
-/// The themes a vault can choose from: those that come with the program,
-/// then its own, by name.
+/// Returns the theme names that a vault can choose: built-in themes first, and
+/// vault themes after them by name.
 pub fn names(root: &Path) -> Vec<String> {
     let mut own: Vec<String> = std::fs::read_dir(folder(root))
         .map(|entries| entries.flatten().collect::<Vec<_>>())
@@ -321,8 +308,8 @@ pub fn names(root: &Path) -> Vec<String> {
     built_in.chain(own).collect()
 }
 
-/// The theme of a name. One that is not there, or cannot be read, is the
-/// dark one.
+/// Returns the theme named `name`. Returns the `dark` theme if the theme file
+/// is absent or unreadable.
 pub fn load(root: &Path, name: &str) -> Colours {
     if let Some(preset) = preset(name) {
         return Colours::of(preset);
@@ -334,7 +321,7 @@ pub fn load(root: &Path, name: &str) -> Colours {
     let Some(mut own) = parsed else {
         return Colours::of(&PRESETS[0]);
     };
-    // What it starts from: any of those that come with the program.
+    // The `base` can name only a built-in theme.
     let base = own.remove("base").and_then(|base| preset(&base));
     let mut colours = Colours::of(base.unwrap_or(&PRESETS[0]));
     colours.name = name.to_owned();
@@ -370,7 +357,6 @@ mod tests {
         .unwrap();
         std::fs::write(folder(root).join("broken.json"), "not json").unwrap();
         std::fs::write(folder(root).join("notes.txt"), "not a theme").unwrap();
-        // (One of the vault's that is called as one that comes is passed over.)
         std::fs::write(folder(root).join("nord.json"), "{}").unwrap();
         assert_eq!(names(root)[come.len()..], ["broken", "paper"]);
         let paper = load(root, "paper");
@@ -380,10 +366,8 @@ mod tests {
             Some("#fbf7ee")
         );
         assert_eq!(paper.set.len(), 2, "what it starts from is not a colour");
-        // One that cannot be read, or is not there, is the dark one.
         assert_eq!(load(root, "broken").name, "dark");
         assert_eq!(load(root, "nowhere").name, "dark");
-        // Every colour that can be set says what it is the colour of.
         assert!(
             COLOURS
                 .iter()
@@ -403,7 +387,6 @@ mod tests {
             assert!(!names.contains(&preset.name), "{} twice", preset.name);
             names.push(preset.name);
             assert!(!preset.label.is_empty());
-            // folio's own two are what the window starts from.
             if preset.colours.is_empty() {
                 assert!(["dark", "light"].contains(&preset.name));
                 continue;
@@ -416,7 +399,6 @@ mod tests {
                 assert!(written(said[0].1), "{} {name}", preset.name);
             }
             assert_eq!(preset.colours.len(), COLOURS.len(), "{}", preset.name);
-            // What is written on the ground can be read on it.
             let colours = Colours::of(preset);
             let light = |name: &str| {
                 let colour = &colours.set[name];
@@ -435,7 +417,6 @@ mod tests {
         assert_eq!(label("gruvbox-dark"), "Gruvbox Dark");
         assert_eq!(label("paper"), "paper");
 
-        // A vault's own can start from any of them.
         let vault = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(folder(vault.path())).unwrap();
         std::fs::write(

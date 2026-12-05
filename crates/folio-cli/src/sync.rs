@@ -1,14 +1,8 @@
-//! `folio relay` and `folio sync`: carrying a vault between machines.
-//!
-//! The relay is a program of its own, run wherever the machines can all
-//! reach. `folio sync` pairs a vault with it and with the vault's other
-//! machines, or with those machines alone: a vault started without a relay
-//! is synced whenever its machines are on the same network, where they
-//! find each other. The syncing itself is done by the vault's daemon, so these
-//! commands write the vault's settings for it, tell the daemon they have
-//! changed, and say how things stand. Starting, joining and stopping are
-//! done as a window does them, by what both call ([`folio_daemon::pair`]):
-//! this is the asking and the printing.
+//! `folio relay` and `folio sync`: sync of a vault between devices. The relay
+//! is a separate program on a host that all devices reach. The vault daemon
+//! does the sync, so `folio sync` writes the vault settings, notifies the
+//! daemon and prints the state. Start, join and stop use
+//! [`folio_daemon::pair`], as the window does.
 
 use std::{
     io::{IsTerminal, Write},
@@ -22,66 +16,64 @@ use folio_daemon::pair;
 use folio_ipc::{Client, IpcError, SyncStatus};
 use folio_sync::{Config, Limits, Relay};
 
-/// What these commands are to the vault's daemon.
+/// The vault daemon identifies these commands by this name.
 const WHO: &str = "cli";
 
 #[derive(Args)]
 pub struct RelayArgs {
-    /// Where to listen, as HOST:PORT.
+    /// Set where the relay listens, as HOST:PORT.
     #[arg(long, value_name = "ADDR")]
     listen: String,
-    /// The folder to keep what vaults send in.
+    /// Set the folder where the relay keeps the data that vaults send.
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
-    /// The largest change to a note, or file, taken in one piece, in bytes.
+    /// Set the maximum size of one change to a note or file, in bytes.
     #[arg(long, value_name = "BYTES", default_value_t = folio_sync::proto::DEFAULT_MAX_FRAME)]
     max_frame: usize,
-    /// How long a machine may say nothing before it is taken to be gone,
-    /// in seconds.
+    /// Set how many seconds a device can send nothing before the relay treats
+    /// it as gone.
     #[arg(long, value_name = "SECONDS", default_value_t = 120)]
     idle_timeout: u64,
-    /// How much one vault may keep here, in bytes.
+    /// Set how many bytes one vault can keep on the relay.
     #[arg(long, value_name = "BYTES", default_value_t = 1024 * 1024 * 1024)]
     room_limit: u64,
-    /// How many vaults are taken.
+    /// Set the maximum number of vaults that the relay accepts.
     #[arg(long, value_name = "COUNT", default_value_t = 256)]
     max_rooms: usize,
 }
 
 #[derive(Subcommand)]
 pub enum SyncCmd {
-    /// Start syncing this vault: make its key, and print the pairing code
-    /// that takes it to another machine. Through a relay, or without one:
-    /// its machines then sync whenever they are on the same network.
+    /// Start to sync this vault through a relay, make its key and print a
+    /// pairing code for other devices.
     Start {
-        /// Where the relay is. Without one, the vault's machines find each
-        /// other when they are on the same network.
+        /// Set the address of the relay.
         #[arg(long, value_name = "HOST:PORT")]
         relay: Option<String>,
-        /// What this machine is called on the others. Its own name, if
-        /// nothing is said.
+        /// Set the name of this device on the other devices. The default is the
+        /// system name of this device.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
     },
-    /// Join a vault from another machine, by its pairing code: in a folder,
-    /// or in this one. A folder that has notes keeps them.
+    /// Join a vault with its pairing code into a folder or this folder, and
+    /// keep the notes there.
     Join {
         code: String,
         folder: Option<PathBuf>,
-        /// What this machine is called on the others.
+        /// Set the name of this device on the other devices.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
     },
-    /// Print the vault's pairing code again. Whoever has it has the vault.
+    /// Print the pairing code of the vault again, which lets any holder join
+    /// the vault.
     Code,
-    /// Say how the vault stands with its relay, or with its machines on
-    /// this network.
+    /// Show the state of the vault with its relay.
     Status,
-    /// Forget the relay and the key on this machine. The notes stay.
+    /// Delete the relay and the key on this device, and keep the notes.
     Stop,
 }
 
-/// Run the relay until Ctrl-C.
+/// Runs the relay until Ctrl-C.
 pub async fn relay(args: RelayArgs, verbose: bool) -> anyhow::Result<()> {
     let level = match verbose {
         true => tracing::Level::DEBUG,
@@ -101,13 +93,13 @@ pub async fn relay(args: RelayArgs, verbose: bool) -> anyhow::Result<()> {
     };
     let relay = Relay::start(&args.listen, &args.data, limits)
         .await
-        .with_context(|| format!("could not listen on {}", args.listen))?;
-    // Where it is listening, for whoever started it to read: the port, if
-    // it was left to choose one.
+        .with_context(|| format!("cannot listen on {}", args.listen))?;
+    // The caller reads the listen address here, with the actual port if the
+    // relay chose it.
     println!("{}", relay.local_addr());
     std::io::stdout().flush()?;
     tokio::signal::ctrl_c().await?;
-    tracing::info!("shutting down");
+    tracing::info!("the relay stops");
     relay.shutdown().await;
     Ok(())
 }
@@ -117,14 +109,12 @@ pub async fn run(
     vault: Option<&Path>,
     said_name: Option<&str>,
 ) -> anyhow::Result<()> {
-    // What this machine is called: what the command says, or what was said
-    // with `--as`, or what the machine calls itself.
+    // The device name comes from the command, else `--as`, else the system name
+    // of the device.
     let asked = |name: &Option<String>| name.as_deref().or(said_name).map(str::to_owned);
     match command {
         SyncCmd::Start { relay, name } => {
             let root = crate::vault_root(vault)?;
-            // (An address that was given and is empty is a mistake, a
-            // variable that was never set: not a way of asking for none.)
             if let Some(empty) = relay.as_ref().filter(|relay| relay.trim().is_empty()) {
                 return Err(pair::Refused::Address(empty.clone()).into());
             }
@@ -149,7 +139,7 @@ pub async fn run(
             let root = crate::vault_root(vault)?;
             match Config::load(&root)? {
                 Some(config) => println!("{}", config.code()),
-                None => bail!("this vault is not synced; `folio sync start` starts it"),
+                None => bail!("syncing is off for this vault: `folio sync start` starts it"),
             }
         }
         SyncCmd::Status => {
@@ -161,9 +151,8 @@ pub async fn run(
             };
             match (status, folio_daemon::kept_status(&root)) {
                 (Some(status), _) => print_status(&status.said(), &status),
-                // Nothing is running to do the syncing: what it had got to
-                // when it last was.
-                (None, Some(kept)) => print_status("the vault's daemon is not running", &kept),
+                // No daemon runs, so show the last state that it stored.
+                (None, Some(kept)) => print_status("the vault's daemon is not active", &kept),
                 (None, None) => println!("Sync: off"),
             }
         }
@@ -175,8 +164,8 @@ pub async fn run(
     Ok(())
 }
 
-/// How far a vault has got with its relay while that is waited for, on one
-/// line of a terminal that is written over.
+/// Shows the sync progress of a vault during a wait on one terminal line, which
+/// each update overwrites.
 struct Waiting {
     shown: bool,
     said: String,
@@ -197,7 +186,7 @@ impl Waiting {
         }
     }
 
-    /// The wait is over: the line is given back, empty.
+    /// Clears the progress line at the end of the wait.
     fn over(&self) {
         if self.shown && !self.said.is_empty() {
             eprint!("\r{:<40}\r", "");
@@ -207,15 +196,12 @@ impl Waiting {
 
 fn print_status(said: &str, status: &SyncStatus) {
     println!("Sync: {said}");
-    // (A vault that is not synced has no name for this machine.)
     if status.device.is_empty() {
         return;
     }
     if !status.relay.is_empty() {
         println!("  relay    {}", status.relay);
     }
-    // Whom it is in step with on this network, while its machines are
-    // looked for there.
     if status.looking {
         let nearby = match status.nearby.is_empty() {
             true => "nobody".to_owned(),
@@ -232,7 +218,7 @@ fn print_status(said: &str, status: &SyncStatus) {
         println!("  waiting  {changes}");
     }
     if let Some(at) = status.in_step_at {
-        println!("  in step  {}", crate::format_utc(at));
+        println!("  in sync  {}", crate::format_utc(at));
     }
     if let Some(trouble) = &status.trouble {
         println!("  trouble  {trouble}");

@@ -1,5 +1,3 @@
-//! Keystrokes in, text and cursor out.
-
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use folio_core::NoteDoc;
@@ -13,7 +11,6 @@ fn editor(text: &str) -> Editor {
     )
 }
 
-/// Type `keys` into a note containing `text`; return the text and cursor.
 fn run(text: &str, keys: &str) -> (String, usize) {
     let mut e = editor(text);
     e.feed(keys);
@@ -42,7 +39,6 @@ fn opening_lines_keeps_indentation() {
 
 #[test]
 fn insert_mode_deletions() {
-    // Backspace at the start of a line joins it to the one above.
     assert_eq!(run("a\nb", "ji<BS><Esc>"), s("ab", 0));
     assert_eq!(run("a\nb", "A<Del><Esc>"), s("ab", 0));
     assert_eq!(run("foo bar", "A<C-w><Esc>"), s("foo ", 3));
@@ -67,9 +63,7 @@ fn operators_with_word_motions() {
     assert_eq!(run("one two three", "d2w"), s("three", 0));
     assert_eq!(run("one two three", "$db"), s("one two e", 8));
     assert_eq!(run("one two three", "de"), s(" two three", 0));
-    // The last word of a line: the line break survives.
     assert_eq!(run("one two\nthree", "wdw"), s("one \nthree", 3));
-    // `cw` changes the word, not the space after it.
     assert_eq!(run("one two three", "wcwX<Esc>"), s("one X three", 4));
     assert_eq!(run("hello world", "wC!<Esc>"), s("hello !", 6));
 }
@@ -96,7 +90,6 @@ fn yanking_and_pasting() {
     assert_eq!(run("abc", "ylp"), s("aabc", 1));
     assert_eq!(run("abc", "ylP"), s("aabc", 0));
     assert_eq!(run("one two", "yw$p"), s("one twoone ", 10));
-    // Deleting also fills the register.
     assert_eq!(run("ab", "xp"), s("ba", 1));
     assert_eq!(run("a\nb", "ddp"), s("b\na", 2));
 }
@@ -115,7 +108,6 @@ fn text_objects() {
     );
     assert_eq!(run("x = [1, 2]", "$di["), s("x = []", 5));
     assert_eq!(run("a\nb\n\nc\nd", "dap"), s("c\nd", 0));
-    // (The empty line before the paragraph is left, and the cursor on it.)
     assert_eq!(run("a\nb\n\nc\nd", "Gdip"), s("a\nb\n\n", 4));
 }
 
@@ -127,7 +119,6 @@ fn single_commands() {
     assert_eq!(run("abc", "2rx"), s("xxc", 1));
     assert_eq!(run("abc", "5rx"), s("abc", 0));
     assert_eq!(run("abc", "sX<Esc>"), s("Xbc", 0));
-    // Shifting leaves the cursor in the column it was in.
     assert_eq!(run("a\nb", ">>"), s("    a\nb", 0));
     assert_eq!(run("    a\n\tb\n  c", "3<<"), s("a\nb\nc", 0));
     assert_eq!(run("a\nb", "Vj>"), s("    a\n    b", 0));
@@ -156,9 +147,9 @@ fn motions() {
 #[test]
 fn vertical_movement_remembers_its_column() {
     let text = "abcdef\nab\nabcdef";
-    assert_eq!(run(text, "4lj").1, 8); // clamped to the short line
-    assert_eq!(run(text, "4ljj").1, 14); // and back out to column 4
-    assert_eq!(run(text, "$jj").1, 15); // `$` sticks to line ends
+    assert_eq!(run(text, "4lj").1, 8);
+    assert_eq!(run(text, "4ljj").1, 14);
+    assert_eq!(run(text, "$jj").1, 15);
 }
 
 #[test]
@@ -208,7 +199,6 @@ fn an_insert_session_is_one_undo_step() {
     e.feed("u");
     assert_eq!(e.text(), "");
 
-    // A change that opens Insert mode is undone together with what was typed.
     let mut e = editor("one two");
     e.feed("cwthree<Esc>u");
     assert_eq!(e.text(), "one two");
@@ -218,10 +208,10 @@ fn an_insert_session_is_one_undo_step() {
 fn searching() {
     let text = "foo bar\nBaz foo";
     assert_eq!(run(text, "/foo<CR>").1, 12);
-    assert_eq!(run(text, "/foo<CR>n").1, 0); // wraps around
+    assert_eq!(run(text, "/foo<CR>n").1, 0);
     assert_eq!(run(text, "/foo<CR>N").1, 0);
-    assert_eq!(run(text, "/baz<CR>").1, 8); // lowercase pattern ignores case
-    assert_eq!(run(text, "/BAZ<CR>").1, 0); // uppercase pattern does not
+    assert_eq!(run(text, "/baz<CR>").1, 8);
+    assert_eq!(run(text, "/BAZ<CR>").1, 0);
     assert_eq!(run(text, "d/bar<CR>"), s("bar\nBaz foo", 0));
 
     let mut e = editor(text);
@@ -240,9 +230,22 @@ fn the_command_line() {
         e.feed(":bd!<CR>:tabc!<CR>"),
         vec![Request::CloseTabAnyway; 2]
     );
-    assert_eq!(e.feed(":wq!<CR>:x!<CR>"), vec![Request::Close; 2]);
-    assert_eq!(e.feed(":wqa!<CR>:xa!<CR>"), vec![Request::Quit; 2]);
-    assert_eq!(e.feed(":w<CR>"), [Request::Save]);
+    assert_eq!(
+        e.feed(":wq!<CR>:x!<CR>:exit<CR>"),
+        [
+            Request::WriteClose,
+            Request::UpdateClose,
+            Request::UpdateClose
+        ]
+    );
+    assert_eq!(e.feed(":wqa!<CR>:xa!<CR>"), vec![Request::WriteQuit; 2]);
+    assert_eq!(e.feed(":w<CR>:w!<CR>"), vec![Request::Save; 2]);
+    assert_eq!(
+        e.feed(":wa<CR>:up<CR>:update<CR>"),
+        [Request::SaveAll, Request::Update, Request::Update]
+    );
+    assert_eq!(e.feed(":e<CR>"), [Request::FindNote]);
+    assert_eq!(e.feed(":e!<CR>:edit!<CR>"), vec![Request::Revert; 2]);
     assert_eq!(
         e.feed(":e ideas/next.md<CR>"),
         [Request::Open("ideas/next.md".into())]
@@ -272,7 +275,6 @@ fn pending_keys_are_shown_until_the_command_completes() {
 
 #[test]
 fn user_perceived_characters_are_edited_whole() {
-    // "e" + combining accent is one character to the user.
     assert_eq!(run("e\u{301}x", "x"), s("x", 0));
     assert_eq!(run("xe\u{301}", "$x"), s("x", 0));
     assert_eq!(run("e\u{301}x", "a<BS><Esc>"), s("x", 0));
@@ -315,10 +317,8 @@ fn a_final_line_break_does_not_make_an_extra_line() {
     assert_eq!(run("a\nb\n", "dG"), s("", 0));
     assert_eq!(run("a\nb\n", "yyGp"), s("a\nb\na\n", 4));
     assert_eq!(run("a\nb\n", "}").1, 2);
-    // An empty line before the final break is a line like any other.
     assert_eq!(run("a\nb\n\n", "G").1, 4);
 
-    // The plain keymap lets the cursor go after the final break.
     let mut e = Editor::new(
         Arc::new(NoteDoc::with_text("a\n", "setup")),
         "me",
@@ -336,7 +336,6 @@ fn clicking_places_the_cursor() {
     assert_eq!((e.mode(), e.cursor()), (Mode::Normal, 5));
     e.set_cursor(99);
     assert_eq!(e.cursor(), 6);
-    // Outside Insert mode the cursor cannot sit past the last character.
     e.set_cursor(3);
     assert_eq!(e.cursor(), 2);
 }
@@ -362,12 +361,10 @@ fn the_system_clipboard_is_the_register() {
     e.feed("yiw");
     assert_eq!(clipboard.0.borrow().as_deref(), Some("one"));
 
-    // Something copied in another program is what `p` pastes.
     *clipboard.0.borrow_mut() = Some("EXT".into());
     e.feed("$p");
     assert_eq!(e.text(), "one twoEXT");
 
-    // A copied line pastes as a line.
     *clipboard.0.borrow_mut() = Some("whole line\r\n".into());
     e.feed("p");
     assert_eq!(e.text(), "one twoEXT\nwhole line");
@@ -420,7 +417,10 @@ fn ctrl_v_is_not_a_paste_where_the_keys_are_vims() {
 
     e.feed("<C-v>");
     assert_eq!(e.text(), "a word\nanother");
-    assert_eq!(e.message(), Some("Block selection is not supported yet"));
+    assert_eq!(
+        e.message(),
+        Some("folio does not support block selection yet")
+    );
     e.feed("wve<C-v>");
     assert_eq!(
         (e.text(), e.mode()),
@@ -433,7 +433,8 @@ fn ctrl_v_is_not_a_paste_where_the_keys_are_vims() {
 
 // ---- more than one writer ---------------------------------------------------
 
-/// Two editors on replicas of the same note, exchanging updates by hand.
+/// Returns two editors on replicas of one note. The test passes updates between
+/// them manually.
 fn pair(text: &str) -> (Editor, Editor) {
     let a = Arc::new(NoteDoc::with_text(text, "setup"));
     let b = Arc::new(NoteDoc::from_bytes(&a.snapshot().unwrap()).unwrap());
@@ -451,7 +452,7 @@ fn deliver(from: &mut Editor, to: &mut Editor) {
 #[test]
 fn two_editors_converge_and_cursors_stay_on_their_text() {
     let (mut alice, mut bob) = pair("hello world");
-    alice.feed("w"); // on "world"
+    alice.feed("w");
     assert_eq!(alice.cursor(), 6);
 
     bob.feed("I>>> <Esc>");
@@ -459,7 +460,6 @@ fn two_editors_converge_and_cursors_stay_on_their_text() {
     assert_eq!(alice.text(), ">>> hello world");
     assert_eq!(alice.cursor(), 10, "still on the w of world");
 
-    // Both type at once, each without having seen the other's edit.
     alice.feed("cwthere<Esc>");
     bob.feed("A!<Esc>");
     deliver(&mut alice, &mut bob);
@@ -483,7 +483,6 @@ fn undo_leaves_other_peoples_edits_alone() {
     deliver(&mut alice, &mut bob);
     assert_eq!(bob.text(), "theirs\nbase\n");
 
-    // Bob's edit is not Alice's to undo.
     alice.feed("u");
     assert_eq!(alice.text(), "theirs\nbase\n");
 }
@@ -508,8 +507,8 @@ fn a_word_is_taken_off_a_prompt_whatever_the_space_before_it() {
     assert_eq!(before_last_word("foo bar  "), 4);
     assert_eq!(before_last_word("bar"), 0);
     assert_eq!(before_last_word(""), 0);
-    // A space that is more than one byte: the wide one of a Chinese or
-    // Japanese keyboard, and the one that does not break.
+    // `\u{3000}` is the CJK wide space and `\u{a0}` is the no-break space, both
+    // longer than one byte.
     assert_eq!(before_last_word("foo\u{3000}bar"), 6);
     assert_eq!(before_last_word("foo\u{a0}bar "), 5);
 
@@ -520,4 +519,36 @@ fn a_word_is_taken_off_a_prompt_whatever_the_space_before_it() {
     assert_eq!(e.prompt(), Some(('/', "")));
     e.feed("<Esc>:s/a\u{a0}b<C-w>");
     assert_eq!(e.prompt(), Some((':', "s/a\u{a0}")));
+}
+
+#[test]
+fn a_note_is_changed_until_it_is_written_or_undone_to_what_was_written() {
+    let mut e = editor("one\ntwo\n");
+    assert!(!e.is_modified());
+    e.feed("jyyggw");
+    assert!(!e.is_modified(), "moving and yanking change nothing");
+    e.feed("x");
+    assert!(e.is_modified());
+    e.feed("u");
+    assert!(!e.is_modified(), "undone to what it was");
+    e.feed("<C-r>");
+    assert!(e.is_modified());
+    e.mark_written();
+    assert!(!e.is_modified());
+    e.feed("u");
+    assert!(e.is_modified(), "undone to before what was written");
+    e.feed("<C-r>");
+    assert!(!e.is_modified());
+
+    e.feed("ifoo");
+    assert!(e.is_modified(), "while it is being typed");
+    e.feed("<Esc>");
+    e.mark_written();
+    assert!(!e.is_modified());
+    e.feed("udd");
+    assert!(e.is_modified());
+    e.feed("u");
+    assert!(e.is_modified());
+    e.feed("<C-r>");
+    assert!(e.is_modified());
 }

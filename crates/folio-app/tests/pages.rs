@@ -1,6 +1,6 @@
-//! The pages for looking after a vault: all its notes, what new notes start
-//! from, and the settings. Driven by keys, and by clicks as a pointer makes
-//! them, on a real vault with no screen.
+//! Tests for the pages that look after a vault: all its notes, the presets that
+//! new notes start from, and the settings. The tests send keys and pointer
+//! clicks to a `Workspace` on a real vault and use no screen.
 
 use std::{fs, sync::Arc};
 
@@ -26,8 +26,8 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
     open_with(dir, note, Trust::Asked(None))
 }
 
-/// The same, with what the vault asks to run allowed: a test of what a
-/// vault's own programs do says so, as no window does unasked.
+/// Returns a workspace with `note` open and the programs that the vault asks to
+/// run allowed.
 fn open_allowed(dir: &TempDir, note: &str) -> Workspace {
     open_with(dir, note, Trust::Given)
 }
@@ -45,7 +45,8 @@ fn open_with(dir: &TempDir, note: &str, trust: Trust) -> Workspace {
     Workspace::open(session, note, options).unwrap()
 }
 
-/// The rows of the list that is up, by what they say.
+/// Returns the labels of the rows of the open picker. Panics if no picker is
+/// open.
 fn rows(ws: &Workspace) -> Vec<String> {
     match ws.overlay() {
         Overlay::Picker(picker) => picker.items.iter().map(|item| item.label.clone()).collect(),
@@ -53,9 +54,9 @@ fn rows(ws: &Workspace) -> Vec<String> {
     }
 }
 
-/// Wait for the note being shown to read as expected. What the vault
-/// writes in a note (a link, when what it leads to has moved) reaches the
-/// window a moment after the move itself.
+/// Waits until the text of the tab equals `expected`, for 10 seconds at most. A
+/// note that the vault changes, for example a link after a move, reaches the
+/// window a moment later.
 fn reads(ws: &mut Workspace, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while ws.tab().editor.text() != expected {
@@ -88,8 +89,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     let mut ws = open(&dir, "index.md");
     ws.feed("<Space>g");
     assert_eq!(kind(&ws), Some(PickerKind::Manage));
-    // The top of the vault: ways to make more, its folders, and the notes
-    // that are in no folder.
     assert_eq!(
         rows(&ws),
         ["New note", "New folder", "work/", "index.md", "old.md"]
@@ -105,7 +104,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     assert_eq!(buttons(2), ["rename", "delete"]);
     assert_eq!(buttons(4), ["rename", "move", "labels", "delete"]);
 
-    // Deleting asks first, and the answer a stray Enter gives is no.
     ws.feed("<Down><Down><Down><Down><Del>");
     assert_eq!(kind(&ws), Some(PickerKind::Confirm));
     assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
@@ -116,7 +114,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
         "still there, and back on the page of notes"
     );
     assert!(dir.path().join("old.md").exists());
-    // (The page is as it was left: the same note is still the one chosen.)
     let Overlay::Picker(picker) = ws.overlay() else {
         unreachable!()
     };
@@ -135,7 +132,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     );
     assert!(!dir.path().join("old.md").exists());
 
-    // What was deleted can be brought back, from the trash.
     ws.feed("<Up><Up><CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Trash));
     assert_eq!(rows(&ws), ["old.md"]);
@@ -148,7 +144,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     assert_eq!(ws.tab().path, "old.md");
     assert_eq!(ws.tab().editor.text(), "# Old\n");
     assert!(dir.path().join("old.md").exists());
-    // And deleted again, it is in the trash again.
     ws.feed("<Space>gold<Del><Up><CR>");
     assert_eq!(
         rows(&ws),
@@ -161,7 +156,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
         ]
     );
 
-    // Typing finds a note wherever it is, by its path.
     ws.feed("plan");
     assert_eq!(rows(&ws), ["work/plan.md"]);
     let Overlay::Picker(picker) = ws.overlay() else {
@@ -169,7 +163,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
     };
     assert_eq!(picker.items[0].detail, "#work");
 
-    // Renaming asks where to, with where it is now filled in.
     ws.feed("<C-r>");
     let Overlay::Input(input) = ws.overlay() else {
         panic!("not asked where to")
@@ -179,7 +172,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
         ("Rename work/plan.md", "work/plan.md")
     );
     ws.feed("<C-u>projects/roadmap<CR>");
-    // (The folder it left is still a folder, with nothing in it.)
     assert_eq!(
         rows(&ws),
         [
@@ -196,7 +188,6 @@ fn all_the_notes_are_on_one_page_to_open_rename_and_delete() {
             && !dir.path().join("work/plan.md").exists()
     );
 
-    // Enter on a note opens it.
     ws.feed("roadmap<CR>");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.tab().path, "projects/roadmap.md");
@@ -210,10 +201,8 @@ fn deleting_the_note_being_shown_leaves_something_to_show() {
     ws.feed("<Space>gold<Del><Up><CR><Esc>");
     assert_eq!(ws.tabs().len(), 1);
     assert_eq!(ws.tab().path, "inbox.md", "the last tab turns to the inbox");
-    // (The inbox is new, and a new note opens ready to type in.)
     ws.feed("<Esc>");
 
-    // With other tabs open, the deleted note's tab just goes.
     ws.feed(":e index<CR>:e work/plan<CR>");
     assert_eq!(ws.tabs().len(), 3);
     ws.feed("<Space>gwork/plan<Del><Up><CR><Esc>");
@@ -240,7 +229,6 @@ fn folders_are_made_looked_round_moved_and_deleted() {
         _ => panic!("no list is up"),
     };
 
-    // Into a folder and back out of it.
     ws.feed("<Space>g<Down><Down>");
     assert_eq!(rows(&ws), ["New note", "New folder", "work/", "index.md"]);
     ws.feed("<Right>");
@@ -252,7 +240,6 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     ws.feed("<Left>");
     assert_eq!(heading(&ws), "Notes and folders");
 
-    // A new folder is somewhere to be, and a note made there is in it.
     ws.feed("<Down><CR>");
     let Overlay::Input(input) = ws.overlay() else {
         panic!("not asked for a name")
@@ -270,8 +257,6 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     ws.feed("Someday<CR><Esc>");
     assert_eq!(ws.tab().path, "ideas/later/Someday.md");
 
-    // Moving a folder takes its notes, the folders in it and its pictures;
-    // and the pictures stay in view, from inside it and from outside.
     ws.feed("<Space>g<BS><BS>");
     assert_eq!(
         rows(&ws),
@@ -308,7 +293,6 @@ fn folders_are_made_looked_round_moved_and_deleted() {
         "# Plan\n\n![chart](pics/chart.png)\n![logo](../../assets/logo.png)\n",
     );
 
-    // A note is put in another folder by choosing the folder.
     ws.feed("<Space>nm");
     assert_eq!(kind(&ws), Some(PickerKind::Folders));
     assert_eq!(rows(&ws)[0], "The top of the vault");
@@ -321,8 +305,6 @@ fn folders_are_made_looked_round_moved_and_deleted() {
         "# Plan\n\n![chart](../pics/chart.png)\n![logo](../../../assets/logo.png)\n",
     );
 
-    // Deleting a folder deletes the notes in it, after asking; a tab that
-    // was showing one of them goes.
     let showing =
         |ws: &Workspace| -> Vec<String> { ws.tabs().iter().map(|tab| tab.path.clone()).collect() };
     assert!(showing(&ws).contains(&"ideas/later/Someday.md".to_owned()));
@@ -342,13 +324,11 @@ fn folders_are_made_looked_round_moved_and_deleted() {
     );
     assert!(!showing(&ws).contains(&"ideas/later/Someday.md".to_owned()));
 
-    // A folder cannot go into itself, and needs a name a note could have.
-    // (The page is where it was left: at the row the folder was on.)
     ws.feed("<Down><C-r>/inner<CR>");
     assert!(dir.path().join("projects/client").is_dir());
     assert_eq!(
         ws.tab().editor.message(),
-        Some("A folder cannot be moved into itself")
+        Some("You cannot move a folder into itself")
     );
     ws.shutdown().unwrap();
 }
@@ -405,8 +385,6 @@ fn the_side_panel_lists_the_notes_there_are() {
         ws.pump();
     }
 
-    // A note that is moved is listed where it is now, and one that is
-    // deleted is not listed, at once: not when the vault is next asked.
     ws.feed("<Space>nn<CR>old<CR>");
     assert_eq!(ws.tab().path, "old.md");
     ws.feed("<Space>nr<C-u>older<CR>");
@@ -427,7 +405,6 @@ fn the_side_panel_lists_the_notes_there_are() {
         listed(&ws)
     );
 
-    // Pointing at where a note was makes no note there.
     ws.open_path("older.md", None);
     assert_ne!(ws.tab().path, "older.md");
     assert_eq!(
@@ -467,8 +444,6 @@ fn a_new_note_starts_from_a_preset_with_its_labels() {
     assert_eq!(ws.tab().editor.mode(), Mode::Insert, "ready to write in");
     assert_eq!(ws.view().labels, ["meeting"]);
 
-    // A note made any other way starts from the usual preset, which can be
-    // another one.
     ws.feed("<Esc><Space>nn<Down><Down>");
     ws.picker_click(2, Some(1));
     assert_eq!(ws.settings().preset, "project");
@@ -482,7 +457,6 @@ fn a_new_note_starts_from_a_preset_with_its_labels() {
     );
     ws.shutdown().unwrap();
 
-    // And it is still the usual one next time.
     let ws = open(&dir, "index.md");
     assert_eq!(ws.settings().preset, "project");
     ws.shutdown().unwrap();
@@ -502,7 +476,6 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
         ("old.md", "# Old\n\nA #reading list.\n"),
     ]);
     let mut ws = open(&dir, "index.md");
-    // The rows of the list: each label, lower case, and what is said of it.
     let listed = |ws: &Workspace| -> Vec<(String, String)> {
         let Overlay::Picker(picker) = ws.overlay() else {
             panic!("no list is up")
@@ -512,8 +485,6 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
     };
     let row = |label: &str, notes: &str| (label.to_owned(), notes.to_owned());
 
-    // Every label there is, by name, with how many notes have it: one
-    // label, however its capitals are written and wherever it is written.
     ws.feed("<Space>#");
     assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
     assert_eq!(
@@ -525,7 +496,6 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
             row("work", "2 notes"),
         ]
     );
-    // Enter shows the notes that have the one chosen.
     ws.feed("read<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Notes));
     let found = rows(&ws);
@@ -533,8 +503,6 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
     assert!(!found.contains(&"work/plan.md".to_owned()), "{found:?}");
     ws.feed("<Esc>");
 
-    // Ctrl-R gives it another name, in every note that has it: the one
-    // being shown, and one that is not open.
     ws.feed("<Space>#read<C-r>");
     let Overlay::Input(input) = ws.overlay() else {
         panic!("not asked what to call it")
@@ -550,7 +518,6 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
     );
     assert!(ws.tab().editor.text().contains("See #work and #To-Read."));
     file_has(&dir, "old.md", "A #To-Read list.");
-    // Back at the list, as it is now, on the label as it is now called.
     assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
     assert!(
         listed(&ws).contains(&row("to-read", "2 notes")),
@@ -562,9 +529,7 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
     };
     assert_eq!(picker.items[picker.selected].label, "To-Read");
 
-    // Given the name of another label, the two are one.
     ws.feed("plan<C-r><C-u>work<CR>");
-    // (It is called as that one is written there.)
     file_has(
         &dir,
         "work/plan.md",
@@ -578,21 +543,20 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
             row("work", "2 notes"),
         ]
     );
-    // Leaving the question of a name unanswered leaves the label alone,
-    // and goes back to the list.
     ws.feed("home<C-r><C-u>house<Esc>");
     assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
     assert!(listed(&ws).contains(&row("home", "1 note")));
 
-    // Del takes a label off every note that has it, once it has been said
-    // that it is meant.
     ws.feed("home<Del>");
     assert_eq!(kind(&ws), Some(PickerKind::Confirm));
     ws.feed("n");
     assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
     assert!(ws.tab().editor.text().starts_with("---\ntags: [home]"));
     ws.feed("home<Del>y");
-    assert_eq!(ws.tab().editor.message(), Some("Took #home off 1 note"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("folio removed #home from 1 note")
+    );
     assert!(
         ws.tab().editor.text().starts_with("# Index"),
         "{}",
@@ -602,12 +566,10 @@ fn the_labels_of_a_vault_are_looked_after_in_one_list() {
         listed(&ws),
         [row("to-read", "2 notes"), row("work", "2 notes")]
     );
-    // In the text a label that is taken off loses its mark, not its word.
     ws.feed("to-read<Del>y");
     assert!(ws.tab().editor.text().contains("See #work and To-Read."));
     file_has(&dir, "old.md", "A To-Read list.");
 
-    // With no label left, the list says so; and Esc leaves it.
     assert!(listed(&ws).is_empty() || listed(&ws) == [row("work", "2 notes")]);
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None));
@@ -637,12 +599,8 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
     };
     let kept = || fs::read_to_string(dir.path().join(".folio/labels.json")).unwrap();
 
-    // A name that is no label yet is offered to be made one, as it is
-    // among the labels of a note.
     ws.feed("<Space>#To Read");
     assert_eq!(listed(&ws), [row("new label: to-read", "")]);
-    // Made, it is in the list with the labels that notes have, and is
-    // the one chosen there. No note has been changed for it.
     ws.feed("<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
     assert_eq!(
@@ -652,12 +610,10 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
     assert_eq!(chosen(&ws), "To-Read");
     assert_eq!(kept(), "[\n  \"To-Read\"\n]\n");
     assert_eq!(ws.tab().editor.text(), "# Index\n\nSee #work.\n");
-    // One that is there already, however it is written, is not offered.
     ws.feed("TO-READ");
     assert_eq!(listed(&ws), [row("to-read", "no notes")]);
     ws.feed("<Esc>");
 
-    // It is there to give to a note,
     ws.feed("<Space>nl");
     assert_eq!(kind(&ws), Some(PickerKind::Labels));
     assert!(
@@ -671,7 +627,6 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
         "{}",
         ws.tab().editor.text()
     );
-    // and to be suggested where a label is being typed.
     ws.feed("Go#To");
     let view = ws.view();
     let suggested: Vec<String> = view.completion.map_or(Vec::new(), |completion| {
@@ -683,7 +638,6 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
     );
     ws.feed("<Esc>u");
 
-    // It stays kept when the last note that had it gives it up.
     ws.feed("<Space>nlto-read<CR><Esc>");
     assert!(!ws.tab().editor.labels().contains(&"To-Read".to_owned()));
     ws.feed("<Space>#");
@@ -693,7 +647,6 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
         listed(&ws)
     );
 
-    // Called something else, it is kept by its new name;
     ws.feed("to-read<C-r><C-u>later<CR>");
     assert_eq!(ws.tab().editor.message(), Some("#To-Read is #later"));
     assert_eq!(
@@ -701,22 +654,22 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
         [row("later", "no notes"), row("work", "1 note")]
     );
     assert_eq!(kept(), "[\n  \"later\"\n]\n");
-    // and deleted, it is gone without a question, since no note has it.
     ws.feed("later<Del>");
     assert_eq!(kind(&ws), Some(PickerKind::VaultLabels));
-    assert_eq!(ws.tab().editor.message(), Some("Deleted #later"));
+    assert_eq!(ws.tab().editor.message(), Some("folio deleted #later"));
     assert_eq!(listed(&ws), [row("work", "1 note")]);
     assert_eq!(kept(), "[]\n");
 
-    // A label that notes have can be kept too, by making it here; taken
-    // off its notes, which is asked about, it is kept no longer either.
     fs::write(dir.path().join(".folio/labels.json"), "[\"Work\"]").unwrap();
     ws.feed("<Esc><Space>#");
     assert_eq!(listed(&ws), [row("work", "1 note")]);
     ws.feed("work<Del>");
     assert_eq!(kind(&ws), Some(PickerKind::Confirm));
     ws.feed("y");
-    assert_eq!(ws.tab().editor.message(), Some("Took #work off 1 note"));
+    assert_eq!(
+        ws.tab().editor.message(),
+        Some("folio removed #work from 1 note")
+    );
     assert_eq!(kept(), "[]\n");
     assert!(listed(&ws).is_empty(), "{:?}", listed(&ws));
     ws.shutdown().unwrap();
@@ -726,24 +679,18 @@ fn a_vault_keeps_labels_that_no_note_has_yet() {
 fn a_dot_in_a_notes_name_is_part_of_the_name() {
     let dir = vault(NOTES);
     let mut ws = open(&dir, "index.md");
-    // Made from the list of presets.
     ws.feed("<Space>nn<CR>v1.2 plan<CR>");
     assert_eq!(ws.tab().path, "v1.2 plan.md");
     assert!(ws.tab().editor.text().contains("# v1.2 plan"));
-    // Made from the list of notes, by a name there is no note of.
     ws.feed("<Esc><C-p>notes of 3.5<CR>");
     assert_eq!(ws.tab().path, "notes of 3.5.md");
-    // Renamed: and what ends as a note's path does is still that path.
     ws.feed("<Esc><Space>nr<C-u>work/v2.0 plan<CR>");
     assert_eq!(ws.tab().path, "work/v2.0 plan.md");
     ws.feed("<Space>nr<C-u>work/paper.typ<CR>");
     assert_eq!(ws.tab().path, "work/paper.typ");
-    // A note keeps its kind when it is given a bare name.
     ws.feed("<Space>nr<C-u>work/paper 1.1<CR>");
     assert_eq!(ws.tab().path, "work/paper 1.1.typ");
 
-    // A new note by the name of one that is there is that one, and is said
-    // to be: nothing was made.
     let before = ws.tab().editor.text();
     ws.feed("<Space>nn<CR>old<CR>");
     assert_eq!(ws.tab().path, "old.md");
@@ -776,7 +723,6 @@ fn a_vault_can_change_its_presets_and_add_its_own() {
         "---\ntags: [food]\n---\n# Soup\n\nServes \n"
     );
 
-    // Editing one that comes with the program makes it the vault's own.
     ws.feed("<Esc><Space>nnmeeting<C-e>");
     assert_eq!(ws.tab().path, "templates/meeting.md");
     assert!(ws.tab().editor.text().contains("tags: [meeting]"));
@@ -810,14 +756,11 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     let chosen = |ws: &Workspace| page(ws).row().map_or("", |row| row.name);
     let listed =
         |ws: &Workspace| -> Vec<&'static str> { page(ws).rows().map(|row| row.name).collect() };
-    // They are a list over the note, like the list of notes: the note's
-    // tab is still the only one.
     assert_eq!(ws.view().tabs, ["index"]);
     assert_eq!(chosen(&ws), "Theme");
     assert_eq!(control(&ws, "Spell check"), Control::Switch(true));
     assert_eq!(control(&ws, "Text size"), Control::Number(15));
     assert_eq!(control(&ws, "Font"), Control::Value("Built in".into()));
-    // Every row is in a section, and says what it is.
     let titles: Vec<&str> = (page(&ws).sections.iter())
         .map(|section| section.title)
         .collect();
@@ -825,19 +768,15 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
         titles,
         ["Appearance", "Window", "Writing", "Code", "Agent", "Vault"]
     );
-    assert_eq!(listed(&ws).len(), 23);
+    assert_eq!(listed(&ws).len(), 24);
 
-    // What is typed narrows them down, as it does notes and commands: a
-    // setting is found by its name,
     ws.feed("spell");
     assert_eq!(listed(&ws), ["Spell check"]);
     assert_eq!(page(&ws).query, "spell");
-    // and Enter does what it does, the list staying up as it was found.
     ws.feed("<CR>");
     assert_eq!(control(&ws, "Spell check"), Control::Switch(false));
     assert!(!ws.settings().spelling);
     assert_eq!(listed(&ws), ["Spell check"]);
-    // Left puts a switch off and Right on, whichever it was.
     ws.feed("<Left>");
     assert!(!ws.settings().spelling, "off already");
     ws.feed("<Right>");
@@ -845,7 +784,6 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     ws.feed("<Left>");
     assert!(!ws.settings().spelling);
 
-    // By the section it is in, or by what it says of itself.
     ws.feed("<C-u>code");
     assert_eq!(
         listed(&ws),
@@ -858,12 +796,10 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
             "Output in the note"
         ]
     );
-    // The keys that go about a list go about this one.
     ws.feed("<Down><C-n><Tab>");
     assert_eq!(chosen(&ws), "Run on open");
     ws.feed("<Up><C-p>");
     assert_eq!(chosen(&ws), "Code checking");
-    // Whether kernels are used is a switch like the others.
     ws.feed("<C-u>jupyter");
     assert_eq!(listed(&ws), ["Jupyter kernels"]);
     assert_eq!(control(&ws, "Jupyter kernels"), Control::Switch(true));
@@ -874,7 +810,6 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(!ws.settings().kernels, "off already");
     ws.feed("<Right>");
     assert!(ws.settings().kernels);
-    // And so is whether what code shows as HTML is shown in the note.
     ws.feed("<C-u>output in");
     assert_eq!(listed(&ws), ["Output in the note"]);
     assert_eq!(control(&ws, "Output in the note"), Control::Switch(true));
@@ -885,14 +820,12 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(!ws.settings().embed_output, "off already");
     ws.feed("<Right>");
     assert!(ws.settings().embed_output);
-    // Nothing found is nothing to choose, and no harm.
     ws.feed("<C-u>zzzz");
     assert!(page(&ws).is_empty());
     ws.feed("<CR><Left><Down>");
     ws.feed("<C-w>");
-    assert_eq!(listed(&ws).len(), 23);
+    assert_eq!(listed(&ws).len(), 24);
 
-    // Text size goes down and up with Left and Right, or by its ends.
     ws.feed("size");
     assert_eq!(listed(&ws), ["Text size"]);
     ws.feed("<Right><Right><Left>");
@@ -901,7 +834,6 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     ws.settings_click(0, Some(0));
     assert_eq!(ws.settings().font_size, 15);
 
-    // One of a few is chosen by going along them, or by clicking it.
     ws.feed("<C-u>line");
     assert_eq!(chosen(&ws), "Line numbers");
     let numbers = |chosen: usize| Control::Choice {
@@ -916,8 +848,6 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     ws.settings_click(0, Some(0));
     assert_eq!(ws.settings().numbers, Numbers::Off);
 
-    // The font is chosen from a list of those there are, and the settings
-    // come back as they were left: when one is chosen, and when none is.
     ws.feed("<C-u>font<CR>");
     assert_eq!(kind(&ws), Some(PickerKind::Fonts));
     assert_eq!(rows(&ws), ["Built in", "Cascadia Mono", "Consolas"]);
@@ -926,11 +856,9 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert_eq!(ws.view().font, "Consolas");
     ws.feed("<CR><Esc>");
     assert_eq!(chosen(&ws), "Font");
-    // Or the one before it, and the one after, without the list.
     ws.feed("<Left>");
     assert_eq!(ws.settings().font, "Cascadia Mono");
 
-    // What new notes start from is chosen here too.
     ws.feed("<C-u>");
     let preset = page(&ws)
         .rows()
@@ -942,12 +870,10 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert_eq!(ws.settings().preset, "project");
     assert_eq!(chosen(&ws), "New notes start from");
 
-    // Pointing at a row chooses it, and the wheel goes from row to row.
     ws.settings_point(0);
     ws.settings_scroll(1);
     assert_eq!(chosen(&ws), "Font");
 
-    // The whole screen is a switch like the rest, and a key of its own.
     assert!(!ws.fullscreen());
     ws.set_fullscreen(true);
     assert!(ws.take_fullscreen_request().is_none());
@@ -960,19 +886,15 @@ fn settings_are_a_list_that_is_searched_like_the_others() {
     assert!(!ws.fullscreen());
     assert_eq!(ws.take_fullscreen_request(), Some(false));
 
-    // What is pasted, or comes whole from an input method, is typed too.
     ws.feed("<C-u>");
     ws.text_input("theme");
     assert_eq!(listed(&ws), ["Theme"]);
 
-    // Esc puts the list away; it comes back with nothing typed, at the
-    // setting it was left at.
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.feed("<Space>,");
     assert_eq!((chosen(&ws), page(&ws).query.as_str()), ("Theme", ""));
-    assert_eq!(listed(&ws).len(), 23);
-    // And a click away from it puts it away, as it does any list.
+    assert_eq!(listed(&ws).len(), 24);
     ws.click(None);
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.shutdown().unwrap();
@@ -990,7 +912,6 @@ fn a_pointer_can_do_what_keys_do() {
     let dir = vault(NOTES);
     let mut ws = open(&dir, "index.md");
 
-    // The menu's entries can be clicked.
     ws.feed("<Space>");
     let Overlay::Menu(menu) = ws.overlay() else {
         panic!("no menu")
@@ -1003,8 +924,6 @@ fn a_pointer_can_do_what_keys_do() {
     assert_eq!(ws.menu_click(notes), Flow::Continue);
     assert_eq!(kind(&ws), Some(PickerKind::Manage));
 
-    // Pointing at a row selects it; the wheel moves the selection; a click
-    // chooses the row, or presses one of its buttons.
     ws.picker_point(2);
     ws.picker_scroll(1);
     let Overlay::Picker(picker) = ws.overlay() else {
@@ -1024,13 +943,11 @@ fn a_pointer_can_do_what_keys_do() {
             "index.md"
         ]
     );
-    // A folder is gone into by clicking it, and a note opened.
     ws.picker_click(3, None);
     assert_eq!(rows(&ws), ["New note", "New folder", "..", "plan.md"]);
     ws.picker_click(3, None);
     assert_eq!(ws.tab().path, "work/plan.md");
 
-    // A command can be asked for outright, and a label's notes listed.
     ws.run_command(Command::Settings);
     assert!(matches!(ws.overlay(), Overlay::Settings(_)));
     ws.find_by_label("work");
@@ -1054,15 +971,12 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
         };
         Workspace::open(session, "index.md", options).unwrap()
     };
-    // The second vault was set up otherwise, some time ago: and says that
-    // its code is to run when its notes are opened.
     fs::write(
         two.path().join(".folio/settings.json"),
         r#"{"theme": "light", "numbers": "off", "preset": "meeting", "run_on_open": true}"#,
     )
     .unwrap();
 
-    // In the first, a theme is chosen and the line numbers are changed.
     let mut ws = open_as_user(&one);
     assert_eq!(ws.settings().theme, "dark");
     ws.feed("<Space>,<CR>nord<CR><Esc><Space>tn");
@@ -1070,16 +984,12 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
     assert_eq!(ws.settings().numbers, Numbers::Relative);
     ws.shutdown().unwrap();
 
-    // The second is then found looking the same; and what is its own, such
-    // as what its new notes start from, it keeps.
     let mut ws = open_as_user(&two);
     assert_eq!(ws.view().theme.name, "nord");
     assert_eq!(ws.settings().numbers, Numbers::Relative);
     assert_eq!(ws.settings().preset, "meeting");
-    // Whether code runs by itself is not a vault's to say: it does not,
-    // until it is said here that it should.
+    // The vault file cannot set `run_on_open`: only the user can.
     assert!(!ws.settings().run_on_open);
-    // What is changed here is so in the first, too.
     ws.feed("<Space>tn");
     assert_eq!(ws.settings().numbers, Numbers::Off);
     ws.run_command(Command::ToggleRunOnOpen);
@@ -1094,8 +1004,7 @@ fn how_the_window_looks_is_the_same_in_every_vault() {
     );
     ws.shutdown().unwrap();
 
-    // Opened by something that keeps nothing of the user's, a vault is as
-    // its own file has it.
+    // Opened without user settings, a vault uses only its own file.
     fs::write(
         two.path().join(".folio/settings.json"),
         r#"{"theme": "light"}"#,
@@ -1115,7 +1024,6 @@ fn what_is_selected_stays_selected_when_the_menu_is_asked_for_on_it() {
     ws.context_click(Some(3));
     assert!(matches!(ws.overlay(), Overlay::Menu(_)));
     assert_eq!(ws.tab().editor.selection(), Some((2, 5)));
-    // Away from it, it is the place pointed at that is meant.
     ws.feed("<Esc>");
     ws.context_click(Some(0));
     assert!(matches!(ws.overlay(), Overlay::Menu(_)));
@@ -1135,8 +1043,6 @@ fn a_question_is_answered_and_not_searched() {
         (picker.query.clone(), picker.selected)
     };
 
-    // What is typed at a question narrows nothing down: `n` is no, and the
-    // note is still there.
     ws.feed("<Space>gold<Del>");
     assert_eq!(kind(&ws), Some(PickerKind::Confirm));
     assert_eq!(rows(&ws), ["Delete old.md", "Keep it"]);
@@ -1144,8 +1050,6 @@ fn a_question_is_answered_and_not_searched() {
     assert_eq!(kind(&ws), Some(PickerKind::Manage), "back at the notes");
     assert!(dir.path().join("old.md").exists());
 
-    // Nothing else that is typed, or pasted, means anything; and the
-    // answer a stray Enter gives is still the harmless one.
     ws.feed("<Del>");
     ws.feed("xq zi<BS>");
     ws.text_input("in");
@@ -1158,7 +1062,6 @@ fn a_question_is_answered_and_not_searched() {
     ws.feed("<CR>");
     assert!(dir.path().join("old.md").exists());
 
-    // `y` is yes, wherever the choice was.
     ws.feed("<Del>y");
     assert!(!dir.path().join("old.md").exists());
     assert_eq!(kind(&ws), Some(PickerKind::Manage));
@@ -1172,18 +1075,14 @@ fn the_inbox_can_be_deleted_while_it_is_the_only_note_open() {
     ws.feed("a thought to throw away<Esc>");
     assert!(ws.tab().editor.text().contains("a thought"));
     ws.feed("<Space>ginbox<Del>y<Esc>");
-    // There is still a note being shown: an inbox, and a new one.
     assert_eq!(ws.tabs().len(), 1);
     assert_eq!(ws.tab().path, "inbox.md");
     ws.feed("<Esc>");
     assert!(!ws.tab().editor.text().contains("a thought"));
-    // The one that was deleted is in the trash, to be brought back.
     ws.feed("<Space>nt");
     assert_eq!(rows(&ws), ["inbox.md"]);
     ws.feed("<Esc>");
 
-    // The note being shown is still the one shown when the note of a tab
-    // before it is deleted.
     ws.feed(":e a<CR><Esc>:e b<CR><Esc>:e c<CR><Esc>");
     assert_eq!((ws.tabs().len(), ws.tab().path.as_str()), (4, "c.md"));
     ws.feed("<Space>ga.md<Del>y<Esc>");
@@ -1197,13 +1096,11 @@ fn the_inbox_can_be_deleted_while_it_is_the_only_note_open() {
 fn a_word_is_taken_off_a_line_being_typed_whatever_the_space_before_it() {
     let dir = vault(NOTES);
     let mut ws = open(&dir, "index.md");
-    // The wide space of a Japanese keyboard, in a thought being captured.
     ws.feed("<Space>c\u{8cb7}\u{3044}\u{7269}\u{3000}\u{30ea}\u{30b9}\u{30c8}<C-w>");
     let Overlay::Input(input) = ws.overlay() else {
         panic!("nothing is being typed")
     };
     assert_eq!(input.text, "\u{8cb7}\u{3044}\u{7269}\u{3000}");
-    // A space that does not break, in what is typed to find a note.
     ws.feed("<Esc><Space>fin\u{a0}dex<C-w>");
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("no list is up")
@@ -1220,8 +1117,6 @@ fn a_line_of_the_windows_own_is_typed_in_wherever_its_cursor_is() {
     let mut ws = open(&dir, "index.md");
     assert!(!ws.in_field(), "what is typed is for the note");
 
-    // A thought being captured: the cursor goes back and forth in it, and
-    // what has been copied goes in where the cursor is, as one line.
     ws.feed("<Space>cmilk eggs<Home>buy <End>!<Left><Left><Left><Left><Left>");
     assert!(ws.in_field());
     ws.text_input("and\r\nsome ");
@@ -1230,19 +1125,15 @@ fn a_line_of_the_windows_own_is_typed_in_wherever_its_cursor_is() {
     };
     assert_eq!(input.text, "buy milk and some eggs!");
     assert_eq!(input.caret(), "buy milk and some ".len());
-    // And it is captured as it reads.
     ws.feed("<CR>");
     file_has(&dir, "inbox.md", "buy milk and some eggs!");
 
-    // The line a list is searched by: what is found follows what is typed,
-    // wherever in the line it is typed.
     ws.feed("<Space>fxpln<Home><Del><C-Right><Left>a");
     let Overlay::Picker(picker) = ws.overlay() else {
         panic!("no list is up")
     };
     assert_eq!((picker.query.as_str(), picker.caret()), ("plan", 3));
     assert!(rows(&ws)[0].contains("plan"), "{:?}", rows(&ws));
-    // Something copied is typed after it, without the end of its line.
     ws.feed("<C-u><End><C-u>");
     ws.text_input("old\n");
     let Overlay::Picker(picker) = ws.overlay() else {
@@ -1251,7 +1142,6 @@ fn a_line_of_the_windows_own_is_typed_in_wherever_its_cursor_is() {
     assert_eq!(picker.query, "old");
     assert!(rows(&ws)[0].contains("old"), "{:?}", rows(&ws));
 
-    // The settings are found the same way.
     ws.feed("<Esc><Space>,");
     ws.text_input("theme\r\n");
     let Overlay::Settings(page) = ws.overlay() else {
@@ -1276,15 +1166,12 @@ fn a_settings_file_with_a_slip_in_it_is_said_and_not_lost() {
         said.contains("numbers") && said.contains("settings.unreadable.json"),
         "{said}"
     );
-    // What could be read is so, and a change of setting does not lose it.
     assert_eq!(ws.settings().keys["z"], "find-note");
     ws.feed("<Space>ts");
     assert!(!ws.settings().spelling);
     assert!(fs::read_to_string(&file).unwrap().contains("find-note"));
     assert!(dir.path().join(".folio/settings.unreadable.json").exists());
 
-    // Nor does it lose what is changed in the file while the window is
-    // open: the next change made here is added to it.
     let written = fs::read_to_string(&file).unwrap();
     let changed = written.replace(r#""theme": "dark""#, r#""theme": "nord""#);
     assert_ne!(changed, written);
@@ -1297,8 +1184,8 @@ fn a_settings_file_with_a_slip_in_it_is_said_and_not_lost() {
     ws.shutdown().unwrap();
 }
 
-/// Wait for a file of the vault to read as wanted: what is changed in a
-/// note reaches its file a moment later.
+/// Waits until the file `path` in `dir` contains `wanted`. A change in a note
+/// reaches its file after a delay.
 fn file_has(dir: &TempDir, path: &str, wanted: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -1343,8 +1230,6 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
         _ => "",
     };
 
-    // The list of notes says what can be done to the row that is chosen,
-    // and only what can.
     ws.feed("<Space>g");
     assert_eq!(hint(&ws), "", "nothing is done to the way to make a note");
     ws.feed("<Down><Down>");
@@ -1357,8 +1242,6 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
         "Ctrl-R rename   Ctrl-M move   Ctrl-L labels   Del delete"
     );
 
-    // A note is labelled from there without being opened: the labels the
-    // vault has are listed, to put on it or take off it.
     ws.feed("<C-l>");
     assert_eq!(
         listed(&ws),
@@ -1374,20 +1257,15 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
         panic!("the labels went away")
     };
     assert_eq!(picker.items[0].checked, Some(true), "and the list stays up");
-    // One that is new is made by its name.
     ws.feed("later<CR>");
     assert_eq!(ws.tabs().len(), 1, "the note was not opened to do it");
     file_has(&dir, "old.md", "tags: [work, later]");
-    // Leaving the labels is going back to the list, as it was left: what
-    // was typed there, and the note that was chosen.
     ws.feed("<Esc>");
     let (kind, _, typed, chosen) = listed(&ws);
     assert_eq!(
         (kind, typed.as_str(), chosen.as_str()),
         (PickerKind::Manage, "old", "old.md")
     );
-    // And one is taken off the same way. The one chosen is still the one
-    // chosen when the list is in another order for it.
     ws.feed("<C-l>");
     assert_eq!(rows(&ws)[..2], ["work", "later"]);
     ws.feed("<CR>");
@@ -1396,8 +1274,6 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
     file_has(&dir, "old.md", "tags: [later]");
     ws.feed("<Esc>");
 
-    // The other things done to a note have the letters they have in the
-    // Space menu, and leaving any of them is being back at the list.
     ws.feed("<C-r>");
     let Overlay::Input(input) = ws.overlay() else {
         panic!("not asked what to call it")
@@ -1417,7 +1293,7 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
     ws.feed("<Esc>");
     assert_eq!(listed(&ws).3, "old.md");
     assert!(dir.path().join("old.md").exists());
-    // (A Typst note has no labels: a `#word` in it is code.)
+    // A Typst note has no labels: `#word` in it is code.
     ws.feed("<C-u>paper");
     assert_eq!(buttons(&ws), ["rename", "move", "delete"]);
     ws.feed("<C-l>");
@@ -1425,7 +1301,6 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None));
 
-    // For the note being shown, the same things by the same letters.
     ws.feed("<Space>nl");
     assert_eq!(
         listed(&ws).1,
@@ -1454,7 +1329,6 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
     assert_eq!(listed(&ws).0, PickerKind::Folders);
     ws.feed("<Esc>");
     assert!(matches!(ws.overlay(), Overlay::None));
-    // Deleting asks, here as there.
     ws.feed("<Space>nd");
     assert_eq!(rows(&ws), ["Delete home.md", "Keep it"]);
     ws.feed("n");
@@ -1465,7 +1339,6 @@ fn what_is_done_to_a_note_is_done_the_same_way_in_the_list_and_at_the_note() {
     assert!(!dir.path().join("home.md").exists());
     assert_eq!(ws.tab().path, "inbox.md");
     ws.feed("<Esc>");
-    // (A Typst note being shown has no labels to set either.)
     ws.feed(":e paper.typ<CR><Space>nl");
     assert!(matches!(ws.overlay(), Overlay::None));
     ws.shutdown().unwrap();
@@ -1496,14 +1369,11 @@ A Quick note.
     ]);
     let mut ws = open(&dir, "index.md");
 
-    // Two notes of one name, both open, are told apart by their folders.
     ws.feed(":e reading/list<CR>");
     assert_eq!(ws.view().tabs, ["index", "list"]);
     ws.feed(":e projects/list<CR>");
     assert_eq!(ws.view().tabs, ["index", "reading/list", "projects/list"]);
 
-    // A line that a search found says where in it what was searched for
-    // is, capitals aside.
     ws.feed("<Space>squick");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -1527,7 +1397,6 @@ A Quick note.
     }
     ws.feed("<Esc>");
 
-    // What switches something says, in the menu, which way it is now.
     let on = |ws: &Workspace, label: &str| -> Option<bool> {
         let Overlay::Menu(menu) = ws.overlay() else {
             panic!("no menu is up")

@@ -8,18 +8,16 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::actor::Command;
 
-/// Watch the vault directory and tell the actor which paths to look at again.
-///
-/// Only the *paths* are passed on. What kind of event it was is ignored on
-/// purpose: the vault compares the disk with what it knows, so duplicated,
-/// reordered or oddly-typed events cannot confuse it.
+/// Watches the vault directory and sends the actor the paths to examine again.
+/// Event kinds are ignored: the vault compares the disk with its state, so
+/// duplicate or reordered events do no harm.
 pub(crate) fn start(
     root: &Path,
     commands: mpsc::Sender<Command>,
 ) -> notify::Result<RecommendedWatcher> {
     let vault_root = root.to_path_buf();
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        match result {
             Ok(event) => {
                 if matches!(event.kind, EventKind::Access(_)) {
                     return;
@@ -34,17 +32,19 @@ pub(crate) fn start(
                 }
             }
             Err(e) => {
-                // Events may have been lost (the OS queue overflowed, say), so
-                // look at everything.
-                tracing::warn!(error = %e, "filesystem watcher error; rescanning the vault");
+                // Events are possibly lost, for example after an OS queue
+                // overflow, so scan the whole vault.
+                tracing::warn!(error = %e, "the filesystem watcher gave an error: folio scans the vault again");
                 let _ = commands.send(Command::FsChanged(vec![vault_root.clone()]));
             }
-        })?;
+        }
+    })?;
     watcher.watch(root, RecursiveMode::Recursive)?;
     Ok(watcher)
 }
 
-/// Our own bookkeeping writes are not news.
+/// Returns true if `path` is in the vault's sidecar folder, which holds the
+/// daemon's own writes.
 fn in_sidecar(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root)
         .ok()

@@ -1,6 +1,6 @@
-//! The screen as a grid of cells: what a frame is laid out into, and what
-//! is compared with the frame before it so that only what changed is
-//! written to the terminal.
+//! Represents the screen as a grid of cells. A frame is laid out into a
+//! [`Grid`]. Only cells that differ from the previous frame go to the terminal.
+//! The main types are [`Grid`], [`Cell`] and [`Style`].
 
 use unicode_width::UnicodeWidthChar;
 
@@ -12,11 +12,11 @@ pub enum Underline {
     #[default]
     None,
     Line,
-    /// A wavy one, where the terminal has them: under what is misspelled.
+    /// A wavy line, where the terminal supports it, under a misspelled word.
     Curly,
 }
 
-/// How a cell is drawn.
+/// The display style of a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Style {
     pub fg: Rgb,
@@ -25,7 +25,7 @@ pub struct Style {
     pub italic: bool,
     pub struck: bool,
     pub underline: Underline,
-    /// The colour of the line under it, where that is not the text's own.
+    /// Underline colour, if not the text colour.
     pub under: Option<Rgb>,
 }
 
@@ -61,22 +61,21 @@ impl Style {
 /// One cell of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
-    /// The character in it. A character two cells wide is in the first of
-    /// them, and the second holds [`Cell::REST`].
+    /// The character in the cell. A wide character is in its first cell, and
+    /// the second holds [`Cell::REST`].
     pub ch: char,
-    /// Marks that go on that character: accents written apart, and the
-    /// joiners and pictures after them that make several into one.
+    /// Marks on the character: separate accents, and joiners with the
+    /// characters that they join.
     pub more: Option<Box<str>>,
     pub style: Style,
 }
 
 impl Cell {
-    /// What the second cell of a wide character holds.
+    /// Content of the second cell of a wide character.
     pub const REST: char = '\0';
 
-    /// What a cell of a frame that was shown is made to hold when what
-    /// the terminal has there is no longer known: no cell laid out is the
-    /// same, so it is written again.
+    /// Marker for a shown cell with unknown terminal content. No laid-out cell
+    /// matches it, so the cell is written again.
     pub const SPOILT: char = '\u{1}';
 
     fn blank(style: Style) -> Cell {
@@ -87,26 +86,26 @@ impl Cell {
         }
     }
 
-    /// How many cells the character takes: two, for the first cell of a
-    /// wide one.
+    /// Returns the cell count of the character, at least one, and two for a
+    /// wide character.
     pub fn width(&self) -> usize {
         columns(self.ch).max(1)
     }
 }
 
-/// How many cells a character takes: two for the characters of Chinese,
-/// Japanese and Korean and the pictures that are characters, none for a
-/// mark that goes on the character before it, and one for the rest.
+/// Returns the cell count of `c`: two for CJK characters and emoji, zero for a
+/// zero-width mark, else one.
 pub fn columns(c: char) -> usize {
     c.width().unwrap_or(0).min(2)
 }
 
-/// How many cells a stretch of text takes.
+/// Returns the cell count of `text`. A character after a zero-width joiner adds
+/// no cells.
 pub fn columns_of(text: &str) -> usize {
     let mut joined = false;
     let mut columns_in = 0;
     for c in text.chars() {
-        // What follows a joiner is part of the character before it.
+        // A character after a joiner belongs to the character before it.
         if !joined {
             columns_in += columns(c);
         }
@@ -124,7 +123,7 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// A grid with nothing on it.
+    /// Returns a blank grid of `cols` by `rows` cells in `style`.
     pub fn new(cols: usize, rows: usize, style: Style) -> Grid {
         Grid {
             cols,
@@ -149,9 +148,9 @@ impl Grid {
         (x < self.cols && y < self.rows).then(|| &mut self.cells[y * self.cols + x])
     }
 
-    /// Put one character in a cell (and in the next, if it is two wide),
-    /// minding what was there: half of a wide character is not left
-    /// behind. Returns how many cells it took: none where it did not fit.
+    /// Writes `ch` at `x`, `y`, and into the next cell for a wide character,
+    /// with no half wide character left. Returns the number of cells used, or
+    /// zero if `ch` does not fit.
     pub fn set(&mut self, x: usize, y: usize, ch: char, style: Style) -> usize {
         let wide = columns(ch).max(1);
         if y >= self.rows || x + wide > self.cols {
@@ -176,8 +175,8 @@ impl Grid {
         wide
     }
 
-    /// Before a cell is written over: if it is half of a wide character,
-    /// the other half is made a space.
+    /// Replaces the other half of a wide character at `x`, `y` with a space,
+    /// before the cell is written.
     fn clear_halves(&mut self, x: usize, y: usize) {
         let row = y * self.cols;
         let here = &self.cells[row + x];
@@ -190,22 +189,22 @@ impl Grid {
         }
     }
 
-    /// Write text along a row from `x`, no further than `limit` (the cell
-    /// after the last it may use). Returns the cell after what was written.
+    /// Writes `text` along row `y` from `x`, up to the cell before `limit`.
+    /// Returns the cell after the written text.
     pub fn put(&mut self, x: usize, y: usize, text: &str, style: Style, limit: usize) -> usize {
         let limit = limit.min(self.cols);
         let mut at = x;
         let mut joined = false;
         for ch in text.chars() {
-            // (What is no character at all, but an order to a terminal, is
-            // not passed on to one.)
+            // Skip control characters: they are terminal commands, not text.
             if ch.is_control() {
                 continue;
             }
             let mark = columns(ch) == 0 || joined;
             joined = ch == '\u{200d}';
             if mark {
-                // On the character before it, if this wrote one.
+                // Add the mark to the previous character, if this call wrote
+                // it.
                 if at > x
                     && let Some(cell) = self.last_written(at, y)
                 {
@@ -224,7 +223,7 @@ impl Grid {
         at
     }
 
-    /// The cell that holds the character before `x`.
+    /// Returns the cell that holds the character before `x`.
     fn last_written(&mut self, x: usize, y: usize) -> Option<&mut Cell> {
         let before = match self.cell(x - 1, y)?.ch {
             Cell::REST => x.checked_sub(2)?,
@@ -233,7 +232,7 @@ impl Grid {
         self.cell_mut(before, y)
     }
 
-    /// Spaces from `x0` to `x1` on every row from `y0` to `y1`.
+    /// Fills columns `x0` to `x1` of rows `y0` to `y1` with spaces in `style`.
     pub fn fill(&mut self, (x0, y0): (usize, usize), (x1, y1): (usize, usize), style: Style) {
         for y in y0..y1.min(self.rows) {
             for x in x0..x1.min(self.cols) {
@@ -242,14 +241,14 @@ impl Grid {
         }
     }
 
-    /// Change what is behind a cell, and nothing else of it.
+    /// Sets the background colour of the cell at `x`, `y` only.
     pub fn ground(&mut self, x: usize, y: usize, bg: Rgb) {
         if let Some(cell) = self.cell_mut(x, y) {
             cell.style.bg = bg;
         }
     }
 
-    /// The characters of a row, without the spaces at its end.
+    /// Returns the characters of row `y`, without the spaces at its end.
     pub fn row_text(&self, y: usize) -> String {
         let mut text = String::new();
         for x in 0..self.cols {
@@ -263,17 +262,17 @@ impl Grid {
         text.trim_end().to_owned()
     }
 
-    /// The characters of the whole grid, a line to a row.
+    /// Returns the characters of the grid, one line per row.
     pub fn text(&self) -> String {
         let rows: Vec<String> = (0..self.rows).map(|y| self.row_text(y)).collect();
         rows.join("\n") + "\n"
     }
 
-    /// The first place a stretch of text is at, as its cell and row.
+    /// Returns the cell and row of the first occurrence of `wanted`.
     pub fn find(&self, wanted: &str) -> Option<(usize, usize)> {
         (0..self.rows).find_map(|y| {
-            // (Cell by cell, since a wide character is one character and
-            // two cells.)
+            // Walk cell by cell: a wide character is one character but two
+            // cells.
             let mut text = String::new();
             let mut starts = Vec::new();
             for x in 0..self.cols {
@@ -290,14 +289,14 @@ impl Grid {
         })
     }
 
-    /// What has to be written to a terminal that shows `last` for it to
-    /// show this: every cell that differs, and no other. With no frame
-    /// before it (or one of another size), all of it.
+    /// Returns the output that changes a terminal from `last` to this grid,
+    /// with only the cells that differ. Returns all cells if `last` is `None`
+    /// or has another size.
     pub fn changes(&self, last: Option<&Grid>, pen: Pen) -> String {
         let last = last.filter(|last| last.cols == self.cols && last.rows == self.rows);
         let mut out = String::new();
-        // Where the terminal's cursor is, and how it is set to draw, as
-        // far as what has been written says.
+        // The terminal cursor position and draw style, as known from the output
+        // so far.
         let mut at: Option<(usize, usize)> = None;
         let mut set: Option<Style> = None;
         for y in 0..self.rows {
@@ -326,8 +325,8 @@ impl Grid {
                 }
                 out.push(cell.ch);
                 out.push_str(cell.more.as_deref().unwrap_or(""));
-                // (Past the last cell of a row a terminal's cursor is
-                // wherever that terminal leaves it.)
+                // Past the last cell of a row, the terminal cursor position is
+                // unknown.
                 x += wide;
                 at = (x < self.cols).then_some((x, y));
             }
@@ -339,12 +338,12 @@ impl Grid {
     }
 }
 
-/// How cells are written for the terminal there is.
+/// The cell output settings for the current terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Pen {
     pub depth: Depth,
-    /// Whether the terminal draws wavy lines under text, and lines of a
-    /// colour of their own. One that takes any colour is taken to.
+    /// True if the terminal draws curly and coloured underlines. Assumed for
+    /// true-colour terminals.
     pub fancy: bool,
 }
 
@@ -356,9 +355,8 @@ impl Pen {
         }
     }
 
-    /// The sequence that sets how what follows is drawn: everything is
-    /// said each time, from nothing, so that no cell depends on the one
-    /// written before it.
+    /// Returns the SGR sequence for `style`, from a full reset. No cell depends
+    /// on the cell written before it.
     fn set(self, style: Style) -> String {
         let mut said = format!(
             "\x1b[0;{};{}",
@@ -405,8 +403,6 @@ mod tests {
         assert_eq!(grid.cell(5, 0).unwrap().ch, 'b');
         assert_eq!(grid.row_text(0), "a\u{4e2d}\u{6587}b");
         assert_eq!(grid.find("b"), Some((5, 0)));
-        // An accent written apart goes on its letter; a picture made of
-        // several is one character.
         let end = grid.put(0, 1, "e\u{301}x\u{1f468}\u{200d}\u{1f469}y", PLAIN, 12);
         assert_eq!(end, 5);
         assert_eq!(grid.cell(0, 1).unwrap().more.as_deref(), Some("\u{301}"));
@@ -417,12 +413,10 @@ mod tests {
         assert_eq!(grid.cell(4, 1).unwrap().ch, 'y');
         assert_eq!(columns_of("e\u{301}x\u{1f468}\u{200d}\u{1f469}y"), 5);
 
-        // Half of a wide character is never left behind.
         grid.put(2, 0, "x", PLAIN, 12);
         assert_eq!(grid.row_text(0), "a x\u{6587}b");
         grid.put(3, 0, "z", PLAIN, 12);
         assert_eq!(grid.row_text(0), "a xz b");
-        // And one that does not fit is not written in part.
         let end = grid.put(10, 0, "q\u{4e2d}", PLAIN, 12);
         assert_eq!(end, 11);
         assert_eq!(grid.put(0, 0, "abcdef", PLAIN, 3), 3);
@@ -435,12 +429,9 @@ mod tests {
         first.put(0, 0, "one", PLAIN, 10);
         let all = first.changes(None, pen);
         assert!(all.starts_with("\x1b[1;1H\x1b[0;38;2;200;200;200;48;2;0;0;0mone"));
-        // Thirty cells, each written once, and the cursor moved at the
-        // start of each row only.
         assert_eq!(all.matches('H').count(), 3);
         assert!(all.ends_with("\x1b[0m"));
 
-        // The same again is nothing; one cell changed is that cell.
         assert_eq!(first.changes(Some(&first), pen), "");
         let mut second = first.clone();
         second.put(4, 1, "x", PLAIN.bold(), 10);
@@ -448,12 +439,9 @@ mod tests {
             second.changes(Some(&first), pen),
             "\x1b[2;5H\x1b[0;38;2;200;200;200;48;2;0;0;0;1mx\x1b[0m"
         );
-        // A frame of another size is written whole.
         let wider = Grid::new(11, 3, PLAIN);
         assert_eq!(wider.changes(Some(&first), pen).matches('H').count(), 3);
 
-        // A wide character is written once, and the cell after it is not
-        // gone to: the terminal is there already.
         let mut third = second.clone();
         third.put(0, 2, "\u{4e2d}!", PLAIN, 10);
         let wrote = third.changes(Some(&second), pen);
@@ -476,7 +464,6 @@ mod tests {
             Pen::new(Depth::True).set(style),
             "\x1b[0;38;2;200;200;200;48;2;0;0;0;3;9;4:3;58:2::255:0:0m"
         );
-        // A plainer terminal gets a plain line, in the text's own colour.
         assert_eq!(
             Pen::new(Depth::Indexed).set(style),
             "\x1b[0;38;5;251;48;5;16;3;9;4m"

@@ -1,37 +1,9 @@
-//! Making folio do more: commands of a vault's own.
-//!
-//! A command is a program, in whatever language, that is run when it is
-//! asked for. It can be given the note, or what is selected in it, on its
-//! standard input; and what it prints can be said on the status line, put
-//! in at the cursor, put in place of what it was given, or added to the end
-//! of the note. It is told where it is by its environment:
-//!
-//! - `FOLIO_VAULT`: the vault's folder
-//! - `FOLIO_NOTE`: the note being shown, as a path in the vault
-//! - `FOLIO_NOTE_FILE`: the same note, as a file
-//! - `FOLIO_LINE`: the line the cursor is on, counting from one
-//!
-//! A command that needs more than that can use the `folio` command line, or
-//! the vault's tools over MCP: it is then one more writer of the vault, as
-//! a window is.
-//!
-//! Commands are written down in the vault's settings, under `commands`; or
-//! come in a plugin, which is a folder in `.folio/plugins` with a
-//! `plugin.json` that lists them, and whatever programs they run beside it:
-//!
-//! ```json
-//! { "commands": [
-//!     { "name": "Count words", "key": "W", "run": "python count.py",
-//!       "input": "note", "output": "message" } ] }
-//! ```
-//!
-//! A command has the Space-menu key it asks for, and is in the list of all
-//! commands. Which key does what can be changed in the settings, under
-//! `keys`, for these and for the commands that come with folio.
-//!
-//! A vault may have come from someone else, and these are programs it
-//! names: none of them is listed or run until whoever is at the machine has
-//! allowed what the vault asks to run (see [`crate::trust`]).
+//! Vault commands: external programs, each a [`Custom`], that the user runs
+//! from the Space menu or the command list. A command comes from the `commands`
+//! setting or from a `plugin.json` in `.folio/plugins`. The environment gives
+//! `FOLIO_VAULT`, `FOLIO_NOTE`, `FOLIO_NOTE_FILE` and `FOLIO_LINE`, the
+//! one-based cursor line. No command shows or runs before the user allows it in
+//! [`crate::trust`].
 
 use std::{
     io::{Read, Write},
@@ -42,26 +14,26 @@ use std::{
 use folio_core::SIDECAR_DIR;
 use serde::{Deserialize, Serialize};
 
-/// A command of a vault's own.
+/// A vault command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Custom {
-    /// What it is called, in the menu and in the list of commands.
+    /// Name of the command in the menu and the command list.
     pub name: String,
-    /// The key that runs it from the Space menu, if it is to have one.
+    /// Space menu key of the command, if it has one.
     pub key: String,
-    /// The program to run, and what it is given: `python scripts/tidy.py`.
+    /// Command line of the program, for example `python scripts/tidy.py`.
     pub run: String,
-    /// What the program gets on its standard input: `none`; `selection`,
-    /// which is the lines selected, or the cursor's line if none are; or
-    /// `note`, which is all of it.
+    /// Standard input of the program: `none`, `selection` or `note`.
+    /// `selection` is the selected lines, or the cursor line without a
+    /// selection.
     pub input: String,
-    /// What is done with what it prints: `message`, said on the status
-    /// line; `insert`, put in at the cursor; `replace`, put in place of
-    /// what it was given; `append`, added to the end of the note.
+    /// Use of the program output: `message`, `insert`, `replace` or `append`.
+    /// `message` goes to the status line, `insert` to the cursor, `replace`
+    /// over the input, `append` to the note end.
     pub output: String,
-    /// The folder of the plugin it came in, which is where its program is
-    /// looked for and run. One from the settings runs in the vault.
+    /// Plugin folder, where the program is found and runs. A command from the
+    /// settings runs in the vault.
     #[serde(skip)]
     pub folder: Option<PathBuf>,
 }
@@ -79,15 +51,15 @@ impl Default for Custom {
     }
 }
 
-/// What a plugin's `plugin.json` says.
+/// Contents of a plugin's `plugin.json`.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Plugin {
     commands: Vec<Custom>,
 }
 
-/// The commands of every plugin a vault has, in the order of the plugins'
-/// names. A plugin that cannot be read has none.
+/// Returns the commands of all plugins of a vault, sorted by plugin folder
+/// name. An unreadable plugin gives no commands.
 pub fn plugins(root: &Path) -> Vec<Custom> {
     let folder = root.join(SIDECAR_DIR).join("plugins");
     let mut folders: Vec<PathBuf> = std::fs::read_dir(folder)
@@ -110,8 +82,8 @@ pub fn plugins(root: &Path) -> Vec<Custom> {
     commands
 }
 
-/// The words of a command line. A stretch in quotation marks is one word,
-/// spaces and all.
+/// Splits a command line into words. A quoted part is one word, with its
+/// spaces.
 pub(crate) fn words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -139,16 +111,16 @@ pub(crate) fn words(line: &str) -> Vec<String> {
     words
 }
 
-/// How running a command came out.
+/// Result of a command run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ran {
-    /// What it printed; or, if it failed, what it had to say about that.
+    /// Text that the command printed, or its error text if it failed.
     pub text: String,
     pub ok: bool,
 }
 
-/// Run a command to its end, and take what it prints. This waits; it is for
-/// a thread of its own.
+/// Runs a command to its end and returns its output. Blocks until the command
+/// stops, so use a separate thread.
 pub fn run(command: &Custom, root: &Path, note: &str, line: usize, input: Option<&str>) -> Ran {
     let failed = |text: String| Ran { text, ok: false };
     let mut words = words(&command.run).into_iter();
@@ -157,14 +129,13 @@ pub fn run(command: &Custom, root: &Path, note: &str, line: usize, input: Option
     };
     let args: Vec<String> = words.collect();
     let folder = command.folder.as_deref().unwrap_or(root);
-    // A program that comes with the plugin is the one meant.
+    // A program in the plugin folder takes priority over one on the path.
     let beside = folder.join(&program);
     let program = match beside.is_file() {
         true => beside.to_string_lossy().into_owned(),
         false => program,
     };
-    // On Windows a script installed as a command has to be asked for by its
-    // whole name.
+    // Windows needs the full name of a script that is installed as a command.
     let names: &[&str] = if cfg!(windows) && Path::new(&program).extension().is_none() {
         &["", ".exe", ".cmd", ".bat"]
     } else {
@@ -192,14 +163,13 @@ pub fn run(command: &Custom, root: &Path, note: &str, line: usize, input: Option
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return failed(format!(
-                "{program} was not found: is it installed, and on the PATH?"
+                "folio cannot find {program}. Make sure that it is installed and on the PATH."
             ));
         }
-        Err(e) => return failed(format!("Could not start {program}: {e}")),
+        Err(e) => return failed(format!("folio cannot start {program}: {e}")),
     };
-    // It is given its input and has that closed, so that it knows it has
-    // all of it; from another thread, so that a program that prints a great
-    // deal before it has read everything is not left waiting.
+    // Write and close stdin on another thread, so a program that prints before
+    // it reads all input cannot block.
     let stdin = child.stdin.take();
     let given = input.unwrap_or("").to_owned();
     let feeding = std::thread::spawn(move || {
@@ -227,7 +197,7 @@ pub fn run(command: &Custom, root: &Path, note: &str, line: usize, input: Option
         true => Ran { text, ok },
         false => {
             let said = complaint.lines().rev().find(|line| !line.trim().is_empty());
-            let why = said.unwrap_or("it did not say why").trim().to_owned();
+            let why = said.unwrap_or("it did not give a reason").trim().to_owned();
             failed(format!("{} failed: {why}", command.name))
         }
     }
@@ -273,7 +243,6 @@ mod tests {
             (count.name.as_str(), count.key.as_str()),
             ("Count words", "W")
         );
-        // What is not said is as usual: nothing given, the answer said.
         assert_eq!(
             (count.input.as_str(), count.output.as_str()),
             ("note", "message")

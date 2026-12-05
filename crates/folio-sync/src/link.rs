@@ -1,25 +1,10 @@
-//! A device's link to its relay.
-//!
-//! The link is a task that keeps a connection to the relay for as long as
-//! it is wanted: it connects, shows the room's token, and when the
-//! connection is lost it waits and connects again, waiting longer each time
-//! it fails. It seals what goes out and opens what comes in, so nothing
-//! outside it handles anything sealed.
-//!
-//! It owns nothing of the vault. Whoever does (the vault's daemon, on its
-//! one thread) tells the link what to do with [`Outbound`] and is told what
-//! happened with [`Inbound`], and neither ever waits for the other: the
-//! link is told through a queue, and tells through a function that must not
-//! block.
-//!
-//! What the log says is handed on in the log's order, a batch at a time,
-//! and the next batch only when the last has been asked for
-//! ([`Outbound::Next`]): a device that is catching up on a long log takes
-//! it at the pace it can apply it, with room between batches for whatever
-//! else it has to do.
-//!
-//! Reading and writing the files that notes link to happens here too, off
-//! the vault's thread.
+//! The link task of a device: it connects to the relay, presents the room token
+//! and reconnects after a failure. It seals all outbound data and opens all
+//! inbound data, and does the file reads and writes off the vault thread. The
+//! vault owner sends [`Outbound`] requests through a queue and receives
+//! [`Inbound`] messages through a function that must not block. Log entries
+//! arrive in log order, one batch at a time, and each next batch waits for
+//! [`Outbound::Next`].
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -39,15 +24,15 @@ use crate::{
     proto::{self, Body, Envelope, FromRelay, PROTOCOL, Refusal, ToRelay},
 };
 
-/// How a link waits.
+/// Wait settings of a link.
 #[derive(Debug, Clone)]
 pub struct LinkOptions {
-    /// How long to wait before connecting again after the first failure.
-    /// Each failure after it doubles the wait.
+    /// Delay before the first reconnection after a failure. Each further
+    /// failure doubles the delay.
     pub retry: Duration,
-    /// The longest such wait.
+    /// Maximum reconnection delay.
     pub retry_max: Duration,
-    /// How long the relay has to answer a connection.
+    /// Maximum time for the relay to answer a connection.
     pub connect: Duration,
 }
 
@@ -61,28 +46,29 @@ impl Default for LinkOptions {
     }
 }
 
-/// What the vault's owner asks of the link. What is for a connection says
-/// which, and is dropped if that connection has gone meanwhile.
+/// A request from the vault owner to the link. A request for a connection names
+/// it, and the link drops it if that connection closed.
 #[derive(Debug)]
 pub enum Outbound {
-    /// Ask for the log after this entry. Once, for each connection.
+    /// A request for the log after entry `after`, once per connection.
     Since { conn: u64, after: u64 },
-    /// The last batch of the log has been dealt with: hand on the next.
+    /// A request for the next log batch, after the owner processed the last
+    /// one.
     Next { conn: u64 },
-    /// Drop this connection and make another, after the wait there is for
-    /// one that failed: something the log said could not be taken in, and
-    /// is to be asked for again.
+    /// A request to drop the connection and reconnect after the failure delay.
+    /// The owner failed to apply a log entry and requests it again.
     Again { conn: u64 },
-    /// Seal this and add it to the log. `tag` comes back when it is there.
+    /// A request to seal `body` and append it to the log. `tag` returns when
+    /// the entry is in the log.
     Append { conn: u64, tag: u64, body: Body },
-    /// Say what the file at a path of the vault is now. Needs no relay.
+    /// A request for the current state of the file at `path`. Needs no relay.
     Look { path: String, known: Option<Seen> },
-    /// Give the relay the file at a path, if it has not got it. `hash` is
-    /// what the file is thought to be.
+    /// A request to upload the file at `path` if the relay does not have it.
+    /// `hash` is the expected hash of the file.
     Upload { conn: u64, path: String, hash: Hash },
-    /// Get the file with this hash from the relay and put it at a path. If
-    /// a file is there and `keep_as` names a device, that file is kept
-    /// beside the new one.
+    /// A request to fetch the file with `hash` from the relay into `path`. If a
+    /// file is there and `keep_as` names a device, the old file stays beside
+    /// it.
     Fetch {
         conn: u64,
         path: String,
@@ -91,27 +77,28 @@ pub enum Outbound {
     },
 }
 
-/// What the link tells the vault's owner.
+/// A message from the link to the vault owner.
 #[derive(Debug)]
 pub enum Inbound {
-    /// The device is in its room on the relay.
+    /// Admission of the device to its room on the relay.
     Connected {
         conn: u64,
-        /// What tells this room from one made later under the same name.
+        /// Identifier that distinguishes this room from a later room with the
+        /// same name.
         epoch: [u8; 16],
-        /// The number of the log's last entry.
+        /// Number of the last log entry.
         head: u64,
-        /// The largest frame the relay takes.
+        /// Largest frame that the relay accepts.
         max_frame: usize,
     },
-    /// The relay could not be reached, or the connection to it ended. The
-    /// link tries again by itself.
+    /// Failure to reach the relay, or the end of the connection. The link
+    /// reconnects automatically.
     Lost {
         /// The connection that ended, if there was one.
         conn: Option<u64>,
         why: String,
     },
-    /// What the log says next, in its order.
+    /// The next log items, in log order.
     Log {
         conn: u64,
         items: Vec<LogItem>,
@@ -136,62 +123,64 @@ pub enum Inbound {
 
 #[derive(Debug)]
 pub enum LogItem {
-    /// An entry another device appended.
+    /// An entry that another device appended.
     Entry { seq: u64, envelope: Envelope },
-    /// An entry that did not open: not sealed with this vault's key, or
-    /// changed since it was. It is passed over.
+    /// An entry that did not open: not sealed with this vault key, or altered
+    /// after the seal. The link skips it.
     Unreadable { seq: u64 },
-    /// What this device appended as `tag` is in the log.
+    /// Confirmation that the data appended as `tag` is in the log.
     Stored { seq: u64, tag: u64 },
-    /// What this device sent as `tag` was not kept.
+    /// Notice that the relay did not store the data sent as `tag`.
     Dropped { tag: u64, why: Trouble },
-    /// Everything that was in the log when it was asked for has been
-    /// heard. What follows is new, and the device may now add to it.
+    /// End of the log as it was at the request. Later entries are new, and the
+    /// device can now append.
     CaughtUp { head: u64 },
 }
 
-/// Why something to do with a file, or an entry, came to nothing.
+/// The reason for the failure of a file action or an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trouble {
-    /// The file is not what it was thought to be: it changed meanwhile.
+    /// The file differs from the expected state, because it changed during the
+    /// action.
     Changed,
-    /// It is larger than the relay takes in one piece.
+    /// Data that is larger than the relay accepts in one piece.
     TooLarge,
-    /// The room holds as much as it may.
+    /// The room is at its data limit.
     Full,
-    /// The relay has no such file.
+    /// A file that the relay does not have.
     Missing,
-    /// What the relay sent did not open, or was not the file asked for.
+    /// Relay data that did not open, or that is not the requested file.
     Damaged,
-    /// The path is not one a file may be carried at.
+    /// A path at which no file can be carried.
     Refused,
     Io(String),
 }
 
-/// What the link needs to know of the device and its vault.
+/// The device and vault data that the link needs.
 pub struct Device {
-    /// The vault's folder.
+    /// The vault folder.
     pub root: PathBuf,
-    /// Where the relay is: `host:port`.
+    /// Address of the relay, as `host:port`.
     pub relay: String,
     pub keys: Keys,
-    /// What this device is called.
+    /// Name of this device.
     pub name: String,
 }
 
-/// How many of the log's entries are handed on at a time.
+/// Number of log entries per batch to the owner.
 const BATCH: usize = 64;
 
-/// How many may be held, opened and waiting to be handed on, before the
-/// link stops reading from the relay until some have been.
+/// Maximum number of opened entries that wait for delivery. At this limit, the
+/// link stops reads from the relay.
 const HELD: usize = 256;
 
-/// Blob requests are numbered apart from entries, which the owner numbers.
+/// Start of the blob request numbers, separate from the entry numbers that the
+/// owner assigns.
 const BLOB_IDS: u64 = 1 << 63;
 
 type Deliver = Arc<dyn Fn(Inbound) + Send + Sync>;
 
-/// Start a link. It runs until the sender it returns is dropped.
+/// Starts a link. It runs until the returned sender is dropped.
 pub fn spawn(
     device: Device,
     options: LinkOptions,
@@ -222,8 +211,8 @@ async fn run(
             conn: welcomed.then_some(conn),
             why,
         });
-        // A connection that was made and then lost is tried again soon; one
-        // that could not be made, after a wait that grows.
+        // Reset the delay after a connection that the relay admitted, else
+        // double it up to the maximum.
         if welcomed {
             wait = options.retry;
         }
@@ -234,9 +223,9 @@ async fn run(
                 _ = tokio::time::sleep_until(until) => break,
                 ask = asked.recv() => match ask {
                     None => return,
-                    // What needs no relay is still done.
+                    // Look requests need no relay, so the link still does them.
                     Some(Outbound::Look { path, known }) => look(&device, &deliver, path, known),
-                    // The rest was for a connection that has gone.
+                    // Other requests were for a closed connection.
                     Some(_) => {}
                 },
             }
@@ -244,28 +233,28 @@ async fn run(
     }
 }
 
-/// A wait, a little longer or shorter than asked: so that the devices of a
-/// room do not all come back to a relay at the same moment.
+/// Returns `wait` with a random change of up to 20 percent, so devices do not
+/// reconnect at the same moment.
 fn spread(wait: Duration) -> Duration {
     let byte = crate::keys::random::<1>().map_or(128, |bytes| bytes[0]);
     wait.mul_f64(0.8 + f64::from(byte) / 640.0)
 }
 
 enum Ended {
-    /// Nobody wants the link any more.
+    /// The link is no longer in use.
     Unwanted,
     Lost {
-        /// Whether the relay had let the device in.
+        /// True if the relay admitted the device.
         welcomed: bool,
         why: String,
     },
 }
 
-/// What a blob request to the relay was for.
+/// The purpose of a blob request to the relay.
 enum Job {
-    /// Asked whether the relay has the file.
+    /// A request to check if the relay has the file.
     Has { path: String, hash: Hash },
-    /// Sent the file.
+    /// An upload of the file.
     Put { path: String, hash: Hash },
     Get {
         path: String,
@@ -276,7 +265,8 @@ enum Job {
 
 fn look(device: &Device, deliver: &Deliver, path: String, known: Option<Seen>) {
     let (root, deliver) = (device.root.clone(), deliver.clone());
-    // (Reading a file to hash it is not for a thread that serves others.)
+    // Hash the file on a `spawn_blocking` thread, because the read blocks a
+    // thread that serves other tasks.
     tokio::task::spawn_blocking(move || {
         let seen = match files::is_carried(&path) {
             true => files::look(&root, &path, known.as_ref()),
@@ -286,7 +276,7 @@ fn look(device: &Device, deliver: &Deliver, path: String, known: Option<Seen>) {
     });
 }
 
-/// One connection, from making it to losing it.
+/// Runs one relay connection until it ends, and returns the reason.
 async fn session(
     conn: u64,
     device: &Device,
@@ -327,21 +317,22 @@ async fn session(
             ..
         })) => match <[u8; 16]>::try_from(epoch.as_ref()) {
             Ok(epoch) => (epoch, head, max_frame as usize, idle),
-            Err(_) => return lost(false, "what answered is not a relay".to_owned()),
+            Err(_) => return lost(false, "the server that answered is not a relay".to_owned()),
         },
         Ok(Some(FromRelay::Refused(refusal))) => {
             let why = match refusal {
                 Refusal::Token => "the relay refused this vault's key",
-                Refusal::Protocol => "the relay speaks another version of the protocol",
+                Refusal::Protocol => "the relay uses a different version of the protocol",
                 Refusal::Rooms => "the relay has no room for another vault",
-                Refusal::Malformed => "the relay did not understand",
+                Refusal::Malformed => "the relay cannot decode the message",
             };
             return lost(false, why.to_owned());
         }
-        Ok(_) => return lost(false, "what answered is not a relay".to_owned()),
+        Ok(_) => return lost(false, "the server that answered is not a relay".to_owned()),
         Err(_) => return lost(false, "the relay did not answer".to_owned()),
     };
-    // What the relay sends back is what it took, and a few bytes more.
+    // Relay frames hold at most an accepted frame plus a few bytes, so allow
+    // 1024 bytes above `max_frame`.
     incoming
         .decoder_mut()
         .set_max_frame_length(max_frame.saturating_add(1024));
@@ -352,8 +343,8 @@ async fn session(
         max_frame,
     });
 
-    // Said often enough that the relay never takes the device for gone;
-    // and a relay that says nothing for twice that long is taken for gone.
+    // Send pings often enough that the relay never drops the device, and treat
+    // two silent beats as a loss.
     let beat = Duration::from_secs((idle / 3).clamp(1, 30));
     let silence = beat * 2 + options.connect;
     let mut beats = tokio::time::interval_at(Instant::now() + beat, beat);
@@ -361,7 +352,7 @@ async fn session(
     let mut heard = Instant::now();
     let mut listened = true;
 
-    // What the log said, opened, in order, waiting to be handed on.
+    // Opened log items, in log order, that wait for delivery.
     let mut held: VecDeque<LogItem> = VecDeque::new();
     let mut ready = true;
     let mut jobs: HashMap<u64, Job> = HashMap::new();
@@ -385,8 +376,8 @@ async fn session(
             ready = false;
             deliver(Inbound::Log { conn, items });
         }
-        // While as much is held as may be, nothing more is read: and the
-        // relay is not taken for silent while it is not being listened to.
+        // At the `HELD` limit the link reads nothing, and the silence timer
+        // restarts when reads resume.
         let listening = held.len() < HELD;
         if listening && !std::mem::replace(&mut listened, listening) {
             heard = Instant::now();
@@ -399,7 +390,7 @@ async fn session(
                     Outbound::Look { path, known } => look(device, deliver, path, known),
                     Outbound::Next { conn: of } if of == conn => ready = true,
                     Outbound::Again { conn: of } if of == conn => {
-                        return lost(false, "starting again from where the log was taken in".to_owned());
+                        return lost(false, "starts again from the last applied log entry".to_owned());
                     }
                     Outbound::Since { conn: of, after } if of == conn => {
                         say!(ToRelay::Since { after });
@@ -428,7 +419,7 @@ async fn session(
                         say!(ToRelay::BlobGet { id: next_job, blob });
                         next_job += 1;
                     }
-                    // For a connection that has gone.
+                    // Ignore requests for a closed connection.
                     _ => {}
                 }
             }
@@ -470,7 +461,8 @@ async fn session(
                             deliver(Inbound::Uploaded { conn, path, hash, outcome: Ok(()) });
                             continue;
                         }
-                        // The relay has not got it: read it, seal it, send it.
+                        // The relay does not have the file: read, seal and
+                        // upload it.
                         let name = keys.blob_name(&hash);
                         let (root, keys, file) = (device.root.clone(), keys.clone(), path.clone());
                         let sealing = tokio::task::spawn_blocking(move || {
@@ -519,9 +511,8 @@ async fn session(
                             if !files::is_carried(&file) {
                                 return Err(Trouble::Refused);
                             }
-                            // It opens only if it is whole and was sealed
-                            // as this blob; and it is the file asked for
-                            // only if it hashes to what was asked for.
+                            // The open fails unless the data is intact and
+                            // sealed as this blob, and the hash must match.
                             let bytes = keys
                                 .open(Kind::Blob, &name, &sealed)
                                 .map_err(|_| Trouble::Damaged)?;
@@ -535,14 +526,14 @@ async fn session(
                         deliver(Inbound::Fetched { conn, path, hash, outcome });
                     }
                     FromRelay::Refused(_) => {
-                        return lost(true, "the relay hung up".to_owned());
+                        return lost(true, "the relay closed the connection".to_owned());
                     }
                     FromRelay::Pong | FromRelay::Welcome { .. } => {}
                 }
             }
             _ = beats.tick() => say!(ToRelay::Ping),
             _ = tokio::time::sleep_until(heard + silence), if listening => {
-                return lost(true, "the relay went silent".to_owned());
+                return lost(true, "the relay sent nothing for too long".to_owned());
             }
         }
     }

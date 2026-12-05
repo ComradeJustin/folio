@@ -7,17 +7,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
-/// File extensions that are treated as notes.
+/// File extensions of notes.
 pub const NOTE_EXTENSIONS: &[&str] = &["md", "markdown", "typ"];
 
-/// A note's location inside a vault: relative, `/`-separated, never hidden,
-/// always with a note extension. The same string on every platform.
+/// Location of a note inside a vault, the same string on all platforms. The
+/// path is relative, uses `/` separators, is never hidden and has a note
+/// extension.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct NotePath(String);
 
 impl NotePath {
-    /// Parse a user-supplied path. Accepts `\` as a separator on Windows.
+    /// Parses a path from the user, with `\` as an additional separator on
+    /// Windows.
     pub fn parse(input: &str) -> Result<Self> {
         let normalized = if cfg!(windows) {
             input.replace('\\', "/")
@@ -32,8 +34,8 @@ impl NotePath {
         Ok(NotePath(trimmed.to_owned()))
     }
 
-    /// The note path for a file on disk, or `None` if the file is outside the
-    /// vault, hidden, or not a note.
+    /// Returns the note path of a file, or `None` for a file outside the vault,
+    /// hidden or not a note.
     pub fn from_fs(root: &Path, file: &Path) -> Option<Self> {
         let rel = relative_slash_path(root, file)?;
         validate(&rel).ok()?;
@@ -50,7 +52,7 @@ impl NotePath {
         &self.0
     }
 
-    /// The directory part, without a trailing `/`; empty for a note at the
+    /// Returns the directory part without a final `/`, empty for a note at the
     /// vault root.
     pub fn parent(&self) -> &str {
         self.0
@@ -58,19 +60,19 @@ impl NotePath {
             .map_or("", |(directory, _)| directory)
     }
 
-    /// The file name, extension included.
+    /// Returns the file name with its extension.
     pub fn file_name(&self) -> &str {
         self.0.rsplit_once('/').map_or(&self.0, |(_, name)| name)
     }
 
-    /// The file name without its extension: the note's name.
+    /// Returns the file name without its extension, which is the note name.
     pub fn stem(&self) -> &str {
         let name = self.file_name();
         name.rsplit_once('.').map_or(name, |(stem, _)| stem)
     }
 
-    /// True if this path is `prefix` itself or lies below it. An empty prefix
-    /// means the vault root and matches everything.
+    /// Returns true if this path is `prefix` or lies below it. An empty prefix
+    /// is the vault root and matches all paths.
     pub fn is_at_or_under(&self, prefix: &str) -> bool {
         prefix.is_empty()
             || self.0 == prefix
@@ -90,15 +92,15 @@ impl fmt::Debug for NotePath {
     }
 }
 
-/// Hidden entries (`.git`, `.folio`, `.obsidian`, ...) are never notes and are
-/// never descended into.
+/// Returns true if the entry is hidden, such as `.git` or `.folio`. A hidden
+/// entry is never a note, and the scan never enters it.
 pub(crate) fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
 }
 
-/// `file` relative to `root` with `/` separators. `Some("")` for the root
-/// itself. `None` if it is outside the root, not UTF-8, or passes through a
-/// hidden entry.
+/// Returns `file` relative to `root` with `/` separators, or `Some("")` for the
+/// root itself. Returns `None` if the path is outside the root, not UTF-8, or
+/// passes through a hidden entry.
 pub(crate) fn relative_slash_path(root: &Path, file: &Path) -> Option<String> {
     let rel = file.strip_prefix(root).ok()?;
     let mut out = String::new();

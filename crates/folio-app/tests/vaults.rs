@@ -1,6 +1,6 @@
-//! Going from one vault to another, the list of the vaults there are, and
-//! the Space menu's groups, by which the list is reached. Driven by
-//! keystrokes on real vaults, with no screen.
+//! Tests of the switch from one vault to another, the list of vaults and the
+//! groups of the Space menu. The Space menu leads to the list. The tests drive
+//! real vaults by keys with no screen.
 
 use std::{
     fs,
@@ -28,8 +28,8 @@ fn open(root: &Path, note: &str) -> Workspace {
     open_with(root, note, Trust::Asked(None))
 }
 
-/// The same, with what the vault asks to run allowed: a test of what a
-/// vault's own programs do says so, as no window does unasked.
+/// Returns a workspace on `root` with `note` open and what the vault asks to
+/// run allowed. A window never allows it unasked.
 fn open_allowed(root: &Path, note: &str) -> Workspace {
     open_with(root, note, Trust::Given)
 }
@@ -47,7 +47,8 @@ fn open_with(root: &Path, note: &str, trust: Trust) -> Workspace {
     Workspace::open(session, note, options).unwrap()
 }
 
-/// The rows of the list that is up: what each is, and what is said of it.
+/// Returns the label and detail of each row of the open list, or an empty list
+/// if none is open.
 fn rows(ws: &Workspace) -> Vec<(String, String)> {
     let Overlay::Picker(picker) = ws.overlay() else {
         return Vec::new();
@@ -75,8 +76,8 @@ fn known(registry: &Registry) -> Vec<String> {
     registry.list().iter().map(vaults::Known::name).collect()
 }
 
-/// Type a folder's path into the box that asks for one, in place of what
-/// it starts with.
+/// Replaces the text of the open input line with `path`. Fails if no input line
+/// is open.
 fn type_path(ws: &mut Workspace, path: &Path) {
     assert!(matches!(ws.overlay(), Overlay::Input(_)), "nothing asks");
     ws.feed("<C-u>");
@@ -93,7 +94,6 @@ fn another_vault_is_gone_to_and_come_back_to() {
         &[("inbox.md", "# Inbox\n"), ("garden.md", "# Garden\n")],
     );
     let registry = Registry::at(dir.path().join("config/vaults.json"));
-    // One was opened some time before.
     registry.remember(&home, None);
 
     let mut ws = open(&work, "plan.md");
@@ -105,8 +105,6 @@ fn another_vault_is_gone_to_and_come_back_to() {
     assert_eq!(known(&registry), ["Work", "Home"]);
     ws.feed(":e ideas<CR>");
 
-    // Space v lists them: this one first, then the others, then the ways
-    // to have another.
     ws.feed("<Space>v");
     assert_eq!(kind(&ws), Some(PickerKind::Vaults));
     assert_eq!(
@@ -122,8 +120,6 @@ fn another_vault_is_gone_to_and_come_back_to() {
     );
     assert!(rows(&ws)[0].1.ends_with("Work"), "where it is");
 
-    // Choosing one goes to it: to its inbox, it never having been left
-    // anywhere. A frontend is told that the vault is another.
     assert!(!ws.take_vault_changed());
     ws.feed("home<CR>");
     assert!(matches!(ws.overlay(), Overlay::None));
@@ -131,7 +127,6 @@ fn another_vault_is_gone_to_and_come_back_to() {
     assert_eq!(ws.tab().path, "inbox.md");
     assert_eq!(said(&ws), "Vault: Home");
     assert!(ws.take_vault_changed() && !ws.take_vault_changed());
-    // What is written now is written there.
     ws.feed(":e garden<CR>Gogrows<Esc>:w<CR>");
     assert_eq!(
         fs::read_to_string(home.join("garden.md")).unwrap(),
@@ -139,20 +134,17 @@ fn another_vault_is_gone_to_and_come_back_to() {
     );
     assert_eq!(known(&registry), ["Home", "Work"]);
 
-    // And back, to the note that was showing when it was left.
     ws.feed("<Space>vwork<CR>");
     assert!(vaults::same(ws.session().root(), &work));
     assert_eq!(ws.tab().path, "ideas.md");
     let left = registry.find(&home).unwrap();
     assert_eq!(left.note.as_deref(), Some("garden.md"));
 
-    // The one that is open is where one is already.
     ws.take_vault_changed();
     ws.feed("<Space>v<CR>");
     assert_eq!(said(&ws), "Work is already open");
     assert!(!ws.take_vault_changed());
 
-    // One can be taken off the list; its folder is left alone.
     ws.feed("<Space>vhome<Del>");
     assert_eq!(kind(&ws), Some(PickerKind::Vaults), "still choosing");
     assert!(!labels(&ws).contains(&"Home".to_owned()));
@@ -167,7 +159,6 @@ fn a_folder_is_opened_as_a_vault_by_its_path() {
     let dir = TempDir::new().unwrap();
     let work = dir.path().join("Work");
     vault(&work, &[("plan.md", "# Plan\n")]);
-    // A folder of notes that folio has never seen.
     let loose = dir.path().join("Loose notes");
     fs::create_dir_all(&loose).unwrap();
     fs::write(loose.join("one.md"), "kept as it is\n").unwrap();
@@ -175,8 +166,6 @@ fn a_folder_is_opened_as_a_vault_by_its_path() {
     let mut ws = open(&work, "plan.md");
     ws.set_registry(Some(registry.clone()));
 
-    // Its path is typed, and Tab carries it on as far as there is only one
-    // folder it could be.
     ws.feed("<Space>vopen<CR>");
     let stroke = std::path::MAIN_SEPARATOR;
     type_path(
@@ -194,23 +183,19 @@ fn a_folder_is_opened_as_a_vault_by_its_path() {
     );
     ws.feed("<CR>");
     assert!(vaults::same(ws.session().root(), &loose));
-    // It is a vault now, with what was in it as it was; and the note
-    // shown is one of its own, not one made for the occasion.
     assert!(loose.join(".folio").is_dir());
     assert_eq!(ws.tab().path, "one.md");
     assert_eq!(ws.tab().editor.text(), "kept as it is\n");
     assert!(!loose.join("inbox.md").exists());
     assert_eq!(known(&registry), ["Loose notes", "Work"]);
 
-    // A folder that is not there is not what was meant by opening one,
     assert!(ws.take_vault_changed());
     let fresh = dir.path().join("deep").join("Fresh");
     ws.feed("<Space>vopen<CR>");
     type_path(&mut ws, &fresh);
     ws.feed("<CR>");
-    assert!(said(&ws).starts_with("No folder"), "{}", said(&ws));
+    assert!(said(&ws).starts_with("There is no folder"), "{}", said(&ws));
     assert!(!ws.take_vault_changed() && !fresh.exists());
-    // but a new vault makes it, with somewhere to start writing.
     ws.feed("<Space>vnew<CR>");
     type_path(&mut ws, &fresh);
     ws.feed("<CR>");
@@ -218,7 +203,6 @@ fn a_folder_is_opened_as_a_vault_by_its_path() {
     assert_eq!(ws.tab().path, "inbox.md");
     assert!(ws.take_vault_changed());
 
-    // A folder dropped on the window is opened when it is said to be meant.
     ws.drop_file(&work);
     assert_eq!(kind(&ws), Some(PickerKind::Confirm));
     assert_eq!(labels(&ws), ["Open Work as a vault", "Stay here"]);
@@ -229,7 +213,6 @@ fn a_folder_is_opened_as_a_vault_by_its_path() {
     assert!(vaults::same(ws.session().root(), &work));
     assert_eq!(ws.tab().path, "plan.md", "where it was left");
 
-    // Leaving notes where each vault was, for the next time.
     ws.shutdown().unwrap();
     assert_eq!(known(&registry), ["Work", "Fresh", "Loose notes"]);
     assert_eq!(registry.latest().unwrap().note.as_deref(), Some("plan.md"));
@@ -254,8 +237,6 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
         (entries.iter()).any(|(has, named)| has == key && named == label)
     };
 
-    // On the menu itself: what is done often, each on a key that needs no
-    // Shift, and the groups.
     ws.feed("<Space>");
     let (title, entries) = shown(&ws);
     assert_eq!(title, "", "what Space opens needs no name");
@@ -269,22 +250,18 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     );
     assert!(entries.len() < 30, "{} entries", entries.len());
 
-    // A group's key goes into it: the menu stays up, showing what is there.
     ws.feed("t");
     let (title, entries) = shown(&ws);
     assert_eq!(title, "Toggle");
     assert!(has(&entries, "n", "Line numbers"));
     assert!(!entries.iter().any(|(key, _)| key == "f"));
-    // Backspace comes back out of it; a key of the group does its thing.
     ws.feed("<BS>");
     assert_eq!(shown(&ws).0, "");
     ws.feed("ts");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert!(!ws.settings().spelling);
-    assert_eq!(said(&ws), "Spell check off");
+    assert_eq!(said(&ws), "Spell check is off");
 
-    // A key that means nothing in the group puts the menu away, and is not
-    // typed into the note. Digits pick a tab only from the menu itself.
     ws.feed("<Space>nZ");
     assert!(matches!(ws.overlay(), Overlay::None));
     assert_eq!(ws.tab().editor.text(), "- [ ] a task\n");
@@ -297,8 +274,6 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     ws.feed("<Space>wp");
     assert_eq!(ws.active(), 0);
 
-    // Clicking a group goes into it, as its key does; and what is in it
-    // can be clicked.
     ws.feed("<Space>");
     let (_, entries) = shown(&ws);
     let notes = entries.iter().position(|(key, _)| key == "n").unwrap();
@@ -310,7 +285,6 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
     assert_eq!(kind(&ws), Some(PickerKind::Trash));
     ws.feed("<Esc>");
 
-    // The list of all commands says each one's keys in full.
     ws.feed("<Space>p");
     let listed = rows(&ws);
     let keys = |name: &str| -> String {
@@ -328,7 +302,7 @@ fn the_space_menu_keeps_what_is_done_less_often_in_groups() {
 fn leaving_an_agents_panel_is_coming_back_to_normal_mode() {
     let dir = TempDir::new().unwrap();
     vault(dir.path(), &[("note.md", "some words\n")]);
-    // An agent that cannot be started is enough to have a panel.
+    // The panel exists even if the agent program cannot be started.
     let settings = serde_json::json!({
         "agent": "Nobody",
         "agents": [{ "name": "Nobody", "command": "no-such-agent-program-at-all" }],
@@ -340,14 +314,11 @@ fn leaving_an_agents_panel_is_coming_back_to_normal_mode() {
     .unwrap();
     let mut ws = open_allowed(dir.path(), "note.md");
 
-    // In the middle of typing, the panel is asked for (as its button, or
-    // the list of commands, can be while typing).
     ws.feed("A more");
     assert_eq!(ws.tab().editor.mode(), Mode::Insert);
     ws.run_command(folio_app::Command::Agent);
     let talk = ws.agent().expect("a panel");
     assert!(talk.focused && !talk.hidden);
-    // It says what its keys are.
     assert_eq!(
         (
             talk.keys.talk.as_str(),
@@ -356,39 +327,32 @@ fn leaving_an_agents_panel_is_coming_back_to_normal_mode() {
         ),
         ("Space a a", "Space a h", "Space a e")
     );
-    // The keys are the panel's: none of them is typed into the note.
     ws.feed("hello");
     assert_eq!(ws.agent().unwrap().input, "hello");
     assert_eq!(ws.tab().editor.text(), "some words more\n");
 
-    // Esc gives the keys back to the note, in Normal mode: `x` is a
-    // command there, not a letter.
     ws.feed("<Esc>");
     assert!(!ws.agent().unwrap().focused);
     assert_eq!(ws.tab().editor.mode(), Mode::Normal);
     ws.feed("x");
     assert_eq!(ws.tab().editor.text(), "some words mor\n");
 
-    // Space a h puts the panel out of sight and says how to have it back;
-    // the same again shows it, with the keys.
     ws.feed("<Space>ah");
     assert!(ws.view().agent.is_none() && ws.agent().is_some());
-    assert_eq!(said(&ws), "Agent hidden");
+    assert_eq!(said(&ws), "The agent panel is hidden");
     ws.feed("ix");
     assert_eq!(ws.tab().editor.mode(), Mode::Insert);
     ws.run_command(folio_app::Command::HideAgent);
     assert!(ws.view().agent.is_some_and(|talk| talk.focused));
     assert_eq!(ws.tab().editor.mode(), Mode::Normal);
-    // A click on the panel when the note has the keys does the same.
     ws.feed("<Esc>i");
     assert_eq!(ws.tab().editor.mode(), Mode::Insert);
     ws.focus_agent(true);
     assert_eq!(ws.tab().editor.mode(), Mode::Normal);
 
-    // Space a e ends the session: the panel is gone.
     ws.feed("<Esc><Space>ae");
     assert!(ws.agent().is_none());
-    assert_eq!(said(&ws), "Ended the session with Nobody");
+    assert_eq!(said(&ws), "folio stopped the session with Nobody");
     ws.shutdown().unwrap();
 }
 
@@ -415,14 +379,10 @@ fn labels_in_a_notes_header_are_offered_as_they_are_typed() {
         })
     };
 
-    // In the header, a label is written without its `#`: what the vault
-    // has that this note has not yet is offered, and what is typed
-    // narrows it.
     ws.feed("ggjA");
     assert_eq!(offered(&mut ws), ["plan", "project", "prose"]);
     ws.feed("pr");
     assert_eq!(offered(&mut ws), ["project", "prose"]);
-    // Tab takes the first, as anywhere else.
     ws.feed("<Tab>");
     assert_eq!(
         ws.tab().editor.text(),
@@ -441,8 +401,6 @@ fn labels_in_a_notes_header_are_offered_as_they_are_typed() {
     );
     assert!(offered(&mut ws).is_empty(), "the list is closed");
 
-    // Under the header a label has its `#`, as before; and elsewhere in
-    // the header nothing is offered.
     ws.feed("<Esc>Go#pl");
     assert_eq!(offered(&mut ws), ["#plan"]);
     ws.feed("<Esc>ggotitle: pr");
@@ -457,20 +415,16 @@ fn the_folder_to_begin_in_is_not_kept_once_somewhere_else_is_chosen() {
     let mine = dir.path().join("Mine");
     vault(&mine, &[("a.md", "# A\n")]);
 
-    // The first time, there is nowhere to open but a folder made for it.
     let starter = vaults::prepare(&registry.starter()).unwrap();
     let note = "inbox.md";
     let mut ws = open(&starter, note);
     ws.set_registry(Some(registry.clone()));
     assert_eq!(known(&registry), ["notes"]);
-    // Then it is said where the notes are. That is the vault; and the
-    // folder to begin in, with nothing written in it, is not listed.
     ws.open_vault(&mine);
     assert!(vaults::same(ws.session().root(), &mine));
     assert_eq!(known(&registry), ["Mine"]);
     ws.shutdown().unwrap();
 
-    // Written in, it is a vault like any other, and is kept.
     let mut ws = open(&starter, note);
     ws.set_registry(Some(registry.clone()));
     ws.feed("<Esc>Goa thought<Esc>");
@@ -499,8 +453,7 @@ fn a_vault_whose_folder_has_gone_is_not_made_again_by_choosing_it() {
     assert!(!gone.exists(), "nothing is made where it was");
     assert!(vaults::same(ws.session().root(), &work));
     assert!(!ws.take_vault_changed());
-    assert!(said(&ws).contains("is not there any more"), "{}", said(&ws));
-    // It is still listed, to be forgotten.
+    assert!(said(&ws).contains("does not exist"), "{}", said(&ws));
     assert_eq!(kind(&ws), Some(PickerKind::Vaults));
     ws.feed("<Down><Del><Esc>");
     assert_eq!(known(&registry), ["Work"]);

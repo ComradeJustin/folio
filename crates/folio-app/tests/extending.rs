@@ -1,9 +1,7 @@
-//! What a vault adds to folio for itself: commands that run its own
-//! programs, plugins that bring some, keys that do what it says, and the
-//! colours of the window. Driven by keystrokes on a real vault.
-//!
-//! The commands here are small Python programs. A machine without Python
-//! skips the tests that run them.
+//! Tests for what a vault adds to folio for itself: commands, plugins, keys and
+//! window colours. The tests send keystrokes to a `Workspace` on a real vault.
+//! The commands are small Python programs, and a device without Python skips
+//! the tests that run them.
 
 use std::{
     fs,
@@ -40,8 +38,8 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
         waker: Arc::new(|| {}),
         clipboard: None,
         own: None,
-        // What the vault asks to run is allowed: these are about what its
-        // commands and keys then do. (Whether it is allowed is `trust.rs`.)
+        // `Trust::Given` allows what the vault asks to run. `trust.rs` tests
+        // the permission itself.
         trust: folio_app::Trust::Given,
     };
     Workspace::open(session, note, options).unwrap()
@@ -61,7 +59,7 @@ fn python() -> Option<&'static str> {
     })
 }
 
-/// Keep taking in what arrives until something is so.
+/// Calls `pump` on `ws` until `done` returns true, for 60 seconds at most.
 fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -74,8 +72,7 @@ fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> 
     }
 }
 
-/// Wait for the status line to say something other than that a command is
-/// running, and give what it says.
+/// Waits until the status line shows no running command, and returns its text.
 fn said(ws: &mut Workspace) -> String {
     let running = |ws: &Workspace| {
         ws.tab()
@@ -137,8 +134,6 @@ fn a_vault_has_commands_of_its_own() {
     let dir = vault(&[("lab/note.md", "one two\nthree\n")], settings);
     let mut ws = open(&dir, "lab/note.md");
 
-    // In the Space menu, on the key it asked for; and what it is given is
-    // what is selected, or the cursor's line.
     ws.feed("<Space>U");
     assert_eq!(said(&mut ws), "Shout: done");
     assert_eq!(ws.tab().editor.text(), "ONE TWO\nthree\n");
@@ -153,7 +148,6 @@ fn a_vault_has_commands_of_its_own() {
     assert_eq!(ws.tab().editor.text(), "ONE TWO\nTHREE\n");
     ws.feed("<Esc>gg");
 
-    // Given the whole note, and its answer said.
     ws.feed("<Space>W");
     assert_eq!(said(&mut ws), "Count: 3 words");
     assert_eq!(
@@ -162,8 +156,6 @@ fn a_vault_has_commands_of_its_own() {
         "nothing written"
     );
 
-    // The rest are in the list of all commands, after those that come with
-    // folio, each with the key it has.
     ws.feed("<Space>p");
     let listed = rows(&ws);
     let own: Vec<&(String, String)> = listed.iter().rev().take(6).rev().collect();
@@ -179,24 +171,24 @@ fn a_vault_has_commands_of_its_own() {
             .any(|(name, keys)| name == "Find note" && keys == "Space f, Ctrl-P")
     );
 
-    // It is told where it is; what it prints can go at the end of the note,
     ws.feed("where<CR>");
-    assert_eq!(said(&mut ws), "Where: added to the end of the note");
+    assert_eq!(
+        said(&mut ws),
+        "Where: folio added the output to the end of the note"
+    );
     assert_eq!(ws.tab().editor.text(), "ONE TWO\nTHREE\nlab/note.md 1\n");
-    // or in at the cursor.
     ws.feed("w<Space>pstamp<CR>");
-    assert_eq!(said(&mut ws), "Stamp: put in at the cursor");
+    assert_eq!(said(&mut ws), "Stamp: folio put the output at the cursor");
     assert!(
         ws.tab().editor.text().starts_with("ONE [stamp]TWO\n"),
         "{}",
         ws.tab().editor.text()
     );
 
-    // One that fails says why, and one that is not there says so.
     ws.feed("<Space>pbroken<CR>");
     assert_eq!(said(&mut ws), "Broken failed: no good");
     ws.feed("<Space>pmissing<CR>");
-    assert!(said(&mut ws).contains("no-such-program-at-all was not found"));
+    assert!(said(&mut ws).contains("folio cannot find no-such-program-at-all"));
     ws.shutdown().unwrap();
 }
 
@@ -240,7 +232,6 @@ fn keys_do_what_the_vault_says() {
     let dir = vault(&[("note.md", "- [ ] a task\n")], settings);
     let mut ws = open(&dir, "note.md");
 
-    // `x` finds a note now, and no longer ticks a box.
     ws.feed("<Space>x");
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Notes));
     assert_eq!(ws.tab().editor.text(), "- [ ] a task\n");
@@ -260,7 +251,6 @@ fn keys_do_what_the_vault_says() {
         !shown.iter().any(|(key, _)| *key == "z"),
         "what means nothing is left out"
     );
-    // What lost its key can still be found by name.
     ws.feed("<Esc><Space>ptick<CR>");
     assert_eq!(ws.tab().editor.text(), "- [x] a task\n");
     ws.feed("<Space>T");
@@ -280,20 +270,15 @@ fn the_colours_of_the_window_are_chosen_in_the_settings() {
     let mut ws = open(&dir, "note.md");
     assert_eq!(ws.view().theme.name, "dark");
 
-    // The theme is the first thing on the page of settings.
     ws.feed("<Space>,<CR>");
     assert!(matches!(ws.overlay(), Overlay::Picker(picker) if picker.kind == PickerKind::Themes));
     let names: Vec<String> = rows(&ws).into_iter().map(|(name, _)| name).collect();
-    // Those that come with folio, by the names they are known by; then
-    // the vault's own.
     assert_eq!(
         names[..4],
         ["Dark", "Light", "Gruvbox Dark", "Gruvbox Light"]
     );
     assert!(names.contains(&"Nord".to_owned()) && names.contains(&"Dracula".to_owned()));
     assert_eq!(names.last().map(String::as_str), Some("paper"));
-    // The one being looked at is shown before it is chosen, and leaving
-    // without choosing leaves the colours as they were.
     ws.feed("<Down>");
     assert!(ws.view().theme.light);
     assert_eq!(ws.settings().theme, "dark");
@@ -303,7 +288,6 @@ fn the_colours_of_the_window_are_chosen_in_the_settings() {
     ws.feed("<CR><Down><CR>");
     assert!(matches!(ws.overlay(), Overlay::Settings(_)));
     assert!(ws.view().theme.light && ws.view().theme.set.is_empty());
-    // One that comes with its own colours has them all.
     ws.feed("<CR>nord<CR>");
     let view = ws.view();
     assert_eq!(
@@ -314,7 +298,6 @@ fn the_colours_of_the_window_are_chosen_in_the_settings() {
         view.theme.set.get("background").map(String::as_str),
         Some("#2e3440")
     );
-    // Left and Right on the row go from one to the next without the list.
     ws.feed("<Right>");
     assert_eq!(ws.settings().theme, "dracula");
 
@@ -330,7 +313,6 @@ fn the_colours_of_the_window_are_chosen_in_the_settings() {
     );
     ws.shutdown().unwrap();
 
-    // And it is the same the next time.
     let mut ws = open(&dir, "note.md");
     assert_eq!(ws.view().theme.name, "paper");
     ws.shutdown().unwrap();

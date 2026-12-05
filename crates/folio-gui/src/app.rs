@@ -1,4 +1,5 @@
-//! The window: input in, frames out. Everything in between is the workspace.
+//! Runs the window: sends input to the [`Workspace`] and draws its frames. All
+//! other logic is in the workspace.
 
 use std::{
     path::{Path, PathBuf},
@@ -28,7 +29,7 @@ use crate::{
 };
 
 pub enum UserEvent {
-    /// Something arrived for the workspace: an edit from another writer, or
+    /// Workspace input from another source: an edit by another writer, or
     /// search results.
     Wake,
     #[cfg(target_os = "linux")]
@@ -37,34 +38,32 @@ pub enum UserEvent {
 }
 
 pub struct Options {
-    /// Keys to type as soon as the window is up, in Vim notation.
+    /// Keys to type when the window opens, in Vim notation.
     pub keys: String,
-    /// Close the window by itself after this long. For automated checks.
+    /// Time after which the window closes, for automated checks.
     pub exit_after: Option<Duration>,
-    /// Print the active note's text when the window closes. For automated
-    /// checks.
+    /// True to print the text of the active note when the window closes, for
+    /// automated checks.
     pub dump_text: bool,
-    /// Open the window without giving it keyboard focus, so that an
-    /// automated run does not swallow what the user is typing elsewhere.
+    /// True to open the window without keyboard focus, so an automated run
+    /// takes no keys that the user types elsewhere.
     pub no_focus: bool,
-    /// Leave the window's frame (its title bar and buttons) to the system,
-    /// rather than drawing them.
+    /// True if the system draws the window frame: the title bar and buttons.
     pub system_frame: bool,
-    /// Where the size of the window is kept from one time to the next, if
-    /// it is kept anywhere.
+    /// File that stores the window size between starts, if any.
     pub state: Option<PathBuf>,
-    /// The folder the system's web view keeps what it keeps in, where
-    /// there is one to give it: pages of output are shown by it.
+    /// Data folder for the system web view, if any. The web view shows pages of
+    /// output.
     pub web_data: Option<PathBuf>,
 }
 
-/// How often the window's loop comes round by itself while GTK's has to be
-/// turned beside it (see [`web::turn`]): nothing else would turn it while
-/// the window is left alone, and a page would stand still.
+/// Interval of the window loop while the GTK loop runs beside it, as
+/// [`web::turn`] requires. Without it, nothing runs the GTK loop while the
+/// window is idle, and a page does not move.
 const TURN: Duration = Duration::from_millis(8);
 
-/// The size the window was left at: in pixels as programs count them,
-/// before the display's scaling, and whether it was as large as could be.
+/// The window size at exit, in pixels before the display scale, and whether the
+/// window was maximized.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Kept {
     width: f64,
@@ -73,18 +72,17 @@ struct Kept {
 }
 
 impl Kept {
-    /// What a window is the first time.
+    /// Window size at the first start.
     const USUAL: Kept = Kept {
         width: 1040.0,
         height: 760.0,
         maximized: false,
     };
 
-    /// Below this a restored window is hard to find again, so the usual size is used.
     const LEAST: (f64, f64) = (120.0, 80.0);
 
-    /// The size written in a file, if one is, and is a size a window
-    /// could be.
+    /// Returns the size stored in `file`, if it exists and is a valid window
+    /// size.
     fn read(file: &Path) -> Option<Kept> {
         let text = std::fs::read_to_string(file).ok()?;
         let mut parts = text.split_whitespace();
@@ -121,21 +119,19 @@ struct Screen {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
-    /// Whether the bar across the top, with the window's buttons, is drawn
-    /// here rather than by the system.
+    /// True if the window draws its own title bar and buttons, not the system.
     own_frame: bool,
-    /// What the pointer looks like at present.
+    /// Current pointer shape.
     cursor: CursorIcon,
-    /// The formats the window can be drawn in: its usual one, and its plain
-    /// one if it has one, which a light theme is drawn in.
+    /// Surface formats of the window: the usual format, and the plain format if
+    /// any. A light theme uses the plain format.
     formats: (wgpu::TextureFormat, Option<wgpu::TextureFormat>),
-    /// The pages of output shown in the note: web views, each a child of
-    /// the window.
+    /// Pages of output in the note: web views, each a child of the window.
     pages: web::Views<web::System>,
     #[cfg(target_os = "linux")]
     file_drops: Option<guth_wayland_dnd::FileDnd>,
-    // Declared last so that it is dropped after the surface that draws to
-    // it, and after the views that are its children.
+    // Declared last, so it drops after the surface that draws to it and after
+    // its child views.
     window: Arc<Window>,
 }
 
@@ -145,39 +141,38 @@ struct App {
     screen: Option<Screen>,
     modifiers: ModifiersState,
     mouse: (f32, f32),
-    /// Where in the text the left button went down, while it is still down:
-    /// moving the mouse from there selects.
+    /// Text position where the left button went down, while it stays down.
+    /// Pointer motion from there selects text.
     pressed: Option<usize>,
-    /// Where in the window it went down, and whether the pointer has since
-    /// gone far enough from there for that to be meant.
+    /// Window position where the button went down. `dragging` is true once the
+    /// pointer moves farther than the slack.
     press_point: (f32, f32),
     dragging: bool,
-    /// Where an input method was last told the typing is.
+    /// Text input position last sent to the input method.
     typing_at: Option<(i32, i32, u32)>,
-    /// What the wheel has turned that was less than a row of a list.
+    /// Wheel motion less than one list row, kept for the next turn.
     wheel_rest: f32,
-    /// The last click on the text.
+    /// Last click on the text.
     clicked: Option<Click>,
-    /// What the pointer was over when it last moved.
+    /// Item under the pointer at its last move.
     hovered: Option<Target>,
-    /// When the bar across the top was last clicked: twice in quick
-    /// succession makes the window as large as it can be, or as it was.
+    /// Time of the last click on the title bar. A double click maximizes or
+    /// restores the window.
     bar_clicked: Option<Instant>,
-    /// The size the window is when it is not as large as it can be.
+    /// Window size when the window is not maximized.
     kept: Kept,
-    /// Whether pages of output are still shown in the note: not once it
-    /// has been found that no web view can be made here.
+    /// True if pages of output show in the note. False once a web view cannot
+    /// be made.
     embedding: bool,
-    /// The system has given the window the keys while a page of output
-    /// has them here: they go on to the page, once whatever came with
-    /// them (a click on the note, which takes them from it) is seen to.
+    /// True if the system gave the window the keys while a page of output has
+    /// them. The keys go back to the page after the window handles the event.
     refocus: bool,
     proxy: EventLoopProxy<UserEvent>,
     options: Options,
     failure: Option<anyhow::Error>,
 }
 
-/// Something that wakes the event loop from another thread.
+/// Returns a function that wakes the event loop from another thread.
 pub fn waker(proxy: &EventLoopProxy<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
     let proxy = proxy.clone();
     Arc::new(move || {
@@ -189,7 +184,7 @@ pub fn event_loop() -> anyhow::Result<EventLoop<UserEvent>> {
     Ok(EventLoop::<UserEvent>::with_user_event().build()?)
 }
 
-/// Show the workspace in a window and run until it is closed.
+/// Shows the workspace in a window and runs until the window closes.
 pub fn run(
     event_loop: EventLoop<UserEvent>,
     workspace: Workspace,
@@ -236,8 +231,8 @@ pub fn run(
 }
 
 impl App {
-    /// How far the pointer may stray, in the pixels of the window, and
-    /// still be where it was.
+    /// Returns the pointer distance, in window pixels, that still counts as the
+    /// same position.
     fn slack(&self) -> f32 {
         let scale = (self.screen.as_ref()).map_or(1.0, |screen| screen.window.scale_factor());
         4.0 * scale as f32
@@ -277,7 +272,7 @@ impl App {
         ));
         let surface = instance
             .create_surface(window.clone())
-            .context("could not create a drawing surface")?;
+            .context("cannot create a drawing surface")?;
         let gpu = self
             .workspace
             .session()
@@ -292,8 +287,7 @@ impl App {
             .find(wgpu::TextureFormat::is_srgb)
             .or_else(|| capabilities.formats.first().copied())
             .context("the surface supports no texture formats")?;
-        // The same without the turning of light into colours, where there is
-        // such a one: see `gfx::target_format`.
+        // The format without sRGB conversion, if any: see `gfx::target_format`.
         let plain = capabilities
             .formats
             .iter()
@@ -318,8 +312,8 @@ impl App {
         surface.configure(&gpu.device, &config);
 
         let painter = Painter::new(&gpu, format);
-        // Typesetting happens on a thread of its own, which wakes the window
-        // when a picture is ready to be shown.
+        // The typesetter runs on a separate thread, which wakes the window when
+        // an image is ready.
         let wake = waker(&self.proxy);
         let renderer = Renderer::new(Some(self.workspace.session().root()), move || wake());
         let mut ui = Ui::new(
@@ -329,7 +323,7 @@ impl App {
             config.height,
             window.scale_factor() as f32,
         );
-        // A window's frames follow one another, so its view can glide.
+        // Frames of a window come in sequence, so the view can animate.
         ui.set_animated(true);
         if own_frame {
             ui.set_chrome(Some(Chrome {
@@ -337,9 +331,8 @@ impl App {
                 fullscreen: false,
             }));
         }
-        // Pages of output are shown by web views made when one comes into
-        // view; the workspace gives the pages only to a window that says
-        // it shows them.
+        // Web views show pages of output, and each is made when its page comes
+        // into view.
         let host = web::System::new(window.clone(), self.options.web_data.clone());
         let pages = web::Views::new(host, waker(&self.proxy));
         #[cfg(target_os = "linux")]
@@ -375,7 +368,8 @@ impl App {
         event_loop.exit();
     }
 
-    /// Give the workspace some input, then bring the window up to date.
+    /// Sends input to the workspace and updates the window. Exits the loop if
+    /// the workspace returns `Flow::Quit`.
     fn input(&mut self, event_loop: &ActiveEventLoop, act: impl FnOnce(&mut Workspace) -> Flow) {
         if act(&mut self.workspace) == Flow::Quit {
             return event_loop.exit();
@@ -399,8 +393,8 @@ impl App {
         });
     }
 
-    /// Another vault is being shown: what the window kept for the last one
-    /// is let go, and pictures are made from the files of this one.
+    /// Resets the window state of the last vault and makes a renderer for the
+    /// files of the new vault.
     fn enter_vault(&mut self) {
         let wake = waker(&self.proxy);
         let renderer = Renderer::new(Some(self.workspace.session().root()), move || wake());
@@ -411,9 +405,8 @@ impl App {
         (self.pressed, self.clicked, self.hovered) = (None, None, None);
     }
 
-    /// Take in what has happened in the pages of output: one has said how
-    /// tall it is, or given the keys back, or had the wheel turned over it
-    /// where it has nowhere to scroll, or had a link followed in it.
+    /// Handles events from pages of output: height, key return, wheel at the
+    /// scroll limit, and link opens.
     fn page_events(&mut self) {
         let Some(screen) = &mut self.screen else {
             return;
@@ -424,8 +417,8 @@ impl App {
                     screen.ui.set_page_height(&page, pane, tall);
                 }
                 web::Effect::Leave => self.workspace.leave_output(),
-                // (The note moves in the pane the page is in, and the keys
-                // stay where they are.)
+                // The note scrolls in the pane of the page, and the keys stay
+                // where they are.
                 web::Effect::Wheel { keys, lines } => {
                     let view = &mut self.workspace.view();
                     match keys {
@@ -436,17 +429,16 @@ impl App {
                 web::Effect::Opened(opened) => {
                     let editor = &mut self.workspace.tab_mut().editor;
                     editor.set_message(match opened {
-                        true => "Opened in the browser",
-                        false => "Could not open the browser",
+                        true => "folio opened the page in the browser",
+                        false => "folio cannot open the browser",
                     });
                 }
             }
         }
     }
 
-    /// A press of a button anywhere in the window takes the keys back
-    /// from a page of output that has them: the system has given them to
-    /// the window already.
+    /// Takes the keys back from a page of output that has them. Call it on any
+    /// button press: the system already gave the keys to the window.
     fn leave_page(&mut self) {
         if self.workspace.in_output().is_some() {
             self.workspace.leave_output();
@@ -458,9 +450,8 @@ impl App {
         let Some(screen) = &mut self.screen else {
             return;
         };
-        // Where a click on a page of a Typst note's preview was written,
-        // now that it has been found: the cursor goes there, and the pages
-        // stay as they were clicked.
+        // The source position of a Typst preview click is known: move the
+        // cursor there and keep the pages still.
         if let Some((path, byte)) = screen.ui.take_written()
             && self.workspace.show_written(&path, byte)
         {
@@ -470,7 +461,7 @@ impl App {
         if let Some(scroll) = self.workspace.take_scroll() {
             screen.ui.scroll(scroll);
         }
-        // Typst packages are fetched, or not, as the settings now say.
+        // Apply the current `fetch_packages` setting for Typst packages.
         let fetched = self.workspace.settings().fetch_packages;
         screen.ui.set_fetching(fetched);
         if let Some(export) = self.workspace.take_export() {
@@ -497,8 +488,8 @@ impl App {
         screen.window.request_redraw();
     }
 
-    /// The edge or corner of the window the pointer is on, where the
-    /// window draws its own frame and so has to be resized by it.
+    /// Returns the window edge or corner under the pointer, if the window draws
+    /// its own frame. Returns `None` if it is maximized or full screen.
     fn edge(&self) -> Option<ResizeDirection> {
         let screen = self.screen.as_ref().filter(|screen| screen.own_frame)?;
         if screen.window.is_maximized() || screen.window.fullscreen().is_some() {
@@ -510,7 +501,8 @@ impl App {
         if x < 0.0 || y < 0.0 {
             return None;
         }
-        // An edge is thin; a corner reaches some way along both its edges.
+        // An edge is 5 pixels wide, and a corner extends 14 pixels along both
+        // edges, times the scale.
         let (near, far) = (5.0 * scale, 14.0 * scale);
         let (left, right, top, bottom) = (x < near, x >= wide - near, y < near, y >= tall - near);
         let (lefts, rights) = (x < far, x >= wide - far);
@@ -528,7 +520,7 @@ impl App {
         })
     }
 
-    /// Show the pointer as what it would do where it is.
+    /// Sets the pointer shape to `cursor` if it differs.
     fn point_with(&mut self, cursor: CursorIcon) {
         if let Some(screen) = &mut self.screen
             && screen.cursor != cursor
@@ -538,7 +530,8 @@ impl App {
         }
     }
 
-    /// Focus the clicked pane before hit-testing its contents.
+    /// Focuses the clicked pane before the hit test, and returns the target
+    /// under the pointer.
     fn pressed_on(&mut self) -> Option<Target> {
         let under = |app: &App| {
             let rope = app.workspace.tab().editor.rope();
@@ -558,15 +551,14 @@ impl App {
         under(self).filter(|found| *found != Target::OtherPane)
     }
 
-    /// One of the window's own buttons, or the bar they are on, was
-    /// pressed.
+    /// Handles a press on a window button or on the title bar.
     fn frame_pressed(&mut self, event_loop: &ActiveEventLoop, part: Frame) {
         let Some(screen) = &self.screen else {
             return;
         };
         let window = screen.window.clone();
         let larger = |workspace: &mut Workspace| match workspace.fullscreen() {
-            // Out of the whole screen first.
+            // Leave full screen first.
             true => workspace.toggle_fullscreen(),
             false => window.set_maximized(!window.is_maximized()),
         };
@@ -610,40 +602,37 @@ impl App {
             ..
         } = screen;
 
-        // What is to be drawn is worked out first, since the theme says
-        // which format it is drawn in.
+        // Lay out first, because the theme selects the surface format.
         ui.layout(
             &mut self.fonts,
             &mut self.workspace.view_for_width(ui.picker_columns()),
         );
-        // Each page of output is put where room was made for it, or out
-        // of sight: a web view is not drawn here, but is a window of its
-        // own over what is.
+        // Place or hide each page of output: a web view is a separate window
+        // above the drawn frame.
         if self.embedding {
             let tabs = self.workspace.tabs().iter();
             let open: Vec<String> = tabs.map(|tab| tab.path.clone()).collect();
             let (root, keys) = (self.workspace.session().root(), self.workspace.in_output());
             pages.arrange(ui.pages(), &open, root, &ui.page_look(), keys);
-            // Where no web view can be made, output is as it was before
-            // there were any: its text in the note, and its page in the
-            // browser. That is said once.
+            // Without a web view, output text stays in the note and its page
+            // opens in the browser, with one message.
             if let Some(why) = pages.refused() {
                 tracing::warn!("no web view for pages of output: {why}");
                 self.embedding = false;
                 self.workspace.set_embedding(false);
                 let editor = &mut self.workspace.tab_mut().editor;
-                editor.set_message("No web view here: output opens in the browser");
+                editor.set_message("There is no web view here. Output opens in the browser.");
                 window.request_redraw();
             }
         }
-        // A terminal is as many rows and columns as there is room for: told
-        // when that changes, and then drawn again at the size it now is.
+        // Send the new terminal grid size to the shell, and redraw at that
+        // size.
         if let Some((rows, columns)) = ui.terminal_grid()
             && self.workspace.resize_terminal(rows, columns)
         {
             window.request_redraw();
         }
-        // An input method puts what it offers where the typing is.
+        // The input method shows its candidates at the text input position.
         if let Some((x, y, tall)) = ui.typing_at() {
             let at = (x.round() as i32, y.round() as i32, tall.round() as u32);
             if self.typing_at != Some(at) {
@@ -691,7 +680,7 @@ impl App {
             &ui.scene(),
         )?;
         gpu.queue.present(frame);
-        // A view on its way somewhere wants the next frame too.
+        // An animated scroll needs the next frame too.
         if ui.is_gliding() {
             window.request_redraw();
         }
@@ -708,7 +697,7 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(screen) => self.screen = Some(screen),
             Err(e) => return self.fail(event_loop, e),
         }
-        // Scripted keys take the same path as typed ones.
+        // Scripted keys use the same path as typed keys.
         let keys = std::mem::take(&mut self.options.keys);
         for press in parse_keys(&keys) {
             self.input(event_loop, |workspace| workspace.key(press));
@@ -735,10 +724,9 @@ impl ApplicationHandler<UserEvent> for App {
                             DndEvent::Dropped { paths, .. } => self.drop_files(event_loop, paths),
                             DndEvent::DropFailed { reason }
                             | DndEvent::WorkerUnavailable { reason } => {
-                                self.workspace
-                                    .tab_mut()
-                                    .editor
-                                    .set_message(format!("File drop failed: {reason}"));
+                                self.workspace.tab_mut().editor.set_message(format!(
+                                    "folio cannot accept the dropped file: {reason}"
+                                ));
                                 self.refresh();
                             }
                             _ => {}
@@ -748,7 +736,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Wake => {
                 self.workspace.pump();
-                // (What arrived may have been a folder to open as a vault.)
+                // The wake can carry a folder to open as a vault.
                 if self.workspace.take_vault_changed() {
                     self.enter_vault();
                 }
@@ -765,9 +753,8 @@ impl ApplicationHandler<UserEvent> for App {
         {
             screen.pages.refocus();
         }
-        // Where the web view is GTK's, GTK's loop is turned each time
-        // this one is; and this one comes round by itself while there is
-        // a page for it to be turned for.
+        // Each pass runs the GTK loop for GTK web views, and a timer repeats
+        // the pass while a page exists.
         let turning = web::turn() && (self.screen.as_ref()).is_some_and(|s| !s.pages.is_empty());
         event_loop.set_control_flow(match turning {
             true => ControlFlow::wait_duration(TURN),
@@ -785,7 +772,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.input(event_loop, Workspace::request_quit),
             WindowEvent::DroppedFile(file) => self.drop_files(event_loop, [file]),
             WindowEvent::Resized(size) => {
-                // (A window put away has no size, and nothing to draw.)
+                // A minimized window has size zero and needs no frame.
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
@@ -797,8 +784,8 @@ impl ApplicationHandler<UserEvent> for App {
                     screen
                         .ui
                         .resize(screen.config.width, screen.config.height, scale as f32);
-                    // The size it is when it is neither as large as it can
-                    // be nor over the whole screen is the size to keep.
+                    // Keep the size only when the window is neither maximized
+                    // nor full screen.
                     let (maximized, whole) = (
                         screen.window.is_maximized(),
                         screen.window.fullscreen().is_some(),
@@ -811,7 +798,7 @@ impl ApplicationHandler<UserEvent> for App {
                         (self.kept.width, self.kept.height) = (logical.width, logical.height);
                     }
                 }
-                // (How the window is may have changed the bar's buttons.)
+                // The window state can change the title bar buttons.
                 self.refresh();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -830,15 +817,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
-            // A window that is no longer typed in holds no keys down.
+            // A window without focus has no keys down.
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
                 self.pressed = None;
             }
-            // (Come back to, while a page of output has the keys: see
-            // `about_to_wait`.)
+            // The window also gets focus while a page of output has the keys:
+            // see `about_to_wait`.
             WindowEvent::Focused(true) => self.refocus = true,
-            // F11 puts the window over the whole screen, and back.
+            // F11 toggles full screen.
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -855,16 +842,15 @@ impl ApplicationHandler<UserEvent> for App {
                     Flow::Continue
                 });
             }
-            // Synthetic events report keys that were already down when the
-            // window gained focus; they are not something the user typed here.
+            // Ignore synthetic events: they report keys that were down before
+            // the window got focus.
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
-                // A terminal that has the keys has every one of them: Ctrl-V
-                // is the program's there, and what pastes is Ctrl-Shift-V or
-                // Shift-Insert; and it has keys the editor has no name for.
+                // A terminal with the keys gets all keys, and Ctrl-Shift-V or
+                // Shift-Insert pastes, since Ctrl-V goes to the program.
                 if self.workspace.in_terminal() {
                     let held = (
                         self.modifiers.control_key(),
@@ -901,8 +887,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.input(event_loop, |workspace| workspace.key(press));
                 }
             }
-            // What an input method is composing is shown where it will
-            // go, and is not typed until it is done with.
+            // Show input method composition text in place, and type it only
+            // when it is committed.
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 if let Some(screen) = &mut self.screen {
                     screen.ui.set_preedit(&text);
@@ -926,13 +912,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = (position.x as f32, position.y as f32);
-                // With the button down, the text from where it went down to
-                // here is selected.
+                // With the button down, select the text from the press position
+                // to the pointer.
                 if let Some(from) = self.pressed {
-                    // A press that has hardly moved is a click, and not the
-                    // start of a selection: no hand is that steady, and the
-                    // line that was clicked on may have changed under the
-                    // pointer, being now the cursor's and shown as written.
+                    // Treat a press within the slack as a click: the clicked
+                    // line becomes the cursor line and shows as written.
                     if !self.dragging {
                         if !far(self.press_point, self.mouse, self.slack()) {
                             return;
@@ -951,15 +935,14 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
-                // What the pointer is over is shown as such: drawn again
-                // only when that changes.
+                // Show the hover state, and redraw only when it changes.
                 let edge = self.edge();
                 let Some(screen) = &mut self.screen else {
                     return;
                 };
                 let rope = self.workspace.tab().editor.rope();
                 let over = screen.ui.point(self.mouse.0, self.mouse.1, rope);
-                // The pointer says what a press here would do.
+                // The pointer shape shows the action of a press here.
                 let cursor = match (edge, &over) {
                     (Some(ResizeDirection::West | ResizeDirection::East), _) => {
                         CursorIcon::EwResize
@@ -979,14 +962,14 @@ impl ApplicationHandler<UserEvent> for App {
                     (None, Some(Target::Inside | Target::Window(_)) | None) => CursorIcon::Default,
                     (None, Some(_)) => CursorIcon::Pointer,
                 };
-                // In the text there is nothing to show for it.
+                // Text, checkboxes and other panes have no hover state.
                 let over = over.filter(|target| {
                     !matches!(
                         target,
                         Target::Text(_) | Target::Checkbox(_) | Target::OtherPane
                     )
                 });
-                // (Nor on a page of a Typst note's preview.)
+                // Typst preview pages also have no hover state.
                 let over = over.filter(|target| !matches!(target, Target::Page(..)));
                 if over != self.hovered {
                     match over {
@@ -1003,7 +986,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.point_with(cursor);
             }
-            // The pointer has gone: it is over nothing here.
+            // The pointer left the window, so nothing is under it.
             WindowEvent::CursorLeft { .. } => {
                 self.mouse = (-1.0, -1.0);
                 if let Some(screen) = &mut self.screen {
@@ -1024,8 +1007,8 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => {
-                // On an edge of a window that draws its own frame, a press
-                // is the start of resizing it.
+                // A press on an edge of a window with its own frame starts a
+                // resize.
                 if let (Some(edge), Some(screen)) = (self.edge(), &self.screen) {
                     let _ = screen.window.drag_resize_window(edge);
                     return;
@@ -1033,14 +1016,15 @@ impl ApplicationHandler<UserEvent> for App {
                 self.leave_page();
                 let overlay_open = !matches!(self.workspace.overlay(), Overlay::None);
                 let hit = self.pressed_on();
-                // The window's own buttons, and the bar it is moved by.
+                // Handle the window buttons and the title bar that moves the
+                // window.
                 if let Some(Target::Window(part)) = hit {
                     self.pressed = None;
                     self.hovered = None;
                     return self.frame_pressed(event_loop, part);
                 }
-                // Clicks in quick succession on one place count up: the
-                // second selects a word, the third a line.
+                // Fast clicks on one place count up: the second selects a word,
+                // the third a line.
                 let shift = self.modifiers.shift_key();
                 let mut click = None;
                 self.pressed = None;
@@ -1051,15 +1035,13 @@ impl ApplicationHandler<UserEvent> for App {
                     (self.press_point, self.dragging) = (self.mouse, false);
                     click = Some(this);
                 }
-                // A click on a page of a Typst note's preview goes to where
-                // what is there was written. Where that is has to be asked
-                // of what typeset it; the cursor is put there when the
-                // answer has come.
+                // A click on a Typst preview page moves the cursor to its
+                // source after the typesetter returns the position.
                 if let (Some(Target::Page(page, x, y)), Some(screen)) = (&hit, &self.screen) {
                     screen.ui.find_written(*page, *x, *y);
                 }
-                // A click on something does that thing; a click away from a
-                // menu or list that is up puts it away.
+                // A click on an item does its action, and a click away from an
+                // open menu or list closes it.
                 if overlay_open || hit.is_some() {
                     self.input(event_loop, |workspace| {
                         match hit {
@@ -1075,18 +1057,19 @@ impl ApplicationHandler<UserEvent> for App {
                                 return workspace.settings_click(row, Some(part));
                             }
                             Some(Target::Inside | Target::Window(_) | Target::OtherPane) => {}
-                            // (Asked after above; nothing is done till then.)
+                            // The source position arrives later, so nothing
+                            // happens here.
                             Some(Target::Page(..)) => {}
-                            // (A list that is up has every click, so what is
-                            // under it is not found: this is a click away.)
+                            // An open list receives all clicks, so a click with
+                            // no target is a click away.
                             None => workspace.click(None),
                             Some(Target::Text(pos)) => match click {
-                                // (The word, or the line, that the first of
-                                // the clicks was on.)
+                                // Select the word or line of the first click.
                                 Some(click) if click.count > 1 => {
                                     workspace.click_again(click.pos, click.count);
                                 }
-                                // With Shift, from the cursor to the click.
+                                // With Shift, select from the cursor to the
+                                // click.
                                 _ if shift => workspace.drag(workspace.tab().editor.cursor(), pos),
                                 _ => workspace.click(Some(pos)),
                             },
@@ -1106,12 +1089,12 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         Flow::Continue
                     });
-                    // What is under the pointer may be something else now.
+                    // The item under the pointer can differ now.
                     self.hovered = None;
                 }
             }
-            // The other button: other spellings of a misspelled word, and
-            // anywhere else the menu of everything there is to do.
+            // The right button shows other spellings of a misspelled word, else
+            // the menu of all actions.
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
@@ -1130,21 +1113,19 @@ impl ApplicationHandler<UserEvent> for App {
                 self.hovered = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                // In lines of text: three to a notch of a wheel, and as
-                // far as it says for something finer.
+                // Amount in text lines: three per wheel notch, or 24 pixels per
+                // line for fine input.
                 let exactly = match delta {
                     MouseScrollDelta::LineDelta(_, y) => -(y * 3.0),
                     MouseScrollDelta::PixelDelta(position) => -(position.y as f32 / 24.0),
                 };
-                // A list moves by whole rows. What a slow turn leaves over
-                // is kept for the next, so that a slow turn moves it too:
-                // a touchpad says a little at a time, and each little
-                // rounded to nothing was nothing at all.
+                // Lists move by whole rows, so keep the remainder of a slow
+                // turn: a touchpad sends many small values.
                 let listed = matches!(
                     self.workspace.overlay(),
                     Overlay::Picker(_) | Overlay::Settings(_)
                 );
-                // (So does a terminal, which is rows and nothing between.)
+                // A terminal also moves by whole rows.
                 let (x, y) = self.mouse;
                 let on_rows = match self.workspace.overlay() {
                     Overlay::None => {
@@ -1156,10 +1137,8 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(screen) = &mut self.screen else {
                     return;
                 };
-                // The wheel moves what the pointer is over: a list that is
-                // up, the side panel, the pages of a Typst note, the note.
-                // (A list moves under the pointer and what is selected with
-                // it, so that the selection stays where it was in the window.)
+                // The wheel scrolls the item under the pointer, and a list
+                // scroll keeps the selection at its window position.
                 if matches!(self.workspace.overlay(), Overlay::Picker(_)) {
                     screen.ui.scroll_list(lines);
                     self.workspace.picker_scroll(lines);
@@ -1171,14 +1150,14 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if screen.ui.over_side(self.mouse.0) {
                     screen.ui.scroll_side(exactly);
                 } else if on_rows {
-                    // Back through what has gone off the top of it.
+                    // Scroll back through the terminal scrollback.
                     self.workspace.scroll_terminal(lines);
                 } else if screen.ui.over_agent(self.mouse.0) {
                     screen.ui.scroll_agent(exactly);
                 } else if screen.ui.over_preview(self.mouse.0) {
                     screen.ui.scroll_preview(exactly);
                 } else if screen.ui.over_other(self.mouse.0) {
-                    // (The keys stay in the pane they are in.)
+                    // The keys stay in their pane.
                     let view = &mut self.workspace.view();
                     screen.ui.scroll_other(&mut self.fonts, view, exactly);
                 } else {
@@ -1193,14 +1172,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// What the window is called: the note, and the vault it is in.
+/// Returns the window title: the note path, the vault name and `folio`.
 fn title(workspace: &Workspace) -> String {
     let vault = folio_app::vaults::name(workspace.session().root());
     format!("{} - {vault} - folio", workspace.tab().path)
 }
 
-/// A click on the note's text: when it was, where in the text and where in
-/// the window, and how many there have been in quick succession.
+/// A click on the note text: its time, text position, window position, and the
+/// count of clicks in quick succession.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Click {
     when: Instant,
@@ -1210,14 +1189,8 @@ struct Click {
 }
 
 impl Click {
-    /// The click that a press is, coming after the last one. One soon after
-    /// another in the same place counts up: the second selects a word, the
-    /// third a line.
-    ///
-    /// "The same place" is the same place in the window, and such a click
-    /// is on what the first of them was on. The first click moves the
-    /// cursor to its line, which is then shown as written, and what is
-    /// under the pointer after that may not be what was pointed at.
+    /// Returns the click for a press after `last`. A press within 450 ms and
+    /// `slack` of `last` counts up to 3 and keeps its text position.
     fn after(last: Option<Click>, pos: usize, point: (f32, f32), slack: f32) -> Click {
         let quick = |last: &Click| {
             last.when.elapsed() < Duration::from_millis(450) && !far(last.point, point, slack)
@@ -1238,11 +1211,9 @@ impl Click {
     }
 }
 
-/// The whole rows in what the wheel has turned, with what was left over
-/// from before; what is left over now is kept. (Turned by nothing, there is
-/// nothing left over: the wheel is being turned over something else. And
-/// turned the other way, it starts from nothing: what was left over was
-/// on the way to a row that is no longer wanted.)
+/// Returns the whole rows in `turned` plus the stored remainder, and stores the
+/// new remainder in `rest`. A zero turn or a change of direction clears the
+/// remainder first.
 fn whole_of(rest: &mut f32, turned: f32) -> isize {
     if turned == 0.0 || *rest * turned < 0.0 {
         *rest = 0.0;
@@ -1253,12 +1224,12 @@ fn whole_of(rest: &mut f32, turned: f32) -> isize {
     whole as isize
 }
 
-/// Whether one place in the window is more than a little way from another.
+/// Returns true if `to` is more than `slack` pixels from `from`.
 fn far(from: (f32, f32), to: (f32, f32), slack: f32) -> bool {
     (to.0 - from.0).hypot(to.1 - from.1) > slack
 }
 
-/// Whether a key is one that pastes: Ctrl-V, or Shift-Insert.
+/// Returns true if the key pastes: Ctrl-V or Shift-Insert.
 fn pastes(event: &KeyEvent, modifiers: ModifiersState) -> bool {
     let (ctrl, alt, shift) = (
         modifiers.control_key(),
@@ -1273,8 +1244,8 @@ fn pastes(event: &KeyEvent, modifiers: ModifiersState) -> bool {
     }
 }
 
-/// Whether a key is one that pastes into a terminal: Ctrl-Shift-V, or
-/// Shift-Insert. (Ctrl-V by itself is for the program in it.)
+/// Returns true if the key pastes into a terminal: Ctrl-Shift-V, Shift-Insert
+/// or the Paste key. Ctrl-V goes to the program.
 fn terminal_pastes(key: &WinitKey, (ctrl, alt, shift): (bool, bool, bool)) -> bool {
     match key {
         WinitKey::Named(NamedKey::Insert) => shift && !ctrl && !alt,
@@ -1284,14 +1255,13 @@ fn terminal_pastes(key: &WinitKey, (ctrl, alt, shift): (bool, bool, bool)) -> bo
     }
 }
 
-/// The key of a terminal that a key is, if it is one the editor has no
-/// name for: a function key, or Insert.
+/// Returns the terminal key for a key that the editor does not name: a function
+/// key or Insert.
 fn terminal_other(key: &WinitKey) -> Option<Other> {
     let WinitKey::Named(named) = key else {
         return None;
     };
-    // (F11 is the window's own, there as anywhere: it puts the window over
-    // the whole screen.)
+    // F11 belongs to the window everywhere, for full screen.
     let functions = [
         (NamedKey::F1, 1),
         (NamedKey::F2, 2),
@@ -1312,7 +1282,7 @@ fn terminal_other(key: &WinitKey) -> Option<Other> {
     Some(Other::Function(function.1))
 }
 
-/// Turn a key event into editor key presses.
+/// Returns the editor key presses for a key event.
 fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
     let held = (
         modifiers.control_key(),
@@ -1326,7 +1296,7 @@ fn translate(event: &KeyEvent, modifiers: ModifiersState) -> Vec<KeyPress> {
     presses(&event.logical_key, event.text.as_deref(), code, held)
 }
 
-/// The letter that is on a key of a keyboard for English.
+/// Returns the letter on the key at `code` on an English keyboard.
 fn latin_of(code: KeyCode) -> Option<char> {
     use KeyCode::*;
     let keys = [
@@ -1364,10 +1334,9 @@ fn latin_of(code: KeyCode) -> Option<char> {
         .map(|(_, letter)| *letter)
 }
 
-/// The character that Ctrl makes a command of. A capital is the same
-/// command as its small letter: Caps Lock is no reason for Ctrl-W to stop
-/// working. And where the layout has no Latin letter on the key, it is the
-/// key that is meant: the letter that is on it on a keyboard for English.
+/// Returns the command character for a key with Ctrl: lowercase ASCII, so Caps
+/// Lock does not change Ctrl-W. If the layout has no Latin letter on the key,
+/// returns the letter of that key on an English keyboard.
 fn command_char(typed: Option<char>, code: Option<KeyCode>) -> Option<char> {
     match typed {
         Some(typed) if typed.is_ascii() => Some(typed.to_ascii_lowercase()),
@@ -1375,9 +1344,8 @@ fn command_char(typed: Option<char>, code: Option<KeyCode>) -> Option<char> {
     }
 }
 
-/// The key presses that a key is: what it is on this layout, the text it
-/// types if it types any, which key of the keyboard it is, and whether
-/// Ctrl, Alt and Shift are held.
+/// Returns the key presses of a key from its logical key, text, key code and
+/// modifier states.
 fn presses(
     logical: &WinitKey,
     text: Option<&str>,
@@ -1395,8 +1363,8 @@ fn presses(
         printed.map(press).collect()
     };
     match logical {
-        // An accent that waits for a letter, and then Space, is the accent
-        // by itself: the key is Space, and what it types is not a space.
+        // A dead accent and Space type the accent: the key is Space, but its
+        // text is not a space.
         WinitKey::Named(NamedKey::Space)
             if !ctrl && !alt && text.is_some_and(|text| !text.trim().is_empty()) =>
         {
@@ -1429,8 +1397,8 @@ fn presses(
                 shift,
             }]
         }
-        // Ctrl with a letter is a command. (Ctrl and Alt together is how
-        // AltGr arrives on Windows, and that produces ordinary text.)
+        // Ctrl with a letter is a command, but Ctrl with Alt is AltGr on
+        // Windows and types text.
         WinitKey::Character(on_key) if ctrl && !alt => command_char(on_key.chars().next(), code)
             .map(|c| KeyPress {
                 key: Key::Char(c),
@@ -1440,8 +1408,8 @@ fn presses(
             })
             .into_iter()
             .collect(),
-        // Alt with a key is a key of its own, and not the character that
-        // the key types without it.
+        // Alt with a key is a separate key press, not the character that the
+        // key types.
         WinitKey::Character(on_key) => typed(text.unwrap_or(on_key), alt && !ctrl),
         _ => Vec::new(),
     }
@@ -1455,16 +1423,14 @@ mod tests {
     fn clicks_in_one_place_count_up_and_are_on_what_the_first_was_on() {
         let first = Click::after(None, 10, (100.0, 50.0), 4.0);
         assert_eq!((first.pos, first.count), (10, 1));
-        // The line has been shown as written since, so that another
-        // character is under the pointer; which has moved a hair, too.
+        // The first click shows its line as written, so another character is
+        // under the pointer, which also moves slightly.
         let second = Click::after(Some(first), 14, (101.0, 51.0), 4.0);
         assert_eq!((second.pos, second.count), (10, 2));
         let third = Click::after(Some(second), 14, (101.0, 50.0), 4.0);
         assert_eq!((third.pos, third.count), (10, 3));
-        // A fourth starts again, where it is.
         let fourth = Click::after(Some(third), 14, (101.0, 50.0), 4.0);
         assert_eq!((fourth.pos, fourth.count), (14, 1));
-        // Somewhere else is a click of its own, and so is one long after.
         let away = Click::after(Some(first), 30, (160.0, 50.0), 4.0);
         assert_eq!((away.pos, away.count), (30, 1));
         let long_ago = Click {
@@ -1473,7 +1439,6 @@ mod tests {
         };
         let late = Click::after(Some(long_ago), 12, (100.0, 50.0), 4.0);
         assert_eq!((late.pos, late.count), (12, 1));
-        // A press that has hardly moved has not moved.
         assert!(!far((100.0, 50.0), (102.0, 52.0), 4.0));
         assert!(far((100.0, 50.0), (104.0, 53.0), 4.0));
     }
@@ -1495,21 +1460,18 @@ mod tests {
 
     #[test]
     fn a_slow_turn_of_the_wheel_moves_a_list_too() {
-        // A touchpad says a third of a row at a time.
+        // A touchpad sends about a third of a row per event.
         let mut rest = 0.0;
         let moved: Vec<isize> = (0..6).map(|_| whole_of(&mut rest, 0.34)).collect();
         assert_eq!(moved, [0, 0, 1, 0, 0, 1]);
-        // A notch of a wheel is three rows at once, either way.
         assert_eq!(whole_of(&mut rest, 3.0), 3);
         assert_eq!(whole_of(&mut rest, -3.0), -3);
-        // Back the other way starts from nothing.
         let mut rest = 0.0;
         assert_eq!(whole_of(&mut rest, 0.6), 0);
         assert_eq!(whole_of(&mut rest, -0.5), 0);
         assert_eq!(whole_of(&mut rest, -0.9), -1);
         assert_eq!(whole_of(&mut rest, -0.3), 0);
         assert_eq!(whole_of(&mut rest, -0.3), -1);
-        // Over something that is not a list, nothing is kept.
         assert_eq!(whole_of(&mut rest, 0.0), 0);
         assert_eq!(rest, 0.0);
     }
@@ -1526,10 +1488,8 @@ mod tests {
         );
         let w = Some(KeyCode::KeyW);
 
-        // A letter is the letter, and with Shift or Caps Lock its capital.
         assert_eq!(presses(&character("w"), Some("w"), w, none), plain('w'));
         assert_eq!(presses(&character("W"), Some("W"), w, none), plain('W'));
-        // Ctrl with it is one command, whichever of them it is.
         assert_eq!(
             presses(&character("w"), None, w, ctrl),
             [KeyPress::ctrl('w')]
@@ -1538,7 +1498,7 @@ mod tests {
             presses(&character("W"), None, w, ctrl),
             [KeyPress::ctrl('w')]
         );
-        // And on a layout with no Latin letter there, it is the key.
+        // The character is a non-Latin letter on the W key of another layout.
         assert_eq!(
             presses(&character("\u{446}"), None, w, ctrl),
             [KeyPress::ctrl('w')]
@@ -1552,38 +1512,31 @@ mod tests {
             ),
             [KeyPress::ctrl('[')]
         );
-        // (Typed without Ctrl, it is the letter of that layout.)
         assert_eq!(
             presses(&character("\u{446}"), Some("\u{446}"), w, none),
             plain('\u{446}')
         );
-        // Ctrl with something that is not a letter is as it was.
         assert_eq!(
             presses(&character("]"), None, None, ctrl),
             [KeyPress::ctrl(']')]
         );
 
-        // Alt with a letter is not the letter typed.
         let with_alt = presses(&character("w"), Some("w"), w, alt);
         assert_eq!(with_alt.len(), 1);
         assert!(with_alt[0].alt && !with_alt[0].ctrl);
-        // AltGr, which is Ctrl and Alt together, types what it types.
         assert_eq!(
             presses(&character("q"), Some("@"), None, alt_gr),
             plain('@')
         );
 
-        // An accent and then Space is the accent, and Space is a space.
         let space = WinitKey::Named(NamedKey::Space);
         assert_eq!(presses(&space, Some("\u{b4}"), None, none), plain('\u{b4}'));
         assert_eq!(presses(&space, Some(" "), None, none), plain(' '));
         assert_eq!(presses(&space, None, None, none), plain(' '));
-        // An accent and then a letter is the letter with it.
         assert_eq!(
             presses(&character("e"), Some("\u{e9}"), None, none),
             plain('\u{e9}')
         );
-        // A key that is not one of the editor's is nothing.
         assert!(presses(&WinitKey::Named(NamedKey::F5), None, None, none).is_empty());
         let enter = presses(&WinitKey::Named(NamedKey::Enter), Some("\r"), None, ctrl);
         assert_eq!((enter[0].key, enter[0].ctrl), (Key::Enter, true));

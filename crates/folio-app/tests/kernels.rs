@@ -1,7 +1,6 @@
-//! Running the code in a note in a Jupyter kernel, for real: these start the
-//! machine's kernel for Python and look at what comes of it.
-//!
-//! A machine with no such kernel skips them rather than failing them.
+//! Tests that run the code of a note in a real Jupyter kernel. The tests start
+//! the kernel of the device for Python and check the result. A device without
+//! such a kernel skips the tests.
 
 use std::{
     fs,
@@ -15,7 +14,7 @@ use folio_core::Vault;
 use folio_editor::Keymap;
 use tempfile::TempDir;
 
-/// Whether there is a kernel for Python to start.
+/// Returns true if a Jupyter kernel for Python exists.
 fn python_kernel() -> bool {
     kernel::find("python").is_some()
 }
@@ -25,9 +24,6 @@ fn the_kernel_found_is_the_one_jupyter_would_start() {
     let Some(found) = kernel::find("python") else {
         return;
     };
-    // Of the folders kernels are kept in, the first that has a kernel of
-    // the name is the one whose kernel it is: the user's own before one
-    // that came with a Python, as `jupyter kernelspec list` has it.
     let has = |folder: &PathBuf| {
         let inside = kernel::specs_in(std::slice::from_ref(folder));
         inside.iter().any(|spec| spec.name == found.name)
@@ -53,8 +49,8 @@ fn open(dir: &TempDir, note: &str) -> Workspace {
     open_with(dir, note, Trust::Asked(None))
 }
 
-/// The same, with what the vault asks to run allowed: a test of what a
-/// vault's own programs do says so, as no window does unasked.
+/// Returns a workspace with `note` open and the programs that the vault asks to
+/// run allowed.
 fn open_allowed(dir: &TempDir, note: &str) -> Workspace {
     open_with(dir, note, Trust::Given)
 }
@@ -78,7 +74,7 @@ fn workspace(note: &str) -> (TempDir, Workspace) {
     (dir, workspace)
 }
 
-/// Keep taking in what arrives until something is so.
+/// Calls `pump` on `ws` until `done` returns true, for 120 seconds at most.
 fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
@@ -91,19 +87,21 @@ fn wait(ws: &mut Workspace, what: &str, mut done: impl FnMut(&mut Workspace) -> 
     }
 }
 
-/// Type keys, then wait for whatever they set running to finish.
+/// Feeds `keys`, waits until the code that they start finishes, and returns the
+/// note text.
 fn run(ws: &mut Workspace, keys: &str) -> String {
     ws.feed(keys);
     wait(ws, "the code finishes", |ws| !ws.is_running());
     ws.tab().editor.text()
 }
 
-/// What is shown under blocks without being in the note.
+/// Returns the outputs that the window shows under blocks and the note does not
+/// contain.
 fn shown(ws: &mut Workspace) -> Vec<Output> {
     ws.view().outputs.to_vec()
 }
 
-/// Whether what is shown under a block is exactly this.
+/// Returns true if the text of any output equals `text`.
 fn shows(ws: &mut Workspace, text: &str) -> bool {
     shown(ws).iter().any(|output| output.text == text)
 }
@@ -112,7 +110,7 @@ fn said(ws: &Workspace) -> String {
     ws.tab().editor.message().unwrap_or_default().to_owned()
 }
 
-/// What is written under the block that starts on a line of the note.
+/// Returns the output text under the block that opens on line `line` of `text`.
 fn output_under(text: &str, line: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let found = folio_app::run::blocks(&lines);
@@ -136,24 +134,24 @@ fn blocks_run_in_a_kernel_share_what_they_define() {
         "nothing printed, nothing written: {}",
         said(&ws)
     );
-    assert!(said(&ws).starts_with("Ran python in"), "{}", said(&ws));
-    // What the first block defined is there for the second; and the value
-    // of a block's last line is shown, as at a prompt.
+    assert!(
+        said(&ws).starts_with("folio ran python in"),
+        "{}",
+        said(&ws)
+    );
     let text = run(&mut ws, "6G<Space>rr");
     assert_eq!(output_under(&text, 5), "42", "{text}");
-    // It is a kernel that they ran in.
     let text = run(&mut ws, "G<Space>rr");
     assert!(text.ends_with("```\n```output\nTrue\n```\n"), "{text}");
 
-    // A whole note is run from the top, a block after another.
     ws.feed("ggjjcctotal = 1<Esc>");
     let text = run(&mut ws, "<Space>ra");
     assert_eq!(output_under(&text, 5), "3", "{text}");
     ws.shutdown().unwrap();
 }
 
-/// Code that prints a line, waits until there is a file called `go` beside
-/// the note, and prints another.
+/// Python code that prints a line, waits until the file `go` exists beside the
+/// note, and prints another line.
 const TWO_LINES: &str = "import os, time\nprint('first')\nwhile not os.path.exists('go'):\n    time.sleep(0.02)\nprint('second')";
 
 #[test]
@@ -178,8 +176,8 @@ fn what_a_kernel_prints_is_shown_before_the_block_ends() {
     ws.shutdown().unwrap();
 }
 
-/// Code that makes a picture two dots square, out of nothing but what
-/// comes with Python, and shows it as a kernel shows a picture.
+/// Python code that makes a picture two dots square and shows it through
+/// `display`.
 const A_PICTURE: &str = "import base64, struct, zlib
 from IPython.display import display
 def chunk(kind, data):
@@ -201,8 +199,6 @@ fn a_picture_a_kernel_shows_is_saved_and_linked() {
     let note = format!("```python\n{A_PICTURE}\n```\n");
     let (dir, mut ws) = workspace(&note);
     let text = run(&mut ws, "<Space>rr");
-    // What was printed is there, the picture is linked under it, and what
-    // the kernel sent to be shown where a picture cannot be is not.
     assert_eq!(output_under(&text, 0), "before", "{text}");
     let link = text.lines().find(|line| line.starts_with("![output]("));
     let link = link.unwrap_or_else(|| panic!("no picture in:\n{text}"));
@@ -210,7 +206,6 @@ fn a_picture_a_kernel_shows_is_saved_and_linked() {
         link.starts_with("![output](../assets/run-") && link.ends_with(".png)"),
         "{link}"
     );
-    // It is the picture that was sent: it reads as one, two dots square.
     let saved: Vec<PathBuf> = (dir.path().join("assets").read_dir().unwrap())
         .map(|entry| entry.unwrap().path())
         .collect();
@@ -220,7 +215,6 @@ fn a_picture_a_kernel_shows_is_saved_and_linked() {
     let reader = reader.expect("what was saved is a PNG");
     assert_eq!((reader.info().width, reader.info().height), (2, 2));
 
-    // Only shown, it is out of the way of the notes.
     ws.feed("<Space>rk");
     let outputs = shown(&mut ws);
     let [picture] = outputs[0].pictures.as_slice() else {
@@ -258,17 +252,15 @@ fn what_goes_wrong_in_a_kernel_is_shown_as_its_traceback() {
         traceback.contains("1 / 0"),
         "the line it was on: {traceback}"
     );
-    // With the colours a terminal would have shown it in taken out.
     assert!(
         !traceback.contains('\u{1b}') && !traceback.contains("[0m"),
         "{traceback:?}"
     );
     assert!(
-        said(&ws).contains("did not finish cleanly"),
+        said(&ws).contains("did not finish correctly"),
         "{}",
         said(&ws)
     );
-    // The kernel is still there, with what was defined before it went wrong.
     let text = run(&mut ws, "G<Space>rr");
     assert!(
         text.ends_with("```\n```output\nstill here\n```\n"),
@@ -282,7 +274,7 @@ fn a_block_in_a_kernel_is_interrupted_and_the_kernel_lives_on() {
     if !python_kernel() {
         return;
     }
-    // (A minute of short sleeps, not one long one: see the next test.)
+    // One minute of short sleeps, not one long sleep: see the next test.
     let note = "```python\nkept = 'still here'\n```\n\n\
                 ```python\nimport time\nprint('started')\nfor _ in range(6000):\n    \
                 time.sleep(0.01)\nprint('never')\n```\n\n\
@@ -296,7 +288,7 @@ fn a_block_in_a_kernel_is_interrupted_and_the_kernel_lives_on() {
     let stopped = Instant::now();
     let text = run(&mut ws, "<Space>rs");
     assert!(
-        said(&ws).contains("did not finish cleanly"),
+        said(&ws).contains("did not finish correctly"),
         "{}",
         said(&ws)
     );
@@ -305,14 +297,11 @@ fn a_block_in_a_kernel_is_interrupted_and_the_kernel_lives_on() {
         "it was not told to leave off, or did not: {:?}",
         stopped.elapsed()
     );
-    // It left off where it was: what it had printed is kept, with what
-    // stopped it, and not what it would have printed next.
     let printed = output_under(&text, 4);
     assert!(printed.starts_with("started\n"), "{printed}");
     assert!(printed.contains("KeyboardInterrupt"), "{printed}");
     assert!(!printed.lines().any(|line| line == "never"), "{printed}");
-    // The kernel was not ended to stop it: what was defined is still there.
-    assert!(!printed.contains("kernel ended"), "{printed}");
+    assert!(!printed.contains("kernel stopped"), "{printed}");
     let text = run(&mut ws, "G<Space>rr");
     assert!(
         text.ends_with("```\n```output\nstill here\n```\n"),
@@ -326,12 +315,8 @@ fn a_block_that_does_not_leave_off_has_its_kernel_ended() {
     if !python_kernel() {
         return;
     }
-    // One long sleep. Where a kernel is interrupted by a signal, this
-    // leaves off at once, like anything else. On Windows it does not: a
-    // kernel for Python is told to leave off in a way that a sleep (or
-    // anything else that waits in the system) does not hear until it is
-    // over. Either way the block is stopped: by ending the kernel, if it
-    // has to be.
+    // On Windows, an interrupt does not end a sleep, so the run ends the kernel
+    // if it must.
     let note = "```python\nimport time\nprint('started')\ntime.sleep(60)\nprint('never')\n```\n\n\
                 ```python\nprint('again')\n```\n";
     let (_dir, mut ws) = workspace(note);
@@ -350,14 +335,12 @@ fn a_block_that_does_not_leave_off_has_its_kernel_ended() {
     assert!(printed.starts_with("started\n"), "{printed}");
     assert!(!printed.lines().any(|line| line == "never"), "{printed}");
     assert!(
-        printed.contains("KeyboardInterrupt") || printed.contains("kernel ended"),
+        printed.contains("KeyboardInterrupt") || printed.contains("kernel stopped"),
         "{printed}"
     );
-    // The next block runs: in the kernel that was, or in a new one.
     let text = run(&mut ws, "G<Space>rr");
     assert!(text.ends_with("```\n```output\nagain\n```\n"), "{text}");
 
-    // Told twice, it is not waited on: the kernel is ended at once.
     ws.feed("gg<Space>rr");
     wait(&mut ws, "the first line is shown", |ws| {
         shows(ws, "started")
@@ -365,7 +348,7 @@ fn a_block_that_does_not_leave_off_has_its_kernel_ended() {
     let stopped = Instant::now();
     ws.feed("<Space>rs");
     let text = run(&mut ws, "<Space>rs");
-    if output_under(&text, 0).contains("kernel ended") {
+    if output_under(&text, 0).contains("kernel stopped") {
         assert!(
             stopped.elapsed() < Duration::from_secs(4),
             "{:?}",
@@ -382,9 +365,8 @@ fn restarting_forgets_what_was_defined() {
     }
     let note = "```python\nvalue = 6 * 7\n```\n\n```python\nprint(value)\n```\n";
     let (_dir, mut ws) = workspace(note);
-    // With nothing started there is nothing to restart.
     ws.feed("<Space>rt");
-    assert_eq!(said(&ws), "Nothing to restart");
+    assert_eq!(said(&ws), "There is nothing to restart");
     run(&mut ws, "gg<Space>rr");
     let text = run(&mut ws, "G<Space>rr");
     assert_eq!(output_under(&text, 4), "42");
@@ -397,12 +379,10 @@ fn restarting_forgets_what_was_defined() {
         printed.contains("NameError") && printed.contains("'value' is not defined"),
         "{printed}"
     );
-    // And it is defined again by running what defines it.
     run(&mut ws, "gg<Space>rr");
     let text = run(&mut ws, "G<Space>rr");
     assert_eq!(output_under(&text, 4), "42");
 
-    // A block that is running when its kernel is restarted is stopped.
     ws.feed("ggjccimport time; time.sleep(60)<Esc>");
     ws.feed("<Space>rr");
     wait(&mut ws, "the kernel is busy", |ws| ws.is_running());
@@ -413,9 +393,8 @@ fn restarting_forgets_what_was_defined() {
     ws.shutdown().unwrap();
 }
 
-/// Code that leaves something going in the kernel after the block has
-/// ended: a file beside the note that is written over and over, for as
-/// long as the kernel's process lasts.
+/// Returns Python code that starts a daemon thread, which writes a counter to
+/// `file` every 0.05 seconds.
 fn beating(file: &str) -> String {
     format!(
         "import itertools, threading, time\n\
@@ -425,8 +404,8 @@ fn beating(file: &str) -> String {
     )
 }
 
-/// What is in a file just now. (Read between its being emptied and its
-/// being written, there is nothing in it: that is not what it says.)
+/// Returns the text of `file`. Retries while the file is empty, because a write
+/// empties the file first.
 fn read(file: &Path) -> String {
     for _ in 0..50 {
         match fs::read_to_string(file) {
@@ -437,7 +416,7 @@ fn read(file: &Path) -> String {
     String::new()
 }
 
-/// Whether a file is still being written over.
+/// Returns true if the content of `file` changes within two seconds.
 fn beats(file: &Path) -> bool {
     let was = read(file);
     let until = Instant::now() + Duration::from_secs(2);
@@ -463,21 +442,17 @@ fn a_kernel_ends_when_its_note_is_closed_or_the_window_goes() {
         dir.path().join("lab/book.txt"),
         dir.path().join("lab/other.txt"),
     );
-    // Two notes, each with a kernel of its own that is left running when
-    // its block has ended.
     run(&mut ws, "<Space>rr");
     run(&mut ws, ":e lab/other<CR><Space>rr");
     assert_eq!(ws.tabs().len(), 2);
     assert!(beats(&book) && beats(&other), "both kernels are running");
 
-    // Closing a note's tab ends its kernel, and not the other note's.
     ws.feed(":q<CR>");
     assert_eq!(ws.tabs().len(), 1);
     assert_eq!(ws.tab().path, "lab/book.md");
     assert!(!beats(&other), "the kernel outlived its note's tab");
     assert!(beats(&book));
 
-    // And when the window goes (or the vault is left), so do the rest.
     ws.shutdown().unwrap();
     assert!(!beats(&book), "the kernel outlived the window");
 }
@@ -487,8 +462,6 @@ fn a_block_running_in_a_kernel_is_stopped_when_the_window_goes() {
     if !python_kernel() {
         return;
     }
-    // Code that takes its time, and then leaves a file to show it got to
-    // the end.
     let note = "```python\nimport time\nprint('started')\ntime.sleep(4)\n\
                 open('late.txt', 'w').write('still going')\n```\n";
     let (dir, mut ws) = workspace(note);
@@ -511,23 +484,19 @@ fn a_block_stopped_before_its_kernel_has_started_does_not_run() {
     }
     let note = "```python\nopen('ran.txt', 'w').write('it ran')\nprint('ran')\n```\n";
     let (dir, mut ws) = workspace(note);
-    // Stopped at once: before there is a kernel to stop, or as near to it
-    // as keys can be pressed.
     let text = run(&mut ws, "<Space>rr<Space>rs");
     let printed = output_under(&text, 0);
-    // It says so, and not that the kernel would not start.
     assert!(
-        printed.starts_with("(the ") && printed.ends_with(" kernel was stopped as it started)"),
+        printed.starts_with("(the ") && printed.ends_with(" kernel was stopped during its start)"),
         "{printed}"
     );
     assert!(!dir.path().join("lab/ran.txt").exists(), "the code ran");
-    // The next time, it runs.
     let text = run(&mut ws, "<Space>rr");
     assert_eq!(output_under(&text, 0), "ran");
     ws.shutdown().unwrap();
 }
 
-/// The Python there is to start by its name, if there is one.
+/// Returns the name of a Python program, if the device has one.
 fn python_program() -> Option<&'static str> {
     let programs: &[&str] = if cfg!(windows) {
         &["python", "py"]
@@ -556,11 +525,7 @@ fn with_kernels_off_or_a_command_named_code_runs_as_it_did() {
         output_under(&text, 0)
     };
     assert_eq!(in_kernel("{}"), "True", "in a kernel, as it comes");
-    // Switched off, Python runs in the session it ran in before there
-    // were kernels.
     assert_eq!(in_kernel(r#"{"kernels": false}"#), "False");
-    // And a command the vault names for a language is what runs it,
-    // whatever kernels there are.
     let named = format!(r#"{{"run": {{"python": "{program}"}}}}"#);
     assert_eq!(in_kernel(&named), "False");
 }
@@ -575,8 +540,6 @@ fn html_a_kernel_shows_is_saved_as_a_page_to_open() {
                 display(HTML('<p>and a line</p>'))";
     let note = format!("# Lab\n\n```python\n{code}\n```\n\n```python\nprint(1)\n```\n");
     let (dir, mut ws) = workspace(&note);
-    // (No browser is brought up by a test: what would have been shown in
-    // one is noted.)
     let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
     let noted = opened.clone();
     ws.set_opener(Arc::new(move |page: &Path| {
@@ -584,9 +547,6 @@ fn html_a_kernel_shows_is_saved_as_a_page_to_open() {
         true
     }));
 
-    // What it printed is what is written; the HTML is a page in the
-    // vault, linked under the output; and the line the kernel sends to
-    // stand for the HTML, which only names it, is not there.
     let text = run(&mut ws, "4G<Space>rr");
     assert_eq!(output_under(&text, 2), "a table:", "{text}");
     let link = text.lines().find(|line| line.starts_with("[output]("));
@@ -609,35 +569,25 @@ fn html_a_kernel_shows_is_saved_as_a_page_to_open() {
         "all of it is one page: {page}"
     );
 
-    // It is opened from anywhere in the block or its output.
     ws.feed("<Space>ro");
-    assert_eq!(said(&ws), "Opened in the browser");
+    assert_eq!(said(&ws), "folio opened the page in the browser");
     let same =
         |one: &Path, other: &Path| one.canonicalize().unwrap() == other.canonicalize().unwrap();
     assert!(same(&opened.lock().unwrap()[0], &saved));
-    // A block that showed nothing of the kind has no page; and where
-    // there is no block there is nothing to ask for.
     ws.feed("G<Space>ro");
     assert_eq!(said(&ws), "This block has no page to open");
     ws.feed("gg<Space>ro");
     assert_eq!(said(&ws), "There is no code block here");
     assert_eq!(opened.lock().unwrap().len(), 1);
 
-    // The link is part of the block's output: it is replaced by the next
-    // run, and goes when the output is cleared.
     let again = run(&mut ws, "4G<Space>rr");
     assert_eq!(again, text);
     ws.feed("<Space>rc");
     assert_eq!(ws.tab().editor.text(), note);
 
-    // Only shown, the page is out of the way of the notes, and is opened
-    // the same way; kept after all, it is linked from the note again.
     ws.feed("3G<Space>rk");
     let text = run(&mut ws, "<Space>rr");
     assert!(!text.contains("[output]("), "{text}");
-    // (Where pages are not shown in the note, it is named under what the
-    // block printed as it would have been linked: nothing else says it is
-    // there.)
     let [output] = shown(&mut ws).try_into().expect("one output");
     assert!(
         output
@@ -670,7 +620,6 @@ fn a_page_a_kernel_made_is_given_to_a_frontend_that_shows_pages() {
     let code = "from IPython.display import HTML\nHTML('<b>shown</b>')";
     let note = format!("```python\n{code}\n```\n");
     let (dir, mut ws) = workspace(&note);
-    // (A window that shows pages in the note says that it does.)
     ws.set_embedding(true);
     let page_of = |ws: &mut Workspace| -> (usize, String, u64) {
         let [output] = shown(ws).try_into().expect("one output");
@@ -678,8 +627,6 @@ fn a_page_a_kernel_made_is_given_to_a_frontend_that_shows_pages() {
         (output.after, page, run)
     };
 
-    // Kept: the page is linked under the output in the note, and is to be
-    // shown under its link, as a run of this window made it.
     let text = run(&mut ws, "<Space>rr");
     let link = text.lines().position(|line| line.starts_with("[output]("));
     let (after, page, first) = page_of(&mut ws);
@@ -689,15 +636,11 @@ fn a_page_a_kernel_made_is_given_to_a_frontend_that_shows_pages() {
         "{page} {first}"
     );
     assert!(dir.path().join(&page).is_file());
-    // Run again, it is the same page, since it shows the same: and one
-    // made again, to be shown afresh.
     assert_eq!(run(&mut ws, "<Space>rr"), text);
     let (_, again, second) = page_of(&mut ws);
     assert_eq!(again, page);
     assert!(second > first, "{second} after {first}");
 
-    // Only shown: its page is under the block, out of the way of the
-    // notes, and nothing is said in words of a page that is there to see.
     ws.feed("<Space>rk");
     run(&mut ws, "<Space>rr");
     let outputs = shown(&mut ws);
@@ -708,7 +651,6 @@ fn a_page_a_kernel_made_is_given_to_a_frontend_that_shows_pages() {
         page.starts_with(".folio/run/run-") && third > second,
         "{page}"
     );
-    // And the keys can be given to it.
     ws.feed("<Space>ri");
     assert_eq!(ws.in_output(), Some(page.as_str()));
     ws.shutdown().unwrap();

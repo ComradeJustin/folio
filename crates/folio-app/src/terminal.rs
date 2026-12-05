@@ -1,13 +1,8 @@
-//! A terminal in a pane of the window: a shell on a pseudo-terminal, and the
-//! screen that what it prints is drawn on.
-//!
-//! The shell is a program of its own, started in the vault's folder. What it
-//! prints is read on a thread of its own and handed over when the workspace
-//! is next pumped; what is typed is written by another, so that a program
-//! that is slow to read never holds the window up. What the escape sequences
-//! mean is `vt100`'s to know: it keeps the screen. This module starts and
-//! ends the shell, turns keys into the bytes a terminal sends for them, and
-//! gives the screen out as rows of styled text for a frontend to draw.
+//! A terminal pane: a shell on a pseudo-terminal, and the screen for its
+//! output. Separate threads read the output and write the input, so a slow
+//! program never blocks the window. `vt100` parses the escape sequences and
+//! keeps the screen. This module starts and ends the shell, converts keys to
+//! terminal bytes, and returns the screen as styled rows.
 
 use std::{
     io::{Read, Write},
@@ -24,54 +19,49 @@ use std::{
 use folio_editor::{Key, KeyPress};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-/// How many rows that have gone off the top of the screen are kept, to be
-/// scrolled back through.
+/// Number of scrollback rows kept above the screen.
 const SCROLLBACK: usize = 3000;
 
-/// The most that is read of what the shell prints at once, and how many
-/// such pieces may wait to be taken in. A program that prints faster than
-/// the window takes it in waits, as it would on any terminal, rather than
-/// filling memory with what nobody has yet seen.
+/// Maximum bytes in one read of shell output. A program blocks when `WAITING`
+/// pieces wait, so output does not fill memory.
 const PIECE: usize = 16 * 1024;
 const WAITING: usize = 32;
 
-/// The most pieces taken in at one go: a program that never stops printing
-/// does not keep the window from its keys.
+/// Maximum pieces taken in one pass, so continuous output does not block keys.
 const AT_ONCE: usize = 64;
 
-/// The rows and columns of a terminal before a window has said what there
-/// is room for.
+/// Rows and columns of a terminal before the window gives its size.
 pub const USUAL_SIZE: (u16, u16) = (24, 80);
 
-/// How long a shell that has been hung up on is given to go by itself,
-/// where hanging up is a thing that can be ignored.
+/// Time for a shell to exit after a hang-up, for shells that can ignore a
+/// hang-up.
 const GRACE: Duration = Duration::from_millis(400);
 
-/// A shell that ends this soon after it started, and badly, never worked:
-/// that is said, since the pane closing by itself says nothing.
+/// Start period in which a failed exit means the shell did not work. A message
+/// tells the user, because a closed pane gives no reason.
 const AT_ONCE_ENDED: Duration = Duration::from_secs(2);
 
-/// Where the next terminal's versions start.
+/// First version number of the next terminal.
 static FIRST: AtomicU64 = AtomicU64::new(0);
 
-/// How a shell is: running, or how it ended.
+/// Shell state: alive, or how it ended.
 const RUNNING: u8 = 0;
 const ENDED: u8 = 1;
 const FAILED: u8 = 2;
 
-/// A colour a program asked for.
+/// A colour that a program requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Colour {
-    /// The terminal's own: its text, or its ground.
+    /// Default terminal colour, for text or background.
     #[default]
     Usual,
-    /// One of the 256 that are known by number: the sixteen that have
-    /// names, a cube of colours, and a run of greys.
+    /// One of the 256 numbered colours: the 16 named colours, a colour cube and
+    /// a grey ramp.
     Indexed(u8),
     Rgb(u8, u8, u8),
 }
 
-/// How a stretch of a row is to be drawn.
+/// Style of a part of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Style {
     pub ink: Colour,
@@ -80,25 +70,22 @@ pub struct Style {
     pub dim: bool,
     pub italic: bool,
     pub underline: bool,
-    /// Ink and ground the other way round.
+    /// True if ink and ground are swapped.
     pub inverse: bool,
 }
 
 impl Style {
-    /// Whether a space in this style is nothing to draw.
+    /// Returns true if a space in this style draws nothing.
     fn bare(&self) -> bool {
         self.ground == Colour::Usual && !self.inverse && !self.underline
     }
 }
 
-/// A stretch of a row that is all in one style.
-///
-/// Either every character of it is one column wide, or it is a single
-/// character by itself: one that is two columns wide, or one with marks on
-/// it. So where each character goes can be counted.
+/// A part of a row in one style. Each character is one column wide, or the run
+/// is one wide or marked character, so character positions are countable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
-    /// The column it starts at, and how many columns it covers.
+    /// Start column, and the number of columns covered.
     pub column: u16,
     pub columns: u16,
     pub text: String,
@@ -107,15 +94,13 @@ pub struct Run {
 }
 
 impl Run {
-    /// Whether it is a single character by itself, with all of the
-    /// stretch's columns to itself, rather than characters of a column
-    /// each.
+    /// Returns true if the run is one character that covers all its columns.
     pub fn is_alone(&self) -> bool {
         self.alone
     }
 }
 
-/// A key that a terminal has and the editor has no name for.
+/// A terminal key that the editor does not name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Other {
     Insert,
@@ -123,8 +108,8 @@ pub enum Other {
     Function(u8),
 }
 
-/// What the program in a terminal asked of the terminal itself, answered:
-/// the answers are sent to it as if they had been typed.
+/// Answers to the requests of the program to the terminal. The answers go to
+/// the program as typed input.
 #[derive(Default)]
 struct Asked {
     answers: Vec<u8>,
@@ -141,15 +126,15 @@ impl vt100::Callbacks for Asked {
     ) {
         let first = params.first().and_then(|param| param.first()).copied();
         match (mark, c, first.unwrap_or(0)) {
-            // Where the cursor is. (The console of Windows asks before it
-            // starts anything, and waits to be told.)
+            // Cursor position report, which the Windows console requests before
+            // it starts and waits for.
             (None, 'n', 6) => {
                 let (row, column) = screen.cursor_position();
                 let _ = write!(self.answers, "\x1b[{};{}R", row + 1, column + 1);
             }
-            // Whether the terminal is well: it is.
+            // Status report: the terminal is OK.
             (None, 'n', 5) => self.answers.extend(b"\x1b[0n"),
-            // What kind of terminal it is: one that does what a VT100 does.
+            // Device attributes: a VT100-compatible terminal.
             (None, 'c', 0) => self.answers.extend(b"\x1b[?1;2c"),
             (Some(b'>'), 'c', 0) => self.answers.extend(b"\x1b[>0;0;0c"),
             _ => {}
@@ -157,10 +142,10 @@ impl vt100::Callbacks for Asked {
     }
 }
 
-/// What the threads of a shell and the workspace have between them.
+/// State that the shell threads and the workspace share.
 struct State {
-    /// Whether the workspace has been woken and has yet to take in what
-    /// there is: it is woken once for however much is printed meanwhile.
+    /// True if the workspace is woken and has not taken the output yet. One
+    /// wake covers all output until then.
     woken: AtomicBool,
     ended: AtomicU8,
     waker: Arc<dyn Fn() + Send + Sync>,
@@ -178,12 +163,12 @@ impl State {
     }
 }
 
-/// A shell that has been started, and the terminal it is in.
+/// A started shell and its terminal.
 struct Shell {
     master: Box<dyn MasterPty + Send>,
-    /// What is typed, on its way to the thread that writes it.
+    /// Typed input, on its way to the writer thread.
     typed: Sender<Vec<u8>>,
-    /// What was printed, from the thread that reads it.
+    /// Printed output, from the reader thread.
     printed: Receiver<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     pid: Option<u32>,
@@ -191,7 +176,7 @@ struct Shell {
 }
 
 impl Shell {
-    /// End the shell, and whatever is running in the terminal with it.
+    /// Ends the shell and all programs in its terminal.
     fn end(self) {
         let Shell {
             master,
@@ -201,26 +186,19 @@ impl Shell {
             pid,
             state,
         } = self;
-        // The shell is told to go: hung up on, which a shell passes on to
-        // what it started; on Windows, where there is no such thing, ended.
-        // (One that has gone already has a number that may be another
-        // program's by now.)
+        // Signal the shell only while it runs, because the id of an ended shell
+        // can belong to another program.
         if state.running() {
             let _ = killer.kill();
         }
-        // Nothing more is typed, and what is printed is no longer wanted.
-        // (It is still read, to its end: see `read`.)
+        // No more input, and no more output is needed, but `read` still reads
+        // the output to its end.
         drop(typed);
         drop(printed);
-        // The terminal is closed. On Windows that ends every program that
-        // was attached to it.
+        // Close the terminal, which on Windows ends every attached program.
         drop(master);
-        // Elsewhere, what the shell had running is in a session that the
-        // shell was the first of, and known by its number: all of it is
-        // hung up on, whether the shell is still there to pass that on or
-        // went before what it had started. And a shell that takes no
-        // notice of being hung up on is ended all the same, with what is
-        // in its group.
+        // Elsewhere, hang up the whole shell session, and kill a shell that
+        // ignores it, with its group.
         if cfg!(unix)
             && let Some(pid) = pid
         {
@@ -243,7 +221,7 @@ impl Shell {
     }
 }
 
-/// Read what the shell prints, a piece at a time, until there is no more.
+/// Reads shell output in pieces until the end of the stream.
 fn read(mut from: Box<dyn Read + Send>, printed: &SyncSender<Vec<u8>>, state: &State) {
     let mut piece = vec![0; PIECE];
     let mut wanted = true;
@@ -254,9 +232,8 @@ fn read(mut from: Box<dyn Read + Send>, printed: &SyncSender<Vec<u8>>, state: &S
                 wanted = printed.send(piece[..count].to_vec()).is_ok();
                 state.wake();
             }
-            // Nobody wants it any more, and it is read all the same: a
-            // console that is being closed waits for what it has written
-            // to be read before it goes.
+            // Read unwanted output too, because a console that closes waits
+            // until its output is read.
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
@@ -264,7 +241,7 @@ fn read(mut from: Box<dyn Read + Send>, printed: &SyncSender<Vec<u8>>, state: &S
     }
 }
 
-/// Write what is typed, as it comes.
+/// Writes typed input as it arrives.
 fn write(mut to: Box<dyn Write + Send>, typed: &Receiver<Vec<u8>>) {
     for bytes in typed {
         if to.write_all(&bytes).and_then(|()| to.flush()).is_err() {
@@ -273,7 +250,7 @@ fn write(mut to: Box<dyn Write + Send>, typed: &Receiver<Vec<u8>>) {
     }
 }
 
-/// Wait for the shell to end, and say that it has.
+/// Waits for the shell to exit, records how it ended and wakes the workspace.
 fn wait(mut shell: Box<dyn Child + Send + Sync>, state: &State) {
     let how = match shell.wait() {
         Ok(status) if status.success() => ENDED,
@@ -283,8 +260,7 @@ fn wait(mut shell: Box<dyn Child + Send + Sync>, state: &State) {
     (state.waker)();
 }
 
-/// Whether a file by this name is in one of the folders that programs are
-/// looked for in.
+/// Returns true if a file `program` is in a folder of `PATH`.
 fn on_path(program: &str) -> bool {
     let Some(folders) = std::env::var_os("PATH") else {
         return false;
@@ -292,9 +268,8 @@ fn on_path(program: &str) -> bool {
     std::env::split_paths(&folders).any(|folder| folder.join(program).is_file())
 }
 
-/// Whether there is a program by this name to start: where it says, or in
-/// one of the folders programs are looked for in (on Windows, with or
-/// without the ending that programs have there).
+/// Returns true if `program` exists as a path, or in a folder of `PATH`. On
+/// Windows the program extension is optional.
 fn there(program: &str, folder: &Path) -> bool {
     let named = Path::new(program);
     if named.components().count() > 1 {
@@ -307,11 +282,12 @@ fn there(program: &str, folder: &Path) -> bool {
     (endings.iter()).any(|ending| on_path(&format!("{program}{ending}")))
 }
 
-/// The shell to start where the settings name none, and what it is given.
+/// Returns the default shell command and its arguments, for when the settings
+/// give no shell.
 fn usual_shell() -> Vec<String> {
     if cfg!(windows) {
-        // The PowerShell of now if it is installed, and otherwise the one
-        // that comes with Windows; either without its greeting.
+        // Use `pwsh.exe` if it is installed, else `powershell.exe`, both
+        // without the logo.
         let program = match on_path("pwsh.exe") {
             true => "pwsh.exe",
             false => "powershell.exe",
@@ -324,30 +300,29 @@ fn usual_shell() -> Vec<String> {
     }
 }
 
-/// A terminal as the application holds it: the shell, the screen that what
-/// it prints is drawn on, whether it has the keys, and whether it is in
-/// sight.
+/// A terminal of the application: the shell, its screen, its focus state and
+/// its visibility.
 pub struct Terminal {
     parser: vt100::Parser<Asked>,
-    /// The shell, where there is one. (A screen can be printed on by hand,
-    /// with no shell: see [`Terminal::blank`].)
+    /// The shell, if any. A screen without a shell is also possible: see
+    /// [`Terminal::blank`].
     shell: Option<Shell>,
-    /// The program that the shell is, for when something is said of it.
+    /// Name of the shell program, for messages.
     program: String,
     started: Instant,
-    /// Whether the keys go to the shell, rather than to the note.
+    /// True if keys go to the shell and not to the note.
     focused: bool,
-    /// Put out of sight for now; the shell goes on running.
+    /// True if the terminal is hidden. The shell continues to run.
     hidden: bool,
-    /// Whether Ctrl-\ was the last key: the next one says what was meant.
+    /// True if the last key was Ctrl-\, which waits for the next key.
     held: bool,
-    /// Goes up whenever there is something new to show.
+    /// Change counter, increased when there is new output to show.
     version: u64,
 }
 
 impl Terminal {
-    /// A terminal with no shell in it: a screen of so many rows and columns
-    /// to be printed on by hand, for what draws one to be checked with.
+    /// Returns a terminal with no shell and a screen of `rows` by `columns`.
+    /// Tests print on it to check the code that draws a terminal.
     pub fn blank(rows: u16, columns: u16) -> Terminal {
         let size = |cells: u16| NonZeroU16::new(cells).unwrap_or(NonZeroU16::MIN);
         Terminal {
@@ -363,17 +338,15 @@ impl Terminal {
             focused: false,
             hidden: false,
             held: false,
-            // (One terminal's is never another's: what was laid out for
-            // one that has closed is not taken for the next one's.)
+            // Each terminal gets a distinct version range, so a layout of a
+            // closed terminal does not apply to the next.
             version: FIRST.fetch_add(1 << 32, Ordering::Relaxed),
         }
     }
 
-    /// Start a shell in `folder`, on a terminal of so many rows and
-    /// columns. `shell` is the command for it, or nothing for the usual
-    /// one. `waker` is called, from other threads, when there is something
-    /// to [`take`](Self::take); however much is printed, once until it is
-    /// taken. A shell that cannot be started gives what to say of it.
+    /// Starts `shell`, or the default shell if it is empty, in `folder` on a
+    /// `rows` by `columns` terminal. Other threads call `waker` one time for
+    /// all output until the next [`take`](Self::take).
     pub(crate) fn start(
         shell: &str,
         folder: &Path,
@@ -388,8 +361,8 @@ impl Terminal {
         let failed = |why: anyhow::Error| {
             tracing::warn!("could not start {program}: {why:#}");
             match there(&program, folder) {
-                true => format!("Could not start {program}"),
-                false => format!("{program} was not found: is it on the PATH?"),
+                true => format!("folio cannot start {program}"),
+                false => format!("folio cannot find {program}. Make sure that it is on the PATH."),
             }
         };
         let mut terminal = Terminal::blank(rows, columns);
@@ -406,17 +379,16 @@ impl Terminal {
         let mut command = CommandBuilder::new(&program);
         command.args(&words);
         command.cwd(folder);
-        // What runs in it is told what kind of terminal it is in. (On
-        // Windows the console stands between, and is what programs ask.)
+        // Programs read the terminal kind from these variables, but on Windows
+        // they query the console.
         if !cfg!(windows) {
             command.env("TERM", "xterm-256color");
         }
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "folio");
         let child = pair.slave.spawn_command(command).map_err(failed)?;
-        // The shell has its end of the terminal, and that end is not kept
-        // here: while it was, the shell's going would not be the end of
-        // what there is to read, nor would closing this end close it.
+        // Drop the shell's end here, or the reader gets no end-of-file when the
+        // shell stops.
         drop(pair.slave);
 
         let state = Arc::new(State {
@@ -448,34 +420,34 @@ impl Terminal {
         Ok(terminal)
     }
 
-    /// Whether the keys go to the shell, rather than to the note.
+    /// Returns true if keys go to the shell and not to the note.
     pub fn focused(&self) -> bool {
         self.focused && !self.hidden
     }
 
-    /// Whether it is out of sight.
     pub fn hidden(&self) -> bool {
         self.hidden
     }
 
-    /// Goes up whenever there is something new to show.
+    /// Returns a counter that increases when there is new output to show.
     pub fn version(&self) -> u64 {
         self.version
     }
 
-    /// How many rows and columns the screen has.
+    /// Returns the screen size as rows and columns.
     pub fn size(&self) -> (u16, u16) {
         let (rows, columns) = self.parser.screen().size();
         (rows.get(), columns.get())
     }
 
-    /// How many rows back from the latest the screen is showing.
+    /// Returns the scrollback offset of the screen from the latest row, in
+    /// rows.
     pub fn scrolled_back(&self) -> usize {
         self.parser.screen().scrollback()
     }
 
-    /// Where the cursor is, if the program is showing one and it is in
-    /// sight: its row and its column.
+    /// Returns the cursor row and column, or `None` if the program hides the
+    /// cursor or it is off the screen.
     pub fn cursor(&self) -> Option<(u16, u16)> {
         let screen = self.parser.screen();
         if screen.hide_cursor() {
@@ -483,13 +455,14 @@ impl Terminal {
         }
         let (rows, columns) = self.size();
         let (row, column) = screen.cursor_position();
-        // Scrolled back, it is that many rows further down, or gone.
+        // Scrollback moves the cursor down by the same number of rows, possibly
+        // off the screen.
         let row = usize::from(row) + screen.scrollback();
         (row < usize::from(rows)).then_some((row as u16, column.min(columns - 1)))
     }
 
-    /// A row of the screen, as stretches that are each in one style. What
-    /// is blank to the end of the row is left off.
+    /// Returns one screen row as runs of one style each, without the blank part
+    /// at the end of the row.
     pub fn row(&self, row: u16) -> Vec<Run> {
         let screen = self.parser.screen();
         let from = |colour: vt100::Color| match colour {
@@ -498,13 +471,13 @@ impl Terminal {
             vt100::Color::Rgb(red, green, blue) => Colour::Rgb(red, green, blue),
         };
         let mut runs: Vec<Run> = Vec::new();
-        // Whether the last stretch is one that more can be added to.
+        // `open` is true if the next cell can extend the last run.
         let mut open = false;
         for column in 0..self.size().1 {
             let Some(cell) = screen.cell(row, column) else {
                 break;
             };
-            // (The second half of a character that is two columns wide.)
+            // Skip the second half of a two-column character.
             if cell.is_wide_continuation() {
                 continue;
             }
@@ -552,20 +525,20 @@ impl Terminal {
         runs
     }
 
-    /// What the screen holds, as text: a line to a row.
+    /// Returns the screen contents as text, one line per row.
     pub fn text(&self) -> String {
         self.parser.screen().contents()
     }
 
-    /// Print on the screen, as a program in the terminal would.
+    /// Prints `bytes` on the screen, as a program in the terminal does.
     pub fn print(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
         self.version += 1;
     }
 
-    /// Have the keys go to the shell, or not. One that is given the keys is
-    /// in sight. (A window asks the workspace, which sees to it that nothing
-    /// else has them: see `Workspace::focus_terminal`.)
+    /// Gives the keys to the shell if `focused` is true, and shows the
+    /// terminal. Callers use `Workspace::focus_terminal`, which removes the
+    /// keys from all other panes.
     pub fn focus(&mut self, focused: bool) {
         self.focused = focused;
         self.hidden &= !focused;
@@ -573,19 +546,20 @@ impl Terminal {
         self.version += 1;
     }
 
-    /// Put it out of sight. The shell goes on running.
+    /// Hides the terminal. The shell continues to run.
     pub(crate) fn hide(&mut self) {
         (self.hidden, self.focused, self.held) = (true, false, false);
         self.version += 1;
     }
 
-    /// Take in what the shell has printed since the last call, and answer
-    /// what it asked of the terminal. Returns whether the shell has ended.
+    /// Reads the shell output since the last call and sends the replies to its
+    /// terminal queries. Returns true if the shell stopped.
     pub(crate) fn take(&mut self) -> bool {
         let Some(shell) = &self.shell else {
             return false;
         };
-        // (Woken again for whatever is printed from here on.)
+        // Reset the flag first, so output from here on wakes the workspace
+        // again.
         shell.state.woken.store(false, Ordering::Release);
         let mut pieces = 0;
         while pieces < AT_ONCE
@@ -597,7 +571,8 @@ impl Terminal {
         if pieces > 0 {
             self.version += 1;
         }
-        // There may be more: it is taken the next time round.
+        // Output can remain after `AT_ONCE` pieces, so wake again for the next
+        // call.
         if pieces == AT_ONCE {
             shell.state.wake();
         }
@@ -608,18 +583,17 @@ impl Terminal {
         !shell.state.running()
     }
 
-    /// What there is to say of a shell that has ended: nothing, unless it
-    /// ended badly as soon as it started, which is a shell that never
-    /// worked rather than one that was left.
+    /// Returns a message if the shell failed within `AT_ONCE_ENDED` of its
+    /// start, else `None`.
     pub(crate) fn parting(&self) -> Option<String> {
         let shell = self.shell.as_ref()?;
         let failed = shell.state.ended.load(Ordering::Acquire) == FAILED;
         (failed && self.started.elapsed() < AT_ONCE_ENDED)
-            .then(|| format!("{} ended as soon as it started", self.program))
+            .then(|| format!("{} stopped immediately after it started", self.program))
     }
 
-    /// Have the screen be so many rows and columns, and tell the shell.
-    /// Returns whether that is a change.
+    /// Sets the screen to `rows` by `columns` and sends the size to the shell.
+    /// Returns true if the size changed.
     pub(crate) fn resize(&mut self, rows: u16, columns: u16) -> bool {
         let (rows, columns) = (rows.max(1), columns.max(1));
         if self.size() == (rows, columns) {
@@ -639,10 +613,9 @@ impl Terminal {
         true
     }
 
-    /// Go back through what has gone off the top of the screen, by so many
-    /// rows: up it for a number below nothing, and down again to the
-    /// latest. A program that has the whole screen has nothing above it,
-    /// and is sent the arrow keys instead, as other terminals send them.
+    /// Scrolls the scrollback by `rows`: negative moves up, positive moves down
+    /// toward the latest row. On the alternate screen, sends arrow keys to the
+    /// program instead.
     pub(crate) fn scroll(&mut self, rows: isize) {
         if rows == 0 {
             return;
@@ -661,11 +634,9 @@ impl Terminal {
         self.version += 1;
     }
 
-    /// A key, while the terminal has the keys. Every key is the shell's,
-    /// but that Ctrl-\ waits for the next: then Ctrl-N gives the keys back
-    /// to the note, as it leaves terminal mode in Neovim, and Ctrl-W puts
-    /// the terminal out of sight, as it does an agent's panel. Before
-    /// anything else, Ctrl-\ is the shell's after all.
+    /// Sends a key to the shell, except after Ctrl-\: Ctrl-N returns the keys
+    /// to the note, Ctrl-W hides the terminal. Any other key after Ctrl-\ sends
+    /// Ctrl-\ first.
     pub(crate) fn key(&mut self, press: KeyPress) {
         let control = |c: char| press.ctrl && !press.alt && press.key == Key::Char(c);
         if std::mem::take(&mut self.held) {
@@ -685,32 +656,31 @@ impl Terminal {
         self.send(&bytes(press, application));
     }
 
-    /// A key that the editor has no name for.
+    /// Sends a key that the editor does not name to the shell.
     pub(crate) fn other_key(&mut self, key: Other, held: (bool, bool, bool)) {
         self.send(&other_bytes(key, held));
     }
 
-    /// Text that arrives whole, as an input method commits it.
+    /// Sends text that an input method commits as a whole.
     pub(crate) fn text_input(&mut self, text: &str) {
         self.send(text.as_bytes());
     }
 
-    /// What has been copied, put in as if typed: its lines ended as Enter
-    /// ends them, and marked as pasted for a program that asked to be told
-    /// (so that it is not taken for commands, line by line).
+    /// Sends pasted text with each line end as Enter. Marks it as a bracketed
+    /// paste if the program requested it.
     pub(crate) fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         if !self.parser.screen().bracketed_paste() {
             return self.send(text.as_bytes());
         }
-        // (Nothing pasted can say where the paste ends.)
+        // Remove Esc, because pasted text must not contain the end marker of
+        // the paste.
         let text = text.replace('\x1b', "");
         self.send(format!("\x1b[200~{text}\x1b[201~").as_bytes());
     }
 
-    /// Send the shell bytes, as typing does. Typing goes back to the
-    /// latest of what is on the screen; and a Ctrl-\ that was waiting to
-    /// see what came next goes first.
+    /// Sends `bytes` to the shell and resets the scrollback to the latest row.
+    /// A held Ctrl-\ goes first.
     fn send(&mut self, bytes: &[u8]) {
         let waiting: &[u8] = match std::mem::take(&mut self.held) {
             true => &[0x1c],
@@ -725,7 +695,7 @@ impl Terminal {
         }
     }
 
-    /// End the shell, and whatever is running in it.
+    /// Stops the shell and all processes in it.
     pub(crate) fn end(&mut self) {
         if let Some(shell) = self.shell.take() {
             shell.end();
@@ -739,15 +709,14 @@ impl Drop for Terminal {
     }
 }
 
-/// What goes after a key's own code when Shift, Alt or Ctrl is held with
-/// it, as xterm counts them: one, and one, two and four more.
+/// Returns the xterm modifier parameter: 1, plus 1 for Shift, 2 for Alt and 4
+/// for Ctrl.
 fn held_with(ctrl: bool, alt: bool, shift: bool) -> u8 {
     1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl)
 }
 
-/// A key that is sent as a letter: the arrows, Home and End, and the first
-/// four function keys. `application` is whether the program asked for the
-/// form that application keys have.
+/// Returns the sequence of a key sent as a letter: arrows, Home, End and F1 to
+/// F4. `application` is true if the program requested application keys.
 fn lettered(letter: char, held: u8, application: bool) -> String {
     match (held, application) {
         (1, true) => format!("\x1bO{letter}"),
@@ -756,8 +725,8 @@ fn lettered(letter: char, held: u8, application: bool) -> String {
     }
 }
 
-/// A key that is sent as a number: Insert, Delete, a page up or down, and
-/// the function keys from the fifth.
+/// Returns the sequence of a key sent as a number: Insert, Delete, Page Up,
+/// Page Down, and F5 and above.
 fn numbered(number: u8, held: u8) -> String {
     match held {
         1 => format!("\x1b[{number}~"),
@@ -765,9 +734,9 @@ fn numbered(number: u8, held: u8) -> String {
     }
 }
 
-/// What a key sends to the program in a terminal, as xterm sends it.
-/// `application` is whether the program asked for the arrow keys in the
-/// form that application keys have (a full-screen program does).
+/// Returns the bytes that a key sends to a terminal program, as xterm sends
+/// them. `application` is true if the program requested application arrow keys,
+/// as full-screen programs do.
 pub fn bytes(press: KeyPress, application: bool) -> Vec<u8> {
     let KeyPress {
         key,
@@ -776,7 +745,7 @@ pub fn bytes(press: KeyPress, application: bool) -> Vec<u8> {
         shift,
     } = press;
     let held = held_with(ctrl, alt, shift);
-    // Alt with a key that is a character of its own is Esc and then it.
+    // Alt with a character key sends Esc before the character.
     let after_esc = |sent: &[u8]| match alt {
         true => [b"\x1b", sent].concat(),
         false => sent.to_vec(),
@@ -784,8 +753,8 @@ pub fn bytes(press: KeyPress, application: bool) -> Vec<u8> {
     let named = match key {
         Key::Char(c) => {
             let mut utf8 = [0; 4];
-            // Ctrl with a letter is the control character of that letter;
-            // with a few others, the ones there are no letters for.
+            // Ctrl with a letter sends its control character, and a few other
+            // keys map to the other control codes.
             let control = match c {
                 _ if !ctrl => None,
                 'a'..='z' => Some(c as u8 - b'a' + 1),
@@ -823,8 +792,8 @@ pub fn bytes(press: KeyPress, application: bool) -> Vec<u8> {
     named.into_bytes()
 }
 
-/// What a key that the editor has no name for sends, with Ctrl, Alt and
-/// Shift held or not.
+/// Returns the bytes of a key that the editor does not name, with the Ctrl, Alt
+/// and Shift states.
 pub fn other_bytes(key: Other, (ctrl, alt, shift): (bool, bool, bool)) -> Vec<u8> {
     let held = held_with(ctrl, alt, shift);
     let sent = match key {
@@ -833,7 +802,8 @@ pub fn other_bytes(key: Other, (ctrl, alt, shift): (bool, bool, bool)) -> Vec<u8
             let letter = char::from(b'P' + number - 1);
             lettered(letter, held, true)
         }
-        // (The numbers have gaps in them, where keys once were.)
+        // The xterm codes for F5 to F12 have gaps for keys that no longer
+        // exist.
         Other::Function(number @ 5..=12) => {
             let codes = [15, 17, 18, 19, 20, 21, 23, 24];
             numbered(codes[usize::from(number) - 5], held)
@@ -857,19 +827,14 @@ mod tests {
 
     #[test]
     fn keys_are_sent_as_a_terminal_sends_them() {
-        // What is typed is itself, in as many bytes as it takes.
         assert_eq!(sent("ls -la", false), "ls -la");
         assert_eq!(sent("\u{e9}\u{4e2d}", false), "\u{e9}\u{4e2d}");
-        // Enter is a carriage return, and Backspace is a delete.
         assert_eq!(sent("<CR>", false), "\r");
         assert_eq!(sent("<BS>", false), "\x7f");
         assert_eq!(sent("<Tab><S-Tab><Esc>", false), "\t\x1b[Z\x1b");
-        // Ctrl with a letter is the control character, whichever case the
-        // letter is in; and there are a few that have no letter.
         assert_eq!(sent("<C-c><C-d><C-w><C-Z>", false), "\x03\x04\x17\x1a");
         assert_eq!(sent("<C-Space><C-[><C-\\><C-]>", false), "\0\x1b\x1c\x1d");
         assert_eq!(sent("<C-_><C-?>", false), "\x1f\x7f");
-        // Alt is Esc first.
         assert_eq!(sent("<A-b><A-BS><A-CR>", false), "\x1bb\x1b\x7f\x1b\r");
         assert_eq!(sent("<C-A-x>", false), "\x1b\x18");
     }
@@ -885,10 +850,8 @@ mod tests {
             sent("<PageUp><PageDown><Del>", false),
             "\x1b[5~\x1b[6~\x1b[3~"
         );
-        // A program that has the whole screen asks for another form.
         assert_eq!(sent("<Up><Left><Home>", true), "\x1bOA\x1bOD\x1bOH");
         assert_eq!(sent("<Del>", true), "\x1b[3~");
-        // With Shift, Alt or Ctrl, a number says which; in either form.
         assert_eq!(
             sent("<C-Right><S-Up><A-Left>", false),
             "\x1b[1;5C\x1b[1;2A\x1b[1;3D"
@@ -929,9 +892,6 @@ mod tests {
         assert_eq!(row[3].style.ground, Colour::Indexed(22));
         assert!(row[3].style.underline);
 
-        // A character two columns wide is a stretch of its own; and a
-        // blank that is not on the terminal's own ground is kept, where
-        // those after it, which are, are left off.
         let row = terminal.row(1);
         let spans: Vec<(&str, u16, u16)> = row
             .iter()
@@ -968,15 +928,11 @@ mod tests {
         terminal.scroll(-2);
         assert_eq!(terminal.scrolled_back(), 2);
         assert_eq!(terminal.row(0)[0].text, "line 5");
-        // The cursor is where it was on the screen, two rows further down:
-        // out of sight.
         assert_eq!(terminal.cursor(), None);
-        // No further back than there is to go, nor further on than now.
         terminal.scroll(-100);
         assert_eq!(terminal.row(0)[0].text, "line 1");
         terminal.scroll(100);
         assert_eq!(terminal.scrolled_back(), 0);
-        // Typing is at the latest.
         terminal.scroll(-3);
         terminal.key(KeyPress::plain(Key::Char('x')));
         assert_eq!(terminal.scrolled_back(), 0);
@@ -999,7 +955,6 @@ mod tests {
         terminal.key(KeyPress::ctrl('\\'));
         terminal.key(KeyPress::ctrl('w'));
         assert!(terminal.hidden() && !terminal.focused());
-        // Given the keys, it is in sight again.
         terminal.focus(true);
         assert!(terminal.focused() && !terminal.hidden());
     }

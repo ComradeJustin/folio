@@ -1,5 +1,6 @@
-//! The things the application can be asked to do, with the names and keys
-//! they are shown under.
+//! Commands of the application, with their names and keys. `Command` lists the
+//! commands, and `COMMANDS` gives the name and keys of each. `Menu` is the
+//! Space menu.
 
 use std::collections::BTreeMap;
 
@@ -9,7 +10,7 @@ use crate::extend::Custom;
 pub enum Command {
     FindNote,
     ManageNotes,
-    /// Every label in the vault, to look after them.
+    /// All labels in the vault, for management.
     AllLabels,
     NewNote,
     SearchNotes,
@@ -22,70 +23,73 @@ pub enum Command {
     RunBlock,
     RunAll,
     StopRun,
-    /// End what the note's code is running in, so that the next block
-    /// starts afresh, with nothing defined.
+    /// Command that stops the process of the note's code. The next block starts
+    /// with nothing defined.
     RestartKernel,
-    /// Show what the block the cursor is in showed that can only be shown
-    /// as HTML, in the system's browser.
+    /// Command that shows the HTML output of the block at the cursor in the
+    /// system browser.
     OpenOutput,
-    /// Give the keys to what the block the cursor is in showed as HTML,
-    /// where that is shown in the note as a page.
+    /// Command that gives the keys to the HTML output of the cursor block, if
+    /// the note shows it as a page.
     IntoOutput,
     TogglePanel,
     ToggleRendered,
     TogglePreview,
-    /// Whether a Typst package that is not on the machine is fetched.
+    /// Switch for the download of Typst packages that are not on the device.
     ToggleFetchPackages,
     ToggleNumbers,
     ToggleSpelling,
     ToggleSuggestions,
     Reference,
-    /// What was found wrong with the note's code, to go to.
+    /// List of problems in the note's code. The user can go to each problem.
     Problems,
     ToggleChecking,
     ToggleAutocorrect,
-    /// Whether what code prints is written into the note, for every block
-    /// that does not say for itself.
+    ToggleAutosave,
+    /// Switch for the write of code output into the note, for each block
+    /// without its own setting.
     ToggleKeepOutput,
-    /// The same for the block the cursor is in, which then says so.
+    /// The same switch for the block at the cursor, which then stores its own
+    /// setting.
     ToggleBlockOutput,
-    /// Take away what the block the cursor is in printed.
+    /// Command that deletes the output of the block at the cursor.
     ClearOutput,
-    /// Take away what every block of the note printed.
+    /// Command that deletes the output of all blocks of the note.
     ClearAllOutput,
     ToggleRunOnOpen,
     ToggleSmoothScroll,
-    /// The vaults there are: open another, or make one.
+    /// List of vaults, to open another vault or create a new one.
     Vaults,
-    /// Put the note being shown in another folder.
+    /// Command that moves the open note to another folder.
     MoveNote,
-    /// Give the note being shown another name.
+    /// Command that renames the open note.
     RenameNote,
-    /// Delete the note being shown. It is kept in the trash.
+    /// Command that deletes the open note. The trash keeps the note.
     DeleteNote,
-    /// The notes that have been deleted, to bring one back.
+    /// List of deleted notes, to restore one.
     Trash,
-    /// What the note being shown was before, to bring that back.
+    /// List of earlier versions of the open note, to restore one.
     History,
-    /// Write the PDF of the Typst note being shown, beside it.
+    /// Command that writes the PDF of the open Typst note beside the note.
     ExportPdf,
-    /// Talk to an agent, in a panel beside the note.
+    /// Conversation with an agent, in a panel beside the note.
     Agent,
-    /// Say which agent is talked to.
+    /// Choice of the agent that the user talks to.
     ChooseAgent,
-    /// Say which model the agent answers with.
+    /// Choice of the model that the agent uses.
     ChooseModel,
-    /// What else the agent lets be chosen about a session.
+    /// Other session options that the agent offers.
     AgentOptions,
-    /// Put back what another writer (an agent, say) last changed here.
+    /// Undo of the last change that another writer, for example an agent, made
+    /// in this note.
     UndoOthers,
-    /// The notes that other writers have changed, wherever they are.
+    /// List of notes that other writers changed, in all folders.
     TheirChanges,
-    /// Put the agent's panel out of sight, or bring it back.
+    /// Command that hides or shows the agent panel.
     HideAgent,
-    /// End the agent's session.
+    /// Command that ends the agent session.
     StopAgent,
-    /// Put away what has been said with the agent, and start afresh.
+    /// Command that closes the agent conversation and starts a new one.
     NewConversation,
     FollowLink,
     Back,
@@ -93,44 +97,39 @@ pub enum Command {
     NextTab,
     PrevTab,
     CloseTab,
-    /// Show two notes side by side: the note being shown, twice, to begin
-    /// with.
+    /// Two panes side by side. At first, both panes show the open note.
     SplitPane,
-    /// Give the keys to the other of two panes.
+    /// Command that gives the keys to the other of two panes.
     OtherPane,
-    /// Close the pane that has the keys, where there are two.
+    /// Command that closes the pane with the keys, if there are two panes.
     ClosePane,
     Save,
     ClearHighlight,
     AllCommands,
     Settings,
-    /// The window over the whole screen, or back as it was.
+    /// Switch between full screen and the earlier window size.
     ToggleFullscreen,
-    /// A shell in a pane of the window: open it, give it the keys, or put
-    /// it out of sight.
+    /// Shell pane of the window: open it, give it the keys, or hide it.
     Terminal,
-    /// Start syncing the vault with other machines, through a relay.
+    /// Start of vault sync with other devices through a relay.
     SyncStart,
-    /// Start syncing it with them without one: whenever they are on the
-    /// same network, where they find each other.
     SyncStartNear,
-    /// Join a vault from another machine, by its pairing code: in the vault
-    /// that is open, which keeps what it has.
+    /// Command that joins the open vault to a vault on another device by its
+    /// pairing code. The vault keeps its content.
     SyncJoin,
-    /// The same in a folder that is asked for, which is then gone to.
+    /// The same join in a folder that the user chooses, which the application
+    /// opens.
     SyncJoinFolder,
-    /// The code that takes the vault to another machine; or, for a vault
-    /// that is not synced, the ways to sync it.
+    /// Pairing code of the vault for another device, or the sync methods if the
+    /// vault does not sync.
     SyncCode,
-    /// Stop syncing the vault on this machine. The notes stay.
+    /// Command that stops the sync of the vault on this device. The notes stay.
     SyncStop,
     Quit,
 }
 
-/// What a thing is a picture of: a frontend that has small pictures for
-/// things (a typeface of icons, say) shows one beside the name, so that a
-/// list can be read at a glance. What picture, and whether any, is the
-/// frontend's affair.
+/// Icon of an item, shown beside its name by a frontend with icons. The
+/// frontend selects the icon, or no icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     None,
@@ -225,6 +224,7 @@ impl Command {
             Command::Problems => Icon::Problem,
             Command::ToggleChecking => Icon::Code,
             Command::ToggleAutocorrect => Icon::Magic,
+            Command::ToggleAutosave => Icon::Save,
             Command::ToggleKeepOutput | Command::ToggleBlockOutput => Icon::Keep,
             Command::ToggleRunOnOpen => Icon::Open,
             Command::ToggleSmoothScroll => Icon::Scroll,
@@ -285,20 +285,18 @@ fn group_icon(group: char) -> Icon {
 pub struct CommandInfo {
     pub command: Command,
     pub name: &'static str,
-    /// How else to reach it, shown beside the name.
+    /// Other keys that run the command, shown beside the name.
     pub keys: &'static str,
-    /// The keys that run it from the Space menu: one key for what is on the
-    /// menu itself, a group's key and then its own for what is in a group,
-    /// and [`NO_KEY`] for one that is reached from the list of all commands
-    /// and from the settings.
+    /// Space menu keys of the command: one key, or a group key and one key.
+    /// [`NO_KEY`] marks a command that only the command list and the settings
+    /// reach.
     pub menu_key: &'static str,
 }
 
 pub const NO_KEY: &str = "";
 
-/// The groups of the Space menu: the key that opens each, and what it is
-/// called. What is done less often is in a group, a second key away, so
-/// that no key needs Shift held and the keys of a kind are found together.
+/// Space menu groups, each as its key and name. Less frequent actions go in a
+/// group, so no key needs Shift.
 pub const GROUPS: &[(char, &str)] = &[
     ('a', "Agent"),
     ('n', "Note"),
@@ -308,8 +306,8 @@ pub const GROUPS: &[(char, &str)] = &[
     ('y', "Sync"),
 ];
 
-/// What a command is called where it is listed in a group: its name
-/// without the group's, which is said once, over the list.
+/// Returns the command name without its group prefix, for a list under the
+/// group title.
 fn short(name: &str) -> String {
     let Some((_, rest)) = name.split_once(": ") else {
         return name.to_owned();
@@ -335,12 +333,12 @@ const fn info(
     }
 }
 
-/// Every command, in the order the Space menu and the palette list them.
+/// All commands, in the order of the Space menu and the command palette.
 pub const COMMANDS: &[CommandInfo] = &[
     info(Command::FindNote, "f", "Find note", "Ctrl-P"),
     info(Command::SearchNotes, "s", "Search notes", ""),
     info(Command::ManageNotes, "g", "Notes and folders", ""),
-    // (A label is written with this mark.)
+    // The user writes a label with this mark.
     info(Command::AllLabels, "#", "Labels", ""),
     info(Command::Outline, "h", "Headings", ""),
     info(Command::Backlinks, "b", "Backlinks", ""),
@@ -357,7 +355,6 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Reference, "?", "Writing reference", ""),
     info(Command::AllCommands, "p", "Commands", ""),
     info(Command::Settings, ",", "Settings", ""),
-    // An agent.
     info(Command::Agent, "aa", "Agent: talk", ""),
     info(Command::HideAgent, "ah", "Agent: hide panel", ""),
     info(Command::StopAgent, "ae", "Agent: end session", ""),
@@ -372,9 +369,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::ChooseAgent, "ac", "Agent: choose agent", ""),
     info(Command::ChooseModel, "am", "Agent: model", ""),
     info(Command::AgentOptions, "ao", "Agent: options", ""),
-    // Notes.
-    // (What is done to a note has the same letter here, for the note being
-    // shown, as it has with Ctrl in the list of notes, for any of them.)
+    // Note actions use the same letters as the Ctrl keys of the note list.
     info(Command::NewNote, "nn", "Note: new", ""),
     info(Command::RenameNote, "nr", "Note: rename", ""),
     info(Command::MoveNote, "nm", "Note: move", ""),
@@ -382,10 +377,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::DeleteNote, "nd", "Note: delete", ""),
     info(Command::History, "nh", "Note: history", ""),
     info(Command::ExportPdf, "ne", "Note: export PDF", ""),
-    // (Not "trash", which beside "delete" reads as something done to the
-    // note.)
+    // Not "trash", because beside "delete" it reads as an action on the note.
     info(Command::Trash, "nt", "Note: deleted notes", ""),
-    // Code.
     info(Command::RunBlock, "rr", "Run: block", ""),
     info(Command::RunAll, "ra", "Run: all blocks", ""),
     info(Command::StopRun, "rs", "Run: stop", ""),
@@ -401,7 +394,6 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::ClearOutput, "rc", "Run: clear output", ""),
     info(Command::ClearAllOutput, "rx", "Run: clear all output", ""),
     info(Command::Problems, "rp", "Run: problems", "]d [d"),
-    // What can be switched on and off.
     info(
         Command::ToggleRendered,
         "tm",
@@ -425,6 +417,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::ToggleSuggestions, "ta", "Toggle: suggestions", ""),
     info(Command::ToggleChecking, "tc", "Toggle: code checking", ""),
     info(Command::ToggleAutocorrect, "to", "Toggle: autocorrect", ""),
+    info(Command::ToggleAutosave, "tw", "Toggle: autosave", ""),
     info(Command::ToggleKeepOutput, "tk", "Toggle: keep output", ""),
     info(Command::ToggleRunOnOpen, "tr", "Toggle: run on open", ""),
     info(
@@ -433,7 +426,6 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Toggle: smooth scrolling",
         "",
     ),
-    // The window.
     info(Command::NextTab, "wn", "Window: next tab", "gt, Ctrl-Tab"),
     info(
         Command::PrevTab,
@@ -453,7 +445,6 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::Terminal, "wt", "Window: terminal", ""),
     info(Command::Save, "ww", "Window: save", ":w"),
     info(Command::Quit, "wq", "Window: quit", ":qa"),
-    // Other machines.
     info(Command::SyncStartNear, "yn", "Sync: start nearby", ""),
     info(Command::SyncStart, "ys", "Sync: start with a relay", ""),
     info(Command::SyncJoin, "yj", "Sync: join", ""),
@@ -463,8 +454,8 @@ pub const COMMANDS: &[CommandInfo] = &[
 ];
 
 impl Command {
-    /// A name for it that can be written down, in the settings: the
-    /// command to find a note is `find-note`.
+    /// Returns the kebab-case id of the command for the settings, for example
+    /// `find-note`.
     pub fn id(self) -> String {
         let mut id = String::new();
         for c in format!("{self:?}").chars() {
@@ -476,15 +467,15 @@ impl Command {
         id
     }
 
-    /// The command of a name written that way.
+    /// Returns the command whose [`Command::id`] is `id`.
     pub fn named(id: &str) -> Option<Command> {
         let known = COMMANDS.iter().map(|info| info.command);
         known.into_iter().find(|command| command.id() == id)
     }
 }
 
-/// What a key of the Space menu does: something that comes with folio, or
-/// one of the vault's own commands, by where it is among them.
+/// Action of a Space menu key: a built-in command, or a vault command by its
+/// index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bound {
     Command(Command),
@@ -493,45 +484,44 @@ pub enum Bound {
 
 /// One line of the Space menu.
 pub struct MenuEntry {
-    /// What to press, as shown.
+    /// Keys to press, as the menu shows them.
     pub key: String,
     pub label: String,
-    /// Whether it opens a group rather than doing something.
+    /// True if the entry opens a group and does no action.
     pub group: bool,
     pub icon: Icon,
-    /// For what switches something on and off: which it is now.
+    /// Current state of an on/off item, or `None` for other items.
     pub on: Option<bool>,
 }
 
-/// What pressing a key of the menu came to.
+/// Result of a key press on the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pressed {
-    /// A group was gone into: the menu now shows what is in it.
+    /// Group opened by the key. The menu shows the items of the group.
     Opened,
     Does(Bound),
 }
 
-/// The menu that Space opens: quick actions, each a key or two away.
+/// The Space menu: quick actions on one or two keys.
 pub struct Menu {
-    /// What is being shown: the menu, or the group that was gone into.
+    /// Title of the current view: the menu or the open group.
     pub title: String,
     pub entries: Vec<MenuEntry>,
-    /// The keys, in full, and what each does.
+    /// Full keys, each with its action.
     bound: Vec<(String, Bound)>,
-    /// What the vault's own commands are called.
+    /// Names of the vault commands.
     custom: Vec<String>,
     group: Option<char>,
-    /// What each thing that can be switched on and off is now.
+    /// Current state of each on/off item.
     states: Vec<(Command, bool)>,
 }
 
-/// Whether one of two keys would be pressed on the way to the other: the
-/// same key, or the key of a group and a key in it.
+/// Returns true if one key sequence is a prefix of the other.
 fn clash(one: &str, other: &str) -> bool {
     one.starts_with(other) || other.starts_with(one)
 }
 
-/// A key of the menu as it is said: `Space a u`.
+/// Returns the display text of menu keys, for example `Space a u`.
 pub fn spoken(keys: &str) -> String {
     let mut said = "Space".to_owned();
     for key in keys.chars() {
@@ -542,23 +532,20 @@ pub fn spoken(keys: &str) -> String {
 }
 
 impl Menu {
-    /// The menu as it comes.
+    /// Returns the default menu.
     pub fn new() -> Self {
         Self::with(&BTreeMap::new(), &[])
     }
 
-    /// The menu for a vault: with its own commands, and with the keys it
-    /// has changed. `keys` says what a key does, by the command's name (as
-    /// [`Command::id`] gives it, or as one of `custom` is called); a key
-    /// given to something else is taken from what had it, and a command
-    /// given another key has that one only. A key is one character, or the
-    /// key of a group and then one character.
+    /// Returns the menu for a vault, with `custom` commands and the key changes
+    /// in `keys`, by command name. A key given to another command leaves its
+    /// old command, and each command has at most one key.
     pub fn with(keys: &BTreeMap<String, String>, custom: &[Custom]) -> Self {
         let typed = |key: char| !key.is_control() && !key.is_whitespace();
         let valid = |key: &str| {
             let mut chars = key.chars();
             match (chars.next(), chars.next(), chars.next()) {
-                // (Digits go to tabs.)
+                // Digit keys are for tabs.
                 (Some(one), None, _) => typed(one) && !one.is_ascii_digit(),
                 (Some(group), Some(one), None) => {
                     GROUPS.iter().any(|(has, _)| *has == group) && typed(one)
@@ -582,7 +569,8 @@ impl Menu {
                 bound.push((key.clone(), does));
             }
         }
-        // What comes with folio keeps its key unless that was given away.
+        // A built-in command keeps its default key unless `keys` reassigns that
+        // key or the command.
         for info in COMMANDS.iter().filter(|info| info.menu_key != NO_KEY) {
             let does = Bound::Command(info.command);
             if !moved(does, &bound) && !taken(info.menu_key, &bound) {
@@ -607,21 +595,18 @@ impl Menu {
         menu
     }
 
-    /// The same menu, saying of each thing that can be switched on and off
-    /// which it is now.
+    /// Returns the menu with the current state of each on/off item.
     pub fn showing(mut self, states: Vec<(Command, bool)>) -> Self {
         self.states = states;
         self.list();
         self
     }
 
-    /// List what there is to press where the menu now is: on the menu
-    /// itself, or in the group that was gone into. Listed as the commands
-    /// are: those that come with folio, then the groups, then the vault's
-    /// own.
+    /// Lists the keys at the current menu level, the menu or the open group.
+    /// Built-in commands come first, groups next, vault commands last.
     fn list(&mut self) {
         let group = self.group;
-        // The key to show for a key in full, if it is one of those here.
+        // The key to show for a full key, if that key is at this level.
         let here = |keys: &str| {
             let mut chars = keys.chars();
             match (group, chars.next(), chars.next()) {
@@ -693,19 +678,19 @@ impl Menu {
                 let named = GROUPS.iter().find(|(key, _)| *key == group);
                 named.map_or(String::new(), |(_, name)| (*name).to_owned())
             }
-            // (What Space opens needs no name.)
+            // The root menu has no title.
             None => String::new(),
         };
         self.entries = entries;
     }
 
-    /// Whether the menu is showing what it opened with, not a group.
+    /// Returns true if the menu shows its root items, not a group.
     pub fn at_root(&self) -> bool {
         self.group.is_none()
     }
 
-    /// Press a key where the menu now is. A group's key goes into the
-    /// group; a key that means nothing here gives nothing.
+    /// Presses a key at the current menu level. A group key opens the group,
+    /// and an unbound key returns `None`.
     pub fn press(&mut self, key: char) -> Option<Pressed> {
         match self.group {
             Some(group) => self.bound(&format!("{group}{key}")).map(Pressed::Does),
@@ -726,19 +711,19 @@ impl Menu {
         }
     }
 
-    /// Come out of a group, to the menu as it opened.
+    /// Returns from a group to the root menu.
     pub fn back(&mut self) {
         self.group = None;
         self.list();
     }
 
-    /// What keys do in this menu: the keys in full, from Space on.
+    /// Returns the action of the full keys `keys` in this menu.
     pub fn bound(&self, keys: &str) -> Option<Bound> {
         let found = self.bound.iter().find(|(has, _)| has == keys);
         found.map(|(_, does)| *does)
     }
 
-    /// The command that comes with folio that keys run from this menu.
+    /// Returns the built-in command that `keys` runs from this menu.
     pub fn command_for(&self, keys: &str) -> Option<Command> {
         match self.bound(keys)? {
             Bound::Command(command) => Some(command),
@@ -746,7 +731,7 @@ impl Menu {
         }
     }
 
-    /// The keys that run a command from this menu, if it has any.
+    /// Returns the keys that run `does` from this menu, if any.
     pub fn key_of(&self, does: Bound) -> Option<&str> {
         let found = self.bound.iter().find(|(_, has)| *has == does);
         found.map(|(keys, _)| keys.as_str())
@@ -776,7 +761,6 @@ mod tests {
         assert_eq!(Command::ToggleBlockOutput.id(), "toggle-block-output");
         assert_eq!(Command::named("run-all"), Some(Command::RunAll));
         assert_eq!(Command::named("no-such"), None);
-        // Every command has a name of its own.
         let mut ids: Vec<String> = COMMANDS.iter().map(|info| info.command.id()).collect();
         let total = ids.len();
         ids.sort();
@@ -796,13 +780,10 @@ mod tests {
             own("Ask", "ak"),
         ];
         let keys = BTreeMap::from([
-            // `x` finds a note; what had `x` has no key, and `f` is free.
             ("x".to_owned(), "find-note".to_owned()),
-            // A command can be put in a group, or taken out of one.
             ("rt".to_owned(), "trash".to_owned()),
             ("u".to_owned(), "undo-others".to_owned()),
             ("Z".to_owned(), "count words".to_owned()),
-            // What means nothing changes nothing.
             ("y".to_owned(), "no-such-command".to_owned()),
             ("too long".to_owned(), "quit".to_owned()),
             ("zz".to_owned(), "quit".to_owned()),
@@ -815,8 +796,6 @@ mod tests {
         assert_eq!(menu.bound("nt"), None, "it has the key it was given only");
         assert_eq!(menu.key_of(Bound::Command(Command::UndoOthers)), Some("u"));
         assert_eq!(menu.key_of(Bound::Command(Command::Quit)), Some("wq"));
-        // The vault's own: one moved, one on the key it asked for (which
-        // was free), one without, and one in a group.
         assert_eq!(menu.bound("Z"), Some(Bound::Custom(0)));
         assert_eq!(menu.bound("W"), None);
         assert_eq!(menu.bound("f"), Some(Bound::Custom(1)));
@@ -830,15 +809,11 @@ mod tests {
             !listed.iter().any(|(_, label)| *label == "Ask"),
             "in a group"
         );
-        // A command that asks for a key that is taken does without; so
-        // does one that asks for the key of a group.
         let clash = [own("Mine", "s"), own("Other", "a")];
         let menu = Menu::with(&BTreeMap::new(), &clash);
         assert_eq!(menu.bound("s"), Some(Bound::Command(Command::SearchNotes)));
         assert_eq!(menu.bound("a"), None);
         assert_eq!(menu.bound("aa"), Some(Bound::Command(Command::Agent)));
-        // But the settings can give a group's key away, and what was in the
-        // group is then reached by name.
         let given = BTreeMap::from([("a".to_owned(), "agent".to_owned())]);
         let menu = Menu::with(&given, &[]);
         assert_eq!(menu.bound("a"), Some(Bound::Command(Command::Agent)));
@@ -872,7 +847,6 @@ mod tests {
             menu.press('u'),
             Some(Pressed::Does(Bound::Command(Command::UndoOthers)))
         );
-        // A key that is not in the group is not one of the menu's either.
         assert_eq!(menu.press('f'), None);
         menu.back();
         assert_eq!(
@@ -905,7 +879,6 @@ mod tests {
                 "{key} is in no group"
             );
         }
-        // Every command that comes with folio can be reached by a key.
         assert_eq!(keys.len(), COMMANDS.len());
     }
 }

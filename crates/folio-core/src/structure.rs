@@ -1,14 +1,7 @@
-//! What a note's text says about the note: its labels, its title and its
-//! headings.
-//!
-//! Labels live in the note itself, so that they travel with the file and any
-//! other tool can read or write them:
-//!
-//! - in front matter, the block between `---` lines at the very top, under
-//!   `tags:` (as `tags: [a, b]`, `tags: a, b` or a `- a` list); and
-//! - inline, as `#label` anywhere in the text.
-//!
-//! Adding or removing a label through folio edits the front matter.
+//! Labels, title and headings from the text of a note. Labels are in the note,
+//! in front matter under `tags:` or inline as `#label`, so they travel with the
+//! file. Front matter is the block between `---` lines at the top of the note.
+//! A label change from folio edits the front matter.
 
 use std::ops::Range;
 
@@ -16,28 +9,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DocId, NotePath, links::is_fence};
 
-/// A note as it appears in lists: where it is, what it is called and how it
-/// is labelled.
+/// A note as lists show it, with its path, title and labels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteSummary {
     pub id: DocId,
     pub path: NotePath,
-    /// The first heading, if there is one.
+    /// First heading of the note, if any.
     pub title: Option<String>,
     pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heading {
-    /// 1 for the largest.
+    /// Heading level, 1 for the largest.
     pub level: u8,
     pub text: String,
-    /// Zero-based line.
+    /// Line of the heading, zero-based.
     pub line: usize,
 }
 
-/// The lines of the front matter block: the opening `---` is line 0 and
-/// `closing` is the line of the closing `---`.
+/// Lines of the front matter block, with the first `---` as line 0. `closing`
+/// is the line of the second `---`.
 struct FrontMatter<'a> {
     lines: Vec<&'a str>,
     closing: usize,
@@ -62,8 +54,8 @@ fn front_matter(text: &str) -> Option<FrontMatter<'_>> {
     None
 }
 
-/// Which lines of the front matter hold the labels: the `tags:` line and any
-/// `- item` lines under it.
+/// Returns the range of front matter lines with the labels: the `tags:` line
+/// and its `- item` lines.
 fn tags_entry(front: &FrontMatter<'_>) -> Option<Range<usize>> {
     let start = (1..front.closing).find(|&i| {
         let line = front.lines[i];
@@ -78,7 +70,7 @@ fn tags_entry(front: &FrontMatter<'_>) -> Option<Range<usize>> {
     {
         end += 1;
     }
-    // A list may also be written flush left under the key.
+    // A list can also start at the left margin under the key.
     if end == start + 1
         && front.lines[start]
             .split_once(':')
@@ -118,12 +110,12 @@ fn front_matter_labels(front: &FrontMatter<'_>) -> Vec<String> {
     inline.chain(listed).filter_map(clean_label).collect()
 }
 
-/// Whether a character can be part of a label's name.
+/// Returns true if a character can be part of a label name.
 pub fn is_label_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
 }
 
-/// `#label`s in one line of text, outside inline code.
+/// Adds the `#label` names in one line of text, outside inline code, to `out`.
 fn inline_labels(line: &str, out: &mut Vec<String>) {
     out.extend(
         inline_spans(line)
@@ -132,8 +124,8 @@ fn inline_labels(line: &str, out: &mut Vec<String>) {
     );
 }
 
-/// Where the `#label`s in one line of text are, outside inline code: the
-/// bytes of each one's name, which is what comes after its mark.
+/// Returns the byte ranges of the `#label` names in one line, outside inline
+/// code, without the `#` mark.
 fn inline_spans(line: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut in_code = false;
@@ -149,7 +141,7 @@ fn inline_spans(line: &str) -> Vec<Range<usize>> {
             let rest = &line[at + 1..];
             let len = rest.find(|c: char| !is_label_char(c)).unwrap_or(rest.len());
             let label = &rest[..len];
-            // `#1` is a number, not a label; `# Title` is a heading.
+            // `#1` is a number, not a label, and `# Title` is a heading.
             if label.chars().any(|c| !c.is_ascii_digit() && c != '-') {
                 out.push(at + 1..at + 1 + len);
             }
@@ -162,17 +154,9 @@ fn inline_spans(line: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// The edits that give a label another name wherever a note has it; or,
-/// with no name to give it, that take it off the note. Each is a range of
-/// characters and what to put there, and they are in the order to make them
-/// in: the last in the note first, so that making one does not move the
-/// next. Labels that differ only in letter case are the same label.
-///
-/// In the front matter the label is put by its new name, once (so that a
-/// label given the name of another the note has becomes that one); in the
-/// text each `#label` is written again. A label that is taken off is taken
-/// out of the front matter, and in the text it loses its mark: the word is
-/// part of a sentence, and stays.
+/// Returns the edits that rename a label in a note, or remove it if `to` is
+/// `None`. Each edit is a character range and its text, last in the note first,
+/// and letter case does not matter.
 pub fn relabel(text: &str, label: &str, to: Option<&str>) -> Vec<(Range<usize>, String)> {
     let same = |one: &str, other: &str| one.to_lowercase() == other.to_lowercase();
     let front = front_matter(text);
@@ -219,8 +203,8 @@ pub fn relabel(text: &str, label: &str, to: Option<&str>) -> Vec<(Range<usize>, 
     edits
 }
 
-/// Every label on a note, front matter first, without repeats. Labels that
-/// differ only in letter case are the same label.
+/// Returns each label of a note once, front matter first, without regard to
+/// letter case.
 pub fn labels_in_text(text: &str) -> Vec<String> {
     let front = front_matter(text);
     let mut found = front.as_ref().map(front_matter_labels).unwrap_or_default();
@@ -244,7 +228,7 @@ pub fn labels_in_text(text: &str) -> Vec<String> {
     found
 }
 
-/// The labels written in a note's front matter (as opposed to inline).
+/// Returns the labels in the front matter of a note, not the inline labels.
 pub fn front_matter_labels_in_text(text: &str) -> Vec<String> {
     front_matter(text)
         .as_ref()
@@ -252,10 +236,9 @@ pub fn front_matter_labels_in_text(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The edit that makes a note's front matter carry exactly `labels`: the
-/// range of characters to replace, and what to put there. Everything else in
-/// the front matter is left as it is; front matter is created if there was
-/// none and removed again if nothing is left in it.
+/// Returns the edit that sets the front matter labels to `labels`, as a
+/// character range and its text. The edit adds front matter if there is none
+/// and removes it when it becomes empty.
 pub fn set_front_matter_labels(text: &str, labels: &[String]) -> (Range<usize>, String) {
     let entry_line = (!labels.is_empty()).then(|| format!("tags: [{}]\n", labels.join(", ")));
     let chars_before = |line: usize| {
@@ -266,7 +249,7 @@ pub fn set_front_matter_labels(text: &str, labels: &[String]) -> (Range<usize>, 
     };
 
     let Some(front) = front_matter(text) else {
-        // No front matter yet: put one at the top.
+        // The note has no front matter, so the edit adds it at the top.
         return match entry_line {
             Some(entry) => {
                 let gap = if text.is_empty() || text.starts_with('\n') {
@@ -294,8 +277,8 @@ pub fn set_front_matter_labels(text: &str, labels: &[String]) -> (Range<usize>, 
             chars_before(lines.start)..chars_before(lines.end),
             String::new(),
         ),
-        // Nothing else was in there: the whole block goes, with the blank
-        // line that separated it from the text.
+        // No other entry remains, so the whole block goes, with the blank line
+        // after it.
         (Some(_), None) => {
             let mut end = chars_before(front.closing + 1);
             if text
@@ -311,8 +294,8 @@ pub fn set_front_matter_labels(text: &str, labels: &[String]) -> (Range<usize>, 
     }
 }
 
-/// The headings of a note, outside code blocks and front matter. Markdown
-/// headings start with `#`, Typst headings with `=`.
+/// Returns the headings of a note outside code and front matter, with `=` marks
+/// if `typst` is true, else `#`.
 pub fn headings(text: &str, typst: bool) -> Vec<Heading> {
     let mark = if typst { '=' } else { '#' };
     let body_start = front_matter(text).map_or(0, |front| front.closing + 1);
@@ -341,14 +324,14 @@ pub fn headings(text: &str, typst: bool) -> Vec<Heading> {
     found
 }
 
-/// How many lines of a note its front matter takes up, including both `---`
-/// lines; zero if it has none.
+/// Returns the number of front matter lines, with both `---` lines, or zero if
+/// there is none.
 pub fn front_matter_line_count(text: &str) -> usize {
     front_matter(text).map_or(0, |front| front.closing + 1)
 }
 
-/// What a note's front matter says for a key, such as `typst` where it has
-/// `math: typst`. Only values written on the key's own line are read.
+/// Returns the front matter value for `key`, such as `typst` for `math: typst`.
+/// Only a value on the line of the key counts.
 pub fn front_matter_value(text: &str, key: &str) -> Option<String> {
     let front = front_matter(text)?;
     front.lines[1..front.closing].iter().find_map(|line| {
@@ -378,7 +361,6 @@ mod tests {
         );
     }
 
-    /// A note's text with a label given another name, or taken off.
     fn relabelled(text: &str, label: &str, to: Option<&str>) -> String {
         let mut chars: Vec<char> = text.chars().collect();
         for (range, with) in relabel(text, label, to) {
@@ -391,14 +373,11 @@ mod tests {
     fn a_label_is_given_another_name_wherever_a_note_has_it() {
         let text = "---\ntags: [work, Plan]\ntitle: T\n---\n# Plan\n\nDo #plan today, \
                     and #planning.\n`#plan` in code\n```\n#plan in a block\n```\nlast #PLAN\n";
-        // In the front matter and in the text, whatever its capitals; not
-        // in code, in a heading, or where it is part of a longer label.
         assert_eq!(
             relabelled(text, "plan", Some("roadmap")),
             "---\ntags: [work, roadmap]\ntitle: T\n---\n# Plan\n\nDo #roadmap today, \
              and #planning.\n`#plan` in code\n```\n#plan in a block\n```\nlast #roadmap\n"
         );
-        // Given the name of a label the note has already, it is that one.
         assert_eq!(
             relabelled(
                 "---\ntags: [work, plan]\n---\n#plan and #work\n",
@@ -407,20 +386,15 @@ mod tests {
             ),
             "---\ntags: [work]\n---\n#work and #work\n"
         );
-        // Taken off: out of the front matter, and in the text the word
-        // stays without its mark.
         assert_eq!(
             relabelled(text, "plan", None),
             "---\ntags: [work]\ntitle: T\n---\n# Plan\n\nDo plan today, \
              and #planning.\n`#plan` in code\n```\n#plan in a block\n```\nlast PLAN\n"
         );
-        // (The last label of a note takes the front matter with it.)
         assert_eq!(
             relabelled("---\ntags: [plan]\n---\n\ntext\n", "plan", None),
             "text\n"
         );
-        // A note without it is left alone; and so is one with other
-        // characters than letters of one byte before the label.
         assert!(relabel("---\ntags: [work]\n---\n#working\n", "plan", Some("x")).is_empty());
         assert_eq!(
             relabelled(
@@ -430,7 +404,6 @@ mod tests {
             ),
             "\u{65e5}\u{672c}\u{8a9e} #p \u{2014} #p\n"
         );
-        // Only its capitals changed.
         assert_eq!(
             relabelled("---\ntags: [Plan]\n---\n#PLAN\n", "plan", Some("plan")),
             "---\ntags: [plan]\n---\n#plan\n"
@@ -469,7 +442,6 @@ mod tests {
         assert_eq!(labels("---\ntags:\n- a\n- b\n---\n"), ["a", "b"]);
         assert_eq!(labels("---\ntags: solo\n---\n"), ["solo"]);
         assert_eq!(labels("---\ntags: []\n---\n"), Vec::<String>::new());
-        // Not front matter unless it is at the very top and closed.
         assert_eq!(labels("text\n---\ntags: [a]\n---\n"), Vec::<String>::new());
         assert_eq!(labels("---\ntags: [a]\nnever closed"), Vec::<String>::new());
     }
@@ -480,12 +452,10 @@ mod tests {
             labels("a #todo and #work/q4, (#x)\n#last"),
             ["todo", "work/q4", "x", "last"]
         );
-        // Headings, numbers, code and anchors are not labels.
         assert_eq!(
             labels("# Title\nissue #12 `#code` a#b url#frag\n```\n#fenced\n```"),
             Vec::<String>::new()
         );
-        // Front matter first; the same label twice counts once, whatever its case.
         assert_eq!(
             labels("---\ntags: [Work]\n---\n#idea #work"),
             ["Work", "idea"]
@@ -494,13 +464,11 @@ mod tests {
 
     #[test]
     fn writes_labels_into_front_matter() {
-        // Creating it.
         assert_eq!(
             apply("# Note\n", &["a", "b"]),
             "---\ntags: [a, b]\n---\n\n# Note\n"
         );
         assert_eq!(apply("", &["a"]), "---\ntags: [a]\n---\n");
-        // Changing it, in whatever form it was written.
         assert_eq!(
             apply("---\ntags: [a]\n---\nx", &["a", "b"]),
             "---\ntags: [a, b]\n---\nx"
@@ -512,12 +480,10 @@ mod tests {
             ),
             "---\ntitle: T\ntags: [c]\ndate: d\n---\nx"
         );
-        // Adding to front matter that had no labels.
         assert_eq!(
             apply("---\ntitle: T\n---\nx", &["a"]),
             "---\ntitle: T\ntags: [a]\n---\nx"
         );
-        // Removing the last label removes the entry, and the block if empty.
         assert_eq!(
             apply("---\ntitle: T\ntags: [a]\n---\nx", &[]),
             "---\ntitle: T\n---\nx"

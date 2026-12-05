@@ -1,22 +1,8 @@
-//! The pairing code: one string that takes a vault to another device.
-//!
-//! It carries the vault's key and the relay's address, and four bytes that
-//! check them, written in base 32 in groups of five. The code of a vault
-//! that has no relay, and is synced only with its devices on the same
-//! network, carries no address:
-//!
-//! ```text
-//! 04002-0G30G-2GC1R-81450-P30D1-R7H04-...
-//! ```
-//!
-//! The alphabet is Crockford's: the digits and the letters without I, L, O
-//! and U, so that nothing in it is mistaken for something else in it. It is
-//! read back without regard to case, with O taken for 0 and I and L for 1,
-//! and with whatever spaces, hyphens or line breaks it has picked up on the
-//! way. A character that was mistyped as another of the alphabet leaves the
-//! check wrong, and the code is refused rather than joined with.
-//!
-//! Whoever has the code has the vault: it is the key.
+//! The pairing code: the vault key, the relay address and four check bytes, in
+//! Crockford base 32 groups of five. The decoder ignores case, spaces, hyphens
+//! and line breaks, and reads O as 0 and I or L as 1. A mistyped character
+//! fails the check, and the decoder refuses the code. The code gives full
+//! access to the vault.
 
 use sha2::{Digest, Sha256};
 
@@ -25,19 +11,17 @@ use crate::{
     keys::{KEY_LEN, VaultKey},
 };
 
-/// Which way of writing a code this is: the first byte of every code.
+/// Format version of the code, stored in its first byte.
 const VERSION: u8 = 1;
 const CHECK_LEN: usize = 4;
 const GROUP: usize = 5;
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// The longest address a code carries, in bytes. A host name is at most 253
-/// and a port five more: this is room for either, and keeps a code that is
-/// not one from being read as something enormous.
+/// Maximum relay address length in a code, in bytes. It fits a 253-byte host
+/// name and a port, and rejects a false code with a huge address.
 const MAX_RELAY: usize = 300;
 
-/// The code for a vault's key and where its relay is: nowhere, if the vault
-/// has none.
+/// Returns the pairing code for `key` and `relay`.
 pub fn encode(key: &VaultKey, relay: &str) -> String {
     let mut bytes = Vec::with_capacity(1 + KEY_LEN + relay.len() + CHECK_LEN);
     bytes.push(VERSION);
@@ -55,8 +39,8 @@ pub fn encode(key: &VaultKey, relay: &str) -> String {
     groups.join("-")
 }
 
-/// The key and the relay's address a code carries, if it is a code and was
-/// typed as it was given. The address is empty if the vault has no relay.
+/// Returns the key and the relay address in `code`. Fails if `code` is not a
+/// code or has a mistyped character.
 pub fn decode(code: &str) -> Result<(VaultKey, String)> {
     let bytes = from_base32(code)?;
     if bytes.len() < 1 + KEY_LEN + CHECK_LEN {
@@ -65,11 +49,11 @@ pub fn decode(code: &str) -> Result<(VaultKey, String)> {
     let (said, checked) = bytes.split_at(bytes.len() - CHECK_LEN);
     if check(said) != checked {
         return Err(Error::Code(
-            "it does not check out: a character of it was mistyped or left out",
+            "it is not correct: a character in it is wrong or missing",
         ));
     }
     if said[0] != VERSION {
-        return Err(Error::Code("it was made by a newer folio than this one"));
+        return Err(Error::Code("a newer version of folio made it"));
     }
     let key: [u8; KEY_LEN] = said[1..1 + KEY_LEN].try_into().expect("checked above");
     let relay = &said[1 + KEY_LEN..];
@@ -81,7 +65,7 @@ pub fn decode(code: &str) -> Result<(VaultKey, String)> {
     Ok((VaultKey::from_bytes(key), relay.to_owned()))
 }
 
-/// What is added to a code to catch a slip in it.
+/// Returns the check bytes that detect a mistyped character in a code.
 fn check(bytes: &[u8]) -> [u8; CHECK_LEN] {
     let mut hash = Sha256::new();
     hash.update(b"folio pairing code");
@@ -90,8 +74,8 @@ fn check(bytes: &[u8]) -> [u8; CHECK_LEN] {
     digest[..CHECK_LEN].try_into().expect("a hash is longer")
 }
 
-/// Bytes as letters, five bits to a letter, the first bits first. The last
-/// letter is filled out with zero bits.
+/// Converts bytes to base 32 letters, five bits per letter, most significant
+/// bits first. Zero bits pad the last letter.
 fn to_base32(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 8 / 5 + 1);
     let (mut held, mut bits) = (0u32, 0u32);
@@ -109,7 +93,8 @@ fn to_base32(bytes: &[u8]) -> String {
     out
 }
 
-/// The five bits a character of a code stands for, read forgivingly.
+/// Returns the five-bit value of character `c`, case-insensitive, with O as 0
+/// and I or L as 1.
 fn value(c: char) -> Option<u32> {
     let c = match c.to_ascii_uppercase() {
         'O' => '0',
@@ -140,10 +125,10 @@ fn from_base32(text: &str) -> Result<Vec<u8>> {
             held &= (1 << bits) - 1;
         }
     }
-    // What is left over is the filling of the last letter, which is zeros.
+    // The bits that remain pad the last letter and must be zero.
     if held != 0 {
         return Err(Error::Code(
-            "it does not check out: a character of it was mistyped or left out",
+            "it is not correct: a character in it is wrong or missing",
         ));
     }
     Ok(out)
@@ -163,7 +148,6 @@ mod tests {
 
     #[test]
     fn a_code_carries_the_key_and_the_address_there_and_back() {
-        // (The last is the code of a vault that has no relay.)
         for relay in [
             "127.0.0.1:7878",
             "relay.example.org:443",
@@ -176,8 +160,6 @@ mod tests {
             assert_eq!(back, key());
             assert_eq!(address, relay);
         }
-        // Keys of every shape: all zeros, all ones, and a few from the
-        // system.
         let mut keys = vec![
             VaultKey::from_bytes([0; KEY_LEN]),
             VaultKey::from_bytes([0xff; KEY_LEN]),
@@ -201,8 +183,8 @@ mod tests {
                 || (c.is_ascii_digit() || c.is_ascii_uppercase()) && !"ILOU".contains(c)),
             "{code}"
         );
-        // A known code, worked out apart from this code, so that a change
-        // to how codes are written is seen.
+        // The expected code comes from an independent calculation, so a format
+        // change fails this test.
         assert_eq!(
             encode(&VaultKey::from_bytes([0; KEY_LEN]), "a:1"),
             "04000-00000-00000-00000-00000-00000-00000-00000-00000-00000-000R9-T6797-AH8R"
@@ -222,7 +204,6 @@ mod tests {
             read(&format!("  {}\r\n", code.replace('-', "-\n"))),
             expected
         );
-        // What a zero or a one is easily read as.
         let lookalikes = code.replace('0', "o").replace('1', "l");
         assert_eq!(read(&lookalikes), expected);
         assert_eq!(read(&code.replace('1', "I")), expected);
@@ -233,7 +214,6 @@ mod tests {
         let code = encode(&key(), "relay.example.org:7878");
         let letters: Vec<char> = code.chars().collect();
 
-        // Any one character typed as another of the alphabet.
         for at in 0..letters.len() {
             if letters[at] == '-' {
                 continue;
@@ -248,7 +228,6 @@ mod tests {
                 assert!(decode(&typed).is_err(), "{typed} was taken for a code");
             }
         }
-        // A character left out, two changed places, the end cut off.
         for at in 0..letters.len() {
             let mut typed = letters.clone();
             typed.remove(at);
@@ -268,7 +247,6 @@ mod tests {
             }
         }
         assert!(decode(&code[..code.len() - 6]).is_err());
-        // And what is not a code at all.
         assert!(decode("").is_err());
         assert!(decode("hello").is_err());
         assert!(decode("UUUUU-UUUUU").is_err());
@@ -277,7 +255,6 @@ mod tests {
 
     #[test]
     fn a_code_from_a_newer_folio_says_so() {
-        // The same as a code is made, with another first byte.
         let mut bytes = vec![2u8];
         bytes.extend_from_slice(key().as_bytes());
         bytes.extend_from_slice(b"host:1");

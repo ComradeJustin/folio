@@ -8,69 +8,66 @@ use loro::{
 
 use crate::{Error, Result};
 
-/// Name of the text container that holds a note's source.
+/// Name of the text container for the note source.
 const TEXT: &str = "content";
 
-/// How long a character-level diff may run before falling back to a
-/// line-level one. Character diffs merge better; line diffs are fast on
-/// large files.
+/// Time limit of a character-level diff before the fallback to a line-level
+/// diff, in milliseconds. Character diffs merge better, and line diffs are fast
+/// on large files.
 const CHAR_DIFF_BUDGET_MS: f64 = 150.0;
 
-/// One note as a text CRDT.
-///
-/// The daemon holds one `NoteDoc` per open note and every client holds its own
-/// replica. Replicas exchange opaque update blobs ([`NoteDoc::export_since`],
-/// [`NoteDoc::import`]); applying the same updates in any order, any number of
-/// times, converges to the same text.
+/// One note as a text CRDT. Replicas that apply the same updates in any order
+/// and any number of times converge to the same text.
 pub struct NoteDoc {
     doc: LoroDoc,
     text: LoroText,
-    /// Serializes local edits against imports so that a commit always carries
-    /// the actor that made it.
+    /// Lock that serializes local edits and imports, so each commit has the
+    /// actor that made it.
     gate: Mutex<()>,
-    /// Present once [`NoteDoc::enable_undo`] has been called.
+    /// Undo manager, present after [`NoteDoc::enable_undo`].
     undo: Mutex<Option<UndoManager>>,
-    /// The replicas known to be on another device, and what that device is
-    /// called. See [`NoteDoc::name_replicas`].
+    /// Device name for each replica on another device, set by
+    /// [`NoteDoc::name_replicas`].
     devices: Mutex<HashMap<u64, String>>,
 }
 
-/// A position in a note that stays attached to the text around it while
-/// other replicas insert and delete elsewhere.
+/// A position in a note that stays with the text around it while other replicas
+/// edit elsewhere.
 #[derive(Debug, Clone)]
 pub struct Anchor(Cursor);
 
-/// Result of importing an update blob.
+/// Result of the import of an update blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportOutcome {
-    /// Part of the update depends on operations this replica has not seen.
-    /// It is held back until they arrive; the caller should resync.
+    /// True if part of the update depends on operations that this replica
+    /// lacks. The replica holds that part until they arrive, and the caller
+    /// must resync.
     pub pending: bool,
 }
 
-/// One entry in a note's history.
+/// One entry in the history of a note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeInfo {
     /// Replica that made the change.
     pub peer: u64,
-    /// Who made it, as recorded at commit time (`fs`, a client name, ...);
-    /// or, for a change made on another device, what that device is called.
+    /// Actor name at commit time, such as `fs` or a client name, or the device
+    /// name for a remote change.
     pub actor: Option<String>,
-    /// Seconds since the Unix epoch.
+    /// Time of the change, in seconds since the Unix epoch.
     pub timestamp: i64,
-    /// Logical clock; orders changes causally.
+    /// Logical clock that orders changes causally.
     pub lamport: u32,
     /// Number of operations in the change.
     pub ops: usize,
-    /// The last of its operations, by its number in its replica. With
-    /// `peer` this names the note as it was just after the change, for
+    /// Number of the last operation of the change in its replica. With `peer`,
+    /// it names the note version immediately after the change, for
     /// [`NoteDoc::text_at`].
     pub counter: i32,
 }
 
-/// What [`NoteDoc::merge_external`] did.
+/// Result of [`NoteDoc::merge_external`].
 pub(crate) struct ExternalMerge {
-    /// Update blob carrying the imported edit, or empty if nothing changed.
+    /// Update blob with the imported edit, empty if nothing changed.
     pub update: Vec<u8>,
     /// Version that corresponds exactly to the external text.
     pub frontiers: Vec<u8>,
@@ -81,7 +78,7 @@ impl NoteDoc {
         Self::wrap(LoroDoc::new())
     }
 
-    /// A new note whose first change inserts `text`.
+    /// Creates a note whose first change, by `actor`, inserts `text`.
     pub fn with_text(text: &str, actor: &str) -> Self {
         let note = Self::new();
         if !text.is_empty() {
@@ -94,7 +91,7 @@ impl NoteDoc {
         note
     }
 
-    /// Rebuild a note from a snapshot or from a full update blob.
+    /// Rebuilds a note from a snapshot or a full update blob.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let note = Self::new();
         note.doc.import(bytes).map_err(Error::crdt)?;
@@ -113,12 +110,9 @@ impl NoteDoc {
         }
     }
 
-    /// Say which replicas are on another device, and what the device is
-    /// called. From then on [`NoteDoc::history`] gives a change that one of
-    /// them made as made by the device: whoever made it there (a window, a
-    /// command, an agent) is, from here, that device. Nothing in the note
-    /// changes; the names are this replica's own knowledge, and are told
-    /// to it by whoever knows where its updates came from.
+    /// Records device names for replicas on other devices, without a change to
+    /// the note. [`NoteDoc::history`] shows that device name as the actor of
+    /// the changes of those replicas.
     pub fn name_replicas(&self, devices: impl IntoIterator<Item = (u64, String)>) {
         self.devices.lock().unwrap().extend(devices);
     }
@@ -127,7 +121,8 @@ impl NoteDoc {
         self.text.to_string()
     }
 
-    /// Zero-based source lines with their original line endings.
+    /// Returns `limit` source lines from line `skip`, zero-based, with their
+    /// original line endings.
     pub(crate) fn read_lines(&self, mut skip: usize, mut limit: usize) -> Result<String> {
         if skip == 0 && limit == usize::MAX {
             return Ok(self.text());
@@ -157,28 +152,29 @@ impl NoteDoc {
         Ok(result)
     }
 
-    /// Length in Unicode scalar values, the unit used by edit positions.
+    /// Returns the length in Unicode scalar values, the unit of edit positions.
     pub fn len_chars(&self) -> usize {
         self.text.len_unicode()
     }
 
-    /// Encoded version vector: everything this replica has seen.
+    /// Returns the encoded version vector of all changes that this replica
+    /// received.
     pub fn version(&self) -> Vec<u8> {
         self.doc.oplog_vv().encode()
     }
 
-    /// Encoded frontiers: a compact name for the current version.
+    /// Returns the encoded frontiers, a compact name for the current version.
     pub fn frontiers(&self) -> Vec<u8> {
         self.doc.oplog_frontiers().encode()
     }
 
-    /// Full state and history.
+    /// Returns a snapshot of the full state and history.
     pub fn snapshot(&self) -> Result<Vec<u8>> {
         self.doc.export(ExportMode::Snapshot).map_err(Error::crdt)
     }
 
-    /// Everything this replica has that a replica at `version` lacks. An empty
-    /// `version` means "send everything".
+    /// Returns all data that this replica has and a replica at `version` lacks.
+    /// An empty `version` requests all data.
     pub fn export_since(&self, version: &[u8]) -> Result<Vec<u8>> {
         let vv = if version.is_empty() {
             VersionVector::default()
@@ -190,7 +186,8 @@ impl NoteDoc {
             .map_err(Error::crdt)
     }
 
-    /// True if a replica at `version` is missing something this one has.
+    /// Returns true if a replica at `version` lacks changes that this replica
+    /// has.
     pub fn is_ahead_of(&self, version: &[u8]) -> Result<bool> {
         let theirs = if version.is_empty() {
             VersionVector::default()
@@ -200,7 +197,7 @@ impl NoteDoc {
         Ok(!theirs.includes_vv(&self.doc.oplog_vv()))
     }
 
-    /// Apply an update blob from another replica.
+    /// Imports an update blob from another replica.
     pub fn import(&self, bytes: &[u8]) -> Result<ImportOutcome> {
         let _gate = self.gate.lock().unwrap();
         let status = self.doc.import(bytes).map_err(Error::crdt)?;
@@ -209,8 +206,8 @@ impl NoteDoc {
         })
     }
 
-    /// Run a local edit and return the update blob that carries it (empty if
-    /// the edit changed nothing). Positions are in Unicode scalar values.
+    /// Runs a local edit and returns its update blob, empty if the edit changed
+    /// nothing. Positions are in Unicode scalar values.
     pub fn edit(
         &self,
         actor: &str,
@@ -249,12 +246,13 @@ impl NoteDoc {
         })
     }
 
-    /// Replace `len` characters at `pos` with `s`, as one change.
+    /// Replaces `len` characters at `pos` with `s` as one change.
     pub fn splice(&self, actor: &str, pos: usize, len: usize, s: &str) -> Result<Vec<u8>> {
         self.edit(actor, |t| t.splice(pos, len, s).map(|_| ()))
     }
 
-    /// Return the match count and one update. A single replacement requires a unique match.
+    /// Replaces matches of `old` with `new` and returns the match count and one
+    /// update. Without `all`, the replacement requires a unique match.
     pub fn replace_matches(
         &self,
         actor: &str,
@@ -285,12 +283,12 @@ impl NoteDoc {
         Ok((count, update))
     }
 
-    /// A stable handle on the character position `pos`.
+    /// Returns a stable anchor at the character position `pos`.
     pub fn anchor(&self, pos: usize) -> Option<Anchor> {
         self.text.get_cursor(pos, Side::Left).map(Anchor)
     }
 
-    /// Where an anchor points now.
+    /// Returns the current position of an anchor.
     pub fn resolve(&self, anchor: &Anchor) -> Option<usize> {
         self.doc
             .get_cursor_pos(&anchor.0)
@@ -298,15 +296,15 @@ impl NoteDoc {
             .map(|found| found.current.pos)
     }
 
-    /// Start recording this replica's own edits so they can be undone.
-    /// Edits made by other replicas are never undone from here.
+    /// Starts to record the edits of this replica for undo. Undo never reverts
+    /// edits from other replicas.
     pub fn enable_undo(&self) {
         let _gate = self.gate.lock().unwrap();
         let mut slot = self.undo.lock().unwrap();
         if slot.is_none() {
             self.doc.commit();
-            // Undo steps are delimited by explicit checkpoints, never by
-            // time: every edit made while a group is open joins that group.
+            // Only explicit checkpoints end an undo step, so each edit in an
+            // open group joins that group.
             let mut manager = UndoManager::new(&self.doc);
             manager.set_merge_interval(0);
             let _ = manager.group_start();
@@ -314,8 +312,8 @@ impl NoteDoc {
         }
     }
 
-    /// End the current undo step. Edits made after this are undone separately
-    /// from edits made before it.
+    /// Ends the current undo step, so later edits undo separately from earlier
+    /// edits.
     pub fn undo_checkpoint(&self) {
         let _gate = self.gate.lock().unwrap();
         if let Some(manager) = self.undo.lock().unwrap().as_mut() {
@@ -325,8 +323,8 @@ impl NoteDoc {
         }
     }
 
-    /// Undo this replica's latest step. Returns the update blob that carries
-    /// the reversal, or an empty one if there was nothing to undo.
+    /// Undoes the latest step of this replica and returns the update blob of
+    /// the reversal. The blob is empty if there is nothing to undo.
     pub fn undo(&self) -> Result<Vec<u8>> {
         self.step_history(|manager| manager.undo())
     }
@@ -354,8 +352,8 @@ impl NoteDoc {
         self.updates_since(&before)
     }
 
-    /// Make the text equal to `new_text` by applying the smallest diff, so
-    /// that concurrent edits elsewhere in the note are preserved.
+    /// Sets the text to `new_text` through the smallest diff, which keeps
+    /// concurrent edits elsewhere in the note.
     pub fn set_text(&self, actor: &str, new_text: &str) -> Result<Vec<u8>> {
         let _gate = self.gate.lock().unwrap();
         self.doc.commit();
@@ -365,14 +363,9 @@ impl NoteDoc {
         self.updates_since(&before)
     }
 
-    /// Bring in text that was written by something that knows nothing about
-    /// the CRDT (an editor, an agent, git) and that was based on the version
-    /// `base`.
-    ///
-    /// If the note has moved on since `base`, the diff is applied to a fork at
-    /// `base` and merged, which makes the external edit *concurrent* with
-    /// whatever happened in between instead of overwriting it. With no usable
-    /// base the external text simply becomes the new text.
+    /// Merges text from an external writer, such as an editor or git, that
+    /// started from version `base`. Changes since `base` stay as concurrent
+    /// edits, and without a usable base the new text replaces the old.
     pub(crate) fn merge_external(
         &self,
         base: Option<&[u8]>,
@@ -413,7 +406,8 @@ impl NoteDoc {
         })
     }
 
-    /// True if every operation named by `frontiers` is in this replica.
+    /// Returns true if this replica contains each operation that `frontiers`
+    /// names.
     pub(crate) fn contains(&self, frontiers: &[u8]) -> bool {
         let Ok(frontiers) = Frontiers::decode(frontiers) else {
             return false;
@@ -422,7 +416,7 @@ impl NoteDoc {
         frontiers.iter().all(|id| vv.includes_id(id))
     }
 
-    /// The note's changes, newest first.
+    /// Returns the changes of the note, newest first.
     pub fn history(&self) -> Result<Vec<ChangeInfo>> {
         let _gate = self.gate.lock().unwrap();
         self.doc.commit();
@@ -446,9 +440,8 @@ impl NoteDoc {
         Ok(out)
     }
 
-    /// The note's text as it was just after one of its changes, named as
-    /// [`ChangeInfo`] names it: with that change and all that led to it,
-    /// and nothing since.
+    /// Returns the text of the note immediately after the change that `peer`
+    /// and `counter` name, without later changes.
     pub fn text_at(&self, peer: u64, counter: i32) -> Result<String> {
         let _gate = self.gate.lock().unwrap();
         self.doc.commit();
@@ -572,9 +565,7 @@ mod tests {
         let note = NoteDoc::with_text("one\ntwo\nthree\n", "a");
         let on_disk = note.frontiers();
 
-        // The note moves on after the file was written...
         note.append("a", "four\n").unwrap();
-        // ...and meanwhile something rewrites the file from the old content.
         let merge = note
             .merge_external(Some(&on_disk), "ONE\ntwo\nthree\n", "fs")
             .unwrap();
@@ -601,8 +592,7 @@ mod tests {
         assert_eq!(note.resolve(&on_w), Some(9));
         assert_eq!(note.resolve(&at_end), Some(14));
 
-        // Deleting the text under an anchor leaves it where the text was.
-        note.delete("b", 3, 9).unwrap(); // ">> " + "ld"
+        note.delete("b", 3, 9).unwrap();
         assert_eq!(note.text(), ">> ld");
         assert_eq!(note.resolve(&on_w), Some(3));
     }
@@ -645,7 +635,6 @@ base
 "
         );
 
-        // The reversal travels like any other edit.
         theirs.import(&reversal).unwrap();
         assert_eq!(
             theirs.text(),
@@ -662,7 +651,6 @@ base
 mine
 "
         );
-        // Nothing of ours is left to redo, and their edit is never ours to undo.
         assert!(mine.redo().unwrap().is_empty());
     }
 
@@ -686,7 +674,6 @@ mine
     #[test]
     fn a_change_made_on_another_device_is_that_devices_in_history() {
         let note = NoteDoc::with_text("a", "editor");
-        // The same name, on another machine.
         let elsewhere = NoteDoc::from_bytes(&note.snapshot().unwrap()).unwrap();
         let update = elsewhere.append("editor", "b").unwrap();
         note.import(&update).unwrap();
@@ -699,7 +686,6 @@ mine
         let replica = note.history().unwrap()[0].peer;
         note.name_replicas([(replica, "laptop".to_owned())]);
         assert_eq!(actors(&note), ["laptop", "editor"]);
-        // The note itself is as it was: the name is not part of it.
         let copy = NoteDoc::from_bytes(&note.snapshot().unwrap()).unwrap();
         assert_eq!(actors(&copy), ["editor", "editor"]);
     }

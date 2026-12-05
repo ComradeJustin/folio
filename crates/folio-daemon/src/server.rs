@@ -25,15 +25,15 @@ pub(crate) async fn accept_loop(
                 tokio::spawn(serve(stream, conn, commands.clone(), events.subscribe()));
             }
             Err(e) => {
-                tracing::warn!(error = %e, "failed to accept a connection");
+                tracing::warn!(error = %e, "cannot accept a connection");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
     }
 }
 
-/// One client connection: requests in, responses and events out, strictly in
-/// order.
+/// Serves one client connection: requests in, responses and events out, in
+/// strict order.
 async fn serve(
     stream: Stream,
     conn: ConnId,
@@ -52,12 +52,12 @@ async fn serve(
             frame = incoming.next() => {
                 let Some(Ok(bytes)) = frame else { break };
                 let Ok(RequestFrame { id, body }) = codec::decode(&bytes) else {
-                    tracing::warn!(conn, "undecodable request; closing connection");
+                    tracing::warn!(conn, "cannot decode a request and closes the connection");
                     break;
                 };
                 let result = match (body, &actor) {
                     (Request::Hello { client, .. }, _) => {
-                        tracing::debug!(conn, client, "client connected");
+                        tracing::debug!(conn, client, "a client connected");
                         actor = Some(client);
                         Ok(Response::Hello { protocol: PROTOCOL_VERSION })
                     }
@@ -81,10 +81,8 @@ async fn serve(
                         if commands.send(command).is_err() {
                             break;
                         }
-                        // Waiting here, rather than racing against the event
-                        // stream, is what guarantees that a note is marked
-                        // open before any event that follows its `Opened`
-                        // response is considered.
+                        // This await, outside the event race, marks a note open
+                        // before any event after its `Opened` response.
                         let Ok(result) = response.await else { break };
                         result
                     }
@@ -102,7 +100,8 @@ async fn serve(
                     Ok(Broadcast { origin, .. }) if origin == Some(conn) => continue,
                     Ok(Broadcast { scope: Scope::Subscribers(doc), .. }) if !open.contains(&doc) => continue,
                     Ok(broadcast) => broadcast.frame,
-                    // This connection was too slow and events were dropped.
+                    // The connection is too slow and lost events: send
+                    // `Resync`.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let Ok(frame) = codec::encode(&ServerFrame::Event(Event::Resync)) else { break };
                         frame
@@ -115,5 +114,5 @@ async fn serve(
             }
         }
     }
-    tracing::debug!(conn, "client disconnected");
+    tracing::debug!(conn, "a client disconnected");
 }

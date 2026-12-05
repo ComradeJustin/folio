@@ -58,7 +58,6 @@ impl<S: Source> Clipboard for NoteClipboard<S> {
     }
 
     fn get_for_note(&mut self) -> Option<String> {
-        // Copied image files first (the text with them is only their path), then text.
         let links: Vec<_> = self
             .system
             .files()

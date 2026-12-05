@@ -56,7 +56,7 @@ jobs:
         with:
           cache-on-failure: true
 
-      # The kernel integration tests skip themselves when no kernel is installed.
+      # The kernel integration tests do not run when no kernel is installed.
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

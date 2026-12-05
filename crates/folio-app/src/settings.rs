@@ -1,4 +1,6 @@
-//! Vault settings live in `.folio/settings.json`. Personal preferences in [`OWN`] take precedence across vaults.
+//! Vault settings in `.folio/settings.json`, with `Settings` as the main type.
+//! The personal settings named in [`OWN`] apply to all vaults and take
+//! precedence.
 
 use std::{
     collections::BTreeMap,
@@ -15,8 +17,8 @@ pub enum Numbers {
     Off,
     #[default]
     On,
-    /// The cursor's line by its number, the others by how far they are from
-    /// it: what a count before `j` or `k` wants.
+    /// Cursor line by number, other lines by distance from it, for a count
+    /// before `j` or `k`.
     Relative,
 }
 
@@ -31,9 +33,9 @@ impl Numbers {
 
     pub fn describe(self) -> &'static str {
         match self {
-            Numbers::Off => "Line numbers off",
-            Numbers::On => "Line numbers on",
-            Numbers::Relative => "Line numbers relative to the cursor",
+            Numbers::Off => "Line numbers are off",
+            Numbers::On => "Line numbers are on",
+            Numbers::Relative => "Line numbers are relative to the cursor",
         }
     }
 }
@@ -46,49 +48,49 @@ pub struct Settings {
     pub panel: bool,
     pub numbers: Numbers,
     pub spelling: bool,
-    /// Suggestions offered while typing: commands in math, names of notes
-    /// in links, labels.
+    /// True if suggestions appear during input: math commands, note names in
+    /// links, and labels.
     pub suggestions: bool,
-    /// The typeface the note is shown in: the name of an installed one, or
-    /// nothing for the one that comes with the program.
+    /// Name of an installed typeface for notes, or empty for the built-in
+    /// typeface.
     pub font: String,
-    /// The size of text, before the display's own scaling.
+    /// Text size, before the display scale factor.
     pub font_size: u32,
     pub preset: String,
     pub autocorrect: bool,
+    pub autosave: bool,
     pub checking: bool,
-    /// What code prints written into the note under it. When this is off it
-    /// is only shown, and the note holds nothing that was not typed into it.
+    /// True if code output is written into the note under the code. If false,
+    /// output only shows, and the note holds only typed text.
     pub keep_output: bool,
-    /// Code whose output is only shown run again when its note is opened,
-    /// so that there is something to show.
+    /// True if code with shown-only output runs again when its note opens.
     pub run_on_open: bool,
     pub smooth_scroll: bool,
-    /// A Typst package that a note imports, and that is not on the machine,
-    /// fetched from Typst's registry of them.
+    /// True if Typst packages that a note imports and the device does not have
+    /// are downloaded from the Typst registry.
     pub fetch_packages: bool,
-    /// Use an installed Jupyter kernel for matching code blocks.
+    /// True if a code block uses an installed Jupyter kernel for its language.
     pub kernels: bool,
-    /// Show HTML in a webview when the frontend supports embedding.
+    /// True if HTML output shows in a webview when the frontend can embed it.
     pub embed_output: bool,
     pub folded: Vec<String>,
-    /// The colours of the window: `dark`, `light`, or the name of a theme
-    /// of the vault's own, kept in `.folio/themes`.
+    /// Window colours: `dark`, `light`, or the name of a vault theme in
+    /// `.folio/themes`.
     pub theme: String,
     pub commands: Vec<crate::extend::Custom>,
-    /// Which key of the Space menu does what, where that is not as it
-    /// comes: `"x": "toggle-checkbox"`, `"W": "Count words"`.
+    /// Space menu keys that differ from the default, for example `"x":
+    /// "toggle-checkbox"` and `"W": "Count words"`.
     pub keys: BTreeMap<String, String>,
     pub agent: String,
     pub agents: Vec<crate::agent::Spec>,
-    /// Last selected options keyed by agent name and option ID.
+    /// Last selected options, by agent name and option id.
     pub agent_choices: BTreeMap<String, BTreeMap<String, String>>,
-    /// Commands to run code blocks with, by language, in place of the
-    /// built-in ones: `"python": "python3.12"`. The code is passed as a file
-    /// after the command.
+    /// Commands that run code blocks, by language, in place of the built-in
+    /// commands, for example `"python": "python3.12"`. The code file follows
+    /// the command.
     pub run: BTreeMap<String, String>,
-    /// The shell a terminal runs, and what it is given: `"nu"`, or
-    /// `"pwsh.exe -NoLogo"`. Nothing is the usual one of the system.
+    /// Terminal shell command with its arguments, for example `"nu"` or
+    /// `"pwsh.exe -NoLogo"`. Empty for the system default shell.
     pub shell: String,
 }
 
@@ -105,6 +107,7 @@ impl Default for Settings {
             font_size: 15,
             preset: crate::presets::DEFAULT.to_owned(),
             autocorrect: false,
+            autosave: true,
             checking: true,
             keep_output: true,
             run_on_open: false,
@@ -138,7 +141,8 @@ impl Settings {
         Self::read(root).0
     }
 
-    /// Load valid fields and preserve malformed input beside the settings file.
+    /// Reads the valid settings fields, and keeps malformed input beside the
+    /// settings file. Returns a warning if part of the file is not valid.
     pub fn read(root: &Path) -> (Self, Option<String>) {
         let (settings, warning, migrate) = match Self::read_current(root) {
             Ok(result) => result,
@@ -146,14 +150,15 @@ impl Settings {
             Err(e) => {
                 return (
                     Self::default(),
-                    Some(format!("could not read settings: {e}")),
+                    Some(format!("folio cannot read the settings: {e}")),
                 );
             }
         };
         if !migrate {
             return (settings, warning);
         }
-        // Another process may have edited the file since we saw the old agent name.
+        // Read the file again under the lock, because another process can
+        // change it after the first read.
         let migrated = (|| -> io::Result<_> {
             let _lock = crate::config::lock(&Self::file(root))?;
             let (latest, warning, migrate) = Self::read_current(root)?;
@@ -162,7 +167,12 @@ impl Settings {
             }
             Ok((latest, warning))
         })();
-        migrated.unwrap_or_else(|e| (settings, Some(format!("could not migrate settings: {e}"))))
+        migrated.unwrap_or_else(|e| {
+            (
+                settings,
+                Some(format!("folio cannot migrate the settings: {e}")),
+            )
+        })
     }
 
     fn read_current(root: &Path) -> io::Result<(Self, Option<String>, bool)> {
@@ -171,7 +181,7 @@ impl Settings {
         let said = unread.map(|unread| {
             let kept = folio_core::atomic_write_sibling(&Self::kept(root), text.as_bytes()).is_ok();
             match kept {
-                true => format!("{unread}; the file is kept as {UNREADABLE}"),
+                true => format!("{unread}. folio keeps the file as {UNREADABLE}."),
                 false => unread,
             }
         });
@@ -183,8 +193,8 @@ impl Settings {
         Ok((settings, said, migrate))
     }
 
-    /// Settings as a file says them, a setting at a time; and what could
-    /// not be read of it, if anything.
+    /// Parses settings one field at a time. Returns a warning for the parts
+    /// that are not valid.
     fn parse(text: &str) -> (Self, Option<String>) {
         use serde_json::Value;
         let written = match serde_json::from_str::<Value>(text) {
@@ -194,7 +204,7 @@ impl Settings {
                 return (Settings::default(), Some(said));
             }
             Err(e) => {
-                let said = format!("settings.json could not be read (line {})", e.line());
+                let said = format!("folio cannot read settings.json (line {})", e.line());
                 return (Settings::default(), Some(said));
             }
         };
@@ -218,7 +228,7 @@ impl Settings {
         let mut settings = whole(&read).unwrap_or_default();
         settings.font_size = settings.font_size.clamp(FONT_SIZES.0, FONT_SIZES.1);
         let said = (!unread.is_empty())
-            .then(|| format!("settings.json: could not read {}", unread.join(", ")));
+            .then(|| format!("folio cannot read {} in settings.json", unread.join(", ")));
         (settings, said)
     }
 
@@ -232,10 +242,9 @@ impl Settings {
         folio_core::atomic_write_sibling(&Self::file(root), (text + "\n").as_bytes())
     }
 
-    /// Write these settings, keeping what has been changed in the file
-    /// since `since` was read from it (by hand, or by another window on the
-    /// vault) wherever these settings have not themselves changed from
-    /// `since`. Returns the settings as they then are.
+    /// Writes these settings, and keeps file changes after `since` for each
+    /// setting that is unchanged from `since`. Returns the settings after the
+    /// write.
     pub fn save_over(&self, root: &Path, since: &Settings) -> io::Result<Settings> {
         use serde_json::Value;
         let listed = |settings: &Settings| match serde_json::to_value(settings) {
@@ -262,7 +271,8 @@ impl Settings {
     }
 }
 
-/// Settings shared across the user's vaults. See [`Settings::with_own`] for executable settings.
+/// Personal settings, shared across the vaults of the user.
+/// [`Settings::with_own`] covers the settings that can run code.
 pub const OWN: &[&str] = &[
     "run_on_open",
     "theme",
@@ -275,6 +285,7 @@ pub const OWN: &[&str] = &[
     "spelling",
     "suggestions",
     "autocorrect",
+    "autosave",
     "checking",
     "smooth_scroll",
     "shell",
@@ -285,18 +296,19 @@ pub const OWN: &[&str] = &[
 ];
 
 impl Settings {
-    /// The file the user's own settings are kept in, in the folder that
-    /// the list of vaults is in.
+    /// Returns the personal settings file in `folder`, the folder of the vault
+    /// list.
     fn own_file(folder: &Path) -> PathBuf {
         folder.join("settings.json")
     }
 
-    /// Whether the user's own settings have been kept yet.
+    /// Returns true if the personal settings file exists.
     pub fn has_own(folder: &Path) -> bool {
         Self::own_file(folder).is_file()
     }
 
-    /// Only personal settings may enable autorun, select a shell, or set an agent's permission mode.
+    /// Applies the personal settings from `folder`. Only personal settings can
+    /// enable autorun, select a shell, or set agent permissions.
     pub fn with_own(mut self, folder: &Path) -> Settings {
         use serde_json::Value;
         self.run_on_open = false;
@@ -326,11 +338,9 @@ impl Settings {
         settings
     }
 
-    /// These settings with what is the user's own as `mine` has it. The
-    /// vault's file is read again whenever a setting is changed, and may
-    /// have been changed meanwhile by something else: what it then says of
-    /// what is the user's own (whether code runs by itself, which shell a
-    /// terminal runs) is no more the vault's to say than when it was opened.
+    /// Returns these settings with the personal values of `mine`. A reread
+    /// vault file cannot set personal values, for example autorun or the
+    /// terminal shell.
     pub fn with_own_of(self, mine: &Settings) -> Settings {
         use serde_json::Value;
         let (Ok(Value::Object(mut listed)), Ok(Value::Object(mine))) =
@@ -346,12 +356,9 @@ impl Settings {
         serde_json::from_value(Value::Object(listed)).unwrap_or(self)
     }
 
-    /// Keep what is the user's own of these settings: those of them that
-    /// have changed since `since`, and any that were not kept before. The
-    /// rest of the file is left as it is, since another window, on another
-    /// vault, may have changed it meanwhile.
-    ///
-    /// Returns whether a file that could not be read was set aside.
+    /// Writes the personal settings that changed since `since` or that the file
+    /// does not have yet. Other values in the file stay, because another window
+    /// can change them.
     pub fn save_own(&self, folder: &Path, since: Option<&Settings>) -> io::Result<bool> {
         use serde_json::Value;
         let listed = |settings: &Settings| match serde_json::to_value(settings) {
@@ -376,10 +383,10 @@ impl Settings {
     }
 }
 
-/// What a settings file that could not be read in full is kept as.
+/// File name for a settings file that is not fully readable.
 const UNREADABLE: &str = "settings.unreadable.json";
 
-/// The smallest and the largest that text can be set.
+/// Minimum and maximum text size.
 pub const FONT_SIZES: (u32, u32) = (9, 40);
 
 #[cfg(test)]
@@ -403,8 +410,6 @@ mod tests {
         settings.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), settings);
 
-        // A file from another version: what it has is used, the rest is as
-        // usual, and what it should not have is ignored.
         std::fs::write(
             Settings::file(dir.path()),
             r#"{"numbers": "off", "colour": "blue"}"#,
@@ -413,8 +418,6 @@ mod tests {
         let loaded = Settings::load(dir.path());
         assert_eq!((loaded.numbers, loaded.spelling), (Numbers::Off, true));
 
-        // An agent saved under a name its program no longer goes by is
-        // brought up to date, in the file as well as in what is loaded.
         std::fs::write(
             Settings::file(dir.path()),
             r#"{"agents": [{"name": "Claude Code", "command": "npx",
@@ -438,8 +441,6 @@ mod tests {
         let (file, kept) = (Settings::file(dir.path()), Settings::kept(dir.path()));
         let read = |file: &Path| std::fs::read_to_string(file).unwrap();
 
-        // One setting that cannot be read: it is as usual, and the others
-        // are as they were written.
         let written = r#"{"numbers": "relativ", "spelling": false, "font_size": 500,
             "keys": {"x": "find-note"}, "run": {"python": "python3.12"}}"#;
         std::fs::write(&file, written).unwrap();
@@ -449,23 +450,17 @@ mod tests {
         assert_eq!(settings.keys["x"], "find-note");
         assert_eq!(settings.run["python"], "python3.12");
         assert_eq!(settings.font_size, 40, "no larger than text can be");
-        let said = said.expect("what could not be read is said");
+        let said = said.expect("what has text that folio cannot read is said");
         assert!(
             said.contains("numbers") && !said.contains("spelling"),
             "{said}"
         );
-        // The file is kept as it was written, beside itself; and reading it
-        // has not written over it.
         assert!(said.contains(UNREADABLE), "{said}");
         assert_eq!(read(&kept), written);
         assert_eq!(read(&file), written);
-        // So that when it is written over, as a change of setting does,
-        // what was written by hand is still to be had.
         settings.save(dir.path()).unwrap();
         assert!(read(&file).contains("find-note") && read(&kept).contains("relativ"));
 
-        // A file that is not what such a file is at all (a comma too many):
-        // the usual settings, and the file kept the same way.
         let broken = "{\n  \"spelling\": false,\n  \"keys\": {\"x\": \"find-note\"},\n}\n";
         std::fs::write(&file, broken).unwrap();
         let (settings, said) = Settings::read(dir.path());
@@ -473,7 +468,6 @@ mod tests {
         assert!(said.is_some_and(|said| said.contains("line 4")));
         assert_eq!(read(&kept), broken);
 
-        // One that reads has nothing said of it.
         std::fs::write(&file, r#"{"spelling": false, "font_size": 3}"#).unwrap();
         let (settings, said) = Settings::read(dir.path());
         assert_eq!((settings.font_size, said), (9, None));
@@ -481,12 +475,9 @@ mod tests {
 
     #[test]
     fn whether_kernels_are_used_is_the_users_to_say() {
-        // They are, until it is said that they are not: a file from before
-        // there were any says nothing of them.
         assert!(Settings::default().kernels);
         assert!(Settings::parse(r#"{"spelling": false}"#).0.kernels);
         assert!(!Settings::parse(r#"{"kernels": false}"#).0.kernels);
-        // It is about the machine, so it holds in every vault.
         let folder = tempfile::tempdir().unwrap();
         let off = Settings {
             kernels: false,
@@ -498,12 +489,9 @@ mod tests {
 
     #[test]
     fn whether_pages_of_output_are_shown_in_the_note_is_the_users_to_say() {
-        // They are, until it is said that they are not.
         assert!(Settings::default().embed_output);
         assert!(Settings::parse(r#"{"kernels": false}"#).0.embed_output);
         assert!(!Settings::parse(r#"{"embed_output": false}"#).0.embed_output);
-        // It is about the window and the machine, so it holds in every
-        // vault, whatever a vault's own file says.
         let folder = tempfile::tempdir().unwrap();
         let off = Settings {
             embed_output: false,
@@ -535,7 +523,6 @@ mod tests {
     fn what_is_the_users_own_is_the_same_in_every_vault() {
         let folder = tempfile::tempdir().unwrap();
         let own = folder.path();
-        // Nothing kept yet: a vault's settings are as the vault has them.
         assert!(!Settings::has_own(own));
         let first = Settings {
             theme: "nord".to_owned(),
@@ -545,8 +532,6 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(first.clone().with_own(own), first);
-        // Kept, they hold in a vault that has them otherwise; and what is
-        // the vault's stays the vault's.
         first.save_own(own, None).unwrap();
         assert!(Settings::has_own(own));
         let second = Settings {
@@ -569,8 +554,6 @@ mod tests {
             "{kept}"
         );
 
-        // Only what has changed is written: another window's choice of
-        // something else, made meanwhile, is not written over.
         let mut theirs = there.clone();
         theirs.theme = "dracula".to_owned();
         theirs.save_own(own, Some(&there)).unwrap();
@@ -585,8 +568,6 @@ mod tests {
             ("dracula", Numbers::Relative)
         );
 
-        // Code runs by itself on opening a note only where the user has
-        // said so: never because a vault's own file does.
         let theirs = Settings {
             run_on_open: true,
             ..Settings::default()
@@ -603,7 +584,6 @@ mod tests {
             "the user's choice"
         );
 
-        // What cannot be read there is passed over, and the rest is used.
         let written = r#"{"theme": "kanagawa", "numbers": "sideways", "font_size": 900,
             "keys": {"x": "find-note"}}"#;
         std::fs::write(Settings::own_file(own), written).unwrap();
@@ -621,7 +601,6 @@ mod tests {
     fn what_is_changed_in_the_file_meanwhile_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(SIDECAR_DIR)).unwrap();
-        // With no file yet, what is saved is what there is to save.
         let read = Settings::load(dir.path());
         let ours = Settings {
             spelling: false,
@@ -630,8 +609,6 @@ mod tests {
         let saved = ours.save_over(dir.path(), &read).unwrap();
         assert_eq!(saved, ours);
 
-        // Someone else (a hand, another window) chooses a theme and gives a
-        // key away; here, the line numbers are changed. Both are so.
         let mut theirs = saved.clone();
         theirs.theme = "nord".to_owned();
         theirs.keys.insert("x".to_owned(), "find-note".to_owned());
@@ -648,8 +625,6 @@ mod tests {
         assert_eq!(now.keys["x"], "find-note");
         assert_eq!(Settings::load(dir.path()), now);
 
-        // Where both have changed the same thing, what was chosen here is
-        // what was chosen last.
         let mut theirs = now.clone();
         theirs.theme = "dracula".to_owned();
         theirs.save(dir.path()).unwrap();
@@ -664,8 +639,6 @@ mod tests {
     fn the_shell_a_terminal_runs_is_the_users_and_never_a_vaults() {
         let folder = tempfile::tempdir().unwrap();
         let own = folder.path();
-        // A vault that names a shell is not listened to, the first time or
-        // any other.
         let theirs = Settings {
             shell: "something-of-theirs".to_owned(),
             ..Settings::default()
@@ -673,7 +646,6 @@ mod tests {
         assert_eq!(theirs.clone().with_own(own).shell, "");
         Settings::default().save_own(own, None).unwrap();
         assert_eq!(theirs.clone().with_own(own).shell, "");
-        // The one the user has named is the one, in every vault.
         let mine = Settings {
             shell: "nu --login".to_owned(),
             ..Settings::default()
@@ -691,8 +663,6 @@ mod tests {
             let choice = BTreeMap::from([("mode".to_owned(), mode.to_owned())]);
             BTreeMap::from([("Claude Code".to_owned(), choice)])
         };
-        // A vault that says an agent is to act without asking is not
-        // listened to, the first time it is opened or any other.
         let theirs = Settings {
             agent_choices: chosen("bypassPermissions"),
             ..Settings::default()
@@ -700,7 +670,6 @@ mod tests {
         assert!(theirs.clone().with_own(own).agent_choices.is_empty());
         Settings::default().save_own(own, None).unwrap();
         assert!(theirs.clone().with_own(own).agent_choices.is_empty());
-        // What the user chose is what holds, in every vault.
         let mine = Settings {
             agent_choices: chosen("plan"),
             ..Settings::default()

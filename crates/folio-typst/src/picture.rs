@@ -1,4 +1,5 @@
-//! Laid-out pages as pixels.
+//! Renders laid-out pages as pixels. [`Picture`] holds RGBA pixels and, for
+//! inline math, the baseline.
 
 use typst::layout::{Abs, Frame, FrameItem, Point};
 use typst::utils::Scalar;
@@ -6,8 +7,8 @@ use typst::visualize::Geometry;
 use typst_layout::Page;
 use typst_render::RenderOptions;
 
-/// Neither side of a picture is made longer than this, which every graphics
-/// card can hold as one texture.
+/// Maximum picture side, in pixels, which every graphics card holds as one
+/// texture.
 const MAX_SIDE: f32 = 8192.0;
 
 /// A rendered piece of a document.
@@ -15,16 +16,14 @@ const MAX_SIDE: f32 = 8192.0;
 pub struct Picture {
     pub width: u32,
     pub height: u32,
-    /// Four bytes a pixel: red, green, blue, and how opaque. The colours are
-    /// not multiplied by the opacity.
+    /// Pixels, four bytes each: red, green, blue and alpha, not premultiplied.
     pub rgba: Vec<u8>,
-    /// For math that sits in a line of text: how far below the top edge its
-    /// baseline is, in pixels.
+    /// Baseline distance below the top edge, in pixels, for inline math.
     pub baseline: Option<f32>,
 }
 
-/// The width of the invisible mark put at the start of a line of math to
-/// find its baseline by. Nothing else is this size.
+/// Width in points of the invisible mark at the start of inline math, which
+/// locates the baseline. No other item has this width.
 pub(crate) const MARK_PT: f64 = 0.0173;
 
 pub(crate) fn rasterize(page: &Page, pixels_per_pt: f32) -> Picture {
@@ -37,8 +36,8 @@ pub(crate) fn rasterize(page: &Page, pixels_per_pt: f32) -> Picture {
     };
     let pixmap = typst_render::render(page, &options);
 
-    // The renderer gives colours multiplied by their opacity; undo that, so
-    // that the picture can be blended like any other.
+    // Undo the premultiplied alpha of the renderer, so the picture blends like
+    // any other.
     let mut rgba = pixmap.data().to_vec();
     for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = pixel[3] as u32;
@@ -56,7 +55,7 @@ pub(crate) fn rasterize(page: &Page, pixels_per_pt: f32) -> Picture {
     }
 }
 
-/// Where the bottom of the baseline mark is, if the frame has one.
+/// Returns the bottom of the baseline mark in `frame`, if present.
 fn mark(frame: &Frame, origin: Point) -> Option<Abs> {
     for (position, item) in frame.items() {
         let at = origin + *position;
@@ -71,7 +70,7 @@ fn mark(frame: &Frame, origin: Point) -> Option<Abs> {
             FrameItem::Group(group) => {
                 let transform = group.transform;
                 let moved = Point::new(transform.tx, transform.ty);
-                // Only followed through groups that are merely moved.
+                // Search only groups with a pure translation.
                 if transform.sx.get() == 1.0
                     && transform.sy.get() == 1.0
                     && transform.kx.get() == 0.0

@@ -1,8 +1,6 @@
-//! Folders: where in a vault its notes are kept.
-//!
-//! A folder is a directory of the vault, named by its path from the top with
-//! `/` between the parts, as a note is. An empty folder is still a folder:
-//! it is somewhere to put the next note.
+//! Folders of a vault. A folder is a vault directory, named by its path from
+//! the top with `/` separators, as a note is. An empty folder remains a folder,
+//! for the next note.
 
 use std::{
     collections::BTreeSet,
@@ -14,28 +12,27 @@ use folio_core::NotePath;
 
 use crate::attach::ASSETS;
 
-/// How deep folders are looked for on disk.
+/// Maximum folder depth of the disk scan.
 const DEEPEST: usize = 16;
 
-/// The folder a folder (or a note) is in: nothing for one at the top.
+/// Returns the parent folder of a folder or note path, or an empty string at
+/// the top.
 pub fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
-/// A folder's own name, without the folders it is in.
+/// Returns the last part of a folder path.
 pub fn name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-/// The path that what is typed for a note means. What ends as a note's
-/// path does is that path. Anything else is the name of a note, whatever
-/// is in it, and a note of the kind `extension` says: a dot is part of a
-/// name (`v1.2 plan`), not the start of a kind of file.
+/// Returns the note path for `typed`: a valid note path as is, else a note name
+/// with `extension` appended. A dot is part of a name, as in `v1.2 plan`.
 pub fn note_path(typed: &str, extension: &str) -> folio_core::Result<NotePath> {
     NotePath::parse(typed).or_else(|_| NotePath::parse(&format!("{typed}.{extension}")))
 }
 
-/// The path of something called `name` in `folder`.
+/// Returns the path of `name` in `folder`.
 pub fn join(folder: &str, name: &str) -> String {
     if folder.is_empty() {
         name.to_owned()
@@ -44,16 +41,16 @@ pub fn join(folder: &str, name: &str) -> String {
     }
 }
 
-/// Whether a path is a folder itself or is somewhere inside it. Everything
-/// is inside the top of the vault, which has no name.
+/// Returns true if `path` is `folder` or is inside it. Every path is inside the
+/// top folder, which has an empty name.
 pub fn is_under(path: &str, folder: &str) -> bool {
     folder.is_empty()
         || path == folder
         || (path.starts_with(folder) && path.as_bytes().get(folder.len()) == Some(&b'/'))
 }
 
-/// Where a path ends up when the folder `from` becomes `to`: nowhere new if
-/// it is not in that folder.
+/// Returns the new path of `path` when folder `from` becomes `to`, or `None` if
+/// it is not in `from`.
 pub fn moved(path: &str, from: &str, to: &str) -> Option<String> {
     if from.is_empty() || !is_under(path, from) {
         return None;
@@ -61,23 +58,23 @@ pub fn moved(path: &str, from: &str, to: &str) -> Option<String> {
     Some(format!("{to}{}", &path[from.len()..]))
 }
 
-/// What was typed as the name of a folder, as a folder's path; or why it
-/// cannot be one.
+/// Converts a typed folder name to a folder path, or returns the reason it is
+/// not valid.
 pub fn clean(typed: &str) -> Result<String, String> {
     let path = typed.trim().replace('\\', "/");
     let path = path.trim_matches('/');
     if path.is_empty() {
-        return Err("A folder needs a name".to_owned());
+        return Err("A folder must have a name".to_owned());
     }
-    // A folder can be named whatever a note in it could be reached by.
+    // A folder name is valid if a note path inside the folder is valid.
     match NotePath::parse(&format!("{path}/note.md")) {
         Ok(_) => Ok(path.to_owned()),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// Whether a directory of the vault is a folder for notes: not one that is
-/// hidden, and not the one pictures are saved in.
+/// Returns true if a vault directory is a note folder: not hidden and not
+/// `ASSETS`.
 fn for_notes(name: &str) -> bool {
     !name.starts_with('.') && name != ASSETS
 }
@@ -102,8 +99,8 @@ fn walk(directory: &Path, path: &str, depth: usize, found: &mut BTreeSet<String>
     }
 }
 
-/// Every folder of a vault: those there are on disk, and those its notes say
-/// they are in (a note just made may not have reached the disk yet).
+/// Returns all folders of a vault: folders on disk and parents of `notes`. A
+/// new note is not always on disk yet.
 pub fn all<'a>(root: &Path, notes: impl IntoIterator<Item = &'a NotePath>) -> Vec<String> {
     let mut found = BTreeSet::new();
     walk(root, "", 0, &mut found);
@@ -117,7 +114,7 @@ pub fn all<'a>(root: &Path, notes: impl IntoIterator<Item = &'a NotePath>) -> Ve
     found.into_iter().collect()
 }
 
-/// The folders directly inside `of`, by name.
+/// Returns the folders directly inside `of`, sorted by name.
 pub fn children<'a>(folders: &'a [String], of: &str) -> Vec<&'a str> {
     let mut inside: Vec<&str> = folders
         .iter()
@@ -198,13 +195,13 @@ fn on_disk(root: &Path, folder: &str) -> PathBuf {
     path
 }
 
-/// Make a folder, and any folders it is in that are not there yet.
+/// Creates a folder and its parent folders that do not exist.
 pub fn create(root: &Path, folder: &str) -> io::Result<()> {
     std::fs::create_dir_all(on_disk(root, folder))
 }
 
-/// Take away a folder and the folders in it, as far as they are empty.
-/// Returns whether the folder itself is gone.
+/// Deletes a folder and its subfolders where they are empty. Returns true if
+/// the folder itself is deleted.
 pub fn remove_empty(root: &Path, folder: &str) -> bool {
     fn prune(directory: &Path) -> bool {
         let Ok(entries) = std::fs::read_dir(directory) else {
@@ -272,7 +269,6 @@ mod tests {
                 "projects/old"
             ]
         );
-        // Those at the top, by name whatever their case; and those in one.
         assert_eq!(
             children(&folders, ""),
             ["empty", "journal", "projects", "Work"]

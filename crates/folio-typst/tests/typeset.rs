@@ -1,5 +1,5 @@
-//! Typesetting for real: these compile with the embedded compiler and look at
-//! the pixels that come out.
+//! Tests for the embedded Typst compiler. Each test compiles real input and
+//! checks the output pixels.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -12,7 +12,8 @@ fn look() -> Look {
     Look::new(INK, 11.0, 2.0)
 }
 
-/// One engine for every test: making one reads the machine's fonts.
+/// Returns one engine for all tests, because each new engine reads the
+/// installed fonts.
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| Engine::new(None))
@@ -29,7 +30,6 @@ fn math(source: &str, syntax: MathSyntax, display: bool) -> Result<Picture, Stri
     )
 }
 
-/// How many pixels have anything drawn on them.
 fn inked(picture: &Picture) -> usize {
     picture
         .rgba
@@ -46,7 +46,6 @@ fn math_in_a_line_comes_with_its_baseline() {
     assert!(inked(&x) > 20, "something was drawn");
     assert_eq!(x.rgba.len(), (x.width * x.height * 4) as usize);
 
-    // Drawn in the colour asked for, on nothing.
     let solid = x
         .rgba
         .as_chunks::<4>()
@@ -60,8 +59,6 @@ fn math_in_a_line_comes_with_its_baseline() {
     }
     assert_eq!(x.rgba[3], 0, "the corner is clear");
 
-    // An x sits on the baseline: the baseline is near the bottom. A y hangs
-    // below it, and a fraction straddles it.
     let baseline = |picture: &Picture| picture.baseline.expect("math in a line has a baseline");
     assert!(
         baseline(&x) > x.height as f32 * 0.6,
@@ -95,7 +92,6 @@ fn display_math_is_larger_and_has_no_baseline() {
 fn math_can_be_written_as_typst() {
     let typst = math("integral_0^1 x^2 dif x = 1/3", MathSyntax::Typst, true).unwrap();
     assert!(inked(&typst) > 200);
-    // The same thing from LaTeX comes out the same size.
     let latex = math(r"\int_0^1 x^2 \, dx = \frac{1}{3}", MathSyntax::Latex, true).unwrap();
     assert!((typst.width as i64 - latex.width as i64).abs() < typst.width as i64 / 4);
 }
@@ -130,8 +126,6 @@ fn common_latex_converts() {
             "\\begin{aligned}\na &= b \\\\\nc &= d\n\\end{aligned}",
             "\\",
         ),
-        // An environment that is a whole display of its own is not wrapped
-        // in a second one.
         (r"\begin{align} x &= 1 \\ y &= 2 \end{align}", "x & = 1"),
     ] {
         let typst = latex::to_typst(latex).unwrap();
@@ -140,7 +134,6 @@ fn common_latex_converts() {
             "{latex} became {typst:?}, without {wanted:?}"
         );
         assert!(!typst.contains('$'), "{latex} became {typst:?}");
-        // And what it becomes is something Typst accepts.
         math(latex, MathSyntax::Latex, true)
             .unwrap_or_else(|e| panic!("{latex} became {typst:?}: {e}"));
     }
@@ -148,9 +141,6 @@ fn common_latex_converts() {
 
 #[test]
 fn a_fraction_is_a_fraction_whatever_stands_beside_it() {
-    // What follows a fraction used to run on into its denominator: a
-    // function's name made one word with it that Typst had never heard of,
-    // and the formula was shown as written.
     for latex in [
         r"\frac{g}{L}\sin\theta = 0",
         r"\ddot{\theta} + \frac{g}{L}\sin\theta = 0",
@@ -165,7 +155,6 @@ fn a_fraction_is_a_fraction_whatever_stands_beside_it() {
         r"e^{\frac{1}{2}x}",
     ] {
         let typst = latex::to_typst(latex).unwrap();
-        // Within a line, and standing by itself.
         for display in [false, true] {
             let picture = math(latex, MathSyntax::Latex, display)
                 .unwrap_or_else(|e| panic!("{latex} became {typst:?}: {e}"));
@@ -173,10 +162,6 @@ fn a_fraction_is_a_fraction_whatever_stands_beside_it() {
         }
     }
 
-    // And it means what it meant: what is beside a fraction is beside it,
-    // and is not under its line with the denominator. Each comes out as the
-    // same thing written in Typst does, and not as what it used to be
-    // taken for.
     let same = |latex: &str, typst: &str| {
         let from_latex = math(latex, MathSyntax::Latex, true).unwrap();
         let written = math(typst, MathSyntax::Typst, true).unwrap();
@@ -213,7 +198,7 @@ fn markup_is_set_to_the_width_given() {
     };
     let narrow = engine().picture(&piece(100), &look()).unwrap();
     let wide = engine().picture(&piece(300), &look()).unwrap();
-    // At two pixels to the point.
+    // The scale is two pixels per point.
     assert_eq!((narrow.width, wide.width), (200, 600));
     assert!(narrow.height > wide.height, "narrower means more lines");
 }
@@ -233,7 +218,6 @@ fn a_document_is_compiled_again_as_it_changes() {
     assert_eq!((page.width, page.height), (595, 842));
     assert_eq!(&page.rgba[..4], &[255, 255, 255, 255], "on white paper");
 
-    // An error is reported with its place, and the pages stay.
     let problems = document.update("= Title\n\nSome #nothing text.\n".to_owned());
     assert_eq!(problems.len(), 1);
     assert_eq!(problems[0].at, Some((2, 6)));
@@ -243,12 +227,10 @@ fn a_document_is_compiled_again_as_it_changes() {
     );
     assert_eq!(document.page_stamp(0), Some(first));
 
-    // A change shows up as a different page, and more text as more pages.
     document.update("= Another title\n\nSome text.\n#pagebreak()\nMore.\n".to_owned());
     assert_ne!(document.page_stamp(0), Some(first));
     assert_eq!(document.page_sizes().len(), 2);
 
-    // The text under the cursor can be found on the pages.
     let text = "= Another title\n\nSome text.\n#pagebreak()\nMore.\n";
     let top = document.locate(text.find("Another").unwrap() + 2).unwrap();
     let lower = document.locate(text.find("Some").unwrap() + 2).unwrap();
@@ -264,9 +246,6 @@ fn what_is_on_a_page_is_traced_to_where_it_was_written() {
     assert!(document.written_at(0, 100.0, 100.0).is_none(), "no pages");
     assert!(document.update(text.to_owned()).is_empty());
 
-    // A stretch of text has a place on the pages, which is where it starts;
-    // and pointing just inside its first letter there leads back to where
-    // it starts in the text. On either page, in a heading as in a paragraph.
     for (stretch, page) in [("A title", 0), ("Hello there", 0), ("The second", 1)] {
         let at = text.find(stretch).unwrap();
         let place = document.locate(at + 3).unwrap();
@@ -274,8 +253,6 @@ fn what_is_on_a_page_is_traced_to_where_it_was_written() {
         let found = document.written_at(place.page, place.x_pt + 0.5, place.y_pt - 2.0);
         assert_eq!(found, Some(at), "{stretch} at {place:?}");
     }
-    // Pointing further along a line leads further into the text: to each
-    // word of it in turn, and to nothing that is not on the line.
     let at = text.find("Hello").unwrap();
     let place = document.locate(at).unwrap();
     let along: Vec<usize> = (0..300u16)
@@ -293,19 +270,15 @@ fn what_is_on_a_page_is_traced_to_where_it_was_written() {
     let line = at..=at + "Hello there, world.".len();
     assert!(along.iter().all(|byte| line.contains(byte)), "{along:?}");
 
-    // An empty margin is nowhere in the text; nor is a page there is not.
     assert_eq!(document.written_at(0, 5.0, 5.0), None);
     assert_eq!(document.written_at(0, 300.0, 700.0), None);
     assert_eq!(document.written_at(2, place.x_pt, place.y_pt), None);
 
-    // While the text has an error the pages are the last good ones, and
-    // what is on them is still found where it now is in the text.
     let longer = format!("A new line with a #mistake in it.\n\n{text}");
     assert!(!document.update(longer.clone()).is_empty());
     let found = document.written_at(0, place.x_pt + 0.5, place.y_pt - 2.0);
     assert_eq!(found, longer.find("Hello"));
 
-    // The renderer is asked, and answers when it has found it.
     let renderer = Renderer::new(None, || {});
     let long = Duration::from_secs(120);
     renderer.show("paper.typ", 1, Some(at + 2), || text.to_owned());
@@ -317,8 +290,6 @@ fn what_is_on_a_page_is_traced_to_where_it_was_written() {
     let written = renderer.take_written().expect("found");
     assert_eq!((written.path.as_str(), written.byte), ("paper.typ", at));
     assert!(renderer.take_written().is_none(), "taken once");
-    // Where there is nothing, or in a document that is not being shown,
-    // there is nothing to take.
     renderer.find_written("paper.typ", 0, 5.0, 5.0);
     renderer.find_written("other.typ", 0, place.x_pt, place.y_pt);
     assert!(renderer.wait_idle(long));
@@ -331,7 +302,6 @@ fn a_document_is_written_as_a_pdf_or_says_why_not() {
         .pdf("notes/paper.typ", "= Title\n\nSome text.\n".to_owned())
         .unwrap();
     assert!(pdf.starts_with(b"%PDF-"), "{:?}", &pdf[..8.min(pdf.len())]);
-    // A text with errors has none: the first of them is why, with its line.
     let why = engine()
         .pdf(
             "notes/paper.typ",
@@ -343,7 +313,6 @@ fn a_document_is_written_as_a_pdf_or_says_why_not() {
         "{why}"
     );
 
-    // The renderer writes the file off to one side, and says when it has.
     let vault = tempfile::tempdir().unwrap();
     std::fs::create_dir(vault.path().join("work")).unwrap();
     std::fs::write(vault.path().join("work/part.typ"), "Included text.").unwrap();
@@ -359,14 +328,11 @@ fn a_document_is_written_as_a_pdf_or_says_why_not() {
         file
     };
     let wait = Duration::from_secs(120);
-    // (What the note includes is found in the vault, beside it.)
     let file = export("paper", "= Paper\n\n#include \"part.typ\"\n");
     assert_eq!(results.recv_timeout(wait), Ok(Ok(())));
     let written = std::fs::read(&file).unwrap();
     assert!(written.starts_with(b"%PDF-") && written.len() > 1000);
 
-    // Nothing is written of a text that cannot be typeset, and a file that
-    // cannot be written says so.
     let broken = export("broken", "Some #nothing text.");
     let why = results.recv_timeout(wait).unwrap().unwrap_err();
     assert!(why.contains("unknown variable"), "{why}");
@@ -382,7 +348,7 @@ fn a_document_is_written_as_a_pdf_or_says_why_not() {
         },
     );
     let why = results.recv_timeout(wait).unwrap().unwrap_err();
-    assert!(why.starts_with("could not write "), "{why}");
+    assert!(why.starts_with("cannot write "), "{why}");
 }
 
 #[test]
@@ -411,7 +377,6 @@ fn files_come_from_the_vault_and_nowhere_else() {
 
 #[test]
 fn a_picture_in_the_vault_is_shown_at_its_own_size_or_smaller() {
-    // A picture of 40 by 20 pixels, in a folder of a vault.
     let vault = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(vault.path().join("notes/pics")).unwrap();
     let file = std::fs::File::create(vault.path().join("notes/pics/dot.png")).unwrap();
@@ -428,7 +393,7 @@ fn a_picture_in_the_vault_is_shown_at_its_own_size_or_smaller() {
     let image = |path: &str, widest_pt, tallest_pt| Piece::Image {
         path: path.to_owned(),
         folder: "notes".to_owned(),
-        // At two pixels to the point, half size is one pixel for one.
+        // At two pixels per point, scale 500 gives one pixel per image pixel.
         scale: 500,
         widest_pt,
         tallest_pt,
@@ -439,7 +404,6 @@ fn a_picture_in_the_vault_is_shown_at_its_own_size_or_smaller() {
     assert_eq!((own.width, own.height, own.baseline), (40, 20, None));
     assert_eq!(&own.rgba[..4], &[200, 30, 30, 255]);
 
-    // Held to a width, and to a height, keeping its shape.
     let narrow = engine
         .picture(&image("pics/dot.png", 10, 400), &look())
         .unwrap();
@@ -449,7 +413,6 @@ fn a_picture_in_the_vault_is_shown_at_its_own_size_or_smaller() {
         .unwrap();
     assert_eq!((short.width, short.height), (20, 10));
 
-    // Found from the top of the vault too, and not at all outside it.
     assert!(
         engine
             .picture(&image("/notes/pics/dot.png", 400, 400), &look())
@@ -486,7 +449,8 @@ fn a_piece_that_is_too_wide_is_drawn_smaller_to_fit() {
     };
     for display in [true, false] {
         let whole = engine().picture(&formula(display), &look()).unwrap();
-        // (Two pixels to the point: well over a hundred points wide.)
+        // At two pixels per point, the formula is wider than the 100-point
+        // limit.
         assert!(whole.width > 400, "{}", whole.width);
         let fitted = engine()
             .picture(&within(formula(display), 100), &look())
@@ -496,7 +460,6 @@ fn a_piece_that_is_too_wide_is_drawn_smaller_to_fit() {
             "{}",
             fitted.width
         );
-        // All of it, smaller: as much less tall as it is less wide.
         let (by_width, by_height) = (
             fitted.width as f32 / whole.width as f32,
             fitted.height as f32 / whole.height as f32,
@@ -505,9 +468,7 @@ fn a_piece_that_is_too_wide_is_drawn_smaller_to_fit() {
             (by_width - by_height).abs() < 0.05,
             "{by_width} {by_height}"
         );
-        // Math in a line still says where its baseline is.
         assert_eq!(fitted.baseline.is_some(), !display);
-        // With room enough, it is as it would have been.
         let roomy = engine()
             .picture(&within(formula(display), 2000), &look())
             .unwrap();
@@ -544,7 +505,6 @@ fn the_renderer_works_in_the_background_and_remembers() {
     };
     assert!(std::sync::Arc::ptr_eq(&first, &again), "made once");
 
-    // A failure is remembered too, rather than tried over and over.
     let broken = Piece::Math {
         source: "#nothing".to_owned(),
         syntax: MathSyntax::Typst,
@@ -557,7 +517,6 @@ fn the_renderer_works_in_the_background_and_remembers() {
         Some(Outcome::Failed(_))
     ));
 
-    // A document: compiled when its text is new, its pages drawn when asked.
     assert!(renderer.preview("a.typ").is_none());
     let text = "Hello.\n#pagebreak()\nGoodbye.";
     renderer.show("a.typ", 1, Some(text.find("Goodbye").unwrap() + 1), || {
@@ -581,7 +540,6 @@ fn the_renderer_works_in_the_background_and_remembers() {
         Some(595)
     );
 
-    // Moving the cursor alone finds it again without the text being sent.
     renderer.show("a.typ", 1, Some(2), || panic!("the text has not changed"));
     assert!(renderer.wait_idle(Duration::from_secs(60)));
     assert_eq!(
@@ -593,7 +551,6 @@ fn the_renderer_works_in_the_background_and_remembers() {
         Some(0)
     );
 
-    // Broken text keeps the old pages and says what is wrong.
     renderer.show("a.typ", 2, None, || "Hello #nothing".to_owned());
     assert!(renderer.wait_idle(Duration::from_secs(60)));
     let preview = renderer.preview("a.typ").unwrap();

@@ -1,11 +1,7 @@
-//! Saying things to whoever started the window.
-//!
-//! On Windows the window is not a program of the terminal: double-clicked,
-//! or started from a shortcut, it brings no console up with it. That leaves
-//! it with nowhere to print when it *is* started from a terminal, so the
-//! first thing it does is take up the terminal it was started from, if
-//! there is one; and with no terminal at all, what goes wrong before there
-//! is a window to say it in is said in a box of the system's.
+//! Reports messages to the user who started the window. On Windows the window
+//! is not a console program, so it attaches to the parent terminal if there is
+//! one. Without a terminal, errors before the window opens appear in a system
+//! message box.
 
 #[cfg(windows)]
 mod system {
@@ -51,7 +47,7 @@ mod system {
         fn MessageBoxW(owner: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
 
-    /// Whether there is anywhere for what is printed to be read.
+    /// True if printed output has a reader.
     static HEARD: AtomicBool = AtomicBool::new(false);
 
     fn wide(text: &str) -> Vec<u16> {
@@ -59,17 +55,15 @@ mod system {
     }
 
     pub fn attach() {
-        // SAFETY: these are calls into the system with values of the kinds
-        // it documents; the one pointer passed is to a string that ends in
-        // a nought and outlives the call.
+        // SAFETY: the values have the documented kinds, and the one string ends
+        // in zero and outlives the call.
         unsafe {
             let missing = |which: u32| {
                 let handle = GetStdHandle(which);
                 handle.is_null() || handle == INVALID_HANDLE
             };
-            // Whether what is written there is read: by a terminal, or into
-            // a file or another program. (It may also go nowhere at all,
-            // which is how a window started by `folio` is set going.)
+            // `read` is true for a terminal, a file or a pipe, and false for a
+            // window that `folio` starts.
             let read = |which: u32| {
                 let handle = GetStdHandle(which);
                 let mut mode = 0;
@@ -79,7 +73,8 @@ mod system {
                     _ => false,
                 }
             };
-            // Output that has somewhere to go already is left going there.
+            // Keep output handles that already have a target, and attach the
+            // parent console only for absent handles.
             let (out, err) = (missing(STD_OUTPUT_HANDLE), missing(STD_ERROR_HANDLE));
             if (!out && read(STD_OUTPUT_HANDLE)) || (!err && read(STD_ERROR_HANDLE)) {
                 HEARD.store(true, Ordering::Relaxed);
@@ -119,13 +114,13 @@ mod system {
         HEARD.load(Ordering::Relaxed)
     }
 
-    /// Say something in a box, where nothing that is printed is read.
+    /// Shows `message` in a message box if printed output has no reader.
     pub fn alert(message: &str) {
         if HEARD.load(Ordering::Relaxed) {
             return;
         }
         let (text, caption) = (wide(message), wide("folio"));
-        // SAFETY: both strings end in a nought and outlive the call.
+        // SAFETY: both strings end in zero and outlive the call.
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -137,15 +132,15 @@ mod system {
     }
 }
 
-/// Take up the terminal this was started from, if it was started from one,
-/// so that what is printed is printed there.
+/// Attaches to the terminal that started the program, if any, so output prints
+/// there.
 pub fn attach() {
     #[cfg(windows)]
     system::attach();
 }
 
-/// Whether what is printed has anywhere to be read: a terminal, a file, or
-/// another program. (To be asked once `attach` has been called.)
+/// Returns true if a terminal, a file or another program reads printed output.
+/// Call it after `attach`.
 pub fn heard() -> bool {
     #[cfg(windows)]
     {
@@ -157,9 +152,8 @@ pub fn heard() -> bool {
     }
 }
 
-/// Say what went wrong: in the terminal, or with no terminal in a box of
-/// the system's, so that a window that could not open does not just fail
-/// to appear.
+/// Reports an error on stderr. On Windows with no terminal, shows it in a
+/// system message box instead.
 pub fn report(message: &str) {
     #[cfg(windows)]
     system::report(message);
@@ -167,14 +161,8 @@ pub fn report(message: &str) {
     eprintln!("folio: {message}");
 }
 
-/// Keep account of what goes wrong where nothing was expected to. A window
-/// that is gone without a word is no help to anyone: what stopped it is
-/// said where it can be read (the terminal, or with none a box of the
-/// system's), and is added to a file, to be looked at afterwards.
-///
-/// This is for what stops the window itself. Some of what other threads
-/// are asked for is allowed to go wrong and is caught where it does
-/// (turning LaTeX into Typst, for one), and none of that is news.
+/// Installs a panic hook that reports a main-thread panic and appends it to
+/// `log`. Panics on other threads are expected and caught where they occur.
 pub fn keep_account(log: Option<std::path::PathBuf>) {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -208,12 +196,11 @@ pub fn keep_account(log: Option<std::path::PathBuf>) {
     }));
 }
 
-/// A moment, as seconds since the start of 1970, written as a date and a
-/// time of day (by the clock at Greenwich).
+/// Returns `seconds` since the Unix epoch as a UTC date and time.
 fn stamp(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
-    // The date of a count of days: the reckoning that takes years to start
-    // in March, so that the day a leap year adds is the last of its year.
+    // The civil-date method starts each year in March, so a leap day is the
+    // last day of its year.
     let shifted = days as i64 + 719_468;
     let era = shifted.div_euclid(146_097);
     let of_era = shifted.rem_euclid(146_097);

@@ -1,23 +1,8 @@
-//! Showing Markdown as a document rather than as source.
-//!
-//! Each line of a note is turned into what a frontend should display: the
-//! text with its markup taken out (`**bold**` becomes a bold "bold", `# Title`
-//! a large "Title", `- [ ]` a checkbox), the styling of each stretch, and a
-//! map from every displayed character back to the source character it came
-//! from, so that clicks and search matches land in the right place.
-//!
-//! The same code also produces the *source* view of a line, with nothing
-//! hidden but the same styling, for the line the cursor is on: you always
-//! edit real text, never a rendering of it.
-//!
-//! This is deliberately line by line, not a full Markdown parser: one source
-//! line is one display line, which is what keeps cursor movement simple.
-//!
-//! Some of a note is not shown as text at all but typeset into a picture:
-//! math (`$...$` within a line, `$$...$$` on its own) and blocks of Typst.
-//! This module finds those and leaves room for their pictures; making the
-//! pictures is the frontend's business, so it is asked how wide each one is
-//! and whether it has it yet. Until it does, the piece is shown as written.
+//! Converts Markdown lines to display lines: text without markup, a style for
+//! each span, and a map to source characters. The line with the cursor shows
+//! its source with the same styles. One source line is one display line, which
+//! keeps cursor motion simple. Math and Typst blocks are typeset by the
+//! frontend, and show as source until the frontend has the picture.
 
 use std::ops::Range;
 
@@ -25,11 +10,11 @@ use folio_core::links::is_fence;
 
 use crate::highlight::{self, Language};
 
-/// How many colours labels are spread over.
+/// Number of label colours.
 pub const LABEL_COLORS: u8 = 6;
 
-/// Which of the label colours a label gets. The same label always gets the
-/// same one.
+/// Returns the colour index of a label. The same label always gets the same
+/// index.
 pub fn label_color(label: &str) -> u8 {
     let hash = label
         .to_lowercase()
@@ -40,11 +25,11 @@ pub fn label_color(label: &str) -> u8 {
     (hash % LABEL_COLORS as u32) as u8
 }
 
-/// What a stretch of text is, for a frontend to give a colour to.
+/// Kind of a text span, for the frontend colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Text,
-    /// Markup characters, and other things that should recede.
+    /// Markup characters and other items with low visibility.
     Dim,
     Heading,
     /// List markers.
@@ -56,12 +41,12 @@ pub enum Tone {
     Label(u8),
     /// A finished task, or struck-through text.
     Done,
-    /// In code: a word of the language.
+    /// In code: a keyword of the language.
     Keyword,
-    /// In code: a value that has a name, or something that comes with the
-    /// language: `true`, `None`, `String`.
+    /// In code: a named value or a built-in item, for example `true`, `None` or
+    /// `String`.
     Name,
-    /// In code: the name of something being called.
+    /// In code: the name of a called item.
     Call,
     /// In code: a number.
     Number,
@@ -88,26 +73,26 @@ impl Style {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
-    /// Bytes of the displayed text.
+    /// Byte range in the displayed text.
     pub range: Range<usize>,
     pub style: Style,
 }
 
-/// Something in a note that is shown typeset rather than as text.
+/// An item of a note that is shown typeset, not as text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Typeset {
     /// Math in a line of text: `$...$`.
     Math(String),
-    /// Math standing on its own: `$$...$$`.
+    /// Display math on its own: `$$...$$`.
     Display(String),
     /// Typst markup: a code block marked `typst`.
     Typst(String),
-    /// A picture, `![](path)`: where it is, as written.
+    /// A picture, `![](path)`, with its location as written.
     Image(String),
 }
 
 impl Typeset {
-    /// What it is written as, without what marks it off.
+    /// Returns the source text of the item without its delimiters.
     pub fn source(&self) -> &str {
         match self {
             Typeset::Math(source)
@@ -122,23 +107,23 @@ impl Typeset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Embed {
     pub piece: Typeset,
-    /// The source characters it is written in, delimiters included. For a
-    /// piece written over several lines, those of the first.
+    /// Source characters of the piece, with delimiters. For a multi-line piece,
+    /// the characters of the first line.
     pub source: Range<usize>,
-    /// The displayed bytes kept clear for its picture; `None` when it is
-    /// shown as written instead.
+    /// Displayed bytes reserved for the picture, or `None` if the piece shows
+    /// as written.
     pub shown: Option<Range<usize>>,
 }
 
-/// Asked of a frontend: how many characters wide the picture of a piece is,
-/// or `None` if there is no picture of it to show (yet, or at all).
+/// Frontend callback that returns the picture width of a piece, in characters.
+/// It returns `None` if no picture is available.
 pub type Pictures<'a> = &'a dyn Fn(&Typeset) -> Option<usize>;
 
-/// What a line is as a whole, for the things drawn around its text.
+/// Kind of a whole line, for the items that the frontend draws around its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
     Text,
-    /// 1 is the largest.
+    /// Heading, with level 1 as the largest.
     Heading(u8),
     ListItem,
     Task {
@@ -148,28 +133,27 @@ pub enum LineKind {
     /// The line that opens or closes a code block.
     Fence,
     Code,
-    /// A line of what running a code block printed, or of the fences round
-    /// it.
+    /// A line of code block output, or of the fences around it.
     Printed,
     /// A horizontal rule.
     Rule,
-    /// Front matter: its `---` lines, its labels line, anything else in it.
+    /// Front matter lines: the `---` lines, the labels line, and all other
+    /// lines.
     FrontFence,
     FrontLabels,
     FrontOther,
     /// The `$$` that opens or closes a block of math.
     MathFence,
-    /// Math standing on its own, shown as written.
+    /// Display math, shown as written.
     Math,
-    /// A line that the picture of a whole block stands on. The block's other
-    /// lines, this many of them, are [`LineKind::Collapsed`].
+    /// A line with the picture of a whole block. The other `collapsed` lines of
+    /// the block are [`LineKind::Collapsed`].
     Picture {
         collapsed: u16,
     },
-    /// A line of a block whose picture is on the block's first line; it
-    /// shows nothing.
+    /// A line of a block with its picture on the first line. It shows nothing.
     Collapsed,
-    /// A row of a table, set out in columns with the table's other rows.
+    /// A table row, aligned in columns with the other rows.
     Table,
 }
 
@@ -179,8 +163,8 @@ pub struct Line {
     pub text: String,
     pub spans: Vec<Span>,
     pub kind: LineKind,
-    /// For each displayed character, the source character it stands for.
-    /// `None` when nothing was hidden, so the two are the same.
+    /// Source character index for each displayed character. `None` if nothing
+    /// is hidden and the two are equal.
     pub map: Option<Vec<u32>>,
     /// Displayed bytes that are inline code, for a background.
     pub code: Vec<Range<usize>>,
@@ -188,14 +172,14 @@ pub struct Line {
     pub labels: Vec<(Range<usize>, u8)>,
     /// Displayed bytes that are struck through, for a line through them.
     pub struck: Vec<Range<usize>>,
-    /// Displayed bytes where a task's checkbox goes.
+    /// Displayed bytes of the task checkbox.
     pub checkbox: Option<Range<usize>>,
     /// The typeset pieces in the line, in order.
     pub embeds: Vec<Embed>,
 }
 
 impl Line {
-    /// A line with nothing on it but room for something.
+    /// Returns a blank line that only reserves room for an item.
     fn blank(kind: LineKind, embeds: Vec<Embed>) -> Line {
         Line {
             text: " ".to_owned(),
@@ -210,20 +194,20 @@ impl Line {
         }
     }
 
-    /// The source character a displayed character stands for.
+    /// Returns the source column of a displayed column.
     pub fn source_column(&self, display_column: usize) -> usize {
         match &self.map {
             None => display_column,
             Some(map) => map.get(display_column).map_or_else(
-                // Past the end of what is shown: past the end of the source.
+                // A column past the shown text maps past the end of the source.
                 || map.last().map_or(0, |last| *last as usize + 1),
                 |source| *source as usize,
             ),
         }
     }
 
-    /// Where a stretch of source characters is shown, as displayed
-    /// characters; `None` if all of it is hidden.
+    /// Returns the displayed columns of a range of source columns, or `None` if
+    /// all of it is hidden.
     pub fn display_columns(&self, source: Range<usize>) -> Option<Range<usize>> {
         match &self.map {
             None => Some(source),
@@ -237,39 +221,39 @@ impl Line {
     }
 }
 
-/// Where in a note's block structure the next line is.
+/// Position in the block structure of a note, before the next line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Block {
     pub in_fence: bool,
-    /// Whether the code block being read is Typst to typeset.
+    /// True if the current code block is Typst to typeset.
     typst: bool,
-    /// Whether the code block being read is what a run printed.
+    /// True if the current code block is run output.
     output: bool,
-    /// Inside a `$$` block.
+    /// True inside a `$$` block.
     math: bool,
     front: Front,
-    /// How many lines have been read.
+    /// Number of lines read.
     seen: u32,
-    /// The line on which the block being read opened.
+    /// Line on which the current block opened.
     opened: u32,
-    /// What the code block being read holds, and what of it (a comment, a
-    /// piece of text) is still open from the line before.
+    /// Language of the current code block. `scan` holds the comment or text
+    /// that is open from the line before.
     language: Language,
     scan: highlight::State,
 }
 
 impl Block {
-    /// Whether the next line is inside a `$$` block.
+    /// Returns true if the next line is inside a `$$` block.
     pub fn in_math(&self) -> bool {
         self.math
     }
 
-    /// Whether the next line is inside a code block.
+    /// Returns true if the next line is inside a code block.
     pub fn in_code(&self) -> bool {
         self.in_fence
     }
 
-    /// Read a line that opens or closes a code block.
+    /// Reads a line that opens or closes a code block.
     fn fence(&mut self, source: &str) {
         self.in_fence = !self.in_fence;
         self.typst = self.in_fence && fence_language(source) == "typst";
@@ -281,8 +265,8 @@ impl Block {
         }
     }
 
-    /// Read a line that may open or close a block of math. Says whether it
-    /// did.
+    /// Reads a line that can open or close a math block. Returns true if it
+    /// does.
     fn math_fence(&mut self, source: &str) -> bool {
         if source.trim() != "$$" {
             return false;
@@ -295,7 +279,7 @@ impl Block {
     }
 }
 
-/// What a code block is said to hold, on the line that opens it.
+/// Returns the language name on the first line of a code block.
 fn fence_language(source: &str) -> &str {
     let info = source
         .trim_start()
@@ -308,16 +292,16 @@ fn fence_language(source: &str) -> &str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Front {
-    /// At the very first line, where front matter may start.
+    /// The first line, where front matter can start.
     #[default]
     Start,
     Inside,
-    /// Inside, in the list under a `tags:` key.
+    /// Inside the front matter, in the list under a `tags:` key.
     InsideLabels,
     Past,
 }
 
-/// Nothing yet, to build a line on.
+/// Returns an empty builder for a new line.
 fn fresh_out(hide: bool, pictures: Pictures<'_>) -> Out<'_> {
     Out {
         text: String::new(),
@@ -333,7 +317,7 @@ fn fresh_out(hide: bool, pictures: Pictures<'_>) -> Out<'_> {
     }
 }
 
-/// Builds one display line: the text, its styles and its map to the source.
+/// Builder of one display line: the text, its styles and its map to the source.
 struct Out<'a> {
     text: String,
     spans: Vec<Span>,
@@ -343,8 +327,8 @@ struct Out<'a> {
     labels: Vec<(Range<usize>, u8)>,
     struck: Vec<Range<usize>>,
     embeds: Vec<Embed>,
-    /// Whether markup is left out (the rendered view) or shown dimmed (the
-    /// source view).
+    /// True if markup is hidden, for the rendered view. False if markup is
+    /// dimmed, for the source view.
     hide: bool,
     pictures: Pictures<'a>,
 }
@@ -365,7 +349,7 @@ impl Out<'_> {
         }
     }
 
-    /// Text that is not in the source at all: a bullet, padding.
+    /// Adds text that is not in the source, for example a bullet or padding.
     fn insert(&mut self, text: &str, source: usize, style: Style) {
         for c in text.chars() {
             self.push(c, source, style);
@@ -373,7 +357,7 @@ impl Out<'_> {
         self.hid_something = true;
     }
 
-    /// Markup: left out of the rendered view, dimmed in the source view.
+    /// Adds markup: hidden in the rendered view, dimmed in the source view.
     fn markup(&mut self, chars: &[char], source: usize) {
         if self.hide {
             self.hid_something |= !chars.is_empty();
@@ -398,9 +382,8 @@ impl Out<'_> {
         }
     }
 
-    /// Math written from `start` to `end` (delimiters of `fence` characters
-    /// each included): its picture if there is one to show, and otherwise
-    /// the math as written.
+    /// Adds math from `start` to `end`, with delimiters of `fence` characters.
+    /// Shows its picture if available, else the source.
     fn math(
         &mut self,
         src: &[char],
@@ -426,9 +409,8 @@ impl Out<'_> {
         self.piece(src, base, start..end, piece, style, tone);
     }
 
-    /// A piece written from `written.start` to `written.end`: room for its
-    /// picture if there is one to show, and otherwise the piece as written,
-    /// each character in the tone `tone` gives it.
+    /// Adds room for the picture of the piece at `written`, if available. Else
+    /// adds the source, in the tone that `tone` gives each character.
     fn piece(
         &mut self,
         src: &[char],
@@ -446,7 +428,7 @@ impl Out<'_> {
         };
         let shown = match columns {
             Some(columns) => {
-                // Spaces that no line is broken at, as wide as the picture.
+                // Use no-break spaces as wide as the picture.
                 let from = self.text.len();
                 self.insert(
                     &"\u{a0}".repeat(columns.max(1)),
@@ -469,7 +451,7 @@ impl Out<'_> {
         });
     }
 
-    /// A picture written as `![alt](path)` from `start`.
+    /// Adds a picture written as `![alt](path)` at `start`.
     fn image(&mut self, src: &[char], base: usize, start: usize, image: Image, style: Style) {
         let alt = start + 2..image.alt_end;
         let tone = |at: usize| {
@@ -492,17 +474,15 @@ impl Out<'_> {
 
 /// A picture as written: `![alt](path)`.
 struct Image {
-    /// Where the `]` that closes the alternative text is.
+    /// Position of the `]` that closes the alternative text.
     alt_end: usize,
     path: String,
-    /// Just past the closing bracket.
+    /// Position just after the `)` that ends the picture.
     end: usize,
 }
 
-/// The picture written at `start`, if `![` there begins one.
-///
-/// The path may be bracketed to hold spaces, `![](<my pictures/a.png>)`, and
-/// may be followed by a title, which is not used.
+/// Returns the picture written at `start`, if `![` starts one there. The path
+/// can be in angle brackets to contain spaces, and a title is ignored.
 fn image_at(src: &[char], start: usize) -> Option<Image> {
     if src.get(start..start + 2) != Some(&['!', '[']) {
         return None;
@@ -518,7 +498,7 @@ fn image_at(src: &[char], start: usize) -> Option<Image> {
         Some(bracketed) => bracketed.split('>').next().unwrap_or(""),
         None => inside.split_whitespace().next().unwrap_or(""),
     };
-    // Spaces may be written the way they are in an address.
+    // A path can encode spaces as `%20`, as in a URL.
     let path = path.replace("%20", " ");
     (!path.is_empty()).then_some(Image {
         alt_end,
@@ -527,12 +507,9 @@ fn image_at(src: &[char], start: usize) -> Option<Image> {
     })
 }
 
-/// Where math opened at `start` with `fence` dollar signs ends: the index
-/// just past its closing ones.
-///
-/// A single dollar opens math only if what follows is not a space, and
-/// closes it only if what precedes is not a space and what follows is not a
-/// digit, so that "$5 and $10" stays what it is.
+/// Returns the index after the end delimiter of math that opens at `start` with
+/// `fence` dollar signs. A single dollar opens only before a non-space and
+/// closes only after a non-space and before a non-digit.
 fn math_end(src: &[char], start: usize, fence: usize) -> Option<usize> {
     let first = *src.get(start + fence)?;
     if fence == 1 && (first.is_whitespace() || first == '$') {
@@ -559,17 +536,14 @@ fn math_end(src: &[char], start: usize, fence: usize) -> Option<usize> {
     None
 }
 
-/// Turn one source line into a display line, moving `block` on past it.
-///
-/// With `hide` set, markup is left out; without it, every character of the
-/// source is shown and only styled. Nothing is typeset: math is shown as
-/// written.
+/// Converts one source line to a display line and moves `block` past it. With
+/// `hide`, markup is hidden, and math always shows as written.
 pub fn render_line(source: &str, block: &mut Block, hide: bool) -> Line {
     render_line_with(source, block, hide, &|_| None)
 }
 
-/// As [`render_line`], with pictures for the math in the line where
-/// `pictures` has them.
+/// Converts a line as [`render_line`] does, with pictures from `pictures` for
+/// the math.
 pub fn render_line_with(
     source: &str,
     block: &mut Block,
@@ -598,7 +572,7 @@ pub fn render_line_with(
         }
     };
 
-    // Front matter: only at the very top, between `---` lines.
+    // Front matter is only at the top of the note, between `---` lines.
     let trimmed_end = source.trim_end();
     match block.front {
         Front::Start if trimmed_end == "---" => {
@@ -631,7 +605,7 @@ pub fn render_line_with(
         Front::Past => {}
     }
 
-    // A block of math: `$$` on a line of its own, down to the next one.
+    // A math block runs from a `$$` line to the next `$$` line.
     let in_math = block.math;
     if !block.in_fence && block.math_fence(source) {
         whole(&mut out, dim);
@@ -650,7 +624,7 @@ pub fn render_line_with(
         } else {
             LineKind::Fence
         };
-        // Of an opening fence, the rendered view keeps only the language.
+        // The rendered view keeps only the language of a fence that opens.
         let ticks = chars
             .iter()
             .position(|c| !matches!(c, '`' | '~' | ' ' | '\t'))
@@ -662,12 +636,11 @@ pub fn render_line_with(
         return out.finish(kind, None);
     }
     if block.in_fence {
-        // What a run printed is text, not code.
+        // Run output is text, not code.
         if block.output {
             whole(&mut out, Style::tone(Tone::Quote));
             return out.finish(LineKind::Printed, None);
         }
-        // Code has the colours of its language.
         let tones = highlight::line(&chars, block.language, &mut block.scan);
         for (index, (&c, tone)) in chars.iter().zip(tones).enumerate() {
             out.push(c, index, Style::tone(tone));
@@ -682,8 +655,8 @@ pub fn render_line_with(
         return out.finish(LineKind::Text, None);
     }
 
-    // Math standing on its own, all on one line: `$$ ... $$`. Or a picture
-    // with a line to itself.
+    // Check for display math on one line, `$$ ... $$`, or a picture alone on a
+    // line.
     let end = chars.len() - chars.iter().rev().take_while(|c| c.is_whitespace()).count();
     let alone = if rest.starts_with(&['$', '$']) && math_end(&chars, indent, 2) == Some(end) {
         out.math(&chars, 0, indent, end, 2, plain);
@@ -696,7 +669,7 @@ pub fn render_line_with(
     };
     if let Some(written) = alone {
         return match out.embeds[0].shown {
-            // The picture has the line to itself.
+            // The picture uses the whole line.
             Some(_) => Line::blank(LineKind::Picture { collapsed: 0 }, {
                 out.embeds[0].shown = Some(0..1);
                 out.embeds
@@ -705,7 +678,8 @@ pub fn render_line_with(
         };
     }
 
-    // A rule: three or more of the same of `-`, `*`, `_`, and nothing else.
+    // A rule is three or more of one character of `-`, `*` or `_`, with only
+    // spaces besides.
     if rest.len() >= 3
         && matches!(rest[0], '-' | '*' | '_')
         && rest.iter().all(|&c| c == rest[0] || c == ' ')
@@ -714,7 +688,6 @@ pub fn render_line_with(
         return out.finish(LineKind::Rule, None);
     }
 
-    // A heading.
     let level = rest.iter().take_while(|&&c| c == '#').count();
     if (1..=6).contains(&level) && rest.get(level) == Some(&' ') {
         let style = Style {
@@ -732,11 +705,10 @@ pub fn render_line_with(
         return out.finish(LineKind::Heading(level as u8), None);
     }
 
-    // A quotation.
     if rest[0] == '>' {
         let after = indent + 1 + usize::from(rest.get(1) == Some(&' '));
         if hide {
-            // Room for the bar a frontend draws beside it.
+            // Room for the bar that the frontend draws beside the quote.
             out.insert("  ", 0, plain);
         }
         out.markup(&chars[..after], 0);
@@ -744,7 +716,6 @@ pub fn render_line_with(
         return out.finish(LineKind::Quote, None);
     }
 
-    // A list item, perhaps a task.
     if let Some(marker_len) = list_marker(rest) {
         let marker = Style::tone(Tone::Marker);
         for (index, &c) in chars[..indent].iter().enumerate() {
@@ -767,7 +738,7 @@ pub fn render_line_with(
                     plain
                 };
                 let checkbox = if hide {
-                    // The checkbox takes the place of the marker and brackets.
+                    // The checkbox replaces the marker and the brackets.
                     let start = out.text.len();
                     out.insert("  ", after_marker + 1, plain);
                     let range = start..out.text.len();
@@ -805,7 +776,7 @@ pub fn render_line_with(
     out.finish(LineKind::Text, None)
 }
 
-/// Move `block` past a line without rendering it.
+/// Moves `block` past a line and does not render it.
 pub fn skip_line(source: &str, block: &mut Block) {
     block.seen += 1;
     let trimmed_end = source.trim_end();
@@ -836,57 +807,52 @@ pub fn skip_line(source: &str, block: &mut Block) {
     if is_fence(source) {
         block.fence(source);
     } else if block.in_fence && !block.output {
-        // What is open in the code at the end of this line is open at the
-        // start of the next.
+        // Carry the open comment or string of this line to the next line.
         let chars: Vec<char> = source.chars().collect();
         highlight::line(&chars, block.language, &mut block.scan);
     }
 }
 
-/// What to show of a note, and how.
+/// Part of a note to show, and the display mode.
 pub struct Request<'a> {
     /// The text of a line, without its line break.
     pub line: &'a dyn Fn(usize) -> String,
-    /// How many lines the note has.
+    /// Number of lines in the note.
     pub total: usize,
     /// The lines to show.
     pub lines: Range<usize>,
-    /// Where the first of them is in the note's blocks: what [`skip_line`]
-    /// over every line before it, from the note's first, leaves.
+    /// Block position of the first line: the result of [`skip_line`] on all
+    /// lines before it.
     pub block: Block,
-    /// Whether markup is hidden and math typeset, or everything is shown as
+    /// True if markup is hidden and math is typeset. False if all text shows as
     /// written.
     pub rendered: bool,
-    /// The first and last of the lines being edited, which are always shown
-    /// as written.
+    /// First and last lines that the user edits. These lines always show as
+    /// written.
     pub editing: (usize, usize),
     /// The cursor's line, and its column in characters.
     pub cursor: (usize, usize),
     pub pictures: Pictures<'a>,
-    /// How many characters fit across the text: a table is kept within
-    /// that, since a table whose rows are broken is no table. Nothing, to
-    /// have every column as wide as what is in it.
+    /// Text width in characters, or `None` for columns as wide as their
+    /// content. A table stays within this width, because wrapped rows break the
+    /// column layout.
     pub columns: Option<usize>,
 }
 
 /// Lines ready to display.
 pub struct Rendered {
     pub lines: Vec<Line>,
-    /// The typeset piece that the cursor is in, if it is in one, and the
-    /// first and last lines that piece is written on. Its picture is worth
-    /// showing nearby, since the piece itself is shown as written while it
-    /// is edited.
+    /// Typeset piece at the cursor, with its first and last lines. The piece
+    /// shows as written while the user edits it, so its picture can show
+    /// nearby.
     pub under_cursor: Option<(Typeset, usize, usize)>,
 }
 
-/// A block is not looked for the end of beyond this many lines.
+/// Maximum number of lines in the search for the end of a block.
 const LONGEST_BLOCK: usize = 400;
 
-/// Turn a stretch of a note into display lines.
-///
-/// This is [`render_line`] for each line, and on top of that the things
-/// that span lines: a block of math or of Typst is one picture, standing on
-/// the block's first line with the rest collapsed, unless it is being edited.
+/// Converts part of a note to display lines. A math or Typst block shows as one
+/// picture on its first line, unless the user edits it.
 pub fn render(request: &Request<'_>) -> Rendered {
     let Request {
         line,
@@ -903,13 +869,13 @@ pub fn render(request: &Request<'_>) -> Rendered {
     let mut lines = Vec::with_capacity(last.saturating_sub(request.lines.start));
     let mut under_cursor = None;
     let mut at = request.lines.start;
-    // The table that the last row looked at belongs to.
+    // Holds the table of the last row, for reuse on the next row.
     let mut table: Option<Table> = None;
 
     while at < last {
         let source = line(at);
-        // A block that one picture can stand for: the line it opened on,
-        // whether it is math, and whether this is that line.
+        // A block that one picture can show: the line where it opens, whether
+        // it is math, and whether this line opens it.
         let outside =
             !block.in_fence && !matches!(block.front, Front::Inside | Front::InsideLabels);
         let opening = if block.math {
@@ -939,8 +905,8 @@ pub fn render(request: &Request<'_>) -> Rendered {
 
         let Some((start, end, math)) = whole else {
             let hide = rendered && !(editing.0..=editing.1).contains(&at);
-            // A row of a table is set out in columns with the table's
-            // other rows; the row being edited is shown as written.
+            // Table rows align in columns, but a row that the user edits shows
+            // as written.
             if hide && outside {
                 if !table.as_ref().is_some_and(|table| table.has(at)) {
                     table = Table::at(at, line, total, pictures, columns);
@@ -985,8 +951,8 @@ pub fn render(request: &Request<'_>) -> Rendered {
                 line(index)
             };
             if !pictured {
-                // All of a block being edited is shown as written, not only
-                // the line the cursor is on.
+                // All lines of a block that the user edits show as written, not
+                // only the cursor line.
                 lines.push(render_line_with(
                     &text,
                     &mut block,
@@ -1021,7 +987,7 @@ pub fn render(request: &Request<'_>) -> Rendered {
     }
 }
 
-/// How what is in a column of a table sits in it.
+/// Alignment of content in a table column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Align {
     Left,
@@ -1029,8 +995,8 @@ enum Align {
     Right,
 }
 
-/// A table: the lines it runs over, and how wide each column has to be for
-/// everything in it to fit.
+/// A table: its line range and the minimum width of each column for its
+/// content.
 struct Table {
     start: usize,
     end: usize,
@@ -1038,9 +1004,8 @@ struct Table {
     aligns: Vec<Align>,
 }
 
-/// The cells of a row of a table: where each is in the line, in characters,
-/// without the spaces round it. Nothing if the line is not such a row: a
-/// row starts with a `|`.
+/// Returns the cell ranges of a table row, in characters, without the spaces
+/// around them. Returns `None` if the line does not start with `|`.
 fn table_cells(chars: &[char]) -> Option<Vec<Range<usize>>> {
     let first = chars.iter().position(|c| !c.is_whitespace())?;
     let last = chars.iter().rposition(|c| !c.is_whitespace())?;
@@ -1054,7 +1019,7 @@ fn table_cells(chars: &[char]) -> Option<Vec<Range<usize>>> {
         if !closes && at < last {
             continue;
         }
-        // (A row need not end with a `|`.)
+        // A row does not need a final `|`.
         let end = if closes { at } else { at + 1 };
         let from = (start..end)
             .find(|&at| !chars[at].is_whitespace())
@@ -1068,8 +1033,8 @@ fn table_cells(chars: &[char]) -> Option<Vec<Range<usize>>> {
     (!cells.is_empty()).then_some(cells)
 }
 
-/// What the line under a table's head says of its columns, if that is what
-/// the line is: `|---|:-:|--:|`.
+/// Returns the column alignments of a table head rule such as `|---|:-:|--:|`,
+/// or `None`.
 fn table_rule(chars: &[char]) -> Option<Vec<Align>> {
     let cells = table_cells(chars)?;
     let align = |cell: &Range<usize>| {
@@ -1084,10 +1049,11 @@ fn table_rule(chars: &[char]) -> Option<Vec<Align>> {
     cells.iter().map(align).collect()
 }
 
-/// The narrowest a column of a table is made to fit the table in.
+/// Minimum width of a table column, in characters, when the table shrinks to
+/// fit.
 const NARROWEST_COLUMN: usize = 3;
 
-/// How many characters wide a cell is once it is rendered.
+/// Returns the rendered width of a cell, in character columns.
 fn cell_width(chars: &[char], cell: Range<usize>, pictures: Pictures<'_>) -> usize {
     let mut out = fresh_out(true, pictures);
     let start = cell.start;
@@ -1095,10 +1061,8 @@ fn cell_width(chars: &[char], cell: Range<usize>, pictures: Pictures<'_>) -> usi
     out.text.chars().map(columns_of).sum()
 }
 
-/// How many columns a character takes where characters are set in columns:
-/// two for the characters of Chinese, Japanese and Korean and for the
-/// pictures that are characters, which are about twice as wide as a letter,
-/// and one for everything else.
+/// Returns the column count of a character in a grid: 2 for CJK characters and
+/// emoji, 1 for all others.
 pub fn columns_of(c: char) -> usize {
     match c as u32 {
         0x1100..=0x115F
@@ -1124,8 +1088,8 @@ impl Table {
         (self.start..=self.end).contains(&line)
     }
 
-    /// The table that a line is a row of, if it is one: a run of rows, the
-    /// second of which rules off the head.
+    /// Returns the table that contains line `at`, if any. A table is a run of
+    /// rows, with a rule as the second row.
     fn at(
         at: usize,
         line: &dyn Fn(usize) -> String,
@@ -1157,10 +1121,8 @@ impl Table {
                 *width = (*width).max(cell_width(&chars, cell, pictures));
             }
         }
-        // Wider than the text is, its rows would be broken across lines and
-        // its columns lost. The widest columns give way, a character at a
-        // time, until it fits; what does not fit in a cell is cut short
-        // there, and is all to be seen on the row when the cursor is on it.
+        // A table wider than the text loses its columns, so the widest columns
+        // shrink by one character until it fits.
         if let Some(columns) = columns {
             let across = |widths: &[usize]| 1 + widths.iter().map(|width| width + 3).sum::<usize>();
             while across(&widths) > columns {
@@ -1181,7 +1143,7 @@ impl Table {
         })
     }
 
-    /// A row of the table, set out in its columns.
+    /// Returns a table row aligned in its columns.
     fn row(&self, source: &str, block: &mut Block, at: usize, pictures: Pictures<'_>) -> Line {
         block.seen += 1;
         if block.front == Front::Start {
@@ -1192,7 +1154,7 @@ impl Table {
         let dim = Style::tone(Tone::Dim);
         let columns = self.widths.len();
         if at == self.start + 1 {
-            // The rule under the head.
+            // The second line of a table is the rule under the head.
             let mut rule = String::from("\u{251c}");
             for (column, width) in self.widths.iter().enumerate() {
                 rule.push_str(&"\u{2500}".repeat(width + 2));
@@ -1218,8 +1180,8 @@ impl Table {
                 .get(column)
                 .cloned()
                 .unwrap_or(chars.len()..chars.len());
-            // What is in the cell, or as much of it as its column has room
-            // for, with a mark that there is more.
+            // Show the cell content, or the part that fits, with a mark for the
+            // cut.
             let mut shown = cell.clone();
             let mut wide = cell_width(&chars, shown.clone(), pictures);
             let cut = wide > *width;
@@ -1248,8 +1210,8 @@ impl Table {
     }
 }
 
-/// The length of a list marker at the start of `rest`, with its space:
-/// `- `, `* `, `+ `, `12. `, `3) `.
+/// Returns the length of the list marker and its space at the start of `rest`,
+/// for example `- `, `12. ` or `3) `.
 fn list_marker(rest: &[char]) -> Option<usize> {
     match rest {
         ['-' | '*' | '+', ' ', ..] => Some(2),
@@ -1263,7 +1225,8 @@ fn list_marker(rest: &[char]) -> Option<usize> {
     }
 }
 
-/// A front matter labels line: the key recedes, each label stands out.
+/// Adds a front matter labels line: the key dimmed and each label in its
+/// colour.
 fn front_labels(chars: &[char], key_end: usize, out: &mut Out) {
     let dim = Style::tone(Tone::Dim);
     out.markup(&chars[..key_end], 0);
@@ -1279,7 +1242,7 @@ fn front_labels(chars: &[char], key_end: usize, out: &mut Out) {
             let name: String = chars[i..end].iter().collect();
             let color = label_color(name.trim_start_matches('#'));
             let start = out.text.len();
-            // A little room on each side, for the chip drawn behind it.
+            // Add one space on each side for the chip behind the label.
             if out.hide {
                 out.insert(" ", i, Style::tone(Tone::Label(color)));
             }
@@ -1305,8 +1268,8 @@ fn is_label_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
 }
 
-/// Where a run of `count` of `marker` closes an emphasis opened before
-/// `from`.
+/// Returns the position of a run of `count` `marker` characters that closes
+/// emphasis opened before `from`.
 fn closing(src: &[char], from: usize, marker: char, count: usize) -> Option<usize> {
     (from + 1..src.len().saturating_sub(count - 1)).find(|&j| {
         src[j..j + count].iter().all(|&c| c == marker)
@@ -1317,8 +1280,8 @@ fn closing(src: &[char], from: usize, marker: char, count: usize) -> Option<usiz
     })
 }
 
-/// The inline part of a line: emphasis, code, links and labels. `base` is
-/// where `src` starts in the whole line.
+/// Adds the inline part of a line: emphasis, code, links and labels. `base` is
+/// the offset of `src` in the line.
 fn inline(src: &[char], base: usize, style: Style, out: &mut Out) {
     let mut i = 0;
     while i < src.len() {
@@ -1371,7 +1334,7 @@ fn inline(src: &[char], base: usize, style: Style, out: &mut Out) {
                     i += 1;
                 }
             },
-            // `[[Note]]`, `[[Note|shown text]]`.
+            // A wiki link is `[[Note]]` or `[[Note|shown text]]`.
             '[' if next == Some('[') => {
                 let close = (i + 2..src.len().saturating_sub(1))
                     .find(|&j| src[j] == ']' && src[j + 1] == ']');
@@ -1398,7 +1361,7 @@ fn inline(src: &[char], base: usize, style: Style, out: &mut Out) {
                     }
                 }
             }
-            // `[shown text](destination)`.
+            // A Markdown link is `[shown text](destination)`.
             '[' => {
                 let label_end = (i + 1..src.len()).find(|&j| src[j] == ']');
                 let target_end = label_end
@@ -1509,7 +1472,7 @@ mod tests {
         render_line(source, &mut past_front(), true)
     }
 
-    /// A note's blocks as they are once any front matter is behind.
+    /// Returns a `Block` for a note whose front matter is past.
     fn past_front() -> Block {
         Block {
             front: Front::Past,
@@ -1517,8 +1480,8 @@ mod tests {
         }
     }
 
-    /// Every piece has a picture, as wide in characters as its source is
-    /// long.
+    /// Returns the character count of the source of `piece` as its picture
+    /// width.
     fn with_pictures(piece: &Typeset) -> Option<usize> {
         Some(piece.source().chars().count())
     }
@@ -1546,7 +1509,7 @@ mod tests {
         rendered(source).text
     }
 
-    /// The displayed text of the stretch with the given style property.
+    /// Returns the displayed text of each span whose style satisfies `pick`.
     fn styled(line: &Line, pick: impl Fn(&Style) -> bool) -> Vec<&str> {
         line.spans
             .iter()
@@ -1658,17 +1621,13 @@ mod tests {
 
     #[test]
     fn displayed_characters_map_back_to_the_source() {
-        // "some **bold** text": the b of bold is source column 7.
         let line = rendered("some **bold** text");
         assert_eq!(line.text, "some bold text");
         assert_eq!(line.source_column(5), 7);
         assert_eq!(line.source_column(9), 13);
         assert_eq!(line.source_column(99), 18, "past the end is past the end");
-        // A search match on "bold" in the source (columns 7..11) is shown at 5..9.
         assert_eq!(line.display_columns(7..11), Some(5..9));
-        // A match wholly inside hidden markup is not shown anywhere.
         assert_eq!(line.display_columns(5..7), None);
-        // One that straddles markup shows its visible part.
         assert_eq!(line.display_columns(3..9), Some(3..7));
 
         let bullet = rendered("- item");
@@ -1741,13 +1700,11 @@ mod tests {
         assert_eq!(lines[7].text, "let **x**;", "code is shown as written");
         assert_eq!(lines[9].text, "after");
 
-        // Skipping lines leaves the same state as rendering them.
         let mut skipped = Block::default();
         note.iter()
             .for_each(|source| skip_line(source, &mut skipped));
         assert_eq!(skipped, block);
 
-        // `---` further down is a rule, not front matter.
         let mut block = Block::default();
         render_line("text", &mut block, true);
         assert_eq!(render_line("---", &mut block, true).kind, LineKind::Rule);
@@ -1761,7 +1718,6 @@ mod tests {
             true,
             &with_pictures,
         );
-        // Three and eleven unbreakable spaces, where the pictures go.
         assert_eq!(
             line.text,
             format!("so {} and {}.", "\u{a0}".repeat(3), "\u{a0}".repeat(11))
@@ -1780,7 +1736,6 @@ mod tests {
             Some(3..9),
             "three characters of two bytes each"
         );
-        // A click on the picture lands on the dollar sign that opens it.
         assert_eq!(line.source_column(4), 3);
         assert_eq!(
             line.source_column(6),
@@ -1788,14 +1743,12 @@ mod tests {
             "and just past it, just past the math"
         );
 
-        // With no picture to show, the math is shown as written.
         let line = rendered("so $x^2$ here");
         assert_eq!(line.text, "so $x^2$ here");
         assert_eq!(line.embeds[0].shown, None);
         assert_eq!(styled(&line, |s| s.tone == Tone::Code), ["x^2"]);
         assert_eq!(styled(&line, |s| s.tone == Tone::Dim), ["$", "$"]);
 
-        // So it is on the line being edited, whatever pictures there are.
         let line = render_line_with("so $x^2$ here", &mut past_front(), false, &with_pictures);
         assert_eq!(
             (line.text.as_str(), line.embeds[0].shown.clone()),
@@ -1821,7 +1774,6 @@ mod tests {
                 line.embeds
             );
         }
-        // Math may hold an escaped dollar, and stand next to punctuation.
         let line = render_line_with(
             "($a\\$b$), then $c$.",
             &mut past_front(),
@@ -1851,7 +1803,6 @@ mod tests {
             ("$$ E = mc^2 $$", LineKind::Math)
         );
 
-        // In the middle of a sentence it is math like any other.
         let line = render_line_with("as $$x$$ shows", &mut past_front(), true, &with_pictures);
         assert_eq!(
             (line.kind, &line.embeds[0].piece),
@@ -1885,8 +1836,6 @@ mod tests {
             "what follows is read as usual"
         );
 
-        // With the cursor anywhere in it, all of it is shown as written, and
-        // it is the piece to show a picture of nearby.
         let shown = note(&lines, true, (3, 0), &with_pictures);
         let kinds: Vec<LineKind> = shown.lines[1..5].iter().map(|line| line.kind).collect();
         assert_eq!(
@@ -1904,11 +1853,9 @@ mod tests {
             Some((Typeset::Display("a &= b \\\\\nc &= d".into()), 1, 4))
         );
 
-        // Until there is a picture, it is shown as written too.
         let shown = note(&lines, true, (0, 0), &|_| None);
         assert_eq!(shown.lines[1].kind, LineKind::MathFence);
 
-        // A view that starts inside the block collapses what it sees of it.
         let mut block = Block::default();
         lines[..3]
             .iter()
@@ -1930,7 +1877,6 @@ mod tests {
             [LineKind::Collapsed, LineKind::Collapsed, LineKind::Text]
         );
 
-        // One that never closes is not a block.
         let open = note(&["$$", "x"], true, (1, 0), &with_pictures);
         assert_eq!(open.lines[0].kind, LineKind::MathFence);
         assert_eq!(open.under_cursor, None);
@@ -1967,7 +1913,6 @@ mod tests {
         );
         assert!(shown.lines[4].embeds.is_empty(), "dollars in code are code");
 
-        // Being edited, it is the code block it is written as.
         let shown = note(&lines, true, (1, 3), &with_pictures);
         assert_eq!(shown.lines[0].text, "```typst");
         assert_eq!(shown.lines[1].kind, LineKind::Code);
@@ -1976,8 +1921,6 @@ mod tests {
             Some((0, 2))
         );
 
-        // With rendering off nothing is typeset, but the piece under the
-        // cursor is still known.
         let shown = note(&["a $x$ b"], false, (0, 3), &with_pictures);
         assert_eq!(shown.lines[0].text, "a $x$ b");
         assert_eq!(shown.under_cursor, Some((Typeset::Math("x".into()), 0, 0)));
@@ -1989,7 +1932,6 @@ mod tests {
 
     #[test]
     fn pictures_are_found_where_they_are_written() {
-        // On a line of its own, a picture has the line.
         let line = render_line_with(
             "  ![a plot](../assets/plot.png)",
             &mut past_front(),
@@ -2002,7 +1944,6 @@ mod tests {
             Typeset::Image("../assets/plot.png".into())
         );
 
-        // Among words, it takes room in the line like math does.
         let line = render_line_with(
             "see ![](a.png) here",
             &mut past_front(),
@@ -2012,7 +1953,6 @@ mod tests {
         assert_eq!(line.text, format!("see {} here", "\u{a0}".repeat(5)));
         assert_eq!(line.embeds[0].source, 4..14);
 
-        // Paths with spaces, bracketed or encoded, and titles.
         for (written, path) in [
             ("![](<my pictures/a b.png>)", "my pictures/a b.png"),
             ("![](my%20pictures/a.png)", "my pictures/a.png"),
@@ -2026,12 +1966,10 @@ mod tests {
             );
         }
 
-        // Shown as written, the alternative text stands out from the rest.
         let line = rendered("![a plot](p.png)");
         assert_eq!(line.text, "![a plot](p.png)");
         assert_eq!(styled(&line, |s| s.tone == Tone::Link), ["a plot"]);
 
-        // What only looks like one is left alone, and so is one in code.
         for source in ["![] not one", "![a](", "wow! [link](a.md)", "`![](a.png)`"] {
             let line = render_line_with(source, &mut past_front(), true, &with_pictures);
             assert!(
@@ -2091,13 +2029,11 @@ mod tests {
         let line = rendered("keep ~~gone~~ this");
         assert_eq!(line.text, "keep gone this");
         assert_eq!((line.struck.len(), line.struck[0].clone()), (1, 5..9));
-        // Shown as written, the marks are there and the same word is struck.
         let source = render_line("keep ~~gone~~ this", &mut past_front(), false);
         let struck: Vec<&str> = (source.struck.iter())
             .map(|range| &source.text[range.clone()])
             .collect();
         assert_eq!(struck, ["gone"]);
-        // A task that is done recedes, and nothing of it is struck.
         assert!(rendered("- [x] done").struck.is_empty());
         assert!(rendered("no ~ marks ~ here").struck.is_empty());
     }
@@ -2124,12 +2060,8 @@ mod tests {
             })
         };
         let across = |line: &Line| line.text.chars().map(columns_of).sum::<usize>();
-        // With nothing to keep to, a column is as wide as what is in it.
         let free = set(None);
         assert!(free.lines[2].text.contains("never built"));
-        // Kept to the width of the text, no row is wider than that, and
-        // every row is as wide as every other: one whose characters are
-        // twice as wide as a letter among them.
         let kept = set(Some(40));
         let widths: Vec<usize> = kept.lines.iter().map(across).collect();
         assert!(
@@ -2138,16 +2070,13 @@ mod tests {
                 .all(|width| *width == widths[0] && *width <= 40),
             "{widths:?}"
         );
-        // What a cell has no room for is cut, with a mark that it was.
         let cut = &kept.lines[2].text;
         assert!(
             cut.contains("Wrote the first") && cut.contains('\u{2026}'),
             "{cut}"
         );
         assert!(!cut.contains("never built"));
-        // (A cell that is short is as it was.)
         assert!(kept.lines[2].text.contains(" Ada "));
-        // A table too wide for any width is as narrow as it can be made.
         let narrow = set(Some(4));
         assert_eq!(narrow.lines.len(), 4);
         assert!(narrow.lines[2].text.contains('\u{2026}'));
@@ -2180,20 +2109,17 @@ mod tests {
         let kinds: Vec<LineKind> = shown.lines.iter().map(|line| line.kind).collect();
         assert_eq!(kinds[1..5], [LineKind::Table; 4]);
         assert_eq!((kinds[0], kinds[5]), (LineKind::Text, LineKind::Text));
-        // The head is bold, and so is what is written bold in a cell.
         assert_eq!(
             styled(&shown.lines[1], |s| s.bold),
             ["Name        ", "Qty", "Price"]
         );
         assert_eq!(styled(&shown.lines[3], |s| s.bold), ["Tea"]);
-        // A place in a row is a place in what was written.
         let row = &shown.lines[3];
         let tea = row.text.chars().position(|c| c == 'T').unwrap();
         assert_eq!(row.source_column(tea), lines[3].find("Tea").unwrap());
         let price = row.text.chars().position(|c| c == '3').unwrap();
         assert_eq!(row.source_column(price), lines[3].find("3.50").unwrap());
 
-        // The row being edited is shown as it is written; the others stay.
         let editing = note(&lines, true, (3, 4), &none);
         assert_eq!(editing.lines[3].text, lines[3]);
         assert!(
@@ -2201,12 +2127,9 @@ mod tests {
                 .text
                 .starts_with("\u{2502} Coffee beans \u{2502}")
         );
-        // As is all of it when nothing is rendered.
         let source = note(&lines, false, (0, 0), &none);
         assert_eq!(source.lines[1].text, lines[1]);
 
-        // Lines that only look like rows are not a table: there has to be
-        // the rule under a head; and code is code.
         let not = ["| just | pipes |", "| and | more |"];
         assert_eq!(note(&not, true, (9, 0), &none).lines[0].text, not[0]);
         let code = ["```", "| a | b |", "|---|---|", "```"];
@@ -2236,10 +2159,8 @@ mod tests {
         assert_eq!(toned(1, Tone::Comment), ["# of a circle"]);
         assert_eq!(toned(2, Tone::Keyword), ["return"]);
         assert_eq!(toned(2, Tone::Code), ["\"\"\"text"]);
-        // What is open at the end of a line is open on the next.
         assert_eq!(toned(3, Tone::Code), ["more\"\"\""]);
         assert_eq!(toned(3, Tone::Number), ["3"]);
-        // A block that does not say what it holds is all one colour.
         assert_eq!(toned(6, Tone::Code), ["def nothing"]);
         assert!(
             shown.lines[1..4]
@@ -2247,7 +2168,6 @@ mod tests {
                 .all(|line| line.kind == LineKind::Code)
         );
 
-        // Starting part-way down a block comes to the same thing.
         let mut block = Block::default();
         lines[..3]
             .iter()

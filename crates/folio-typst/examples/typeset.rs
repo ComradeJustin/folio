@@ -1,4 +1,4 @@
-//! Typeset something and write it to a PNG, to look at what comes out.
+//! Typesets sources and writes them to a PNG, for inspection of the output.
 //!
 //! ```sh
 //! cargo run -p folio-typst --example typeset -- out.png latex '\frac{a}{b}'
@@ -6,8 +6,7 @@
 //! cargo run -p folio-typst --example typeset -- out.png markup '*Hello*'
 //! ```
 //!
-//! Several formulas may be given; they are stacked, each on a line showing
-//! its baseline.
+//! Several sources stack vertically, each with a line at its baseline.
 
 use std::{fs::File, io::BufWriter};
 
@@ -57,12 +56,11 @@ fn main() {
         }
         match engine.picture(&piece, &look) {
             Ok(picture) => pictures.push(picture),
-            Err(why) => println!("{source}\n    could not be typeset: {why}"),
+            Err(why) => println!("{source}\n    cannot typeset this: {why}"),
         }
     }
 
-    // Stack them on the note's background, with a faint rule at each
-    // baseline.
+    // Stack them on the note's background, with a faint rule at each baseline.
     let gap = 12;
     let width = pictures.iter().map(|p| p.width).max().unwrap_or(1) + 2 * gap;
     let height = pictures.iter().map(|p| p.height + gap).sum::<u32>() + gap;

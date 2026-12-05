@@ -2,147 +2,129 @@
 
 ## Commands
 
-In Normal mode, Space opens the command menu. In the plain keymap, use Ctrl-Space. Search the command list with `Space p`.
+In Normal mode, Space opens the command menu. In the plain keymap, press Ctrl-Space. To search the command list, press `Space p`.
 
 | | |
 |---|---|
-| Find or create a note | `Space f` or Ctrl-P, type a few letters, Enter |
-| New note from a preset | `Space n n`: choose what it starts from, then name it |
-| All notes and folders | `Space g`: a folder at a time. Open, add, rename (Ctrl-R), move (Ctrl-M), label (Ctrl-L) or delete (Del); Right goes into a folder, Left back out; typing finds a note anywhere |
-| This note | `Space n`, then `r` rename, `m` move, `l` labels, `d` delete: the letters that, with Ctrl, do the same to any note in the list above |
-| Another vault | `Space v`: the vaults there are; open another, make one, or join one that is on another machine by its pairing code |
-| Other machines | `Space y`, then `n` start syncing this vault with its machines on the same network, `s` start syncing it through a relay, `j` join it to a vault by a pairing code, `f` join one in a folder, `c` this vault's pairing code, `x` stop. The Sync row of the settings says how the vault stands, and Enter there lists the same. See [Sync](sync.md) |
-| What a note was | `Space n h`: its history, a version to a row; Enter brings one back, and `u` undoes that |
-| Settings | `Space ,`, or the gear: a list of everything that can be switched or chosen. Type to find one, Up and Down choose, Enter changes it, Left and Right go to what is before or after, Esc leaves |
-| Full screen | F11, or `Space w f` |
-| Search all notes | `Space s`; Enter opens the match, and `n` goes on to the next |
-| Talk to an agent | `Space a a`: a panel beside the note. Enter sends, Esc goes back to the note, Ctrl-C stops it. `Space a h` hides the panel, `Space a e` ends the session |
-| Another agent | `Space a c` lists the agents, each with what it is doing. Enter shows the conversation with one; the one that was shown goes on working |
-| A new conversation | `Space a n` puts away what has been said with the agent, and starts afresh |
-| Undo another writer | `Space a u` puts back what an agent, or anyone else, last changed in this note |
-| What others changed | `Space a w`: the notes anyone else has changed, each with who and how long ago. Enter opens one with the change marked; Ctrl-Z puts it back without opening it |
-| A terminal | `Space w t`: a shell in a pane along the bottom, which has every key. Ctrl-\ then Ctrl-N gives the keys back to the note, and `Space w t` gives them to the terminal again; Ctrl-\ then Ctrl-W puts the pane out of sight |
-| Go to a heading | `Space h` |
-| Labels on this note | `Space n l`; Enter puts one on or takes it off, typing a new name makes it |
-| Labels of the vault | `Space #`: every label, with how many notes have it. Typing a name that is not there and Enter makes a label that no note has yet, to give to notes later. Enter on a label lists its notes; Ctrl-R gives it another name in all of them (the name of another label makes the two one); Del takes it off them all |
-| Today's note | `Space d` opens `daily/YYYY-MM-DD.md` for today, making it if need be |
-| Capture a thought | `Space c`, type, Enter: added to `inbox.md` without leaving where you are |
-| Tick a checkbox | `Space x`, or click it; on a line with no box it adds one |
-| Side panel | `Space e`: buttons for new note, notes and settings; the outline, labels, what links here and every note. All of it can be clicked |
-| Rendered or source | `Space t m` |
-| Typst preview | `Space t v` shows or hides the pages beside a `.typ` note |
-| Export a PDF | `Space n e` writes the PDF of a `.typ` note beside it, by the same name |
-| Run code | `Space r r` runs the code block the cursor is in, `Space r a` every block in the note, `Space r s` stops it |
-| Keep output, or not | `Space r k`: whether what this block prints is written into the note or only shown |
-| Clear output | `Space r c` takes away what the block the cursor is in printed, and `Space r x` what every block of the note printed. The code stays, and `u` puts back what was written in the note |
-| Start code afresh | `Space r t` ends what the note's code runs in (its Jupyter kernel, or the session kept for it): what its blocks had defined is forgotten, and the next block that is run starts again |
-| Into the output | `Space r i` gives the keys to the page under the block the cursor is in: what it showed as HTML (a table, a plot that can be turned). Ctrl-\ then Ctrl-N gives them back to the note, and so does a click on the note. A click in the page, and the wheel over it, are the page's at any time |
-| Output in the browser | `Space r o` opens that page in the system's browser |
-| Problems in code | `Space r p` lists them; `]d` `[d` go to the next and the one before |
-| Line numbers | `Space t n` goes round: on, relative to the cursor, off |
-| Spell check | `Space t s` on or off. `]s` `[s` next and previous misspelling, `z=` other spellings (or right-click the word), `zg` it is a word |
-| Suggestions | `Space t a` on or off. While typing: Tab takes one, Down/Up (Ctrl-N/Ctrl-P) choose, Esc waves them away |
-| How to write it | `Space ?`: formatting and math, searchable; Enter puts the thing in |
-| Follow a link | Enter or `gd` on `[[Note]]` or `[text](note.md)`; a missing note is created |
-| Back / forward | Ctrl-O / Ctrl-I, across notes and across jumps within one |
-| Backlinks | `Space b` |
-| Tabs | `gt` `gT`, `3gt`, Ctrl-Tab, `Space 1`-`9`, `Space w n` and `Space w p`; `:q` or `Space q` closes one |
-| Two panes | `Ctrl-W v` or `Space w s` splits the window: the note twice, side by side. `:vs name` puts another note beside this one |
-| The other pane | `Ctrl-W w` or `Space w o`; `Ctrl-W h` and `Ctrl-W l` go to the left and the right one. A click does it too |
-| Close a pane | `Ctrl-W c`, `:q` or `Space w c` closes the one with the keys; `Ctrl-W o` closes the other |
+| Find or create a note | Press `Space f` or Ctrl-P. Type a few letters. Press Enter. |
+| New note from a preset | Press `Space n n`. Select the preset that the note starts from. Then give a name to the note. |
+| All notes and folders | Press `Space g`. The list shows one folder at a time. You can open an item or add an item. Ctrl-R renames an item. Ctrl-M moves it. Ctrl-L changes its labels. Del deletes it. Right goes into a folder. Left goes out of the folder. Type to find a note in any folder. |
+| This note | Press `Space n`. Then `r` renames the note. `m` moves it. `l` changes its labels. `d` deletes it. With Ctrl, the same letters do the same to any note in the list above. |
+| Another vault | Press `Space v`. The list shows the vaults. You can open another vault or make a vault. You can also use a pairing code to join a vault that is on another device. |
+| Other devices | Press `Space y`. Then `s` starts to sync this vault through a relay. `n` starts to sync it with its devices on the same network. `j` joins it to a vault with a pairing code. `f` joins a vault in a folder. `c` shows the pairing code of this vault. `x` stops the sync. The Sync row of the settings shows the state of the vault with its relay. Enter on that row lists the same commands. Refer to [Sync](sync.md). |
+| What a note was | Press `Space n h`. The list shows the history of the note, with one version in each row. Enter puts a version back in the note. `u` undoes that. |
+| Settings | Press `Space ,` or click the gear. The list shows each item that you can switch or select. Type to find a setting. Up and Down select a setting. Enter changes it. Left and Right change it to the value before or the value after. Esc closes the list. |
+| Full screen | Press F11 or `Space w f`. |
+| Search all notes | Press `Space s`. Enter opens the match. `n` goes to the next match. |
+| Talk to an agent | Press `Space a a`. A panel opens next to the note. Enter sends your text. Esc goes back to the note. Ctrl-C stops the agent. `Space a h` hides the panel. `Space a e` stops the session. |
+| Another agent | `Space a c` lists the agents. The list shows what each agent does. Enter shows the conversation with an agent. The agent that the panel showed before continues to work. |
+| A new conversation | `Space a n` stores the conversation with the agent. It then starts a new conversation. |
+| Undo another writer | `Space a u` undoes the last change that an agent, or another writer, made in this note. |
+| What others changed | Press `Space a w`. The list shows the notes that other writers changed. Each row shows who changed the note and how long ago. Enter opens a note and marks the change. Ctrl-Z undoes the change and does not open the note. |
+| A terminal | Press `Space w t`. A shell opens in a pane along the bottom. The shell gets all keys. Ctrl-\ then Ctrl-N sends the keys to the note again. `Space w t` sends them to the terminal again. Ctrl-\ then Ctrl-W hides the pane. |
+| Go to a heading | Press `Space h`. |
+| Labels on this note | Press `Space n l`. Enter puts a label on the note or removes it. To make a label, type a new name. |
+| Labels of the vault | Press `Space #`. The list shows each label and the number of notes that have it. To make a label that no note has, type a name that is not in the list. Then press Enter. You can give this label to notes later. Enter on a label lists its notes. Ctrl-R renames the label in all its notes. (If you give it the name of another label, the two labels become one.) Del removes the label from all its notes. |
+| Today's note | `Space d` opens `daily/YYYY-MM-DD.md` for today. If the note does not exist, folio makes it. |
+| Capture a thought | Press `Space c`. Type the text. Press Enter. Folio adds the text to `inbox.md`. You stay in the same place. |
+| Tick a checkbox | Press `Space x`, or click the checkbox. On a line without a checkbox, `Space x` adds one. |
+| Side panel | Press `Space e`. The panel has buttons for a new note, the notes and the settings. It also has the outline, the labels, the links to this note and all the notes. You can click each of these items. |
+| Rendered or source | Press `Space t m`. |
+| Typst preview | `Space t v` shows or hides the pages next to a `.typ` note. |
+| Export a PDF | `Space n e` writes the PDF of a `.typ` note next to the note. The PDF has the same name. |
+| Run code | `Space r r` runs the code block that the cursor is in. `Space r a` runs each block in the note. `Space r s` stops the code. |
+| Keep output, or not | `Space r k` changes what folio does with the output of this block. Folio writes the output into the note, or only shows it. |
+| Clear output | `Space r c` removes the output of the block that the cursor is in. `Space r x` removes the output of each block of the note. The code stays. `u` puts back the output that was in the note. |
+| Start code afresh | The code of a note runs in its Jupyter kernel, or in the session that folio keeps for it. `Space r t` stops this kernel or session. The definitions from the blocks of the note do not stay. The next block that you run starts again. |
+| Into the output | `Space r i` sends the keys to the page below the block that the cursor is in. This page is the HTML output of the block (a table, or a plot that you can turn). Ctrl-\ then Ctrl-N sends the keys to the note again. A click on the note does the same. A click in the page always goes to the page. The wheel over the page also always goes to the page. |
+| Output in the browser | `Space r o` opens that page in the browser of the system. |
+| Problems in code | `Space r p` lists the problems. `]d` goes to the next problem. `[d` goes to the problem before. |
+| Line numbers | `Space t n` changes the line numbers in a cycle. The states are on, relative to the cursor, and off. |
+| Spell check | `Space t s` switches the spell check on or off. `]s` goes to the next misspelled word. `[s` goes to the previous misspelled word. `z=` shows other spellings. A right-click on the word does the same. `zg` marks the word as a correct word. |
+| Suggestions | `Space t a` switches suggestions on or off. While you type, Tab accepts a suggestion. Down/Up (Ctrl-N/Ctrl-P) select a suggestion. Esc removes the suggestions. |
+| Autosave | `Space t w` switches autosave on or off. With autosave off, `:w` writes a note (Ctrl-S in the plain keymap). A new note is in the vault only after you write it. `[+]` after the name of a note shows that the note has unwritten text. |
+| How to write it | Press `Space ?`. The list shows how to write formats and math. You can search the list. Enter puts the selected item into the note. |
+| Follow a link | Press Enter or `gd` on `[[Note]]` or `[text](note.md)`. If the note does not exist, folio creates it. |
+| Back / forward | Ctrl-O goes back. Ctrl-I goes forward. They go across notes and across jumps in one note. |
+| Backlinks | Press `Space b`. |
+| Tabs | Use `gt` `gT`, `3gt`, Ctrl-Tab, `Space 1`-`9`, `Space w n` and `Space w p` to go to another tab. `:q` or `Space q` closes a tab. |
+| Two panes | `Ctrl-W v` or `Space w s` splits the window. The window then shows the note two times, side by side. `:vs name` puts another note next to this note. |
+| The other pane | `Ctrl-W w` or `Space w o` goes to the other pane. `Ctrl-W h` goes to the left pane. `Ctrl-W l` goes to the right pane. A click on a pane also goes to that pane. |
+| Close a pane | `Ctrl-W c`, `:q` or `Space w c` closes the pane that gets the keys. `Ctrl-W o` closes the other pane. |
 
-In a picker: type to filter, Up/Down (or Ctrl-N/Ctrl-P, Tab) to choose, Enter
-to accept, Esc to leave.
+In a picker, type to filter the list. Press Up/Down (or Ctrl-N/Ctrl-P, Tab) to select an item. Press Enter to accept the item. Press Esc to close the picker.
 
-Links are written `[[Note name]]` (found anywhere in the vault, whatever its
-case or folder) or as ordinary Markdown `[label](relative/path.md)`.
+Write a link as `[[Note name]]` or as ordinary Markdown `[label](relative/path.md)`. Folio finds the note for `[[Note name]]` in any folder of the vault. Folio ignores the case of the name.
 
 ## Editing keys
 
-The modal keymap follows Neovim.
+The modal keymap is the same as in Neovim.
 
 | | |
 |---|---|
 | Move | `h j k l`, `w b e ge` (`W B E`), `0 ^ $ g_`, `gg G`, `H M L`, `{ }`, `%`, `f F t T ; ,`, `+ -`, marks (`ma`, `'a`, `` `a ``, `''`), counts |
 | Scroll | Ctrl-D/U/F/B, Ctrl-E/Y, `zz zt zb` |
-| Insert | `i a I A o O`, with a count to type it that many times (`3ix`); `R` types over what is there. Esc, Ctrl-[ or Ctrl-C to leave. Ctrl-W, Ctrl-U, Ctrl-T/D, Ctrl-R *register* |
-| Change | `d c y > < gu gU g~` with any motion or object, doubled for lines; `x X D C Y s S r J gJ ~`; `.` repeats |
+| Insert | `i a I A o O` insert text. With a count, they type the text that number of times (`3ix`). `R` types over the text that is there. Press Esc, Ctrl-[ or Ctrl-C to go out of Insert mode. Ctrl-W, Ctrl-U, Ctrl-T/D and Ctrl-R *register* are available in Insert mode. |
+| Change | `d c y > < gu gU g~` work with any motion or object. To use one of them on lines, type it two times. `x X D C Y s S r J gJ ~` are also available. `.` repeats the last change. |
 | Objects | `iw aw`, `ip ap`, quotes and brackets (`ci"`, `da(`) |
-| Select | `v`, `V`, then an operator; `o` swaps ends, `gv` reselects |
-| Registers | `"a`-`"z`, `"A` appends, `"0` last yank, `"_` discards, `"+` clipboard |
-| Undo | `u`, Ctrl-R. Undoes only your own edits, never another writer's |
-| Search | `/` and `?` with live preview and highlighting, where to land (`/word/e`, `/word/+1`), and one search after another (`/a/;/b`); `n N`; `*` `#`, on a word or on what is selected; `:noh` |
-| Commands | `:s/a/b/g` with ranges (`%`, `1,5`, `'<,'>`), `:s/a//gn` to count, and the last one again (`&`, `g&`, `:s`, `:&&`); `:d`, `:e`, `:w`, `:q`, `:qa`, `:<line>`; `:q!`, `:qa!` and `ZQ` leave even when what was written could not be saved; cut short as in Neovim (`:nohl`, `:del`) |
-| Windows | `Ctrl-W v` and `:vs` split, `:vs name` with another note; `Ctrl-W w`, `Ctrl-W Ctrl-W`, `Ctrl-W p` and `Ctrl-W W` go to the other pane, `Ctrl-W h` `l` (or the arrows, or `t` `b`) to the left and right one, `1 Ctrl-W w` to the first; `Ctrl-W c` and `:clo` close the pane, `Ctrl-W q` is `:q`, `Ctrl-W o` and `:on` close the other; `:bd` closes the note's tab |
+| Select | Press `v` or `V`, then an operator. `o` goes to the other end of the selection. `gv` selects the last selection again. |
+| Registers | `"a`-`"z` are registers. `"A` appends to a register. `"0` holds the last yanked text. `"_` discards the text. `"+` is the clipboard. |
+| Undo | Use `u` and Ctrl-R. Undo changes only your own edits. It never changes the edits of another writer. |
+| Search | `/` and `?` search with a live preview and highlighting. You can set where the cursor stops (`/word/e`, `/word/+1`). You can do one search after another (`/a/;/b`). `n N` and `:noh` are also available. `*` `#` work on a word or on the selection. |
+| Commands | `:s/a/b/g` works with ranges (`%`, `1,5`, `'<,'>`). `:s/a//gn` counts the matches. `&`, `g&`, `:s` and `:&&` do the last substitution again. `:d`, `:e`, `:e!`, `:w`, `:wa`, `:up`, `:wq`, `:x`, `:q`, `:qa` and `:<line>` are available. `:q!`, `:qa!` and `ZQ` leave even when folio cannot save the text that you wrote. You can shorten commands as in Neovim (`:nohl`, `:del`). |
+| Windows | `Ctrl-W v` and `:vs` split the window. `:vs name` splits it with another note. `Ctrl-W w`, `Ctrl-W Ctrl-W`, `Ctrl-W p` and `Ctrl-W W` go to the other pane. `Ctrl-W h` `l` (or the arrows, or `t` `b`) go to the left pane and the right pane. `1 Ctrl-W w` goes to the first pane. `Ctrl-W c` and `:clo` close the pane. `Ctrl-W q` is the same as `:q`. `Ctrl-W o` and `:on` close the other pane. `:bd` closes the tab of the note. |
 
-Where it differs from Neovim on purpose:
+These are the intentional differences from Neovim:
 
-- Space opens the quick-action menu instead of moving right.
-- Enter on a link follows it.
-- Notes are saved as you type, about a quarter of a second after each edit, so there is no unsaved buffer. `:w` writes at once. `:q` only objects when a save has failed, and `:q!` leaves anyway.
-- Yanks and deletes go to the system clipboard. Use Ctrl-V to paste in Insert mode, or `p` in Normal mode. Pasting a copied image file, or an image copied with no text beside it, saves it in the vault and inserts a Markdown image link. Text copied together with a picture of it, as from a spreadsheet, is pasted as the text.
-- `p` over a selection keeps the register, as Neovim's `P` does: what was
-  pasted can be pasted again.
-- Marks and the last selection (`gv`, `'<`, `'>`) stay on the text they were
-  put on when it moves along its line; Neovim keeps them in their column.
-- Searches ignore case unless the pattern has an uppercase letter
-  (`smartcase`); `\c` and `\C` force it either way.
+- Space opens the quick-action menu. It does not move the cursor right.
+- Enter on a link follows the link.
+- Folio saves notes while you type, approximately a quarter of a second after each edit. Thus there is no unsaved buffer. `:w` writes immediately. `:q` refuses only when a save failed. `:q!` leaves even then.
+
+  With autosave off, the behavior is the same as in Neovim. Folio writes nothing until `:w`. `:q` refuses a note that has changes. `:q!`, `:qa!` and `ZQ` leave and do not write the note. `:wq`, `:x` and `ZZ` write and close. `:e!` goes back to the written text.
+
+  A new note is only in its tab until you write it. Changes from other writers continue to arrive in a note that has unwritten text. Folio keeps these changes when you write the note.
+- Yanked text and deleted text go to the system clipboard. To paste, press Ctrl-V in Insert mode or `p` in Normal mode. When you paste a copied image or image file, folio saves it in the vault. Folio then inserts a Markdown image link. Some sources, for example a spreadsheet, copy text together with a picture of the text. Folio pastes such a copy as the text.
+- `p` on a selection keeps the register, as `P` does in Neovim. Thus you can paste the same text again.
+- Marks and the last selection (`gv`, `'<`, `'>`) stay on their text when the text moves along its line. Neovim keeps them in their column.
+- A search ignores case unless the pattern has an uppercase letter (`smartcase`). `\c` and `\C` force one behavior or the other.
 - In a list, Enter, `o`, `O`, Tab and Shift-Tab work on list items.
-- A note with front matter opens with the cursor on the line below it.
-- While suggestions are showing, Tab takes one and Down/Up choose among them.
-- With something selected, Backspace deletes it, as Delete does.
-- `]d` and `[d` go between the problems found in a note's code, as they go
-  between diagnostics in Neovim.
-- Only the cursor's line is shown as written; the rest of a selection stays
-  as it reads.
-- There are two panes at most, and they are side by side. `Ctrl-W s` and
-  `:sp` split as `Ctrl-W v` and `:vs` do; and a split where there are two
-  panes already closes the one without the keys first.
-- A tab is a note that is open, not an arrangement of windows. There is one
-  row of tabs, and `gt`, `gT` and `:bn` show another of them in the pane
-  that has the keys. `:q` closes that pane, and the tab only when there is
-  one pane. So do `:clo` and `Ctrl-W c`, except that they leave the last
-  pane of the last tab alone, as they leave Neovim's last window.
-- Ctrl-O and Ctrl-I go by one list of places for the window, whichever pane
-  each was in; Neovim keeps a list for each window.
-- A pane that the keys leave is left in Normal mode, and what was selected
-  in it is selected no longer, also where both panes show the one note
-  (Neovim carries a selection across two windows of one buffer).
+- A note with front matter opens with the cursor on the line below the front matter.
+- While folio shows suggestions, Tab accepts a suggestion. Down/Up select a suggestion.
+- If there is a selection, Backspace deletes it, as Delete does.
+- `]d` and `[d` go between the problems in the code of a note. In Neovim, they go between diagnostics.
+- Folio shows only the line of the cursor as source. The other lines of a selection stay rendered.
+- There are two panes at most. The panes are side by side. `Ctrl-W s` and `:sp` split as `Ctrl-W v` and `:vs` do. If there are two panes already, a split first closes the pane that does not get the keys.
+- A tab is an open note, not an arrangement of windows. There is one row of tabs. `gt`, `gT` and `:bn` show another tab in the pane that gets the keys. `:q` closes that pane, and closes the tab only when there is one pane. `:clo` and `Ctrl-W c` do the same, but they do not close the last pane of the last tab. In Neovim, they also do not close the last window.
+- Ctrl-O and Ctrl-I use one list of places for the window. The list has the places from the two panes. Neovim keeps a list for each window.
+- When the keys go to the other pane, folio puts the first pane in Normal mode. Folio also cancels the selection in that pane. This also occurs when the two panes show the same note. (Neovim keeps a selection across two windows of one buffer.)
 
-Not there yet: block selection, macros, `gj`/`gk` on wrapped lines
-(they move by whole lines), and confirming each substitution (`:s/a/b/c`
-is refused rather than done unasked). Of windows: more than two, one above
-another, resizing them and moving them about (`Ctrl-W x`, `r`, `H`, `<`,
-`=`), and `:new`. And each note has its own search, named registers and
-`.`, where Neovim has one of each for every buffer: `n` in a pane repeats
-the last search made in that pane's note. (One note in two panes is one
-note, and has them once.)
+Folio does not have these features yet: block selection, macros, `gj`/`gk` on wrapped lines, and a confirmation of each substitution. `gj`/`gk` move by full lines. Folio refuses `:s/a/b/c` and does not do the substitution without a confirmation.
 
-`folio-gui --plain` types directly instead of using modes: Ctrl-Z / Ctrl-Y to
-undo and redo, Ctrl-F to search in the note, Ctrl-P to find a note, Ctrl-Space
-for the menu, Ctrl-S to write to disk, Ctrl-W to close a tab. Panes are in
-the menu there (`Ctrl-Space w`): split, the other pane, close pane.
+For panes, these are also not available: more than two panes, one pane above another, a change of size or position (`Ctrl-W x`, `r`, `H`, `<`, `=`), and `:new`.
 
-Mouse: click to place the cursor, drag to select, tick a checkbox, click
-anything in the side panel, a list or the menu; click in the other pane to
-give it the keys; click a page of a Typst note to go to where it was
-written; right-click a misspelled word for other spellings, and anywhere
-else for the menu; wheel to scroll; drop a picture to put it in the note.
+Each note has its own search, its own named registers and its own `.`. Neovim has one of each for all buffers. Thus `n` in a pane repeats the last search in the note of that pane. (One note in two panes is one note, and has one of each.)
+
+With `folio-gui --plain`, you type directly. There are no modes. Ctrl-Z undoes. Ctrl-Y redoes. Ctrl-F searches in the note. Ctrl-P finds a note.
+
+Ctrl-Space opens the menu. Ctrl-S writes to the disk. Ctrl-W closes a tab. The pane commands are in the menu there (`Ctrl-Space w`): split, the other pane, close pane.
+
+You can use the mouse. Click to put the cursor in a position. Drag to select. Click a checkbox to tick it. Click any item in the side panel, in a list or in the menu. Click in the other pane to send the keys to it.
+
+Click a page of a Typst note to go to its source. Right-click a misspelled word to see other spellings. Right-click in any other place to open the menu. Turn the wheel to scroll. Drop a picture on the note to put it in the note.
 
 ## Notes, code, and settings
 
-Write inline math between `$` delimiters or put display math between lines of `$$`. Fenced `typst` blocks render in Markdown. Open a `.typ` note in the GUI for a live page preview, click a page to jump to its source, or export a PDF with `Space n e`.
+Write inline math between `$` delimiters. Put display math between lines of `$$`. In Markdown, folio renders fenced `typst` blocks. Open a `.typ` note in the GUI to see a live page preview. Click a page to go to its source. To export a PDF, press `Space n e`.
 
-Use `Space r r` inside a fenced code block to run it and `Space r s` to stop it. Folio uses an installed Jupyter kernel when available. A block marked `nosave` displays output temporarily. A block marked `save` writes output into the note. Change the default in settings. Code runs as your account in the note's directory. Your personal “Code run when a note opens” setting can run blocks automatically.
+To run a fenced code block, press `Space r r` inside it. To stop it, press `Space r s`. Folio uses an installed Jupyter kernel if one is available. A block with the `nosave` mark shows its output temporarily. A block with the `save` mark writes its output into the note. You can change the default in the settings.
 
-The vault uses `.folio/settings.json` for its settings. Personal display and execution preferences are also kept beside the vault registry in your user configuration directory. New-note templates are Markdown files in `templates/` and support `{{title}}`, `{{date}}`, and `{{time}}`.
+Code runs as your account in the directory of the note. Your personal “Code run when a note opens” setting can run blocks automatically.
 
-- *Commands.* A vault can have commands of its own: programs, in any
-  language, run on the note. Each says what it is given (nothing, what is
-  selected, or the whole note) and what is done with what it prints (said
-  on the status line, put in at the cursor, put in place of what it was
-  given, or added to the end). They are listed with every other command
-  (`Space p`), and can have a key in the Space menu:
+The vault uses `.folio/settings.json` for its settings. Folio also keeps your personal display preferences and execution preferences in your user configuration directory, next to the vault registry. The templates for new notes are Markdown files in `templates/`. A template can contain `{{title}}`, `{{date}}`, and `{{time}}`.
+
+- *Commands.* A vault can have its own commands. A command is a program, in any language, that runs on the note. Each command sets its input: nothing, the selection, or the full note. Each command also sets where its output goes. Folio can show the output on the status line or insert it at the cursor. Folio can also put the output in place of the input or add it to the end.
+
+  The command list (`Space p`) shows these commands with all other commands. A command can also have a key in the Space menu:
 
   ```json
   { "commands": [
@@ -151,22 +133,17 @@ The vault uses `.folio/settings.json` for its settings. Personal display and exe
   ] }
   ```
 
-  The program is told the vault, the note and the cursor's line in
-  `FOLIO_VAULT`, `FOLIO_NOTE`, `FOLIO_NOTE_FILE` and `FOLIO_LINE`.
-- *Plugins.* A folder in `.folio/plugins` with a `plugin.json` listing
-  commands in the same way, and the programs they run beside it, is a
-  plugin: something to copy from one vault to another.
-- *Keys.* Which key of the Space menu does what can be changed, for folio's
-  own commands and the vault's: `"keys": { "x": "find-note", "rt": "Sort lines" }`.
-  A key is one character, on the menu itself, or the key of a group and
-  then one character, in that group. A command's name for this is as it is
-  called with dashes: `find-note`, `daily-note`, `toggle-checkbox`.
+  Folio gives the vault, the note and the line of the cursor to the program in `FOLIO_VAULT`, `FOLIO_NOTE`, `FOLIO_NOTE_FILE` and `FOLIO_LINE`.
+- *Plugins.* A plugin is a folder in `.folio/plugins`. The folder has a `plugin.json` that lists commands in the same way. The folder also has the programs that the commands run. You can copy a plugin from one vault to another vault.
+- *Keys.* You can change which key of the Space menu does which command. This applies to the commands of folio and to the commands of the vault: `"keys": { "x": "find-note", "rt": "Sort lines" }`. A key is one character on the menu itself. Or a key is the key of a group and then one character in that group. For this setting, write the name of a command with dashes: `find-note`, `daily-note`, `toggle-checkbox`.
 
 ## Agents
 
-Open the agent panel with `Space a a` and choose an agent with `Space a c`. Each prompt includes a link to the current note. The panel shows tool calls and permission requests. Press `y` or `n` to answer, or Ctrl-C to stop the current turn. `Space a m` selects a model and `Space a o` opens the agent's session options.
+To open the agent panel, press `Space a a`. To select an agent, press `Space a c`. Each prompt includes a link to the current note. The panel shows tool calls and permission requests. To answer a request, press `y` or `n`. To stop the current turn, press Ctrl-C.
 
-Folio starts an ACP-compatible agent using the `agent` and `agents` fields in settings. For example, with a locally installed adapter:
+`Space a m` selects a model. `Space a o` opens the session options of the agent.
+
+Folio uses the `agent` and `agents` fields in the settings to start an ACP-compatible agent. This is an example with a locally installed adapter:
 
 ```json
 {
@@ -175,56 +152,49 @@ Folio starts an ACP-compatible agent using the `agent` and `agents` fields in se
 }
 ```
 
-For a standalone MCP client, register `folio` as a stdio server. For Claude Code, run this once:
+For a standalone MCP client, add `folio` as a stdio server. For Claude Code, run this command one time:
 
 ```sh
 claude mcp add folio -- folio --vault ~/notes mcp
 ```
 
-`search_notes` returns matching paths and line numbers. `read_note` accepts a one-based `start_line` and `max_lines` for reading a passage. `edit_note` takes an exact match and replacement, with `replace_all` for multiple matches. `Space a w` lists changes by other writers.
+`search_notes` returns the paths and the line numbers of the matches. `read_note` accepts a one-based `start_line` and `max_lines` to read a passage. `edit_note` takes an exact match and a replacement. `edit_note` also takes `replace_all` for multiple matches. `Space a w` lists the changes by other writers.
 
 ## Opening a shared vault
 
-Folio asks before enabling commands, runners, key bindings, or agents supplied by a vault. Approval covers the command definition. A script invoked by that command can change later. Note code, an agent's own project configuration, linked HTML output, and the relay specified in `.folio/sync.json` have separate effects. Inspect those when opening a vault from another source. Embedded HTML can run scripts and use the network. Personal settings control embedding and automatic code execution.
+Folio asks before it uses the commands, runners, key bindings, or agents that a vault supplies. The approval applies to the command definition. A script that the command runs can change later. Note code, the project configuration of an agent, linked HTML output, and the relay that `.folio/sync.json` specifies have separate effects. When you open a vault from another source, examine these items.
+
+Embedded HTML can run scripts and use the network. Personal settings control if folio embeds HTML and if folio runs code automatically.
 
 ## Terminal display
 
-The TUI detects terminal capabilities. It displays images using kitty graphics, sixel, or half blocks. For terminals that report their capabilities incorrectly, the direct binary accepts `--graphics kitty|sixel|blocks|none`, `--colours true|256|16`, and `--cell WxH`. Embedded HTML, a graphical Typst page preview, and a nested shell pane are GUI features. On Linux, in-note HTML requires X11. Under Wayland, open the page in a browser.
+The TUI finds the capabilities of the terminal. It shows images with kitty graphics, sixel, or half blocks. Some terminals report their capabilities incorrectly. For these terminals, the direct binary accepts `--graphics kitty|sixel|blocks|none`, `--colours true|256|16`, and `--cell WxH`.
+
+Embedded HTML, a graphical Typst page preview, and a nested shell pane are GUI features. On Linux, in-note HTML needs X11. Under Wayland, open the page in a browser.
 
 ## Frame capture
 
-To check rendering without opening a window, draw one frame to a PNG, after
-typing some keys if you like:
+To see what folio renders without a window, draw one frame to a PNG. The command can first type some keys:
 
 ```sh
 folio-gui screenshot out.png --keys "3jvee" some-note.md
 folio-gui screenshot out.png --live --keys "<Space>" vault/some-note.md
 ```
 
-The first works on a copy of the note in memory. `--live` opens the real vault
-session, so tabs, pickers and the menu can be drawn, and the keys are really
-typed into the vault: use a scratch vault. Either way the frame waits for its
-math and pages to be typeset, and is drawn as the window would draw it: on
-Windows, with the window's own bar across the top (`--system-frame` leaves
-that off). Set `FOLIO_CONFIG_DIR` to a scratch folder for any such run that
-should not touch your own list of vaults, or the size your window was left
-at.
+The first command works on a copy of the note in memory. `--live` opens the real vault session. Thus the command can draw tabs, pickers and the menu. The command also types the keys into the real vault. Use a scratch vault with `--live`.
 
-The terminal frontend has the same, with no terminal: a frame is laid out
-in cells and written down three ways.
+With or without `--live`, the frame waits until folio typesets its math and its pages. The command draws the frame as the window draws it. On Windows, the frame has the bar of the window itself across the top. `--system-frame` removes that bar. Some runs must not change your list of vaults or the last size of your window. For such a run, set `FOLIO_CONFIG_DIR` to a scratch folder.
+
+The terminal frontend has the same function, without a terminal. The command arranges a frame in cells and writes it in three formats.
 
 ```sh
 folio-tui dump out --size 100x30 --keys "3jvee" some-note.md
 folio-tui dump out --live --keys "<Space>" --graphics sixel vault/some-note.md
 ```
 
-`out.txt` is the characters of the grid, a line to a row; `out.ansi` is
-what a terminal would have been written to show the frame, pictures and
-all; and `out.png` is a picture of the grid, each cell its background with
-its character drawn on it. `--graphics`, `--colours` and `--cell` say what
-kind of terminal the frame is for.
+`out.txt` contains the characters of the grid, with one line for each row. `out.ansi` contains the output that folio writes to a terminal to show the frame, with the pictures. `out.png` is a picture of the grid. The picture shows each cell as its background with its character on it. `--graphics`, `--colours` and `--cell` set the type of terminal that the frame is for.
 
-To see what a piece of math or Typst comes out as, without the window:
+To see the result of a piece of math or Typst without the window, run this command:
 
 ```sh
 cargo run -p folio-typst --example typeset -- out.png latex 'E = mc^2'

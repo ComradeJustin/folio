@@ -1,19 +1,8 @@
-//! The relay: what the devices of a vault reach each other through.
-//!
-//! It knows nothing of users or accounts, and nothing of notes. A device
-//! names a room and shows the room's token; the relay keeps what the room's
-//! devices append, in order, sends each entry on to the others that are
-//! connected, and sends a device that was away everything after the last
-//! entry it has. It keeps files for the room the same way, under whatever
-//! names it is given. All of it is sealed before it gets here.
-//!
-//! A room nobody has named before is made for whoever names it first, and
-//! their token becomes its token: the relay keeps the token's hash, and
-//! lets in only who shows the token again.
-//!
-//! Each connection is a task. What one peer sends can end only its own
-//! connection: a frame that is too long, something that is not a message,
-//! a message out of turn, silence.
+//! The relay through which the devices of a vault exchange data. It has no
+//! users, accounts or notes: it stores sealed entries and files per room and
+//! forwards new entries. The first device that names a room sets its token, and
+//! the relay stores the token hash. Each connection is a task, and a peer can
+//! end only its own connection.
 
 use std::{
     collections::HashMap,
@@ -43,23 +32,19 @@ use crate::{
     store::{self, Room},
 };
 
-/// What a relay holds its peers to.
+/// The limits that a relay applies to its peers.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// The largest frame taken, in bytes: the largest change to a note, or
-    /// file, that can be carried.
+    /// Maximum frame size, in bytes. It is the largest note change or file that
+    /// the relay can carry.
     pub max_frame: usize,
-    /// How long a peer may say nothing before it is taken to be gone.
-    /// Devices say something more often than this by themselves.
+    /// Maximum silence of a peer before the relay treats it as gone. Devices
+    /// send messages more often than this without a request.
     pub idle: Duration,
-    /// How much one room may hold, in bytes: its log and its files.
+    /// Maximum size of one room, its log and files included, in bytes.
     pub room_bytes: u64,
-    /// How many rooms there may be.
+    /// Maximum number of rooms.
     pub max_rooms: usize,
-    /// The one room there may be, and what its token hashes to
-    /// ([`keys::token_check`]): for a relay that one of a vault's devices
-    /// runs, for that vault alone. No other room is let in, and nobody who
-    /// names this one before the vault's devices do can make it theirs.
     pub only: Option<([u8; ROOM_LEN], [u8; 32])>,
 }
 
@@ -75,19 +60,18 @@ impl Default for Limits {
     }
 }
 
-/// How long a peer has to say which room it is for.
+/// Maximum wait for the greeting of a peer.
 const GREETING_WAIT: Duration = Duration::from_secs(10);
 
-/// How much of a room's log is read, and sent, at a time while a device
-/// catches up.
+/// Size of each log read for a device that catches up, in bytes.
 const BACKLOG_CHUNK: usize = 1024 * 1024;
 
-/// How many new entries may wait for a device that is slow to take them.
-/// One that falls further behind is hung up on, and catches up from the
-/// log when it comes back.
+/// Maximum number of new entries that wait for a slow device. The relay closes
+/// the connection of a device further behind, and the device catches up from
+/// the log later.
 const LIVE_QUEUE: usize = 1024;
 
-/// A running relay. Call [`Relay::shutdown`] to stop it.
+/// A started relay. [`Relay::shutdown`] stops it.
 pub struct Relay {
     addr: SocketAddr,
     stop: watch::Sender<bool>,
@@ -101,25 +85,26 @@ struct Shared {
     next_conn: AtomicU64,
 }
 
-/// A room that some device has entered since the relay started.
+/// A room that a device entered since the relay start.
 struct Live {
     room: Mutex<Room>,
     entries: broadcast::Sender<Arc<Forward>>,
 }
 
-/// An entry on its way to the devices in its room.
+/// An entry for the devices in its room.
 struct Forward {
     seq: u64,
-    /// The connection that appended it, which is told so and not sent it.
+    /// The connection that appended the entry, which gets a confirmation
+    /// instead of the entry.
     conn: u64,
-    /// What that connection called it.
+    /// The id that this connection gave to the entry.
     id: u64,
     data: Bytes,
 }
 
 impl Relay {
-    /// Listen on `listen` and keep what is sent in `data`. Must be called
-    /// from within a Tokio runtime.
+    /// Listens on `listen` and stores the device data in `data`. Requires a
+    /// current Tokio runtime.
     pub async fn start(listen: &str, data: &Path, limits: Limits) -> io::Result<Relay> {
         std::fs::create_dir_all(data.join("rooms"))?;
         let listener = TcpListener::bind(listen).await?;
@@ -132,17 +117,17 @@ impl Relay {
         });
         let (stop, stopped) = watch::channel(false);
         let accept = tokio::spawn(accept_loop(listener, shared, stopped));
-        tracing::info!(%addr, data = %data.display(), "relay listening");
+        tracing::info!(%addr, data = %data.display(), "the relay listens");
         Ok(Relay { addr, stop, accept })
     }
 
-    /// Where the relay is listening: the port it was given, if it was left
-    /// to choose one.
+    /// Returns the listen address, with the chosen port if the relay chose the
+    /// port.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Stop listening and hang up on everyone. What was kept stays kept.
+    /// Stops the listener and closes all connections. The stored data stays.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let _ = self.accept.await;
@@ -154,7 +139,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
     loop {
         tokio::select! {
             _ = stop.changed() => break,
-            // (Connections that have ended are forgotten as they do.)
+            // Join ended connection tasks, so the set does not grow.
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
@@ -163,7 +148,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
                     connections.spawn(serve(stream, shared.clone(), conn, stop.clone()));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed to accept a connection");
+                    tracing::warn!(error = %e, "cannot accept a connection");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             },
@@ -174,8 +159,8 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch
 }
 
 impl Shared {
-    /// Let a peer into a room, if its token is the room's; make the room,
-    /// if there is none by that name yet.
+    /// Admits a peer to a room if its token matches, and creates the room if it
+    /// does not exist. Fails with a [`Refusal`] otherwise.
     fn enter(&self, room: &[u8], token: &[u8]) -> Result<Arc<Live>, Refusal> {
         let (Ok(room), true) = (<[u8; ROOM_LEN]>::try_from(room), token.len() == TOKEN_LEN) else {
             return Err(Refusal::Malformed);
@@ -208,7 +193,7 @@ impl Shared {
                 .and_then(|epoch| Room::create(&dir, check, epoch))
         };
         let opened = opened.map_err(|e| {
-            tracing::error!(dir = %dir.display(), error = %e, "could not open a room");
+            tracing::error!(dir = %dir.display(), error = %e, "cannot open a room");
             Refusal::Malformed
         })?;
         if !keys::same_bytes(opened.check(), &check) {
@@ -225,7 +210,8 @@ impl Shared {
 
 type Outgoing = proto::FrameWriter<tokio::net::tcp::OwnedWriteHalf>;
 
-/// Say something to a peer, unless it has stopped listening.
+/// Sends `message` to a peer. Returns false if the send fails or exceeds
+/// `patience`.
 async fn say(outgoing: &mut Outgoing, message: &FromRelay, patience: Duration) -> bool {
     let Ok(frame) = proto::encode(message) else {
         return false;
@@ -236,7 +222,8 @@ async fn say(outgoing: &mut Outgoing, message: &FromRelay, patience: Duration) -
     )
 }
 
-/// The next new entry of a room, for a peer that is hearing them.
+/// Returns the next new entry of a room, for a peer that receives live entries.
+/// Waits forever if `entries` is `None`.
 async fn next_entry(
     entries: &mut Option<broadcast::Receiver<Arc<Forward>>>,
 ) -> Result<Arc<Forward>, broadcast::error::RecvError> {
@@ -246,15 +233,15 @@ async fn next_entry(
     }
 }
 
-/// One peer, from its greeting to its going.
+/// Serves one peer from its greeting to its disconnect.
 async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watch::Receiver<bool>) {
     let limits = shared.limits.clone();
     let _ = stream.set_nodelay(true);
     let (read_half, write_half) = stream.into_split();
-    // Nothing long is taken from a peer that has not shown a token.
+    // Accept no long frame from a peer before it shows a token.
     let mut incoming = proto::reader(read_half, proto::GREETING_MAX_FRAME);
-    // (What is sent back is what was taken, and a few bytes to say what it
-    // is.)
+    // A reply holds at most an accepted frame plus a few bytes for the message
+    // type.
     let mut outgoing = proto::writer(write_half, limits.max_frame.saturating_add(1024));
 
     let wait = limits.idle.min(GREETING_WAIT);
@@ -265,8 +252,8 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
     let entered = match greeting {
         Some(ToRelay::Hello { protocol, .. }) if protocol != PROTOCOL => Err(Refusal::Protocol),
         Some(ToRelay::Hello { room, token, .. }) => {
-            // (Opening a room reads its log through: not on a thread that
-            // other peers are served on.)
+            // The room open reads the whole log, so it runs on a
+            // `spawn_blocking` thread.
             let shared = shared.clone();
             let entering = tokio::task::spawn_blocking(move || shared.enter(&room, &token));
             entering.await.unwrap_or(Err(Refusal::Malformed))
@@ -299,9 +286,9 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
     }
 
     let mut heard = Instant::now();
-    // The room's new entries, once the peer has been sent the old ones.
+    // New entries of the room, after the peer receives the old entries.
     let mut entries: Option<broadcast::Receiver<Arc<Forward>>> = None;
-    // The next of the old ones to send, while there are any.
+    // The next old entry to send, while old entries remain.
     let mut backlog: Option<u64> = None;
     let mut asked = false;
     let refusal = loop {
@@ -310,8 +297,8 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
             biased;
             _ = stop.changed() => break None,
             frame = incoming.next() => {
-                // (A frame that is too long ends here too: as an error,
-                // before any of it was taken in.)
+                // A frame that is too long also ends here, as an error, before
+                // the relay accepts any of it.
                 let Some(Ok(frame)) = frame else { break None };
                 heard = Instant::now();
                 let Ok(message) = proto::decode::<ToRelay>(&frame) else {
@@ -323,25 +310,25 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
                         backlog = Some(after.saturating_add(1));
                         continue;
                     }
-                    // Only a peer that has heard everything may add to it:
-                    // what it is told then stays in the log's order.
+                    // Only a peer that received all old entries can append, so
+                    // its received entries stay in log order.
                     ToRelay::Append { id, data } if entries.is_some() => {
                         let mut room = live.room.lock().unwrap();
                         let fits = room.used() + data.len() as u64 + 4 <= limits.room_bytes;
                         match fits.then(|| room.append(&data)) {
                             None => FromRelay::Full { id },
                             Some(Ok(seq)) => {
-                                // Sent on while the room is still held, so
-                                // that entries leave in the order they have.
+                                // Forward while the room lock is held, so
+                                // entries leave in log order.
                                 let data = Bytes::from(data.into_vec());
                                 let forward = Forward { seq, conn, id, data };
                                 let _ = live.entries.send(Arc::new(forward));
-                                // (The peer is told by its own copy of
-                                // it, in its turn.)
+                                // The peer gets its confirmation from its own
+                                // copy of the entry.
                                 continue;
                             }
                             Some(Err(e)) => {
-                                tracing::error!(error = %e, "could not write to a room's log");
+                                tracing::error!(error = %e, "cannot write to a room's log");
                                 break None;
                             }
                         }
@@ -362,7 +349,7 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
                             Ok(true) => FromRelay::BlobStored { id },
                             Ok(false) => FromRelay::Full { id },
                             Err(e) => {
-                                tracing::error!(error = %e, "could not keep a blob");
+                                tracing::error!(error = %e, "cannot keep a blob");
                                 break None;
                             }
                         }
@@ -378,8 +365,8 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
                         FromRelay::Blob { id, data }
                     }
                     ToRelay::Ping => FromRelay::Pong,
-                    // Out of turn: a second greeting, a second asking, an
-                    // entry before the old ones were heard.
+                    // Out of turn: a second greeting, a second `Since`, or an
+                    // append before the old entries.
                     ToRelay::Hello { .. } | ToRelay::Since { .. } | ToRelay::Append { .. } => {
                         break Some(Refusal::Malformed);
                     }
@@ -389,8 +376,8 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
                 }
             }
             forward = next_entry(&mut entries) => {
-                // A peer too slow to keep up is hung up on: it asks again
-                // from where it had got to when it comes back.
+                // A peer that falls behind is disconnected, and it resumes from
+                // its last entry on reconnection.
                 let Ok(forward) = forward else { break None };
                 let message = match forward.conn == conn {
                     true => FromRelay::Appended { id: forward.id, seq: forward.seq },
@@ -408,9 +395,9 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
                 let chunk = {
                     let room = live.room.lock().unwrap();
                     if next > room.head() {
-                        // That was all of them. From here the peer hears
-                        // what is appended, and nothing falls between:
-                        // the room is held while it starts to listen.
+                        // No old entries remain: subscribe while the room lock
+                        // is held, so no new entry falls between the old
+                        // entries and the live entries.
                         entries = Some(live.entries.subscribe());
                         backlog = None;
                         Err(room.head())
@@ -425,7 +412,7 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
                         }
                     }
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, "could not read a room's log");
+                        tracing::error!(error = %e, "cannot read a room's log");
                         break None;
                     }
                     Ok(Ok(chunk)) => {
@@ -443,14 +430,14 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>, conn: u64, mut stop: watc
         }
     };
     if let Some(refusal) = refusal {
-        tracing::debug!(conn, ?refusal, "hung up on");
+        tracing::debug!(conn, ?refusal, "closed the connection");
         say(&mut outgoing, &FromRelay::Refused(refusal), wait).await;
     }
     tracing::debug!(conn, "disconnected");
 }
 
-/// Keep a blob for a room, unless the room has it or has no room for it.
-/// Says whether the room has it now.
+/// Stores a blob for a room, unless the room has it or has no space for it.
+/// Returns true if the room has the blob afterwards.
 async fn put_blob(
     live: &Arc<Live>,
     name: &[u8; BLOB_LEN],
@@ -467,8 +454,8 @@ async fn put_blob(
         if room.used() + size > room_bytes {
             return Ok(false);
         }
-        // Counted before it is written, so that two at once cannot both
-        // be let in to the last of the room.
+        // Reserve the size before the write, so two concurrent writes cannot
+        // both take the last space of the room.
         room.reserve(size);
         file
     };

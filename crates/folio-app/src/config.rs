@@ -13,7 +13,8 @@ pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> 
     }
 }
 
-/// Lock a stable sibling because each save replaces the data file's inode.
+/// Locks a stable sibling file, because each save replaces the inode of the
+/// data file.
 pub(crate) fn lock(path: &Path) -> io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -35,7 +36,6 @@ where
     update_with(path, None, edit).map(|_| ())
 }
 
-/// Like [`update`], but copies a file that cannot be parsed to `aside` and starts again; true if it did.
 pub(crate) fn update_or_replace<T>(
     path: &Path,
     aside: &Path,
@@ -73,7 +73,6 @@ where
     Ok(replaced)
 }
 
-/// A symbolic link is written through, so that it stays a link.
 fn written_at(path: &Path) -> PathBuf {
     let linked = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
     match linked {
@@ -100,7 +99,6 @@ mod tests {
         fs::create_dir_all(real.parent().unwrap()).unwrap();
         fs::write(&real, "{\"font_size\": 17}").unwrap();
         let file = dir.path().join("settings.json");
-        // (Not everyone may make links, on Windows.)
         if link(&real, &file).is_err() {
             return;
         }
