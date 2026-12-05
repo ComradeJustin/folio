@@ -254,7 +254,11 @@ fn a_shell_runs_in_the_terminal_and_has_every_key_until_it_is_left() {
     ws.feed("child<CR>");
     wait_for(&mut ws, "born");
     let child = dir.path().join("child.txt");
-    assert!(beating(&child));
+    // The shell prints "born" before the child is running: the child must start
+    // Python first.
+    wait(&mut ws, "what the shell started is running", |_| {
+        beating(&child)
+    });
     ws.feed("quit<CR>");
     wait(&mut ws, "the terminal closes", |ws| ws.terminal().is_none());
     assert!(!ws.in_terminal() && ws.view().terminal.is_none());
@@ -346,7 +350,9 @@ fn a_shell_and_what_runs_in_it_do_not_outlive_the_window() {
     ws.feed("beat<CR>child<CR>");
     wait_for(&mut ws, "born");
     let (shell, child) = (dir.path().join("shell.txt"), dir.path().join("child.txt"));
-    assert!(beating(&shell) && beating(&child));
+    wait(&mut ws, "the shell and what it started are running", |_| {
+        beating(&shell) && beating(&child)
+    });
 
     ws.shutdown().unwrap();
     assert!(stopped(&shell), "the shell went on after the window");

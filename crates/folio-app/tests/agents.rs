@@ -750,13 +750,15 @@ fn models_said_the_older_way_are_chosen_the_same() {
 }
 
 /// Writes settings that define two agents, both the stand-in: `One`, the agent
-/// in use, and `Other`.
-fn with_two_agents(dir: &TempDir, python: &str) {
+/// in use, which also gets the arguments in `one_is`, and `Other`.
+fn with_two_agents(dir: &TempDir, python: &str, one_is: &[&str]) {
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.py");
+    let mut one = vec![agent];
+    one.extend(one_is);
     let settings = serde_json::json!({
         "agent": "One",
         "agents": [
-            { "name": "One", "command": python, "args": [agent] },
+            { "name": "One", "command": python, "args": one },
             { "name": "Other", "command": python, "args": [agent, "older"] },
         ],
     });
@@ -787,10 +789,13 @@ fn another_agent_is_another_conversation_and_both_go_on() {
         return;
     };
     let dir = vault(&[("note.md", "# Note\n")]);
-    with_two_agents(&dir, python);
+    with_two_agents(&dir, python, &["held"]);
     let mut ws = open(&dir, "note.md");
+    // The agent is held until the list shows "starting". Without the hold, the
+    // agent can be ready before the list opens.
     ws.feed("<Space>aa<Esc><Space>ac");
     assert_eq!(agents_listed(&ws)[0].1, "starting");
+    fs::write(dir.path().join(".folio/let-go"), "").unwrap();
     wait(&mut ws, "it is ready", |ws| {
         agents_listed(ws)[0].1 == "idle"
     });
@@ -891,7 +896,7 @@ fn an_agent_that_is_out_of_sight_has_the_vault_and_is_not_missed_when_it_asks() 
         return;
     };
     let dir = vault(&[("note.md", "# Note\n")]);
-    with_two_agents(&dir, python);
+    with_two_agents(&dir, python, &[]);
     let mut ws = open(&dir, "note.md");
 
     ws.feed("<Space>aalater<CR>");
